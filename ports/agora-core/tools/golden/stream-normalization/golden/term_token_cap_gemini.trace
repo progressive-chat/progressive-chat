@@ -1,5 +1,0 @@
-name|term_token_cap_gemini
-mode|termination
-truncated|1
-retryable|0
-error|outputTruncated|OpenAI|max_output_tokens

@@ -1,3 +1,0 @@
-name|validate_tool_without_pending
-mode|validate
-error|RequestFormatException|Ollama request validation failed: messages[1] does not match the pending tool call

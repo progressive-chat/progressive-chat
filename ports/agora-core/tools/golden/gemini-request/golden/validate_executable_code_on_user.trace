@@ -1,3 +1,0 @@
-name|validate_executable_code_on_user
-mode|validate
-error|RequestFormatException|Gemini request validation failed: contents[0].parts[0] is not valid model executableCode

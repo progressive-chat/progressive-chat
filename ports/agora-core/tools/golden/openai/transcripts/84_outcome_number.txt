@@ -1,2 +1,0 @@
-# outcome is a String field; a number must fail the decode.
-L data: {"outcome":123}

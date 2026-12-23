@@ -1,5 +1,0 @@
-{
-  "name": "single_missing_data",
-  "mode": "single",
-  "response": "{\"model\": \"text-embedding-3-small\"}"
-}

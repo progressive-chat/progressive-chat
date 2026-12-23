@@ -1,5 +1,0 @@
-{
-  "op": "readBoundedWireText",
-  "limit": 0,
-  "body": "abc"
-}

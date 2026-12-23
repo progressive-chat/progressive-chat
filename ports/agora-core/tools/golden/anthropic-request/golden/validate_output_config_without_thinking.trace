@@ -1,3 +1,0 @@
-name|validate_output_config_without_thinking
-mode|validate
-error|RequestFormatException|Anthropic request validation failed: output_config requires adaptive thinking

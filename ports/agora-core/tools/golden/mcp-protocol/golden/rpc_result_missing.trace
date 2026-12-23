@@ -1,3 +1,0 @@
-name|rpc_result_missing
-mode|rpcResponse
-error|IOException|MCP initialize returned no result

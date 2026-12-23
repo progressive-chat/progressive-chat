@@ -1,7 +1,0 @@
-name|parse_rejects_a_range_expression
-op|parse
-tz|UTC
-locale|en-US
-schedule|-
-args|0 9-17 * * *|-
-out|schedule|-

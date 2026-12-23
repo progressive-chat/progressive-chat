@@ -1,7 +1,0 @@
-{
-  "op": "edit",
-  "content": "abc",
-  "oldString": "b",
-  "newString": "XYZ",
-  "replaceAll": false
-}

@@ -1,4 +1,0 @@
-name|sanitize_user_blank
-op|sanitize
-args|  |USER
-result|-

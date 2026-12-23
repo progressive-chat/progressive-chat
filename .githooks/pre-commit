@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+python3 "${ROOT}/tools/check_english_only.py" --repo-root "${ROOT}" --staged
+python3 "${ROOT}/tools/tidy.py" --repo-root "${ROOT}" --staged

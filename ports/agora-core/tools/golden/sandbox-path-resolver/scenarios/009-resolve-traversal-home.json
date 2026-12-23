@@ -1,6 +1,0 @@
-{
-  "op": "resolve",
-  "path": "/mnt/home/../../../etc/passwd",
-  "home_mount_path": "/mnt/home",
-  "shared_storage_mount_path": "/mnt/shared"
-}

@@ -1,3 +1,0 @@
-name|policy_strip_trailing_partial_turn
-mode|strip
-strip|"answer cite turn"

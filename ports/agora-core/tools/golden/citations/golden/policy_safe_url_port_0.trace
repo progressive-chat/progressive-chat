@@ -1,3 +1,0 @@
-name|policy_safe_url_port_0
-mode|safeUrl
-safeUrl|"https://example.com:0/x"

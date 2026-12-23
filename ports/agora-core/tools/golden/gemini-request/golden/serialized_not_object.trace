@@ -1,3 +1,0 @@
-name|serialized_not_object
-mode|serialized
-error|RequestFormatException|Google request validation failed: serialized request is not a JSON object

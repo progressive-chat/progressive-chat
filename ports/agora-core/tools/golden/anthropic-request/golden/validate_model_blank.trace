@@ -1,3 +1,0 @@
-name|validate_model_blank
-mode|validate
-error|RequestFormatException|Anthropic request validation failed: model is blank

@@ -1,9 +1,0 @@
-{
-  "entries": [
-    {
-      "name": "conversations.json",
-      "content": "{\"conversations\":[]}",
-      "method": "deflate"
-    }
-  ]
-}

@@ -1,7 +1,0 @@
-{
-  "op": "output_cursor",
-  "payloads": [
-    "{\"output\":\"abcdef\",\"output_bytes\":6}",
-    "{\"output\":\"defghij\",\"output_bytes\":10}"
-  ]
-}

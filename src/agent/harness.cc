@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// pchat.agent.harness -- Unified pure C++26 agentic harness engine synthesizing
+// FreeHand (Bitter Lesson), OpenCode (LSP/Plan/Build/Doom-Loop), Claude Code
+// (Hooks/Permissions/CLAUDE.md), Hermes (Persistent Memory/Skills/Cron),
+// Codex (Approval Policies/apply_patch), and Antigravity (Subagents/Swarms/AgyRemote).
+export module pchat.agent.harness;
+
+import std;
+import pchat.core.types;
+
+export namespace pchat::agent {
+
+enum class harness_profile : std::uint8_t {
+  freehand = 0,     // Bitter Lesson: single shell tool, minimal prompt, model-managed context
+  structured = 1,   // Claude Code style: typed tools, hooks, permissions, worktrees
+  opencode = 2,     // Plan/Build/Explore modes, LSP-aware, git snapshots, doom-loop guard
+  hermes = 3,       // Cross-session episodic/semantic memory, self-evolving skills, cron
+  antigravity = 4,  // Multi-agent subagents, swarms, artifacts, agyremote/custom-models
+  codex = 5,        // Sandboxed exec, apply_patch diffs, approval tiers, Responses API
+};
+
+[[nodiscard]] constexpr std::string_view harness_name(harness_profile p) noexcept {
+  switch (p) {
+    case harness_profile::freehand:
+      return "FreeHand";
+    case harness_profile::structured:
+      return "Claude-Style";
+    case harness_profile::opencode:
+      return "OpenCode";
+    case harness_profile::hermes:
+      return "Hermes";
+    case harness_profile::antigravity:
+      return "Antigravity";
+    case harness_profile::codex:
+      return "Codex";
+  }
+  return "Unknown";
+}
+
+enum class execution_backend : std::uint8_t {
+  api_only = 0,       // Direct OpenAI / Anthropic / Gemini / OpenRouter API
+  agyremote = 1,      // Self-hosted AGPLv3 Antigravity Remote Server (Connect-JSON + egress tunnel)
+  code_server = 2,    // Remote code-server / VS Code workspace bridge
+  ssh_pty = 3,        // Native SSH / SFTP / persistent remote PTY/tmux
+  local_pty = 4,      // Local POSIX PTY / Windows ConPTY sandboxed execution
+  embedded_llama = 5, // Local on-device llama.cpp GGUF inference
+};
+
+enum class approval_policy : std::uint8_t {
+  ask_every_tool = 0,
+  auto_read_ask_write = 1,
+  auto_workspace_ask_network = 2,
+  full_auto_sandboxed = 3,
+  read_only_plan = 4,
+};
+
+enum class hook_event : std::uint8_t {
+  session_start = 0,
+  pre_tool_use = 1,
+  post_tool_use = 2,
+  pre_compact = 3,
+  stop = 4,
+  notification = 5,
+};
+
+enum class tool_risk : std::uint8_t {
+  read_only = 0,
+  workspace_write = 1,
+  shell_exec = 2,
+  network_egress = 3,
+  chat_send = 4,  // Used when agent participates in human Matrix/IRC/XMPP rooms
+};
+
+struct tool_request {
+  std::string call_id;
+  std::string tool_name;
+  std::string arguments_json;
+  tool_risk risk = tool_risk::read_only;
+  bool originates_from_human_room = false;
+};
+
+enum class permission_verdict : std::uint8_t {
+  allow = 0,
+  require_user_confirmation = 1,
+  deny = 2,
+};
+
+struct context_meter {
+  std::uint32_t used_tokens = 0;
+  std::uint32_t max_tokens = 200'000;
+  std::uint32_t cached_tokens = 0;
+  double estimated_cost_usd = 0.0;
+  double budget_cap_usd = 0.0;  // 0 = uncapped
+
+  [[nodiscard]] float fill_ratio() const noexcept {
+    if (max_tokens == 0)
+      return 0.0f;
+    return std::clamp(static_cast<float>(used_tokens) / static_cast<float>(max_tokens), 0.0f, 1.0f);
+  }
+
+  [[nodiscard]] bool should_suggest_compaction(float threshold = 0.80f) const noexcept {
+    return fill_ratio() >= threshold;
+  }
+
+  [[nodiscard]] bool budget_exceeded() const noexcept {
+    return budget_cap_usd > 0.0 && estimated_cost_usd >= budget_cap_usd;
+  }
+};
+
+// OpenCode-inspired doom-loop detector: breaks repetitive identical failing tool loops.
+struct doom_loop_guard {
+  std::size_t max_identical_calls = 3;
+  std::vector<std::string> recent_signatures;
+
+  [[nodiscard]] bool record_and_check_loop(std::string_view tool_name,
+                                           std::string_view args_json) {
+    std::string sig;
+    sig.reserve(tool_name.size() + 1 + args_json.size());
+    sig += tool_name;
+    sig.push_back('\x1f');
+    sig += args_json;
+    recent_signatures.push_back(std::move(sig));
+    if (recent_signatures.size() < max_identical_calls)
+      return false;
+    const std::string &tail = recent_signatures.back();
+    std::size_t consecutive = 0;
+    for (auto it = recent_signatures.rbegin(); it != recent_signatures.rend(); ++it) {
+      if (*it == tail)
+        ++consecutive;
+      else
+        break;
+    }
+    return consecutive >= max_identical_calls;
+  }
+
+  void reset() noexcept { recent_signatures.clear(); }
+};
+
+struct memory_entry {
+  std::string id;
+  std::string scope;  // global, workspace, room, session
+  std::string key;
+  std::string content;
+  core::moment updated_at = 0;
+  std::uint32_t recall_count = 0;
+};
+
+struct skill_descriptor {
+  std::string name;
+  std::string description;
+  std::string source_path;
+  bool self_evolved = false;  // Hermes-style agent-refined skill
+};
+
+struct agent_session_config {
+  core::session_id id;
+  harness_profile profile = harness_profile::antigravity;
+  execution_backend backend = execution_backend::agyremote;
+  approval_policy approvals = approval_policy::auto_read_ask_write;
+  std::string model_id = "claude-sonnet-4-5";
+  std::string endpoint_url = "http://127.0.0.1:24190";
+  std::string workspace_path;
+  bool allow_subagents = true;
+  bool allow_swarm = true;
+  bool enable_lsp = true;
+  bool enable_mcp = true;
+  bool enable_cron = false;
+  context_meter meter;
+};
+
+// Pure deterministic permission gate (enforces strict prompt-injection boundary
+// when an agent runs inside a multi-user Matrix/IRC/XMPP room).
+[[nodiscard]] inline permission_verdict evaluate_permission(const agent_session_config &cfg,
+                                                            const tool_request &req) noexcept {
+  if (cfg.meter.budget_exceeded())
+    return permission_verdict::deny;
+
+  // Multi-user human room boundary: never silently execute shell/write/send from untrusted room text.
+  if (req.originates_from_human_room) {
+    if (req.risk == tool_risk::read_only)
+      return permission_verdict::allow;
+    return permission_verdict::require_user_confirmation;
+  }
+
+  switch (cfg.approvals) {
+    case approval_policy::read_only_plan:
+      return req.risk == tool_risk::read_only ? permission_verdict::allow
+                                              : permission_verdict::deny;
+    case approval_policy::ask_every_tool:
+      return permission_verdict::require_user_confirmation;
+    case approval_policy::auto_read_ask_write:
+      return req.risk == tool_risk::read_only ? permission_verdict::allow
+                                              : permission_verdict::require_user_confirmation;
+    case approval_policy::auto_workspace_ask_network:
+      if (req.risk == tool_risk::read_only || req.risk == tool_risk::workspace_write)
+        return permission_verdict::allow;
+      return permission_verdict::require_user_confirmation;
+    case approval_policy::full_auto_sandboxed:
+      return req.risk == tool_risk::chat_send ? permission_verdict::require_user_confirmation
+                                              : permission_verdict::allow;
+  }
+  return permission_verdict::require_user_confirmation;
+}
+
+// Build system prompt prefix tailored to the active harness philosophy.
+[[nodiscard]] inline std::string build_harness_preamble(const agent_session_config &cfg) {
+  switch (cfg.profile) {
+    case harness_profile::freehand:
+      return "You operate in FreeHand mode. You have a single shell tool and a context meter. "
+             "Manage your own working memory, inspect files directly, and keep outputs concise.";
+    case harness_profile::opencode:
+      return "You operate in OpenCode mode with LSP code navigation, explicit Plan/Build phases, "
+             "and automatic git checkpoints before destructive edits.";
+    case harness_profile::hermes:
+      return "You operate in Hermes mode with persistent cross-session memory, reusable skills, "
+             "and optional scheduled autonomy.";
+    case harness_profile::antigravity:
+      return "You operate in Antigravity mode with subagent delegation, structured artifacts, "
+             "skill workflows, and AgyRemote workspace/egress tunneling.";
+    case harness_profile::codex:
+      return "You operate in Codex mode using structured diffs (apply_patch), sandboxed execution, "
+             "and explicit approval tiers.";
+    case harness_profile::structured:
+      return "You operate in Structured Coding mode with PreToolUse/PostToolUse hooks, "
+             "hierarchical project instructions, and verified test loops.";
+  }
+  return {};
+}
+
+}  // namespace pchat::agent

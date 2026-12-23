@@ -1,0 +1,16 @@
+{
+  "app.name": "Прогрессив Чат",
+  "app.tagline": "Мультипротокольный чат и агентная рабочая среда на чистом C++26",
+  "nav.spaces": "Пространства",
+  "nav.all_chats": "Все чаты",
+  "nav.agents": "Агенты",
+  "nav.workspaces": "Рабочие области",
+  "nav.settings": "Настройки",
+  "composer.placeholder": "Отправить сообщение или /команду...",
+  "composer.agent_placeholder": "Спросить агента или выполнить /tool...",
+  "wm.split_horizontal": "Разделить по горизонтали",
+  "wm.split_vertical": "Разделить по вертикали",
+  "wm.close_pane": "Закрыть панель",
+  "wm.toggle_maximize": "Развернуть / свернуть",
+  "wm.add_applet": "Открыть апплет"
+}

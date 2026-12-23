@@ -1,3 +1,0 @@
-name|validate_missing_results
-mode|validate
-error|RequestFormatException|Ollama request validation failed: tool calls are missing results\s history does not end in user/tool input

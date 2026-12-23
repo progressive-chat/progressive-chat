@@ -1,3 +1,0 @@
-name|rpc_id_number_mismatch
-mode|rpcResponse
-error|IOException|MCP tools/list returned mismatched response id

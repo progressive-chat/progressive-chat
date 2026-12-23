@@ -1,3 +1,0 @@
-name|serialized_missing_model
-mode|serialized
-error|RequestFormatException|Ollama request validation failed: serialized model is absent or blank

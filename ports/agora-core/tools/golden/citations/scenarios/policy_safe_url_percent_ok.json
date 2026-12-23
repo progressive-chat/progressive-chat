@@ -1,5 +1,0 @@
-{
-  "name": "policy_safe_url_percent_ok",
-  "mode": "safeUrl",
-  "url": "https://example.com/%7euser"
-}

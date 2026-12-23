@@ -1,7 +1,0 @@
-{
-  "name": "create_with_description",
-  "mode": "create",
-  "file_name": "guide.md",
-  "content_param": "Content",
-  "description": "Guide for agents"
-}

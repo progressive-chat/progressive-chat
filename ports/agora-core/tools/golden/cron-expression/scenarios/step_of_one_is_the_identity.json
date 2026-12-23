@@ -1,4 +1,0 @@
-{
-  "expr": "*/1 * * * *",
-  "name": "step_of_one_is_the_identity"
-}

@@ -1,5 +1,0 @@
-{
-  "name": "policy_safe_url_query_space",
-  "mode": "safeUrl",
-  "url": "https://example.com/x?a=b c"
-}

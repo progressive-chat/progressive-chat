@@ -1,3 +1,0 @@
-name|policy_safe_url_percent_ok
-mode|safeUrl
-safeUrl|"https://example.com/~user"

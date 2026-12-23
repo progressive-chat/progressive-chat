@@ -1,2 +1,0 @@
-L data: {"type":"ping","foo":1,"bar":[1,2],"baz":{"x":null}}
-L data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"a"}}

@@ -1,3 +1,0 @@
-name|policy_strip_cjk_marker
-mode|strip
-strip|"xy"

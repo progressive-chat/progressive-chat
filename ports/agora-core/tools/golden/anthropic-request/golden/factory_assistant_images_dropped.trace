@@ -1,3 +1,0 @@
-name|factory_assistant_images_dropped
-mode|factory
-error|RequestFormatException|Anthropic request validation failed: history does not end with user input

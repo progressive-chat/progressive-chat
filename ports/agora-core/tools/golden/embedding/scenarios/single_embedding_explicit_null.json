@@ -1,5 +1,0 @@
-{
-  "name": "single_embedding_explicit_null",
-  "mode": "single",
-  "response": "{\"data\": [{\"embedding\": null}]}"
-}

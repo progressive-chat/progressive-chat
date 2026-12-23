@@ -1,0 +1,16 @@
+{
+  "app.name": "Progressive Chat",
+  "app.tagline": "Multiprotokoll-Chat und Agenten-Arbeitsbereich in reinem C++26",
+  "nav.spaces": "Spaces",
+  "nav.all_chats": "Alle Chats",
+  "nav.agents": "Agenten",
+  "nav.workspaces": "Arbeitsbereiche",
+  "nav.settings": "Einstellungen",
+  "composer.placeholder": "Nachricht senden oder /befehl...",
+  "composer.agent_placeholder": "Agenten fragen oder /tool ausführen...",
+  "wm.split_horizontal": "Horizontal teilen",
+  "wm.split_vertical": "Vertikal teilen",
+  "wm.close_pane": "Bereich schließen",
+  "wm.toggle_maximize": "Maximieren umschalten",
+  "wm.add_applet": "Applet öffnen"
+}

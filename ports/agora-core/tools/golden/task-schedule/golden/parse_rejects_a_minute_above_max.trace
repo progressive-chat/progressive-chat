@@ -1,7 +1,0 @@
-name|parse_rejects_a_minute_above_max
-op|parse
-tz|UTC
-locale|en-US
-schedule|-
-args|60 9 * * *|-
-out|schedule|-

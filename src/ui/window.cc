@@ -1,291 +1,781 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// pchat.ui:window -- One window: the drawer of conversations down one side,
-// the messages beside it under the bar that floats over them, the card to
-// write in at the foot, and the settings page over the whole of it when it is
-// opened.
-//
-// The parts are made once, with the window, and filled in again by `again`:
-// the tree's shape never changes, only what its parts say and where they
-// stand, as the window's own size asks.
+// SPDX-License-Identifier: AGPL-3.0-only
+// pchat.ui:window -- Voyage-inspired multi-protocol + agentic UI hosted inside
+// Progressive Chat's in-app Quasi-Multi-Window Tiling Manager.
 export module pchat.ui:window;
 
 import std;
 import skiff.scene;
 import skiff.nodes;
-import pchat.core;
-import pchat.config;
+import skiff.widgets.textarea;
+import pchat.core.types;
+import pchat.core.model;
+import pchat.theme.palette;
+import pchat.wm.layout;
 import pchat.app.requests;
-import :theme;
-import :base;
-import :drawer;
-import :top_bar;
-import :message_list;
-import :composer;
-import :settings;
-import :doc;
-import :prompt;
+import :icons;
 
 export namespace pchat::ui {
 
 namespace scene = skiff::scene;
 namespace nodes = skiff::nodes;
+namespace widgets = skiff::widgets;
 
-// What of the program is open, as one thing instead of six bools in a row:
-// asked for in that order, a call read like `again(look, root, shown, how,
-// query, true, false, false, true, false)`. Which are open is the program's
-// own state; what the window does with them is said here, in words.
-struct what_is_open {
-  bool settings = false;
-  bool design = false;
-  // What every answerer in the conversation open is told before anything is
-  // said to it, read and written whole.
-  bool prompt = false;
-  // What the bar's three dots hold.
-  bool more = false;
-  // What the card's own three dots hold.
-  bool editor_menu = false;
-  // The card of faces, opened by the face beside the clip.
-  bool faces = false;
-  // The drawer, over the messages where the room is too narrow for it to
-  // stand beside them.
-  bool drawer = false;
-  friend bool operator==(const what_is_open &, const what_is_open &) = default;
+inline constexpr std::size_t kMaxSpaces = 8;
+inline constexpr std::size_t kMaxRooms = 12;
+inline constexpr std::size_t kMaxMessages = 16;
+inline constexpr std::size_t kMaxPanes = 6;
+inline constexpr std::size_t kMaxDividers = 5;
+
+struct action_plate : scene::Node {
+  app::request_queue *sink = nullptr;
+  app::request req{app::toggle_drawer{}};
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool hoverChangesAppearance() const { return true; }
+  [[nodiscard]] bool onClick(float, float) {
+    if (sink)
+      sink->push(req);
+    return true;
+  }
+
+  void bind(app::request_queue *q, app::request r, const scene::Spec &spec) {
+    sink = q;
+    req = std::move(r);
+    this->apply(spec);
+  }
+
+  void forEachChild(auto &&) {}
 };
 
-// Everything the program shows, as one node a Scene can hold. Made with the
-// requests it hands its controls: a control asks, the program answers between
-// frames.
-struct app_window : scene::Node {
-  nodes::Box<> fPaper{0u};
-  nodes::Box<> fMessages{0u};
-  ask_box fShade{};
-  // What puts away what three dots opened, wherever they stand: nothing
-  // painted and everything pressed, taking the whole room while either card
-  // is out and none of it when none is. It stands here, above the messages
-  // and below the bar and the card: a press is taken by what was painted last
-  // over the place. The messages, the list and the drawer hand their presses
-  // to it; the bar, the card and every row either opened are painted after it
-  // and keep theirs. So a card opened over the room is put away by a press
-  // anywhere below it, while a press on the card, its three dots or a row
-  // behind them does what that one says.
-  ask_box fAway{};
-  drawer_screen fDrawer{360.0f};
-  top_bar fTop{};
-  nodes::ScrollContainer<message_screen> fList{message_screen{}};
-  composer fComposer{};
-  settings_screen fSettings{};
-  doc_screen fDesign{};
-  prompt_screen fPrompt{};
+struct icon_button : scene::Node {
+  action_plate plate{};
+  nodes::Icon glyph{icons::plus(), 0u};
 
-  app_window() {
-    this->apply({.fill = true});
-    fPaper.apply({.fill = true});
-    fMessages.apply({.background = 0u});
-    // A conversation is read at its foot: messages show from their last one
-    // and stay there as they grow, until the reader scrolls away, which the
-    // list keeps instead.
-    fList.scrollToEnd(false);
+  explicit icon_button(nodes::IconShape shape = icons::plus()) : glyph(std::move(shape), 0u) {
+    glyph.apply({.width = 16.0f,
+                 .height = 16.0f,
+                 .anchor = scene::anchor::kCentre,
+                 .origin = scene::anchor::kCentre});
   }
 
-  // What the messages are called, from the model: the title the bar shows.
-  [[nodiscard]] static std::string title_of(const chats_root &root,
-                                            const std::string &opened) {
-    for (const conversation &chat : root.conversations)
-      if (chat.id.value == opened)
-        return chat.title;
-    return std::string{};
-  }
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool onClick(float x, float y) { return plate.onClick(x, y); }
 
-  // Everything drawn again from the model, for this size of window.
-  void again(const paints &look, const chats_root &root, const looks &shown,
-             const asking &how, const std::string &query, bool dark,
-             const what_is_open &open,
-             const std::vector<std::string> &faces_lately, float width,
-             float height, app::requests *asked,
-             std::string_view notice, bool waiting) {
-    // The conversation the window has open, as it is named: none, where none
-    // is open.
-    const std::string opened = root.opened ? root.opened->value : std::string{};
-    const bool wide = width >= side_by_side_from;
-    const float breadth =
-        std::min(drawer_width, std::max(width * 0.32f, 280.0f));
-    const bool in_chat = wide || !open.drawer;
-    const float column = in_chat ? width - (wide ? breadth : 0.0f) : width;
-    const bool aside = wide || open.drawer;
-    // The messages are drawn under the drawer where the drawer covers them
-    // too: what is left beside it is read there, and pressing it puts the
-    // drawer away again.
-    const float left = wide ? breadth : 0.0f;
-    fPaper.setColour(look.paper);
-    // The messages' own ground, beside the drawer. A size in pixels, not a
-    // share: `relativeSize` is none here, or the number reads as parts of
-    // one.
-    fMessages.apply({.anchor = scene::anchor::kTopLeft,
-                     .x = left,
-                     .y = 0.0f,
-                     .relativeSize = scene::axes::kNone,
-                     .width = column,
-                     .height = height,
-                     .background = look.paper,
-                     .visible = true});
-    // The drawer: beside the messages when the window is wide, over them when
-    // not. Over them it leaves a strip of them in sight; the reader presses
-    // that strip to put it away again.
-    const float drawer_breadth =
-        wide ? breadth
-             : std::min(width, std::max(breadth, width - drawer_open_room));
-    fDrawer.apply({.anchor = scene::anchor::kTopLeft,
-                   .x = 0.0f,
-                   .y = 0.0f,
-                   .relativeSize = scene::axes::kNone,
-                   .width = drawer_breadth,
-                   .height = height,
-                   .visible = aside,
-                   .background = look.drawer});
-    if (aside) {
-      fDrawer.apply({.anchor = scene::anchor::kTopLeft,
-                     .x = 0.0f,
-                     .y = 0.0f,
-                     .relativeSize = scene::axes::kNone,
-                     .width = drawer_breadth,
-                     .height = height,
-                     .visible = true,
-                     .background = look.drawer});
-      fDrawer.again(look, shown, root, opened, query, asked);
-    }
-    // The bar, over the top of the messages.
-    fTop.apply({.anchor = scene::anchor::kTopLeft,
-                .x = left,
-                .y = 0.0f,
-                .relativeSize = scene::axes::kNone,
-                .width = column,
-                .height = top_scrim,
-                .visible = true});
-    // The pill that opens the drawer shows where a drawer can be opened: a
-    // window wide enough to keep it beside the messages has none to open.
-    const conversation *open_chat = nullptr;
-    for (const conversation &one : root.conversations)
-      if (one.id.value == opened)
-        open_chat = &one;
-    // Which answerers answer in the conversation open: what the settings say
-    // of them is said of this one chat, no other.
-    std::vector<std::string> answering;
-    if (open_chat)
-      answering = open_chat->models;
-    // The bar says what the chat has been worth; the card under it names the
-    // model answering in it and how full its window this chat has made it.
-    fTop.again(asked, look, !wide, !wide, open.more, title_of(root, opened),
-               open_chat, notice, waiting);
-    // Over what the messages were, where the drawer covers them: pressing it
-    // puts the drawer away again. What puts a card of three dots away -- the
-    // bar's or the card's -- each part keeps to itself: see
-    // `pchat.ui:composer`, what stands behind its three dots.
-    fShade.apply({.anchor = scene::anchor::kTopLeft,
-                  .x = 0.0f,
-                  .y = 0.0f,
-                  .relativeSize = scene::axes::kNone,
-                  .width = width,
-                  .height = height,
-                  .visible = !wide && open.drawer});
-    fShade.again(asked, app::toggle_drawer{}, look.scrim);
-    // The messages, in what scrolls, between the bar and the card.
-    auto &messages = std::get<0>(fList.fChildren);
-    // What answered in this chat, said where About asks: the room itself
-    // never names it, so the rows are given it only to keep it for that one
-    // line. Every model that answers here, as one string: the About row names
-    // them together, the bubbles name each apart.
-    std::string answerers;
-    if (open_chat)
-      for (const std::string &one : open_chat->models) {
-        if (!answerers.empty())
-          answerers += ", ";
-        answerers += one;
-      }
-    messages.again(asked, look, root, opened, column,
-                   std::string_view(answerers));
-    fList.apply(
-        {.anchor = scene::anchor::kTopLeft,
-         .x = left,
-         .y = top_bar_height,
-         .relativeSize = scene::axes::kNone,
-         .width = column,
-         .height = std::max(
-             height - top_bar_height - composer_height - 2.0f * edge, 40.0f),
-         .visible = true});
-    // The card at the foot.
-    fComposer.apply({.anchor = scene::anchor::kBottomLeft,
-                     .origin = scene::anchor::kBottomLeft,
-                     .x = left,
-                     .y = 0.0f,
-                     .relativeSize = scene::axes::kNone,
-                     .width = column,
-                     .height = composer_height + 2.0f * edge,
-                     .visible = true});
-    if (open_chat)
-      fComposer.again(look, *open_chat, how, asked, open.editor_menu,
-                      open.faces, faces_lately);
-    // Any of the three cards, put away by a press on anything below them: the
-    // bar's three dots first where two are out at once, then the one written
-    // into, on a second press of the same kind.
-    const bool card_out = open.more || open.editor_menu || open.faces;
-    fAway.apply({.anchor = scene::anchor::kTopLeft,
-                 .x = 0.0f,
-                 .y = 0.0f,
-                 .width = width,
-                 .height = height,
-                 .relativeSize = scene::axes::kNone,
-                 .visible = card_out});
-    if (card_out)
-      fAway.again(asked,
-                  open.more ? app::request{app::toggle_more{}}
-                  : open.editor_menu
-                      ? app::request{app::toggle_editor_menu{}}
-                      : app::request{app::toggle_faces{}},
-                  look.away);
-    // The settings page, over everything, when it is opened. The words the
-    // keeping row says beside its name: what the model carries now, which is
-    // what the store holds while that switch is on (it writes every change),
-    // and what the row stands next to while it is off.
-    if (open.settings) {
-      std::string kept{"Kept here: " +
-                       std::to_string(root.conversations.size()) +
-                       " conversations, " +
-                       std::to_string(root.messages.size()) + " messages"};
-      fSettings.again(asked, look, shown, how, kept, answering, dark, width,
-                      height);
-    }
-    else
-      fSettings.hide();
-    // The design shown in the room when opened: over everything, a page of
-    // words, and put away again whole.
-    if (open.design)
-      fDesign.again(asked, look, std::min(width, 760.0f), height);
-    else
-      fDesign.hide();
-    // What every model is told here when opened: over everything, put away
-    // again with what was written in it kept.
-    if (open.prompt)
-      fPrompt.again(asked, look, open_chat, width, height);
-    else
-      fPrompt.hide();
+  void sync(app::request_queue *q, app::request req, const scene::Spec &where, scene::Colour bg,
+            scene::Colour fg) {
+    this->apply(where);
+    plate.bind(q, std::move(req), {.fill = true, .cornerRadius = 6.0f, .background = bg});
+    glyph.setColour(fg);
+    this->setVisible(true);
   }
 
   void forEachChild(auto &&f) {
-    f(fPaper);
-    f(fMessages);
-    f(fShade);
-    f(fDrawer);
-    f(fList);
-    f(fAway);
-    f(fTop);
-    f(fComposer);
-    f(fSettings);
-    f(fDesign);
-    f(fPrompt);
+    f(plate);
+    f(glyph);
   }
 };
 
-// The type a Scene holds: this one's root.
-using window_type = app_window;
+struct label_button : scene::Node {
+  action_plate plate{};
+  nodes::Text label{"", 12.0f, 0u, true};
 
-} // namespace pchat::ui
+  label_button() {
+    label.apply({.anchor = scene::anchor::kCentre, .origin = scene::anchor::kCentre});
+  }
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool onClick(float x, float y) { return plate.onClick(x, y); }
+
+  void sync(app::request_queue *q, app::request req, const scene::Spec &where,
+            std::string_view text, scene::Colour bg, scene::Colour fg, float radius = 6.0f) {
+    this->apply(where);
+    plate.bind(q, std::move(req), {.fill = true, .cornerRadius = radius, .background = bg});
+    label.setText(std::string(text));
+    label.setColour(fg);
+    this->setVisible(true);
+  }
+
+  void forEachChild(auto &&f) {
+    f(plate);
+    f(label);
+  }
+};
+
+struct room_row_node : scene::Node {
+  action_plate hit{};
+  nodes::Box<> avatar_circle{0u};
+  nodes::Text avatar_glyph{"?", 14.0f, 0u, true};
+  nodes::Text title{"", 14.0f, 0u, true};
+  nodes::Text preview{"", 12.0f, 0u, false};
+  nodes::Box<> badge_pill{0u};
+  nodes::Text badge_text{"", 10.0f, 0u, true};
+  nodes::Box<> unread_pill{0u};
+  nodes::Text unread_text{"", 11.0f, 0u, true};
+
+  room_row_node() {
+    avatar_circle.apply({.anchor = scene::anchor::kCentreLeft,
+                         .origin = scene::anchor::kCentreLeft,
+                         .x = 12.0f,
+                         .width = 38.0f,
+                         .height = 38.0f,
+                         .cornerRadius = 19.0f});
+    avatar_glyph.apply({.anchor = scene::anchor::kCentreLeft,
+                        .origin = scene::anchor::kCentreLeft,
+                        .x = 26.0f});
+    title.apply({.anchor = scene::anchor::kTopLeft, .x = 60.0f, .y = 12.0f});
+    preview.apply({.anchor = scene::anchor::kTopLeft, .x = 60.0f, .y = 34.0f});
+    badge_pill.apply({.anchor = scene::anchor::kTopRight,
+                      .origin = scene::anchor::kTopRight,
+                      .x = -12.0f,
+                      .y = 11.0f,
+                      .width = 36.0f,
+                      .height = 17.0f,
+                      .cornerRadius = 4.0f});
+    badge_text.apply({.anchor = scene::anchor::kTopRight,
+                      .origin = scene::anchor::kTopRight,
+                      .x = -18.0f,
+                      .y = 13.0f});
+    unread_pill.apply({.anchor = scene::anchor::kBottomRight,
+                       .origin = scene::anchor::kBottomRight,
+                       .x = -12.0f,
+                       .y = -11.0f,
+                       .width = 22.0f,
+                       .height = 18.0f,
+                       .cornerRadius = 9.0f});
+    unread_text.apply({.anchor = scene::anchor::kBottomRight,
+                       .origin = scene::anchor::kBottomRight,
+                       .x = -19.0f,
+                       .y = -13.0f});
+  }
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool onClick(float x, float y) { return hit.onClick(x, y); }
+
+  void sync(const theme::palette &pal, const core::room_summary &room, bool selected, float x,
+            float y, float w, app::request_queue *q) {
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = x,
+                 .y = y,
+                 .relativeSize = scene::axes::kNone,
+                 .width = w,
+                 .height = 62.0f,
+                 .visible = true});
+    hit.bind(q, app::select_room{room.id},
+             {.fill = true, .background = selected ? pal.surface_raised : 0u});
+
+    const theme::argb av_col = theme::mxid_color_for(room.id.value);
+    avatar_circle.setColour(av_col);
+    const std::string clean_name = theme::sanitize_bidi_overrides(room.name);
+    const char first =
+        clean_name.empty() ? '?' : static_cast<char>(std::toupper(static_cast<unsigned char>(clean_name[0])));
+    avatar_glyph.setText(std::string(1, first));
+    avatar_glyph.setColour(0xFFFFFFFFu);
+
+    std::string short_title = clean_name;
+    if (short_title.size() > 24)
+      short_title = short_title.substr(0, 23) + "...";
+    title.setText(short_title);
+    title.setColour(pal.text_primary);
+
+    std::string sub = room.last_preview.empty() ? room.topic_plain : room.last_preview;
+    sub = theme::sanitize_bidi_overrides(sub);
+    if (sub.size() > 30)
+      sub = sub.substr(0, 29) + "...";
+    preview.setText(sub);
+    preview.setColour(pal.text_secondary);
+
+    theme::argb proto_col = pal.badge_matrix;
+    if (room.protocol == core::protocol_kind::irc)
+      proto_col = pal.badge_irc;
+    else if (room.protocol == core::protocol_kind::xmpp)
+      proto_col = pal.badge_xmpp;
+    else if (room.protocol == core::protocol_kind::agent)
+      proto_col = pal.badge_agent;
+
+    badge_pill.setColour(proto_col);
+    badge_text.setText(std::string(core::protocol_badge(room.protocol)));
+    badge_text.setColour(0xFF000000u);
+
+    const bool has_unread = room.unread_count > 0;
+    unread_pill.setVisible(has_unread);
+    unread_text.setVisible(has_unread);
+    if (has_unread) {
+      unread_pill.setColour(room.highlight_count > 0 ? pal.highlight_bg : pal.unread_bg);
+      unread_text.setText(room.unread_count > 99 ? "99+" : std::to_string(room.unread_count));
+      unread_text.setColour(room.highlight_count > 0 ? 0xFFFFFFFFu : pal.unread_fg);
+    }
+  }
+
+  void hide() { this->setVisible(false); }
+
+  void forEachChild(auto &&f) {
+    f(hit);
+    f(avatar_circle);
+    f(avatar_glyph);
+    f(title);
+    f(preview);
+    f(badge_pill);
+    f(badge_text);
+    f(unread_pill);
+    f(unread_text);
+  }
+};
+
+struct message_row_node : scene::Node {
+  nodes::Box<> bubble{0u};
+  nodes::Text sender_line{"", 12.0f, 0u, true};
+  nodes::Text trace_line{"", 11.5f, 0u, false};
+  nodes::Text body_line{"", 14.0f, 0u, false};
+
+  message_row_node() {
+    sender_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 6.0f});
+    trace_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 22.0f});
+    body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 24.0f});
+  }
+
+  void sync(const theme::palette &pal, const core::timeline_event &ev, float y, float width) {
+    const bool is_agent = (ev.kind == core::message_kind::agent_response);
+    const bool has_trace = ev.agent_meta.has_value();
+    const float row_h = has_trace ? 76.0f : 56.0f;
+    const float margin = 12.0f;
+    const float box_w = std::max(width - 2.0f * margin, 120.0f);
+
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = margin,
+                 .y = y,
+                 .relativeSize = scene::axes::kNone,
+                 .width = box_w,
+                 .height = row_h,
+                 .visible = true});
+
+    if (is_agent) {
+      bubble.apply({.fill = true, .cornerRadius = 4.0f, .background = pal.canvas});
+    } else {
+      bubble.apply({.fill = true,
+                    .cornerRadius = 10.0f,
+                    .background = ev.outgoing ? pal.bubble_out : pal.bubble_in});
+    }
+
+    std::string header = theme::sanitize_bidi_overrides(ev.sender_display_name);
+    if (ev.encrypted)
+      header += " [E2EE]";
+    if (ev.delivery == core::delivery_state::offline_queued)
+      header += " [Offline queued]";
+    sender_line.setText(header);
+    sender_line.setColour(ev.outgoing ? pal.accent : theme::mxid_color_for(ev.sender.value));
+
+    if (has_trace) {
+      const auto &meta = *ev.agent_meta;
+      const double secs = static_cast<double>(meta.thinking_ms) / 1000.0;
+      std::string summary = "Thought for " + std::to_string(static_cast<int>(secs)) + "." +
+                            std::to_string(static_cast<int>(secs * 10.0) % 10) + "s | " +
+                            std::to_string(meta.tool_calls.size()) + " tool calls | " +
+                            meta.harness_profile + " (" + meta.model_id + ")";
+      trace_line.setText(summary);
+      trace_line.setColour(pal.thought_green);
+      trace_line.setVisible(true);
+      body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 40.0f});
+    } else {
+      trace_line.setVisible(false);
+      body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 26.0f});
+    }
+
+    std::string text =
+        ev.kind == core::message_kind::redacted ? "Message redacted" : theme::sanitize_bidi_overrides(ev.body);
+    if (text.size() > 110)
+      text = text.substr(0, 109) + "...";
+    body_line.setText(text);
+    body_line.setColour(ev.kind == core::message_kind::redacted ? pal.text_tertiary
+                                                                : pal.text_primary);
+  }
+
+  void hide() { this->setVisible(false); }
+
+  void forEachChild(auto &&f) {
+    f(bubble);
+    f(sender_line);
+    f(trace_line);
+    f(body_line);
+  }
+};
+
+struct composer_sink {
+  app::request_queue *queue = nullptr;
+  core::room_id room;
+  bool submitted = false;
+};
+
+struct composer_submit {
+  std::shared_ptr<composer_sink> sink;
+  void operator()(std::string_view text) const {
+    if (!sink || !sink->queue || sink->room.empty())
+      return;
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos)
+      return;
+    sink->queue->push(app::send_message{sink->room, std::string(text)});
+    sink->submitted = true;
+  }
+};
+
+// Voyage Classic Flat Composer (divider above, bare '+', flat text input, plain send plane).
+struct classic_composer : scene::Node {
+  nodes::Box<> bg{0u};
+  nodes::Box<> top_divider{0u};
+  icon_button attach_btn{icons::plus()};
+  std::shared_ptr<composer_sink> sink = std::make_shared<composer_sink>();
+  widgets::TextArea<composer_submit> input{widgets::Theme{}, "Message or /command...",
+                                           composer_submit{sink}};
+  nodes::Icon meter_ring{icons::context_ring(0.0f, 0u, 0u), 0u};
+  icon_button send_btn{icons::send()};
+
+  classic_composer() {
+    bg.apply({.fill = true});
+    top_divider.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 1.0f});
+    input.setSingleLine(true);
+    meter_ring.apply({.anchor = scene::anchor::kCentreRight,
+                      .origin = scene::anchor::kCentreRight,
+                      .x = -50.0f,
+                      .width = 18.0f,
+                      .height = 18.0f});
+  }
+
+  void sync(const theme::palette &pal, const core::room_summary *room, float x, float y, float w,
+            app::request_queue *q) {
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = x,
+                 .y = y,
+                 .relativeSize = scene::axes::kNone,
+                 .width = w,
+                 .height = 50.0f,
+                 .visible = true});
+    bg.setColour(pal.composer_bg);
+    top_divider.setColour(pal.divider);
+
+    sink->queue = q;
+    sink->room = room ? room->id : core::room_id{};
+    if (sink->submitted) {
+      sink->submitted = false;
+      input.setText("");
+    }
+
+    attach_btn.sync(q, app::cycle_harness{},
+                    {.anchor = scene::anchor::kCentreLeft,
+                     .origin = scene::anchor::kCentreLeft,
+                     .x = 8.0f,
+                     .width = 32.0f,
+                     .height = 32.0f},
+                    0u, pal.accent);
+
+    widgets::Theme wt{};
+    wt.fSurface = pal.composer_bg;
+    wt.fText = pal.text_primary;
+    wt.fTextDim = pal.text_tertiary;
+    wt.fAccent = pal.accent;
+    input.setTheme(wt);
+    input.apply({.anchor = scene::anchor::kCentreLeft,
+                 .origin = scene::anchor::kCentreLeft,
+                 .x = 46.0f,
+                 .width = std::max(w - 122.0f, 60.0f),
+                 .height = 36.0f});
+
+    const bool is_agent = room && room->protocol == core::protocol_kind::agent;
+    meter_ring.setVisible(is_agent);
+    if (is_agent && room->context_limit_tokens > 0) {
+      const float ratio = static_cast<float>(room->context_used_tokens) /
+                          static_cast<float>(room->context_limit_tokens);
+      meter_ring.setShape(icons::context_ring(ratio, pal.divider, pal.accent));
+      meter_ring.setColour(pal.accent);
+    }
+
+    send_btn.sync(q, app::send_message{sink->room, std::string(input.plainText())},
+                  {.anchor = scene::anchor::kCentreRight,
+                   .origin = scene::anchor::kCentreRight,
+                   .x = -8.0f,
+                   .width = 34.0f,
+                   .height = 34.0f},
+                  0u, pal.accent);
+  }
+
+  void forEachChild(auto &&f) {
+    f(bg);
+    f(top_divider);
+    f(attach_btn);
+    f(input);
+    f(meter_ring);
+    f(send_btn);
+  }
+};
+
+// One tiled Quasi-WM leaf pane (header with applet title + Split H/V/Max/Close + content).
+struct wm_pane_node : scene::Node {
+  nodes::Box<> bg{0u};
+  nodes::Box<> header{0u};
+  nodes::Box<> focus_bar{0u};
+  nodes::Text header_title{"", 12.5f, 0u, true};
+  icon_button btn_split_h{icons::split_h()};
+  icon_button btn_split_v{icons::split_v()};
+  icon_button btn_max{icons::maximize()};
+  icon_button btn_close{icons::close()};
+  nodes::Text applet_subtitle{"", 13.0f, 0u, false};
+  nodes::Text applet_detail{"", 12.0f, 0u, false};
+  std::array<message_row_node, kMaxMessages> messages{};
+
+  wm_pane_node() {
+    bg.apply({.fill = true});
+    header.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 34.0f});
+    focus_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 2.0f});
+    header_title.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 9.0f});
+    applet_subtitle.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 52.0f});
+    applet_detail.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 76.0f});
+  }
+
+  void sync(const theme::palette &pal, const wm::computed_pane_rect &pane,
+            const core::chat_store &store, const core::room_summary *active_room,
+            bool show_composer_reserve, app::request_queue *q) {
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = pane.bounds.x,
+                 .y = pane.bounds.y,
+                 .relativeSize = scene::axes::kNone,
+                 .width = pane.bounds.w,
+                 .height = pane.bounds.h,
+                 .visible = true});
+    bg.setColour(pal.canvas);
+    header.setColour(pal.toolbar);
+    focus_bar.setColour(pane.focused ? pal.wm_focus_ring : pal.divider);
+
+    const wm::pane_tab *tab = pane.leaf ? pane.leaf->current_tab() : nullptr;
+    const wm::applet_kind kind = tab ? tab->kind : wm::applet_kind::chat_timeline;
+
+    std::string title = tab ? tab->title : "Pane";
+    if ((kind == wm::applet_kind::chat_timeline || kind == wm::applet_kind::agent_session) &&
+        active_room) {
+      title = theme::sanitize_bidi_overrides(active_room->name);
+      if (active_room->encryption == core::encryption_state::verified)
+        title += " [Verified]";
+    }
+    header_title.setText(title);
+    header_title.setColour(pal.text_primary);
+
+    btn_split_h.sync(q, app::wm_split{pane.pane_id, wm::split_axis::horizontal,
+                                      wm::applet_kind::agent_session},
+                     {.anchor = scene::anchor::kTopRight,
+                      .origin = scene::anchor::kTopRight,
+                      .x = -96.0f,
+                      .y = 5.0f,
+                      .width = 24.0f,
+                      .height = 24.0f},
+                     0u, pal.text_secondary);
+    btn_split_v.sync(q, app::wm_split{pane.pane_id, wm::split_axis::vertical,
+                                      wm::applet_kind::progressive_radio},
+                     {.anchor = scene::anchor::kTopRight,
+                      .origin = scene::anchor::kTopRight,
+                      .x = -68.0f,
+                      .y = 5.0f,
+                      .width = 24.0f,
+                      .height = 24.0f},
+                     0u, pal.text_secondary);
+    btn_max.sync(q, app::wm_toggle_maximize{pane.pane_id},
+                 {.anchor = scene::anchor::kTopRight,
+                  .origin = scene::anchor::kTopRight,
+                  .x = -40.0f,
+                  .y = 5.0f,
+                  .width = 24.0f,
+                  .height = 24.0f},
+                 0u, pane.maximized ? pal.accent : pal.text_secondary);
+    btn_close.sync(q, app::wm_close_pane{pane.pane_id},
+                   {.anchor = scene::anchor::kTopRight,
+                    .origin = scene::anchor::kTopRight,
+                    .x = -10.0f,
+                    .y = 5.0f,
+                    .width = 24.0f,
+                    .height = 24.0f},
+                   0u, pal.text_secondary);
+
+    for (auto &m : messages)
+      m.hide();
+
+    const bool is_timeline =
+        (kind == wm::applet_kind::chat_timeline || kind == wm::applet_kind::agent_session);
+    if (is_timeline) {
+      const core::room_summary *shown_room = active_room;
+      if (kind == wm::applet_kind::agent_session &&
+          (!shown_room || shown_room->protocol != core::protocol_kind::agent)) {
+        shown_room = store.find_room("agent:pchat-core");
+      }
+      if (shown_room) {
+        applet_subtitle.setVisible(false);
+        applet_detail.setVisible(false);
+        const auto *tl = store.timeline_of(shown_room->id.value);
+        if (tl) {
+          const float usable_h = pane.bounds.h - 42.0f - (show_composer_reserve ? 54.0f : 0.0f);
+          float y = 42.0f;
+          const std::size_t start = tl->size() > kMaxMessages ? tl->size() - kMaxMessages : 0;
+          std::size_t slot = 0;
+          for (std::size_t i = start; i < tl->size() && slot < kMaxMessages; ++i, ++slot) {
+            const float step = (*tl)[i].agent_meta ? 82.0f : 62.0f;
+            if (y + step > 42.0f + usable_h)
+              break;
+            messages[slot].sync(pal, (*tl)[i], y, pane.bounds.w);
+            y += step;
+          }
+        }
+        return;
+      }
+    }
+
+    // Ecosystem / auxiliary applet panes (Progressive Radio, Terminal, Browser, Diff).
+    applet_subtitle.setVisible(true);
+    applet_detail.setVisible(true);
+    applet_subtitle.setColour(pal.accent);
+    applet_detail.setColour(pal.text_secondary);
+    if (kind == wm::applet_kind::progressive_radio) {
+      applet_subtitle.setText("Progressive Radio Applet (compiled-in C++26 skiff slot)");
+      applet_detail.setText("Shared theme & wake cadence ready for MaurerAnton/progressive-radio.");
+    } else if (kind == wm::applet_kind::progressive_browser) {
+      applet_subtitle.setText("Progressive Browser Applet (ecosystem slot)");
+      applet_detail.setText("Quasi-WM pane reserved for the upcoming Progressive Browser module.");
+    } else if (kind == wm::applet_kind::terminal_pty) {
+      applet_subtitle.setText("Terminal / PTY Applet (SSH · AgyRemote · Local Sandbox)");
+      applet_detail.setText("Connect to AgyRemote or SSH host for live streaming agent terminals.");
+    } else {
+      applet_subtitle.setText(std::string(wm::applet_kind_name(kind)));
+      applet_detail.setText("Use the pane header buttons to split, maximize, or close.");
+    }
+  }
+
+  void hide() { this->setVisible(false); }
+
+  void forEachChild(auto &&f) {
+    f(bg);
+    f(header);
+    f(focus_bar);
+    f(header_title);
+    f(btn_split_h);
+    f(btn_split_v);
+    f(btn_max);
+    f(btn_close);
+    f(applet_subtitle);
+    f(applet_detail);
+    for (auto &m : messages)
+      f(m);
+  }
+};
+
+// Complete Voyage + Quasi-WM application window.
+struct voyage_window : scene::Node {
+  nodes::Box<> backdrop{0u};
+  nodes::Box<> top_chrome{0u};
+  icon_button menu_btn{icons::menu()};
+  nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
+  label_button preset_chat_btn{};
+  label_button preset_tri_btn{};
+  icon_button theme_btn{icons::theme_toggle()};
+  label_button accent_btn{};
+
+  nodes::Box<> spaces_rail{0u};
+  std::array<label_button, kMaxSpaces> space_buttons{};
+
+  nodes::Box<> sidebar_bg{0u};
+  nodes::Box<> sidebar_divider{0u};
+  nodes::Text sidebar_heading{"ALL CHATS", 11.5f, 0u, true};
+  std::array<room_row_node, kMaxRooms> room_rows{};
+
+  std::array<wm_pane_node, kMaxPanes> panes{};
+  std::array<nodes::Box<>, kMaxDividers> dividers{};
+  classic_composer composer{};
+
+  voyage_window() {
+    this->apply({.fill = true});
+    backdrop.apply({.fill = true});
+    top_chrome.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 44.0f});
+    brand_title.apply({.anchor = scene::anchor::kTopLeft, .x = 46.0f, .y = 13.0f});
+    sidebar_heading.apply({.anchor = scene::anchor::kTopLeft, .x = 68.0f, .y = 56.0f});
+  }
+
+  void sync(const theme::palette &pal, const core::chat_store &store,
+            const wm::workspace_manager &wm_mgr, bool drawer_open, float width, float height,
+            app::request_queue *q) {
+    const float w = std::max(width, 320.0f);
+    const float h = std::max(height, 320.0f);
+    const float top_h = 44.0f;
+    const bool wide = w >= 860.0f;
+    const bool show_nav = wide || drawer_open;
+    const float rail_w = show_nav ? 56.0f : 0.0f;
+    const float list_w = show_nav ? std::min(280.0f, w * 0.34f) : 0.0f;
+    const float wm_x = wide ? (rail_w + list_w) : 0.0f;
+    const float wm_w = std::max(w - wm_x, 120.0f);
+
+    backdrop.setColour(pal.canvas);
+    top_chrome.setColour(pal.toolbar);
+    brand_title.setColour(pal.text_primary);
+
+    menu_btn.sync(q, app::toggle_drawer{},
+                  {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
+                  0u, pal.accent);
+
+    preset_chat_btn.sync(q, app::wm_apply_preset{0},
+                         {.anchor = scene::anchor::kTopRight,
+                          .origin = scene::anchor::kTopRight,
+                          .x = -236.0f,
+                          .y = 8.0f,
+                          .width = 70.0f,
+                          .height = 28.0f},
+                         "Voyage", pal.surface_raised, pal.text_primary);
+    preset_tri_btn.sync(q, app::wm_apply_preset{1},
+                        {.anchor = scene::anchor::kTopRight,
+                         .origin = scene::anchor::kTopRight,
+                         .x = -126.0f,
+                         .y = 8.0f,
+                         .width = 104.0f,
+                         .height = 28.0f},
+                        "Chat+AI+Radio", pal.surface_raised, pal.accent);
+    accent_btn.sync(q, app::cycle_accent{},
+                    {.anchor = scene::anchor::kTopRight,
+                     .origin = scene::anchor::kTopRight,
+                     .x = -50.0f,
+                     .y = 8.0f,
+                     .width = 68.0f,
+                     .height = 28.0f},
+                    "Accent", pal.accent_fill, pal.on_accent);
+    theme_btn.sync(q, app::cycle_surface_mode{},
+                   {.anchor = scene::anchor::kTopRight,
+                    .origin = scene::anchor::kTopRight,
+                    .x = -10.0f,
+                    .y = 6.0f,
+                    .width = 32.0f,
+                    .height = 32.0f},
+                   0u, pal.text_primary);
+
+    // Spaces rail + Room list
+    spaces_rail.apply({.anchor = scene::anchor::kTopLeft,
+                       .x = 0.0f,
+                       .y = top_h,
+                       .relativeSize = scene::axes::kNone,
+                       .width = rail_w,
+                       .height = h - top_h,
+                       .background = pal.rail,
+                       .visible = show_nav});
+    sidebar_bg.apply({.anchor = scene::anchor::kTopLeft,
+                      .x = rail_w,
+                      .y = top_h,
+                      .relativeSize = scene::axes::kNone,
+                      .width = list_w,
+                      .height = h - top_h,
+                      .background = pal.sidebar,
+                      .visible = show_nav});
+    sidebar_divider.apply({.anchor = scene::anchor::kTopLeft,
+                           .x = rail_w + list_w - 1.0f,
+                           .y = top_h,
+                           .relativeSize = scene::axes::kNone,
+                           .width = 1.0f,
+                           .height = h - top_h,
+                           .background = pal.divider,
+                           .visible = show_nav});
+    sidebar_heading.setVisible(show_nav);
+    sidebar_heading.setColour(pal.text_tertiary);
+
+    for (std::size_t i = 0; i < kMaxSpaces; ++i) {
+      if (show_nav && i < store.spaces.size()) {
+        const auto &sp = store.spaces[i];
+        const bool active = (i == 0 && !store.active_space) ||
+                            (store.active_space && *store.active_space == sp.id);
+        space_buttons[i].sync(
+            q, app::select_space{i == 0 ? std::nullopt : std::optional<core::space_id>{sp.id}},
+            {.anchor = scene::anchor::kTopLeft,
+             .x = 8.0f,
+             .y = top_h + 10.0f + static_cast<float>(i) * 48.0f,
+             .width = 40.0f,
+             .height = 40.0f},
+            sp.icon_label, active ? pal.accent_fill : pal.surface_raised,
+            active ? pal.on_accent : pal.text_primary, 10.0f);
+      } else {
+        space_buttons[i].setVisible(false);
+      }
+    }
+
+    for (auto &row : room_rows)
+      row.hide();
+    if (show_nav) {
+      std::size_t slot = 0;
+      for (const auto &room : store.rooms) {
+        if (slot >= kMaxRooms)
+          break;
+        if (store.active_space) {
+          bool in_space = false;
+          for (const auto &ps : room.parent_spaces)
+            if (ps == *store.active_space)
+              in_space = true;
+          if (!in_space)
+            continue;
+        }
+        const bool selected = store.active_room && *store.active_room == room.id;
+        room_rows[slot].sync(pal, room, selected, rail_w,
+                             top_h + 32.0f + static_cast<float>(slot) * 62.0f, list_w - 1.0f, q);
+        ++slot;
+      }
+    }
+
+    // Quasi-WM tiled workspace area
+    const wm::rect wm_viewport{wm_x, top_h, wm_w, std::max(h - top_h, 80.0f)};
+    const wm::computed_layout layout = wm_mgr.compute(wm_viewport, 3.0f);
+    const core::room_summary *active_room =
+        store.active_room ? store.find_room(store.active_room->value) : nullptr;
+
+    for (auto &p : panes)
+      p.hide();
+    for (auto &d : dividers)
+      d.setVisible(false);
+
+    wm::rect composer_rect{wm_x, h - 50.0f, wm_w, 50.0f};
+    bool has_composer_pane = false;
+    for (std::size_t i = 0; i < layout.panes.size() && i < kMaxPanes; ++i) {
+      const auto &p = layout.panes[i];
+      const bool is_focused_chat = p.focused || (!has_composer_pane && i == 0);
+      panes[i].sync(pal, p, store, active_room, is_focused_chat, q);
+      if (is_focused_chat) {
+        composer_rect = {p.bounds.x, p.bounds.y + p.bounds.h - 50.0f, p.bounds.w, 50.0f};
+        has_composer_pane = true;
+      }
+    }
+    for (std::size_t i = 0; i < layout.dividers.size() && i < kMaxDividers; ++i) {
+      const auto &div = layout.dividers[i];
+      dividers[i].apply({.anchor = scene::anchor::kTopLeft,
+                         .x = div.bounds.x,
+                         .y = div.bounds.y,
+                         .relativeSize = scene::axes::kNone,
+                         .width = div.bounds.w,
+                         .height = div.bounds.h,
+                         .background = pal.wm_divider,
+                         .visible = true});
+    }
+
+    composer.sync(pal, active_room, composer_rect.x, composer_rect.y, composer_rect.w, q);
+  }
+
+  void forEachChild(auto &&f) {
+    f(backdrop);
+    for (auto &p : panes)
+      f(p);
+    for (auto &d : dividers)
+      f(d);
+    f(composer);
+    f(spaces_rail);
+    for (auto &sb : space_buttons)
+      f(sb);
+    f(sidebar_bg);
+    f(sidebar_divider);
+    f(sidebar_heading);
+    for (auto &rr : room_rows)
+      f(rr);
+    f(top_chrome);
+    f(menu_btn);
+    f(brand_title);
+    f(preset_chat_btn);
+    f(preset_tri_btn);
+    f(accent_btn);
+    f(theme_btn);
+  }
+};
+
+}  // namespace pchat::ui

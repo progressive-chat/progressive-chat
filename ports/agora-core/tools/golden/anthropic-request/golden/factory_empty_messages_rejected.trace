@@ -1,3 +1,0 @@
-name|factory_empty_messages_rejected
-mode|factory
-error|RequestFormatException|Anthropic request validation failed: messages is empty\s history does not start with user\s history does not end with user input

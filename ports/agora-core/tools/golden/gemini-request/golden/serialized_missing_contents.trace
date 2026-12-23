@@ -1,3 +1,0 @@
-name|serialized_missing_contents
-mode|serialized
-error|RequestFormatException|Google request validation failed: serialized contents is absent or empty

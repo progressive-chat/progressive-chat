@@ -1,21 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-name: android
+name: Android (Zero-Java Pure C++26)
 
 on:
   push:
     branches: [main]
-    # Only what the APK is made of. A build takes three quarters of an hour
-    # for each machine it is made for, and every push ran one for the last
-    # one's own sake -- for a note written down, a workflow of its own, a
-    # page's words -- until the ones before it were put out by hand. What
-    # changes nothing in the APK asks nothing of either line.
     paths:
       - 'src/**'
       - 'android/**'
       - 'cmake/**'
       - 'tools/**'
       - 'CMakeLists.txt'
-      - 'ports/**'
       - '.github/workflows/android.yml'
       - '.github/actions/**'
   pull_request:
@@ -25,7 +19,6 @@ on:
       - 'cmake/**'
       - 'tools/**'
       - 'CMakeLists.txt'
-      - 'ports/**'
       - '.github/workflows/android.yml'
       - '.github/actions/**'
   workflow_dispatch:
@@ -33,31 +26,16 @@ on:
 permissions:
   contents: read
 
-# The same program, as a library an Android activity loads. It is built with
-# a toolchain of this clang rather than Android's own, because only this clang
-# reads C++26 modules; making that toolchain takes long enough that the two
-# ABIs are built beside each other rather than one after the other.
-#
-# Built as mux builds it: Debug asked for -- and kept, for what a debug
-# build keeps and a release one does not -- but with its own flags over it,
-# because a debug build unoptimized asks everything the first frame needs
-# of Skia and HarfBuzz to be done while the screen is still black.
 jobs:
-  library:
+  android:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
-    # One ABI does not take the other with it: each keeps its own line of
-    # builds, and neither's own wait is cancelled by the other's.
     concurrency:
       group: android-${{ github.ref }}-${{ matrix.abi }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
-        # What a phone today is: 64-bit ARM, and the 32-bit ARM a great
-        # many still are -- one APK for each. What 32-bit ARM needs that
-        # 64-bit ARM does not is said by tools/manifest_abi.py, over the
-        # toolchain's own manifest.
         abi: [arm64-v8a, armeabi-v7a]
     steps:
       - uses: actions/checkout@v5
@@ -66,12 +44,9 @@ jobs:
         with:
           abi: ${{ matrix.abi }}
       - uses: actions/cache@v4
-        # The 32-bit line's key is not the one it had: a build of its own
-        # was once kept from a toolchain made of 64-bit ARM's kernel
-        # headers, which is not a build anything should go on from.
         with:
           path: build-android
-          key: android-${{ matrix.abi }}-${{ runner.os }}-${{ matrix.abi == 'armeabi-v7a' && 'asm-arm-' || '' }}${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', '.github/workflows/android.yml') }}
+          key: android-${{ matrix.abi }}-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', '.github/workflows/android.yml') }}
       - name: Configure
         run: |
           cmake -S . -B build-android -G Ninja \
@@ -84,57 +59,25 @@ jobs:
             -DPCHAT_ANDROID_SDL_DEX_DIR="$HOME/pchat-tools/sdl-dex/build-scripts/native-activity/dex" \
             -DPCHAT_REVISION="$(git rev-parse --short=12 HEAD)" \
             -DPCHAT_TESTS=OFF
-      - name: Build
+      - name: Build native library
         run: cmake --build build-android --target progressive-chat -- -k 0
-      # What commit it says it is of, said where the commit is known: asked
-      # of git by the build itself otherwise, and what it asked is kept in
-      # CMakeCache.txt, which the cache above restores -- so a build that
-      # configures nothing anew says the commit of the build that first
-      # filled that cache, and is named for it.
-      # Nothing packaged before this commit: the cache keeps the whole build
-      # directory, keyed on what the build is made of and not on the commit it
-      # is of, so what it restores may hold an APK packaged out of another
-      # commit's sources. Two APKs of two commits in one artifact is an
-      # installer that is named for one and built of the other.
-      - name: Nothing packaged before
+      - name: Clean previous APKs from cache
         run: |
           rm -f build-android/progressive-chat-*-${{ matrix.abi }}.apk \
                 build-android/progressive-chat-*-${{ matrix.abi }}-unsigned.apk
-      # The same library, packaged: resources against the platform's own, the
-      # activity's classes, the archive lined up and signed. Both APKs are
-      # named with the version and commit they are of, so that one taken out
-      # of here and of the archive around it still says which build it came
-      # from.
-      - name: Package
+      - name: Package APK
         run: cmake --build build-android --target progressive-chat-apk-out
-      # What installs goes up alone: three files in one artifact -- the
-      # signed APK, the unsigned one beside it, the symbols -- is three to
-      # choose between, and the wrong one of them is what an Android means
-      # by "there was a problem while parsing the package".
-      # What the APK made here is called -- its version, its commit and the
-      # machine it runs on -- said once, so that what goes up is named as
-      # what it holds.
-      - name: Say what it is called
+      - name: Name artifact
         id: called
         run: |
           version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-android/CMakeCache.txt)"
           commit="$(git rev-parse --short=12 HEAD)"
           echo "name=progressive-chat-${version}-${commit}-${{ matrix.abi }}" >> "$GITHUB_OUTPUT"
-      - name: Upload
+      - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.called.outputs.name }}
           path: |
             build-android/progressive-chat-*-${{ matrix.abi }}.apk
             !build-android/progressive-chat-*-${{ matrix.abi }}-unsigned.apk
-          if-no-files-found: error
-      # The rest of what came out, under its own name: what no Android
-      # installs, and what a symbolizer reads.
-      - name: Upload the rest
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.called.outputs.name }}-unsigned-and-symbols
-          path: |
-            build-android/progressive-chat-*-${{ matrix.abi }}-unsigned.apk
-            build-android/libprogressive-chat.so
           if-no-files-found: error

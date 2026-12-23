@@ -1,145 +1,221 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// pchat.app.program -- Application controller & skiff window host adapter.
 module;
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
-// SPDX-License-Identifier: AGPL-3.0-only
-// pchat.app.program -- The program: one window's worth of screens, the paint
-// they are drawn with, and what is done between one frame and the next --
-// what every control asked for, answered, and the tree filled in again from
-// the model.
-//
-// Nothing here is a server: what the screens show is the sample until the
-// client, which is the back end's own half, fills the model.
+
 export module pchat.app.program;
 
 import std;
+import splice;
 import skia;
 import skiff.scene;
 import skiff.paint;
 import skiff.bind;
 import skiff.model;
 import skiff.platform.events;
-import skiff.platform.dialogs;
-import pchat.app.screens;
+import pchat.core.types;
+import pchat.core.model;
+import pchat.core.markdown;
+import pchat.theme.palette;
+import pchat.agent.harness;
+import pchat.wm.layout;
+import pchat.wm.applet;
+import pchat.app.requests;
+import pchat.app.sample;
 import pchat.app.faces;
-import pchat.tokens;
+import pchat.ui;
 
 export namespace pchat::app {
 
-// This tree is not bound to a model: every node in it is filled in again from
-// the program's own copy of what is shown, once a frame. What a press is
-// delivered along is the tree all the same, and a node answers for itself
-// where it is found -- so the walk goes with a model holding nothing and
-// taking no reaction: a root of no parts, asked about at every press and
-// never changed by one.
-struct no_root {};
-struct no_reactions {};
+struct empty_root {};
+struct empty_reactions {};
 
-struct program {
-  // The machine's own file dialogs: put over this window by the window itself
-  // and answered on its thread, asked of where a save is wanted -- the window's
-  // hooks find these by name (skiff.platform.window, window_hooks).
-  skiff::platform::dialogs::dialogs system_dialogs;
-  // What a message is worth is counted through the vocabulary this build
-  // carries rather than through the heuristic under it -- counted once here,
-  // when the program is made, and not asked of every count that follows.
-  program() {
-    tokens::vocabulary(tokens::o200k());
-    // The dialogs are the screens' to ask for when the settings page offers
-    // the archive; what they answer stays here, where the hooks deliver it.
-    view.dialogs_from(system_dialogs);
-  }
+using window_scene = skiff::scene::Scene<ui::voyage_window>;
 
-  screens view;
-  skiff::model::Model<no_root, no_reactions> bound_;
-  unsigned frames_ = 0u;
-  std::chrono::steady_clock::time_point began_ =
-      std::chrono::steady_clock::now();
-  // When this was made, which is very nearly when the window was: what the
-  // first frame began after is counted from here.
-  std::chrono::steady_clock::time_point opened_ = began_;
-  skiff::scene::detail::PlainPaint paint;
-  // The faces every piece of text in the window is drawn with: Open Sans,
-  // shipped in this binary, because a browser has no system to ask.
+class program {
+ public:
   using faces = pchat::app::faces;
 
-  [[nodiscard]] window_scene &window() noexcept { return view.window(); }
-  [[nodiscard]] skiff::scene::detail::PlainPaint &painting() noexcept { return paint; }
+  program()
+      : store_(build_sample_store()),
+        palette_(theme::build_palette(surface_mode_, accent_preset_)) {
+    applets_.register_defaults();
+    wm_.apply_chat_agent_radio_preset("!prog:matrix", "agent:pchat-core");
+    sync_scene();
+  }
 
-  // Nothing is measured where the font carries no face, and a browser -- no
-  // system whose faces could be asked for the ones this program ships, so
-  // none is put on it -- measures every line as no wider than nothing: every
-  // box that is as wide as the words in it becomes a box of nothing at all,
-  // and a press on those words reaches no node. Kept from skiff's own
-  // stand-in face, which is what all of this asks where the program's own
-  // were never loaded.
-  void keep_a_face() {
+  [[nodiscard]] window_scene &window() noexcept { return scene_; }
+  [[nodiscard]] skiff::scene::detail::PlainPaint &painting() noexcept { return paint_; }
+
+  void before_frame() {
+    ensure_fallback_typeface();
+    const auto &bounds = scene_.root().fState.fBounds;
+    if (bounds.width() > 1.0f && bounds.height() > 1.0f) {
+      width_ = bounds.width();
+      height_ = bounds.height();
+    }
+    for (const skiff::scene::Path &path :
+         std::exchange(skiff::scene::hostWork().pressed, {})) {
+      skiff::bind::press(scene_.root(), bound_, path);
+    }
+    drain_requests();
+    sync_scene();
+  }
+
+ private:
+  core::chat_store store_;
+  wm::workspace_manager wm_;
+  wm::applet_registry applets_;
+  agent::agent_session_config agent_cfg_{};
+  theme::surface_mode surface_mode_ = theme::surface_mode::dark;
+  theme::accent_preset accent_preset_ = theme::accent_preset::cyan;
+  theme::palette palette_;
+  bool drawer_open_ = false;
+  float width_ = 1200.0f;
+  float height_ = 760.0f;
+  std::uint64_t next_event_seq_ = 100;
+  request_queue requests_;
+  window_scene scene_{};
+  skiff::model::Model<empty_root, empty_reactions> bound_{};
+  skiff::scene::detail::PlainPaint paint_{};
+
+  void ensure_fallback_typeface() {
     skia::SkFont *font = skiff::paint::defaultFont();
     if (font == nullptr || font->getTypeface() != nullptr)
       return;
-    const auto kept = skia::SkFontMgr_New_Custom_Directory("");
-    if (kept == nullptr)
+    const auto mgr = skia::SkFontMgr_New_Custom_Directory("");
+    if (mgr == nullptr)
       return;
     if (skia::Sp<skia::SkTypeface> face =
-            kept->matchFamilyStyle(nullptr, skia::SkFontStyle()))
+            mgr->matchFamilyStyle(nullptr, skia::SkFontStyle()))
       font->setTypeface(std::move(face));
   }
 
-  // Where the machine said the archive is to be written: a path chosen on a
-  // desk, a file a page downloads on a page -- either way the bytes are the
-  // screens' to build, and this is where the path is handed over.
-  void save_path_chosen(std::string path) { view.write_archive(path); }
+  void handle_send(const send_message &msg) {
+    if (msg.room.empty() || msg.text.empty())
+      return;
+    const std::string_view trimmed = msg.text;
+    if (trimmed.find_first_not_of(" \t\r\n") == std::string_view::npos)
+      return;
 
-  // What the machine's dialog chose for the clip: handed whole to the screens,
-  // which hold it for what the next message carries (skiff's window hooks call
-  // this by name where the program has it).
-  void files_given(std::vector<std::string> paths, bool dropped) {
-    view.files_given(std::move(paths), dropped);
+    // Voyage-style built-in sed substitution `s/old/new/[gi]`.
+    if (const auto sed = core::markdown::parse_sed(trimmed)) {
+      auto it = store_.timelines.find(msg.room.value);
+      if (it != store_.timelines.end() && !it->second.empty()) {
+        for (auto rev = it->second.rbegin(); rev != it->second.rend(); ++rev) {
+          if (rev->outgoing) {
+            if (auto updated = core::markdown::apply_sed(rev->body, *sed)) {
+              rev->edit_history.push_back({rev->id, rev->body, rev->origin_server_ts});
+              rev->body = std::move(*updated);
+              return;
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    const core::moment now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+
+    core::timeline_event ev;
+    ev.id = core::event_id{"$local-" + std::to_string(next_event_seq_++)};
+    ev.room = msg.room;
+    ev.sender = core::user_id{"@anton:progressive.chat"};
+    ev.sender_display_name = "Anton";
+    ev.kind = core::message_kind::text;
+    ev.body = msg.text;
+    ev.origin_server_ts = now_ms;
+    ev.outgoing = true;
+    ev.delivery = core::delivery_state::local_echo;
+    const auto mentions = core::markdown::extract_mentions(msg.text);
+    ev.mentions_room = mentions.room_mention;
+    for (const auto &uid : mentions.user_ids)
+      ev.intentional_mentions.push_back(core::user_id{uid});
+    store_.append_event(std::move(ev));
+
+    // If user sent to an agent room or invoked /agent, append a local harness status reply.
+    const auto cmd = core::markdown::parse_slash_command(trimmed);
+    const auto *room = store_.find_room(msg.room.value);
+    if ((room && room->protocol == core::protocol_kind::agent) ||
+        (cmd && cmd->name == "agent")) {
+      core::agent_turn_meta meta;
+      meta.model_id = agent_cfg_.model_id;
+      meta.harness_profile = std::string(agent::harness_name(agent_cfg_.profile));
+      meta.thinking_ms = 320;
+      meta.thinking_text = agent::build_harness_preamble(agent_cfg_);
+      core::timeline_event reply;
+      reply.id = core::event_id{"$agent-" + std::to_string(next_event_seq_++)};
+      reply.room = msg.room;
+      reply.sender = core::user_id{"agent:" + agent_cfg_.model_id};
+      reply.sender_display_name = "Agent";
+      reply.kind = core::message_kind::agent_response;
+      reply.body = "Queued under " + meta.harness_profile +
+                   " harness (offline preview mode; configure AgyRemote or API key to stream live).";
+      reply.origin_server_ts = now_ms + 1;
+      reply.agent_meta = std::move(meta);
+      store_.append_event(std::move(reply));
+    }
   }
 
-  // Between events: what was asked for, done, and what the window shows drawn
-  // again from the model. The size it lays itself out by is the one the last
-  // frame left it.
-  void before_frame() {
-#if defined(__ANDROID__)
-    // How long one of them took, said every thirtieth: twenty seconds before
-    // anything is drawn, and nothing answered afterwards, is a phone whose
-    // frames take longer than the machine is willing to wait for one -- and
-    // nothing but this says it.
-    {
-      const auto begun = std::chrono::steady_clock::now();
-      const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            begun - began_)
-                            .count();
-      began_ = begun;
-      // The first one, said apart: how long it takes before anything at all
-      // is drawn is not a frame's length, and would be lost in an average
-      // of thirty.
-      if (frames_ == 0u)
-        __android_log_print(ANDROID_LOG_INFO, "progressive-chat",
-                            "the first frame began %d ms in",
-                            static_cast<int>(std::chrono::duration_cast<
-                                             std::chrono::milliseconds>(
-                                                 begun - opened_)
-                                                 .count()));
-      if (frames_++ % 30u == 0u)
-        __android_log_print(ANDROID_LOG_INFO, "progressive-chat",
-                            "a frame took %d ms", static_cast<int>(took));
+  void drain_requests() {
+    for (request &req : requests_.drain()) {
+      spl::visit(
+          spl::overloaded{
+              [&](const select_space &r) { store_.active_space = r.space; },
+              [&](const select_room &r) {
+                store_.active_room = r.room;
+                if (auto *room = store_.find_room(r.room.value)) {
+                  room->unread_count = 0;
+                  room->highlight_count = 0;
+                }
+                drawer_open_ = false;
+              },
+              [&](const send_message &r) { handle_send(r); },
+              [&](const toggle_drawer &) { drawer_open_ = !drawer_open_; },
+              [&](const cycle_surface_mode &) {
+                const auto next = (static_cast<std::uint8_t>(surface_mode_) + 1u) % 3u;
+                surface_mode_ = static_cast<theme::surface_mode>(next);
+                palette_ = theme::build_palette(surface_mode_, accent_preset_);
+              },
+              [&](const cycle_accent &) {
+                const auto next = (static_cast<std::uint8_t>(accent_preset_) + 1u) %
+                                  static_cast<std::uint8_t>(theme::voyage_accents.size());
+                accent_preset_ = static_cast<theme::accent_preset>(next);
+                palette_ = theme::build_palette(surface_mode_, accent_preset_);
+              },
+              [&](const cycle_harness &) {
+                const auto next = (static_cast<std::uint8_t>(agent_cfg_.profile) + 1u) % 6u;
+                agent_cfg_.profile = static_cast<agent::harness_profile>(next);
+              },
+              [&](const wm_split &r) {
+                (void)wm_.split_pane(r.pane_id, r.axis, 0.5f, r.kind,
+                                     std::string(wm::applet_kind_name(r.kind)));
+              },
+              [&](const wm_close_pane &r) { (void)wm_.close_pane(r.pane_id); },
+              [&](const wm_toggle_maximize &r) { wm_.toggle_maximize(r.pane_id); },
+              [&](const wm_focus_pane &r) { wm_.focus_pane(r.pane_id); },
+              [&](const wm_apply_preset &r) {
+                const std::string active =
+                    store_.active_room ? store_.active_room->value : "!prog:matrix";
+                if (r.preset_index == 0)
+                  wm_.reset_single(wm::applet_kind::chat_timeline, "Chat", active);
+                else if (r.preset_index == 1)
+                  wm_.apply_chat_agent_radio_preset(active, "agent:pchat-core");
+                else
+                  wm_.apply_chat_preset(active);
+              },
+          },
+          req);
     }
-#endif
-    keep_a_face();
-    const auto &bounds = view.window().root().fState.fBounds;
-    if (bounds.width() > 1.0f && bounds.height() > 1.0f)
-      view.sized(bounds.width(), bounds.height());
-    // What a control asked for by saying it was pressed -- a field told every
-    // edit of it, Enter in a field, a box that answers a press rather than
-    // taking it where it was made: the scene kept each by the path to the node
-    // that said so, and the program delivers them, which is here. Nothing of
-    // it runs by itself, and nothing else was asking for any of them.
-    for (const skiff::scene::Path &way :
-         std::exchange(skiff::scene::hostWork().pressed, {}))
-      skiff::bind::press(view.window().root(), bound_, way);
-    view.before_frame(0.0);
+  }
+
+  void sync_scene() {
+    scene_.root().sync(palette_, store_, wm_, drawer_open_, width_, height_, &requests_);
   }
 };
 

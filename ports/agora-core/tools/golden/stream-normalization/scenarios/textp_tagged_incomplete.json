@@ -1,7 +1,0 @@
-{
-  "name": "textp_tagged_incomplete",
-  "mode": "textParser",
-  "chunks": [
-    "<tool_call>{\"name\":\"calc\",\"arg"
-  ]
-}

@@ -1,0 +1,62 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+# Development Roadmap (500k+ LOC Megaproject)
+
+Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)** spanning roughly 12 months. Every milestone ships working, tested pure C++26 code verified by CI and multi-level English-only + SPDX checks.
+
+## Phase 0 — Foundation & Deep Research (Completed / Active)
+
+- **M0 — Repository Reboot, Deep Research & Governance**
+  - Archive prior draft to `legacydraft`; reboot `main` cleanly under `AGPL-3.0-only`.
+  - Install 4-level English-only positive-allowlist + SPDX verification (pre-commit, commit-msg, pre-push, GitHub Actions files/commits/PRs/issues).
+  - Complete encyclopedic research across all Matrix clients & MSCs, IRCv3, XMPP XEPs, legacy `progressive-android` features, agentic harnesses (FreeHand, OpenCode, Antigravity, Claude Code, Hermes, Codex), Voyage UI anatomy, and `mux`/`progressive-radio` C++26 build pipelines.
+- **M1 — Compilable Pure C++26 Vertical Slice & Multi-Platform CI**
+  - Core modules (`pchat.core.*`, `pchat.crypto.primitives`, `pchat.proto.{matrix,irc,xmpp}`, `pchat.agent.{harness,wire}`, `pchat.wm.{layout,applet}`, `pchat.theme.palette`).
+  - Voyage-styled `skiff` UI shell with Spaces rail, unified multi-protocol + agent Room List, Timeline (human messages + folded agent thinking/tool traces), Classic Flat Composer, and interactive Quasi-WM split panes.
+  - Headless C++26 CTest suites + GitHub Actions workflows for Linux, Android, iOS/iPadOS, macOS, Windows, and Web.
+
+## Phase 1 — Transport, Storage & Matrix Core (Months 1–3)
+
+- **M2 — Native Async Transport, Proxies & Offline-First Vault**
+  - Pure C++26 TLS 1.3 + HTTP/1.1 + HTTP/2 + WebSocket client over OpenSSL 3.
+  - Per-account proxy routing: Direct, HTTP CONNECT, SOCKS5, Tor, I2P, and Yggdrasil (`.ygg`).
+  - Encrypted local SQLite + FTS5 full-text search vault (passphrase-sealed), offline-first backdated outbox queue, and room export (HTML/JSON/TXT).
+- **M3 — Matrix Client-Server, Sync & Sliding Sync (MSC4186)**
+  - Password, OIDC/MAS (MSC3861), and QR login (MSC4108); multi-account concurrent sync.
+  - Full timeline pagination, spaces hierarchy, custom synced sections, `/watch` read-only rooms, historical rooms, desync detector & cross-server state reconciliation, and sync/latency analyzer.
+- **M4 — Pure C++26 Matrix E2EE (0% Rust)**
+  - Clean-room C++26 Olm Double Ratchet + Megolm Group Ratchet over OpenSSL 3.
+  - Cross-signing (MSK/SSK/USK), SAS Emoji/QR device verification, SSSS Secret Storage, Key Backup, room key export/import, Dehydrated Devices (MSC3814), and Invisible Crypto readiness.
+
+## Phase 2 — Voyage Full Matrix Feature Parity (Months 3–6)
+
+- **M5 — Power-User Matrix Timeline, Composer & Media**
+  - Full Markdown/HTML/LaTeX/table/greentext/Misskey color rendering, 192-language syntax highlighting with 18 palettes, RLO bidi spoofing defense, sed `s/a/b/g` edits, edit history, intentional mentions (MSC3952) with frecency ranking, MSC3765 rich topics, MSC2545 custom emoji/sticker packs, MSC4095 encrypted link previews, MSC4140 scheduled events & temporary bans, MSC4391 bot commands, MSC3381 polls, MSC3488 locations, MSC2285 hidden receipts, MSC3916 authenticated media, Blurhash/Thumbhash, EXIF/GPS stripping, and inline media/waveform players.
+  - Complete `/devtools` room-state inspector, raw JSON event sender, moderation tools (Draupnir/Mjolnir-style mass redaction & policy rooms), and UnifiedPush / APNs / freedesktop 4-level notifications.
+
+## Phase 3 — Unified Agentic AI Workspace (Months 5–8)
+
+- **M6 — Direct LLM Providers, Tooling & Multi-Harness Engine**
+  - Live SSE streaming for OpenAI Chat/Responses, Anthropic Messages (prompt caching + adaptive thinking), Gemini API, OpenRouter, Ollama, vLLM, and optional on-device `llama.cpp` GGUF.
+  - Switchable harness profiles (`FreeHand`, `Structured/Claude-Code`, `OpenCode`, `Hermes`, `Antigravity`, `Codex`) with hooks, 6-tier permission cards, doom-loop guard, context window ring meter, cost budget caps, and `/rewind` git snapshots.
+- **M7 — Remote Execution, Terminals, Code Intelligence & Agent Rooms**
+  - Native `agyremote` client (Connect-JSON RPCs, SSH bootstrap, WebSocket offline egress tunnel, live per-agent network audit viewer) + `antigravity-custom-models` integration.
+  - Native SSH/SFTP/PTY/tmux client, `code-server` workspace bridge, local sandboxed PTY/ConPTY, LSP code intelligence, MCP (stdio + Streamable HTTP) & ACP clients, subagents/swarms board, Hermes persistent memory + self-evolving skills + cron, and permission-gated `/agent` inside Matrix/IRC/XMPP rooms.
+
+## Phase 4 — IRCv3, XMPP & Quasi-WM Ecosystem (Months 8–10)
+
+- **M8 — Complete IRCv3 & XMPP XEP Engines**
+  - IRCv3: CAP 302, SASL, STS, `chathistory`, `batch`, `multiline`, `reply`, `react`, `typing`, `read-marker`, Soju/ZNC/Ergo bouncers, DCC/OTR.
+  - XMPP: SASL2/Bind2/FAST, Stream Management (XEP-0198), MAM (XEP-0313), Carbons (XEP-0280), OMEMO (XEP-0384), MUC/MIX, Replies/Reactions/Corrections/Retractions, HTTP Upload + AES-GCM ESFS, Jingle signaling.
+- **M9 — Progressive Ecosystem Applet Mounting**
+  - Direct compiled-in `WorkspaceApplet` mount for **[Progressive Radio](https://github.com/MaurerAnton/progressive-radio)** (shared theme, wake cadence, and audio mixer).
+  - Embedding interface for the upcoming **Progressive Browser** plus desktop IPC surface hosting, touch drag-to-split gestures, and synced workspace layout presets.
+
+## Phase 5 — Realtime Calls, Mobile Polish & 1.0 Release (Months 10–12)
+
+- **M10 — MatrixRTC / Element Call (MSC3401/4143), Jingle A/V & Voice Dictation**
+  - Native WebRTC voice/video/screen-share via `libdatachannel` + Opus + platform codecs, voice-to-agent dictation, and PiP call overlays inside `pchat.wm`.
+- **M11 — iOS/iPadOS & Android Hardware Polish**
+  - iOS/iPadOS 15+ hardware keyboard shortcuts, Apple Pencil/touch gestures, Haptics, Share Extension, Live Activities / BGTask sync, and TrollStore/AltStore/App Store readiness.
+  - Android 16 KiB pages, lock-screen media/call foreground service via pure C++26 DEX, UnifiedPush, and foldables/tablet multi-pane ergonomics.
+- **M12 — Hardening, Security Audit, MLS (RFC 9420) & v1.0 Release**
+  - Fuzzing parsers (JSON, XML, Matrix, IRCv3, XMPP, Olm/Megolm), memory/sanitizer sweeps, Matrix.org client directory submission, F-Droid & reproducible multi-platform releases.

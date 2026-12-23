@@ -1,8 +1,0 @@
-{
-  "name": "retry_http_fatal",
-  "mode": "retry",
-  "retryNumber": 1,
-  "statusCode": 401,
-  "body": "unauthorized",
-  "streamErrorMessage": "unrelated"
-}

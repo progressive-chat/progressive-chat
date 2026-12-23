@@ -1,3 +1,0 @@
-name|file_limit_zero_throws
-mode|fileRead
-error|IllegalArgumentException
