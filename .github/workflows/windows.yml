@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - 'src/**'
+      - 'tests/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
       - '.github/workflows/windows.yml'
@@ -81,6 +82,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $root = "$env:USERPROFILE\pchat-toolchain"
           $mj = Get-ChildItem "$root\llvm-mingw" -Recurse -Filter "libc++.modules.json" | Select-Object -First 1
           $rev = (git rev-parse --short=12 HEAD).Trim()
@@ -96,4 +98,6 @@ jobs:
             -DPCHAT_UI=OFF `
             "-DPCHAT_REVISION=$rev"
           cmake --build build-win --target pchat-tests --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build-win --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
