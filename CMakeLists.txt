@@ -53,6 +53,11 @@ endmacro()
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
 
+set(PCHAT_BROWSER OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+  set(PCHAT_BROWSER ON)
+endif()
+
 if(ANDROID)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   include(cmake/android.cmake)
@@ -66,6 +71,12 @@ include(CMakeDependentOption)
 cmake_dependent_option(PCHAT_TESTS "Build headless C++26 module tests" ${PROJECT_IS_TOP_LEVEL} "NOT ANDROID AND NOT IOS" OFF)
 option(PCHAT_UI "Build the Voyage skiff/Skia UI and progressive-chat executable" ON)
 option(PCHAT_GL "Enable OpenGL/GLES GPU acceleration in Skia alongside software fallback" ON)
+
+set(pchat_openssl_default OFF)
+if(UNIX AND NOT APPLE AND NOT ANDROID AND NOT PCHAT_BROWSER)
+  set(pchat_openssl_default ON)
+endif()
+option(PCHAT_OPENSSL "Enable OpenSSL 3 TLS 1.2/1.3 transport in pchat_net" ${pchat_openssl_default})
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-modules-reduced-bmi>)
@@ -101,22 +112,61 @@ target_sources(pchat_crypto PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
 target_compile_features(pchat_crypto PUBLIC cxx_std_26)
 target_compile_options(pchat_crypto PUBLIC ${pchat_std_flags})
 
+add_library(pchat_theme STATIC)
+target_sources(pchat_theme PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
+  FILES src/theme/palette.cc)
+target_compile_features(pchat_theme PUBLIC cxx_std_26)
+target_compile_options(pchat_theme PUBLIC ${pchat_std_flags})
+
+if(PCHAT_BROWSER)
+  set(pchat_transport_src src/net/transport_web.cc)
+elseif(WIN32)
+  set(pchat_transport_src src/net/transport_windows.cc)
+else()
+  set(pchat_transport_src src/net/transport_posix.cc)
+endif()
+
+add_library(pchat_net STATIC)
+target_sources(pchat_net PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
+  FILES src/net/url.cc
+        src/net/proxy.cc
+        src/net/http.cc
+        src/net/ws.cc
+        ${pchat_transport_src})
+target_compile_features(pchat_net PUBLIC cxx_std_26)
+target_compile_options(pchat_net PUBLIC ${pchat_std_flags})
+target_link_libraries(pchat_net PUBLIC pchat_core pchat_crypto)
+if(PCHAT_OPENSSL AND NOT PCHAT_BROWSER AND NOT WIN32)
+  pchat_find_package(OpenSSL REQUIRED)
+  target_compile_definitions(pchat_net PRIVATE PCHAT_HAS_OPENSSL=1)
+  target_link_libraries(pchat_net PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
+add_library(pchat_store STATIC)
+target_sources(pchat_store PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
+  FILES src/store/vault.cc)
+target_compile_features(pchat_store PUBLIC cxx_std_26)
+target_compile_options(pchat_store PUBLIC ${pchat_std_flags})
+target_link_libraries(pchat_store PUBLIC pchat_core pchat_crypto pchat_theme)
+
 add_library(pchat_proto STATIC)
 target_sources(pchat_proto PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/proto/matrix/matrix.cc
+        src/proto/matrix/client.cc
         src/proto/irc/irc.cc
         src/proto/xmpp/xmpp.cc)
 target_compile_features(pchat_proto PUBLIC cxx_std_26)
 target_compile_options(pchat_proto PUBLIC ${pchat_std_flags})
-target_link_libraries(pchat_proto PUBLIC pchat_core pchat_crypto)
+target_link_libraries(pchat_proto PUBLIC pchat_core pchat_crypto pchat_net)
 
 add_library(pchat_agent STATIC)
 target_sources(pchat_agent PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/agent/harness.cc
-        src/agent/wire.cc)
+        src/agent/wire.cc
+        src/agent/client.cc)
 target_compile_features(pchat_agent PUBLIC cxx_std_26)
 target_compile_options(pchat_agent PUBLIC ${pchat_std_flags})
-target_link_libraries(pchat_agent PUBLIC pchat_core)
+target_link_libraries(pchat_agent PUBLIC pchat_core pchat_net)
 
 add_library(pchat_wm STATIC)
 target_sources(pchat_wm PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
@@ -126,12 +176,6 @@ target_compile_features(pchat_wm PUBLIC cxx_std_26)
 target_compile_options(pchat_wm PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_wm PUBLIC pchat_core)
 
-add_library(pchat_theme STATIC)
-target_sources(pchat_theme PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
-  FILES src/theme/palette.cc)
-target_compile_features(pchat_theme PUBLIC cxx_std_26)
-target_compile_options(pchat_theme PUBLIC ${pchat_std_flags})
-
 if(IOS)
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist.in"
     "${CMAKE_CURRENT_BINARY_DIR}/ios/Info.plist" @ONLY)
@@ -140,7 +184,7 @@ if(IOS)
   target_compile_options(pchat_ios_core PUBLIC ${pchat_std_flags})
   target_include_directories(pchat_ios_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ios")
   target_link_libraries(pchat_ios_core PUBLIC
-    pchat_core pchat_crypto pchat_proto pchat_agent pchat_wm pchat_theme)
+    pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -173,11 +217,6 @@ if(PCHAT_UI)
     GIT_TAG 3b32853da648774e44087d4343ca42c75283b8cd
     VERSION 0.1.0
     LICENSE AGPL-3.0-only)
-
-  set(PCHAT_BROWSER OFF)
-  if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    set(PCHAT_BROWSER ON)
-  endif()
 
   set(pchat_skiff_components fontmgr-directory text-shaping png jpeg gif)
   if(PCHAT_GL)
@@ -228,7 +267,7 @@ if(PCHAT_UI)
   target_compile_features(pchat_app PUBLIC cxx_std_26)
   target_compile_options(pchat_app PUBLIC ${pchat_std_flags})
   target_link_libraries(pchat_app PUBLIC
-    pchat_ui pchat_core pchat_crypto pchat_proto pchat_agent pchat_wm pchat_theme pchat_requests splice)
+    pchat_ui pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme pchat_requests splice)
 
   if(PCHAT_BROWSER)
     add_executable(progressive-chat src/main.cc src/main_web.cc src/browser_host.cc)
