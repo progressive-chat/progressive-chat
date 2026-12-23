@@ -29,5 +29,6 @@ pchat_add_test(m10_m11 pchat_core pchat_crypto pchat_proto pchat_runtime pchat_n
 if(WIN32)
   target_link_libraries(pchat-m10_m11-test PRIVATE ws2_32)
 endif()
+pchat_add_test(m12_m13 pchat_core pchat_crypto pchat_store pchat_proto pchat_wm pchat_applets pchat_runtime pchat_net)
 pchat_add_test(wm pchat_wm)
 pchat_add_test(theme pchat_theme)

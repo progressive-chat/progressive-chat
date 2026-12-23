@@ -45,8 +45,8 @@ class applet_registry {
                         mount_mode::compiled_module_skiff, "Progressive Radio", "0.1.0",
                         "AGPL-3.0-only", true, true, true});
     entries_.push_back({"progressive.browser", applet_kind::progressive_browser,
-                        mount_mode::compiled_module_skiff, "Progressive Browser", "planned",
-                        "AGPL-3.0-only", true, false, true});
+                        mount_mode::compiled_module_skiff, "Progressive Browser", "0.1.0",
+                        "AGPL-3.0-only", true, true, true});
     entries_.push_back({"pchat.external", applet_kind::external_ipc_surface,
                         mount_mode::desktop_ipc_surface, "External IPC Surface", "0.1.0",
                         "AGPL-3.0-only", false, false, true});

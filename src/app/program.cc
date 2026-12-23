@@ -23,6 +23,7 @@ import pchat.crypto.primitives;
 import pchat.crypto.olm;
 import pchat.crypto.verification;
 import pchat.net.proxy;
+import pchat.net.http;
 import pchat.net.transport;
 import pchat.agent.harness;
 import pchat.agent.wire;
@@ -34,6 +35,7 @@ import pchat.runtime.worker;
 import pchat.wm.layout;
 import pchat.wm.applet;
 import pchat.applets.radio;
+import pchat.applets.browser;
 import pchat.app.requests;
 import pchat.app.sample;
 import pchat.app.faces;
@@ -77,6 +79,14 @@ class program {
     }
     drain_worker_events();
     drain_requests();
+    const core::moment now = now_ms();
+    if (rt_.should_poll_autosync(now)) {
+      rt_.autosync_in_flight = true;
+      rt_.last_autosync_ms = now;
+      const core::room_id target =
+          store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+      worker_.enqueue(runtime::cmd_matrix_sync{target, rt_.matrix, rt_.proxy, 15'000});
+    }
     sync_scene();
   }
 
@@ -140,21 +150,26 @@ class program {
                 }
               },
               [this](const runtime::ev_matrix_synced &sy) {
+                rt_.autosync_in_flight = false;
                 if (!sy.error.empty()) {
                   append_system_notice(sy.reply_room, "Matrix /sync error: " + sy.error);
                   return;
                 }
                 rt_.sync_stats.record_latency(sy.latency_ms);
                 const auto outcome = proto::matrix::ingest_sync_response(
-                    store_, sy.account, sy.self_user_id, sy.raw_json, &rt_.sync_stats);
+                    store_, sy.account, sy.self_user_id, sy.raw_json, &rt_.sync_stats,
+                    &rt_.megolm);
                 if (outcome.ok) {
                   if (!outcome.next_batch.empty())
                     rt_.matrix.since_token = outcome.next_batch;
                   rt_.refresh_banner();
-                  append_system_notice(sy.reply_room,
-                                       "Synced " + std::to_string(outcome.rooms_updated) +
-                                           " room(s), " + std::to_string(outcome.events_added) +
-                                           " event(s) in " + std::to_string(sy.latency_ms) + "ms.");
+                  std::string msg = "Synced " + std::to_string(outcome.rooms_updated) +
+                                    " room(s), " + std::to_string(outcome.events_added) +
+                                    " event(s)";
+                  if (outcome.decrypted_events > 0)
+                    msg += " (" + std::to_string(outcome.decrypted_events) + " E2EE decrypted)";
+                  msg += " in " + std::to_string(sy.latency_ms) + "ms.";
+                  append_system_notice(sy.reply_room, std::move(msg));
                 } else {
                   append_system_notice(sy.reply_room, "Sync parse failed: " + outcome.error);
                 }
@@ -278,6 +293,18 @@ class program {
                   append_system_notice(rf.room, "Homeserver advertised 0 MSC4143 rtc_foci.");
                 }
               },
+              [this](const runtime::ev_browser_loaded &bl) {
+                rt_.browser.on_http_loaded(bl.url, bl.status, bl.html, bl.error);
+                if (!bl.error.empty()) {
+                  append_system_notice(bl.reply_room,
+                                       "Progressive Browser error (" + bl.url + "): " + bl.error);
+                } else {
+                  const auto *bt = rt_.browser.active_tab();
+                  append_system_notice(bl.reply_room,
+                                       "Progressive Browser loaded: " +
+                                           (bt ? bt->title : bl.url));
+                }
+              },
           },
           ev);
     }
@@ -350,12 +377,21 @@ class program {
     const auto cmd = core::markdown::parse_slash_command(trimmed);
     const auto *room = store_.find_room(msg.room.value);
 
-    // Send live over Matrix when connected and targeting a Matrix room.
+    // Send live over Matrix when connected and targeting a Matrix room (Megolm E2EE if encrypted).
     if (rt_.matrix.connected && room && room->protocol == core::protocol_kind::matrix) {
       (void)rt_.outbox.enqueue({txn_id, msg.room, msg.text, ts, 0, ts});
       rt_.refresh_banner();
-      worker_.enqueue(
-          runtime::cmd_matrix_send{msg.room, local_id, txn_id, msg.text, rt_.matrix, rt_.proxy});
+      runtime::cmd_matrix_send send_cmd{msg.room, local_id, txn_id, msg.text, rt_.matrix,
+                                        rt_.proxy, false, {}};
+      if (room->encryption != core::encryption_state::none && rt_.e2ee_account) {
+        auto &meg = rt_.megolm.ensure_outbound(msg.room.value);
+        const auto enc_req = proto::matrix::build_encrypted_room_message_request(
+            rt_.matrix.homeserver, rt_.matrix.access_token, msg.room.value, txn_id,
+            rt_.e2ee_account->curve25519_b64(), rt_.matrix.device_id, meg, msg.text);
+        send_cmd.encrypt_megolm = true;
+        send_cmd.prebuilt_encrypted_body = enc_req.body;
+      }
+      worker_.enqueue(std::move(send_cmd));
       return;
     }
 
@@ -488,6 +524,62 @@ class program {
               [&](const radio_toggle_fav &) { rt_.radio.toggle_favorite(); },
               [&](const radio_toggle_mute &) { rt_.radio.toggle_mute(); },
               [&](const radio_vol_delta &r) { rt_.radio.adjust_volume(r.delta); },
+              [&](const wm_cycle_tab &r) { (void)wm_.cycle_tab(r.pane_id); },
+              [&](const wm_add_browser_tab &r) {
+                (void)wm_.add_tab(r.pane_id, wm::applet_kind::progressive_browser,
+                                  "Progressive Browser", "about:progressive");
+              },
+              [&](const browser_back &) {
+                const std::string u = rt_.browser.go_back();
+                if (!u.empty()) {
+                  const core::room_id target =
+                      store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                  worker_.enqueue(runtime::cmd_browser_fetch{target, u, rt_.proxy});
+                }
+              },
+              [&](const browser_forward &) {
+                const std::string u = rt_.browser.go_forward();
+                if (!u.empty()) {
+                  const core::room_id target =
+                      store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                  worker_.enqueue(runtime::cmd_browser_fetch{target, u, rt_.proxy});
+                }
+              },
+              [&](const browser_reload &) {
+                if (const auto *bt = rt_.browser.active_tab(); bt && !bt->url.starts_with("about:")) {
+                  const core::room_id target =
+                      store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                  worker_.enqueue(runtime::cmd_browser_fetch{target, bt->url, rt_.proxy});
+                }
+              },
+              [&](const browser_toggle_bookmark &) { rt_.browser.toggle_bookmark(); },
+              [&](const browser_open_url &r) {
+                const std::string u = rt_.browser.begin_navigate(r.url);
+                if (!u.empty()) {
+                  const core::room_id target =
+                      store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                  worker_.enqueue(runtime::cmd_browser_fetch{target, u, rt_.proxy});
+                }
+              },
+              [&](const call_toggle_join &) {
+                const auto ph = rt_.rtc_call.phase();
+                if (ph == proto::matrix::rtc::call_phase::idle ||
+                    ph == proto::matrix::rtc::call_phase::ended) {
+                  const core::room_id target =
+                      store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                  const std::string uid = rt_.matrix.connected ? rt_.matrix.user.value
+                                                               : std::string("@anton:progressive.chat");
+                  rt_.rtc_call.begin_join(target, uid, "PCHAT26", now_ms());
+                  rt_.rtc_call.set_discovered_focus(
+                      {"livekit", "https://livekit-jwt.call.matrix.org", target.value});
+                  rt_.rtc_call.mark_connected({"wss://livekit.call.matrix.org", "demo-jwt", true},
+                                              now_ms());
+                } else {
+                  rt_.rtc_call.leave();
+                }
+              },
+              [&](const call_toggle_mute &) { rt_.rtc_call.toggle_mute(); },
+              [&](const call_toggle_video &) { rt_.rtc_call.toggle_video(); },
           },
           req);
     }
@@ -534,8 +626,40 @@ class program {
     rview.playing = (rt_.radio.state() == applets::radio::playback_state::playing);
     rview.muted = rt_.radio.muted();
 
-    scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, drawer_open_, width_,
-                       height_, &requests_);
+    ui::browser_view bview;
+    if (const auto *bt = rt_.browser.active_tab()) {
+      bview.url = bt->url;
+      bview.title = bt->title;
+      bview.is_https = bt->page.is_https;
+      bview.loading = bt->loading;
+      bview.bookmarked = rt_.browser.is_bookmarked(bt->url);
+      bview.meta_line = std::to_string(bt->page.links.size()) + " links | " +
+                        std::to_string(rt_.browser.tabs().size()) + " tab(s)";
+      if (!bt->error.empty()) {
+        bview.line1 = "Error: " + bt->error;
+      } else {
+        if (!bt->page.paragraphs.empty())
+          bview.line1 = bt->page.paragraphs[0].substr(0, 96);
+        if (bt->page.paragraphs.size() > 1)
+          bview.line2 = bt->page.paragraphs[1].substr(0, 96);
+      }
+    }
+
+    ui::call_view cview;
+    const auto cph = rt_.rtc_call.phase();
+    cview.active = (cph != proto::matrix::rtc::call_phase::idle &&
+                    cph != proto::matrix::rtc::call_phase::ended);
+    if (cview.active) {
+      cview.summary = "MatrixRTC [" + std::string(proto::matrix::rtc::call_phase_name(cph)) +
+                      "] " + rt_.rtc_call.room().value + " | " +
+                      std::to_string(rt_.rtc_call.participants().size()) +
+                      " peer(s) | E2EE #" + std::to_string(rt_.rtc_call.media_key().index);
+      cview.muted = rt_.rtc_call.muted();
+      cview.video_on = rt_.rtc_call.video_enabled();
+    }
+
+    scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
+                       drawer_open_, width_, height_, &requests_);
   }
 };
 

@@ -273,4 +273,153 @@ struct search_query {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 12: Encrypted PCV1 Workspace State Snapshot & Atomic Disk Store
+// ---------------------------------------------------------------------------
+
+struct workspace_snapshot {
+  std::string matrix_homeserver;
+  std::string matrix_user;
+  std::string matrix_device_id;
+  std::string matrix_access_token;
+  std::string matrix_since_token;
+  std::string wm_layout_json;
+  std::string active_harness = "antigravity";
+  std::string proxy_mode = "direct";
+  std::string proxy_host;
+  std::uint16_t proxy_port = 0;
+  int radio_volume_pct = 75;
+  bool radio_muted = false;
+  std::vector<std::string> radio_favorites;
+  std::map<std::string, std::string, std::less<>> megolm_inbound_keys;
+  std::vector<std::string> browser_bookmarks;
+  std::string browser_last_url;
+};
+
+[[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
+  core::json::object root;
+  root.insert_or_assign("schema", core::json::value(1));
+  root.insert_or_assign("matrix_homeserver", core::json::value(s.matrix_homeserver));
+  root.insert_or_assign("matrix_user", core::json::value(s.matrix_user));
+  root.insert_or_assign("matrix_device_id", core::json::value(s.matrix_device_id));
+  root.insert_or_assign("matrix_access_token", core::json::value(s.matrix_access_token));
+  root.insert_or_assign("matrix_since_token", core::json::value(s.matrix_since_token));
+  root.insert_or_assign("wm_layout_json", core::json::value(s.wm_layout_json));
+  root.insert_or_assign("active_harness", core::json::value(s.active_harness));
+  root.insert_or_assign("proxy_mode", core::json::value(s.proxy_mode));
+  root.insert_or_assign("proxy_host", core::json::value(s.proxy_host));
+  root.insert_or_assign("proxy_port", core::json::value(static_cast<std::int64_t>(s.proxy_port)));
+  root.insert_or_assign("radio_volume_pct", core::json::value(s.radio_volume_pct));
+  root.insert_or_assign("radio_muted", core::json::value(s.radio_muted));
+
+  core::json::array favs;
+  for (const auto &f : s.radio_favorites)
+    favs.emplace_back(f);
+  root.insert_or_assign("radio_favorites", core::json::value(std::move(favs)));
+
+  core::json::object mkeys;
+  for (const auto &[k, v] : s.megolm_inbound_keys)
+    mkeys.insert_or_assign(k, core::json::value(v));
+  root.insert_or_assign("megolm_inbound_keys", core::json::value(std::move(mkeys)));
+
+  core::json::array bms;
+  for (const auto &u : s.browser_bookmarks)
+    bms.emplace_back(u);
+  root.insert_or_assign("browser_bookmarks", core::json::value(std::move(bms)));
+  root.insert_or_assign("browser_last_url", core::json::value(s.browser_last_url));
+
+  return core::json::dump_canonical(core::json::value(std::move(root)));
+}
+
+[[nodiscard]] inline std::optional<workspace_snapshot> parse_workspace_snapshot(
+    std::string_view raw) {
+  auto doc = core::json::parse(raw);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  workspace_snapshot s;
+  s.matrix_homeserver = std::string(doc->string_at("matrix_homeserver", ""));
+  s.matrix_user = std::string(doc->string_at("matrix_user", ""));
+  s.matrix_device_id = std::string(doc->string_at("matrix_device_id", ""));
+  s.matrix_access_token = std::string(doc->string_at("matrix_access_token", ""));
+  s.matrix_since_token = std::string(doc->string_at("matrix_since_token", ""));
+  s.wm_layout_json = std::string(doc->string_at("wm_layout_json", ""));
+  s.active_harness = std::string(doc->string_at("active_harness", "antigravity"));
+  s.proxy_mode = std::string(doc->string_at("proxy_mode", "direct"));
+  s.proxy_host = std::string(doc->string_at("proxy_host", ""));
+  s.proxy_port =
+      static_cast<std::uint16_t>(std::clamp<std::int64_t>(doc->int_at("proxy_port", 0), 0, 65535));
+  s.radio_volume_pct =
+      static_cast<int>(std::clamp<std::int64_t>(doc->int_at("radio_volume_pct", 75), 0, 100));
+  s.radio_muted = doc->bool_at("radio_muted", false);
+  if (const auto *favs = doc->find("radio_favorites"); favs && favs->is_array()) {
+    for (const auto &f : *favs->as_array())
+      if (f.is_string())
+        s.radio_favorites.emplace_back(f.as_string());
+  }
+  if (const auto *mk = doc->find("megolm_inbound_keys"); mk && mk->is_object()) {
+    for (const auto &[k, v] : *mk->as_object())
+      if (v.is_string())
+        s.megolm_inbound_keys.insert_or_assign(k, std::string(v.as_string()));
+  }
+  if (const auto *bms = doc->find("browser_bookmarks"); bms && bms->is_array()) {
+    for (const auto &b : *bms->as_array())
+      if (b.is_string())
+        s.browser_bookmarks.emplace_back(b.as_string());
+  }
+  s.browser_last_url = std::string(doc->string_at("browser_last_url", ""));
+  return s;
+}
+
+// Atomically seal and persist encrypted PCV1 vault file (temp file + rename).
+[[nodiscard]] inline bool save_encrypted_vault_file(const std::filesystem::path &path,
+                                                    const workspace_snapshot &snap,
+                                                    std::string_view passphrase) {
+  const std::string plain = serialize_workspace_snapshot(snap);
+  std::array<std::uint8_t, 16> salt{};
+  crypto::random_bytes(salt);
+  const std::span<const std::uint8_t> bytes(
+      reinterpret_cast<const std::uint8_t *>(plain.data()), plain.size());
+  const auto sealed = seal_vault(bytes, passphrase, salt);
+
+  std::error_code ec;
+  if (path.has_parent_path())
+    std::filesystem::create_directories(path.parent_path(), ec);
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs)
+      return false;
+    ofs.write(reinterpret_cast<const char *>(sealed.data()),
+              static_cast<std::streamsize>(sealed.size()));
+    ofs.flush();
+    if (!ofs.good())
+      return false;
+  }
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    // Fallback for platforms where rename over existing file fails.
+    std::filesystem::remove(path, ec);
+    ec.clear();
+    std::filesystem::rename(tmp, path, ec);
+  }
+  return !ec;
+}
+
+[[nodiscard]] inline std::optional<workspace_snapshot> load_encrypted_vault_file(
+    const std::filesystem::path &path, std::string_view passphrase) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs)
+    return std::nullopt;
+  crypto::byte_vec sealed((std::istreambuf_iterator<char>(ifs)),
+                          std::istreambuf_iterator<char>());
+  if (sealed.empty())
+    return std::nullopt;
+  const auto plain = open_vault(sealed, passphrase);
+  if (!plain)
+    return std::nullopt;
+  return parse_workspace_snapshot(
+      std::string_view(reinterpret_cast<const char *>(plain->data()), plain->size()));
+}
+
 }  // namespace pchat::store
