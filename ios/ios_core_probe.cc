@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// C ABI bridge exposing pure C++26 core/crypto/proto/agent/wm/theme version
-// metadata for iOS/iPadOS 15+ arm64 linkage verification.
+// C ABI bridge exposing pure C++26 core, crypto, net, store, protocol, agent,
+// WM, and theme diagnostics for iOS/iPadOS 15+ arm64 linkage verification.
 #include "ios_bridge.h"
 
 import std;
 import pchat.version;
 import pchat.core.types;
 import pchat.crypto.primitives;
+import pchat.net.url;
+import pchat.net.proxy;
+import pchat.store.vault;
 import pchat.proto.matrix;
+import pchat.proto.matrix.client;
 import pchat.agent.harness;
+import pchat.agent.client;
 import pchat.wm.layout;
 import pchat.theme.palette;
 
@@ -18,8 +23,10 @@ extern "C" const char *pchat_ios_core_version(void) {
                                                  pchat::theme::accent_preset::cyan);
     pchat::wm::workspace_manager wm;
     wm.apply_chat_agent_radio_preset("!prog:matrix", "agent:pchat-core");
-    return std::string(pchat::version_string()) + " (panes=" + std::to_string(wm.leaf_count()) +
-           ", accent=" + std::to_string(pal.accent) + ")";
+    const auto u = pchat::net::parse_url("https://progressive.chat/_matrix/client/v3/sync");
+    return std::string(pchat::version_string()) + " | panes=" + std::to_string(wm.leaf_count()) +
+           " | url=" + (u.valid ? "ok" : "bad") + " | accent=#00BCD4(" +
+           std::to_string(pal.accent) + ")";
   }();
   return cached.c_str();
 }

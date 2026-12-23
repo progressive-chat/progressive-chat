@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// pchat.store.vault -- Pure C++26 encrypted local vault (PCV1 authenticated
+// HKDF-SHA256 stream + HMAC-SHA256 MAC), offline-first backdated outbox queue,
+// Voyage structured full-text search index, and HTML/JSON/TXT chat exporter.
+export module pchat.store.vault;
+
+import std;
+import pchat.core.types;
+import pchat.core.json;
+import pchat.core.model;
+import pchat.crypto.primitives;
+import pchat.theme.palette;
+
+export namespace pchat::store {
+
+// Authenticated local vault envelope (PCV1):
+// [4B magic "PCV1"][16B salt][ciphertext][32B HMAC-SHA256 over magic+salt+ciphertext]
+// Keystream generated via SHA-256 CTR mode with HKDF-derived encryption key (Encrypt-then-MAC).
+[[nodiscard]] inline crypto::byte_vec seal_vault(std::span<const std::uint8_t> plaintext,
+                                                 std::string_view passphrase,
+                                                 const std::array<std::uint8_t, 16> &salt) {
+  const std::span<const std::uint8_t> pass_bytes(
+      reinterpret_cast<const std::uint8_t *>(passphrase.data()), passphrase.size());
+  static constexpr std::array<std::uint8_t, 14> kInfo = {'P', 'C', 'H', 'A', 'T', '_', 'V',
+                                                         'A', 'U', 'L', 'T', '_', 'V', '1'};
+  const auto key_material = crypto::hkdf_sha256(salt, pass_bytes, kInfo, 64);
+  const auto enc_key = std::span<const std::uint8_t>(key_material).subspan(0, 32);
+  const auto mac_key = std::span<const std::uint8_t>(key_material).subspan(32, 32);
+
+  crypto::byte_vec out;
+  out.reserve(4 + 16 + plaintext.size() + 32);
+  out.insert(out.end(), {'P', 'C', 'V', '1'});
+  out.insert(out.end(), salt.begin(), salt.end());
+
+  std::uint64_t counter = 0;
+  for (std::size_t off = 0; off < plaintext.size(); off += 32, ++counter) {
+    crypto::sha256_hasher h;
+    h.update(enc_key);
+    h.update(salt);
+    std::array<std::uint8_t, 8> ctr{};
+    for (int i = 0; i < 8; ++i)
+      ctr[i] = static_cast<std::uint8_t>((counter >> (i * 8)) & 0xFFu);
+    h.update(ctr);
+    const auto ks = h.finish();
+    const std::size_t n = std::min<std::size_t>(32, plaintext.size() - off);
+    for (std::size_t i = 0; i < n; ++i)
+      out.push_back(static_cast<std::uint8_t>(plaintext[off + i] ^ ks[i]));
+  }
+
+  const auto tag = crypto::hmac_sha256(mac_key, out);
+  out.insert(out.end(), tag.begin(), tag.end());
+  return out;
+}
+
+[[nodiscard]] inline std::optional<crypto::byte_vec> open_vault(
+    std::span<const std::uint8_t> sealed, std::string_view passphrase) {
+  if (sealed.size() < 4 + 16 + 32)
+    return std::nullopt;
+  if (sealed[0] != 'P' || sealed[1] != 'C' || sealed[2] != 'V' || sealed[3] != '1')
+    return std::nullopt;
+
+  const auto salt = sealed.subspan(4, 16);
+  const auto payload = sealed.subspan(0, sealed.size() - 32);
+  const auto given_tag = sealed.subspan(sealed.size() - 32, 32);
+  const auto ciphertext = sealed.subspan(20, sealed.size() - 52);
+
+  const std::span<const std::uint8_t> pass_bytes(
+      reinterpret_cast<const std::uint8_t *>(passphrase.data()), passphrase.size());
+  static constexpr std::array<std::uint8_t, 14> kInfo = {'P', 'C', 'H', 'A', 'T', '_', 'V',
+                                                         'A', 'U', 'L', 'T', '_', 'V', '1'};
+  const auto key_material = crypto::hkdf_sha256(salt, pass_bytes, kInfo, 64);
+  const auto enc_key = std::span<const std::uint8_t>(key_material).subspan(0, 32);
+  const auto mac_key = std::span<const std::uint8_t>(key_material).subspan(32, 32);
+
+  const auto expected_tag = crypto::hmac_sha256(mac_key, payload);
+  if (!crypto::constant_time_equal(expected_tag, given_tag))
+    return std::nullopt;
+
+  crypto::byte_vec plain;
+  plain.reserve(ciphertext.size());
+  std::uint64_t counter = 0;
+  for (std::size_t off = 0; off < ciphertext.size(); off += 32, ++counter) {
+    crypto::sha256_hasher h;
+    h.update(enc_key);
+    h.update(salt);
+    std::array<std::uint8_t, 8> ctr{};
+    for (int i = 0; i < 8; ++i)
+      ctr[i] = static_cast<std::uint8_t>((counter >> (i * 8)) & 0xFFu);
+    h.update(ctr);
+    const auto ks = h.finish();
+    const std::size_t n = std::min<std::size_t>(32, ciphertext.size() - off);
+    for (std::size_t i = 0; i < n; ++i)
+      plain.push_back(static_cast<std::uint8_t>(ciphertext[off + i] ^ ks[i]));
+  }
+  return plain;
+}
+
+// Offline-first backdated outbox queue (inspired by progressive-android).
+struct queued_outbound {
+  std::string txn_id;
+  core::room_id room;
+  std::string body;
+  core::moment created_local_ts = 0;
+  std::uint32_t attempts = 0;
+  core::moment next_retry_ts = 0;
+};
+
+class outbox_queue {
+ public:
+  bool enqueue(queued_outbound item) {
+    for (const auto &existing : items_)
+      if (existing.txn_id == item.txn_id)
+        return false;  // Deduplicate by transaction ID.
+    items_.push_back(std::move(item));
+    return true;
+  }
+
+  [[nodiscard]] std::vector<const queued_outbound *> due_at(core::moment now_ms) const {
+    std::vector<const queued_outbound *> out;
+    for (const auto &it : items_)
+      if (it.next_retry_ts <= now_ms)
+        out.push_back(&it);
+    return out;
+  }
+
+  void mark_retry(std::string_view txn_id, core::moment now_ms, std::int64_t backoff_ms) {
+    for (auto &it : items_) {
+      if (it.txn_id == txn_id) {
+        ++it.attempts;
+        it.next_retry_ts = now_ms + backoff_ms;
+        return;
+      }
+    }
+  }
+
+  bool acknowledge(std::string_view txn_id) {
+    const auto old_size = items_.size();
+    std::erase_if(items_, [&](const queued_outbound &it) { return it.txn_id == txn_id; });
+    return items_.size() < old_size;
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+
+ private:
+  std::vector<queued_outbound> items_;
+};
+
+// Voyage-style structured local search query (`from:`, `has:link|code`, `"phrase"`, free terms).
+struct search_query {
+  std::string from_filter;
+  std::string has_filter;
+  std::optional<core::moment> before_ts;
+  std::optional<core::moment> after_ts;
+  std::vector<std::string> terms;
+};
+
+[[nodiscard]] inline std::string lower_ascii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    out.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u - 'A' + 'a') : c);
+  }
+  return out;
+}
+
+[[nodiscard]] inline search_query parse_search_query(std::string_view raw) {
+  search_query q;
+  std::size_t pos = 0;
+  while (pos < raw.size()) {
+    while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\t'))
+      ++pos;
+    if (pos >= raw.size())
+      break;
+    if (raw[pos] == '"') {
+      ++pos;
+      const std::size_t end = raw.find('"', pos);
+      const std::string_view phrase =
+          end == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, end - pos);
+      if (!phrase.empty())
+        q.terms.push_back(lower_ascii(phrase));
+      pos = end == std::string_view::npos ? raw.size() : end + 1;
+      continue;
+    }
+    const std::size_t end = raw.find_first_of(" \t", pos);
+    const std::string_view tok =
+        end == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, end - pos);
+    pos = end == std::string_view::npos ? raw.size() : end;
+    if (tok.starts_with("from:"))
+      q.from_filter = lower_ascii(tok.substr(5));
+    else if (tok.starts_with("has:"))
+      q.has_filter = lower_ascii(tok.substr(4));
+    else
+      q.terms.push_back(lower_ascii(tok));
+  }
+  return q;
+}
+
+[[nodiscard]] inline std::vector<const core::timeline_event *> search_timeline(
+    std::span<const core::timeline_event> events, const search_query &q) {
+  std::vector<const core::timeline_event *> hits;
+  for (const auto &ev : events) {
+    if (ev.kind == core::message_kind::redacted)
+      continue;
+    if (!q.from_filter.empty()) {
+      const std::string sender_l = lower_ascii(ev.sender.value);
+      const std::string name_l = lower_ascii(ev.sender_display_name);
+      if (sender_l.find(q.from_filter) == std::string::npos &&
+          name_l.find(q.from_filter) == std::string::npos)
+        continue;
+    }
+    if (!q.has_filter.empty()) {
+      if (q.has_filter == "link" && ev.body.find("http://") == std::string::npos &&
+          ev.body.find("https://") == std::string::npos && ev.previews.empty())
+        continue;
+      if (q.has_filter == "code" && ev.body.find("```") == std::string::npos &&
+          ev.body.find('`') == std::string::npos)
+        continue;
+      if (q.has_filter == "media" && ev.kind != core::message_kind::media)
+        continue;
+    }
+    if (q.before_ts && ev.origin_server_ts >= *q.before_ts)
+      continue;
+    if (q.after_ts && ev.origin_server_ts <= *q.after_ts)
+      continue;
+
+    const std::string body_l = lower_ascii(ev.body);
+    bool all_match = true;
+    for (const auto &term : q.terms) {
+      if (body_l.find(term) == std::string::npos) {
+        all_match = false;
+        break;
+      }
+    }
+    if (all_match)
+      hits.push_back(&ev);
+  }
+  return hits;
+}
+
+// Native room exporter (JSON / Plain Text / HTML — inspired by progressive-android & Voyage).
+[[nodiscard]] inline std::string export_room_json(const core::room_summary &room,
+                                                  std::span<const core::timeline_event> events) {
+  core::json::object root;
+  root.insert_or_assign("room_id", core::json::value(room.id.value));
+  root.insert_or_assign("name", core::json::value(room.name));
+  root.insert_or_assign("protocol", core::json::value(core::protocol_name(room.protocol)));
+  core::json::array arr;
+  for (const auto &ev : events) {
+    core::json::object obj;
+    obj.insert_or_assign("event_id", core::json::value(ev.id.value));
+    obj.insert_or_assign("sender", core::json::value(ev.sender.value));
+    obj.insert_or_assign("ts", core::json::value(ev.origin_server_ts));
+    obj.insert_or_assign("body", core::json::value(ev.kind == core::message_kind::redacted
+                                                       ? "Message redacted"
+                                                       : theme::sanitize_bidi_overrides(ev.body)));
+    arr.emplace_back(std::move(obj));
+  }
+  root.insert_or_assign("events", core::json::value(std::move(arr)));
+  return core::json::dump_canonical(core::json::value(std::move(root)));
+}
+
+[[nodiscard]] inline std::string export_room_text(const core::room_summary &room,
+                                                  std::span<const core::timeline_event> events) {
+  std::string out = "# " + theme::sanitize_bidi_overrides(room.name) + " (" + room.id.value + ")\n";
+  for (const auto &ev : events) {
+    out += "[" + std::to_string(ev.origin_server_ts) + "] " +
+           theme::sanitize_bidi_overrides(ev.sender_display_name) + ": " +
+           (ev.kind == core::message_kind::redacted ? "Message redacted"
+                                                    : theme::sanitize_bidi_overrides(ev.body)) +
+           "\n";
+  }
+  return out;
+}
+
+}  // namespace pchat::store

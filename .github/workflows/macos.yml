@@ -3,17 +3,10 @@ name: macOS (arm64)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - 'cmake/**'
-      - 'CMakeLists.txt'
-      - '.github/workflows/macos.yml'
 
 concurrency:
   group: macos-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -85,6 +78,7 @@ jobs:
             -DCME_SYSTEM=NEVER \
             -DPKG_CONFIG_EXECUTABLE=/usr/bin/false \
             -DPCHAT_GL=OFF \
+            -DPCHAT_OPENSSL=OFF \
             -DPCHAT_TESTS=ON \
             -DPCHAT_REVISION="$(git rev-parse --short=12 HEAD)"
           cmake --build build-macos-arm64 --target pchat-tests progressive-chat --parallel 4

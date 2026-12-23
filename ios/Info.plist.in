@@ -9,6 +9,13 @@
   <string>Progressive Chat</string>
   <key>CFBundleExecutable</key>
   <string>progressive-chat</string>
+  <key>CFBundleIconFiles</key>
+  <array>
+    <string>AppIcon120.png</string>
+    <string>AppIcon152.png</string>
+    <string>AppIcon167.png</string>
+    <string>AppIcon180.png</string>
+  </array>
   <key>CFBundleIdentifier</key>
   <string>chat.progressive.client</string>
   <key>CFBundleInfoDictionaryVersion</key>
