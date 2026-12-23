@@ -20,6 +20,7 @@ typedef struct pchat_safe_area {
 pchat_safe_area pchat_ios_safe_area(void);
 void pchat_ios_haptic_light(void);
 const char *pchat_ios_core_version(void);
+const char *pchat_ios_run_e2ee_diagnostics(void);
 
 #ifdef __cplusplus
 }

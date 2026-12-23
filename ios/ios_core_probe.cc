@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// C ABI bridge exposing pure C++26 core, crypto, net/TLS, store, protocol,
-// agent, runtime, WM, and theme diagnostics for iOS/iPadOS 15+ arm64 linkage.
+// C ABI bridge exposing pure C++26 core, E2EE (X25519/Ed25519/Olm/Megolm/SAS/SSSS),
+// net/TLS, store, protocol, agent, runtime, WM, and theme diagnostics for iOS/iPadOS 15+.
 #include "ios_bridge.h"
 
 import std;
 import pchat.version;
 import pchat.core.types;
 import pchat.crypto.primitives;
+import pchat.crypto.curve25519;
+import pchat.crypto.olm;
+import pchat.crypto.verification;
 import pchat.net.url;
 import pchat.net.proxy;
 import pchat.net.transport;
@@ -39,4 +42,16 @@ extern "C" const char *pchat_ios_core_version(void) {
            " | accent=" + std::to_string(pal.accent);
   }();
   return cached.c_str();
+}
+
+extern "C" const char *pchat_ios_run_e2ee_diagnostics(void) {
+  static std::string latest;
+  pchat::runtime::runtime_state rt;
+  rt.ensure_e2ee_identity();
+  const std::string res = rt.run_e2ee_self_test();
+  latest = "E2EE: " + res + "\nCurve25519: " + rt.e2ee_account->curve25519_b64().substr(0, 16) +
+           "...\nEd25519: " + rt.e2ee_account->ed25519_b64().substr(0, 16) +
+           "...\nSSSS: " + rt.ssss_recovery_key.substr(0, 24) +
+           "...\nSAS: " + rt.last_sas_preview;
+  return latest.c_str();
 }

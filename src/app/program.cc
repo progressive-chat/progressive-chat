@@ -19,6 +19,11 @@ import pchat.core.types;
 import pchat.core.model;
 import pchat.core.markdown;
 import pchat.theme.palette;
+import pchat.crypto.primitives;
+import pchat.crypto.olm;
+import pchat.crypto.verification;
+import pchat.net.proxy;
+import pchat.net.transport;
 import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.proto.matrix.client;
@@ -47,6 +52,7 @@ class program {
         palette_(theme::build_palette(surface_mode_, accent_preset_)) {
     applets_.register_defaults();
     wm_.apply_chat_agent_radio_preset("!prog:matrix", "agent:pchat-core");
+    rt_.ensure_e2ee_identity();
     rt_.refresh_banner();
     sync_scene();
   }
@@ -80,6 +86,7 @@ class program {
   theme::accent_preset accent_preset_ = theme::accent_preset::cyan;
   theme::palette palette_;
   bool drawer_open_ = false;
+  bool e2ee_panel_open_ = false;
   float width_ = 1200.0f;
   float height_ = 760.0f;
   std::uint64_t next_event_seq_ = 100;
@@ -194,6 +201,29 @@ class program {
                       m.body = "Provider error: " + done.error;
                     break;
                   }
+                }
+              },
+              [this](const runtime::ev_matrix_history &hist) {
+                if (!hist.error.empty()) {
+                  append_system_notice(hist.room, "History/watch error: " + hist.error);
+                  return;
+                }
+                if (hist.peek_only && !store_.find_room(hist.room.value)) {
+                  core::room_summary watched;
+                  watched.id = hist.room;
+                  watched.protocol = core::protocol_kind::matrix;
+                  watched.name = hist.room.value + " [Watch]";
+                  watched.watching_read_only = true;
+                  store_.rooms.push_back(std::move(watched));
+                }
+                const auto res = proto::matrix::ingest_messages_response(
+                    store_, hist.room, hist.self_user_id, hist.raw_json, !hist.peek_only);
+                if (res.ok) {
+                  append_system_notice(hist.room,
+                                       "Loaded " + std::to_string(res.events_added) +
+                                           " message(s) for " + hist.room.value);
+                } else {
+                  append_system_notice(hist.room, "Messages parse failed: " + res.error);
                 }
               },
           },
@@ -328,6 +358,35 @@ class program {
               },
               [&](const send_message &r) { handle_send(r); },
               [&](const toggle_drawer &) { drawer_open_ = !drawer_open_; },
+              [&](const toggle_e2ee_panel &) {
+                rt_.ensure_e2ee_identity();
+                e2ee_panel_open_ = !e2ee_panel_open_;
+              },
+              [&](const e2ee_rotate_keys &) {
+                rt_.e2ee_account.reset();
+                rt_.cross_signing.reset();
+                rt_.ensure_e2ee_identity();
+                rt_.last_e2ee_self_test = "Keys rotated";
+              },
+              [&](const e2ee_run_self_test &) { (void)rt_.run_e2ee_self_test(); },
+              [&](const cycle_proxy_mode &) {
+                if (rt_.proxy.kind == core::transport_proxy_kind::direct) {
+                  rt_.proxy.kind = core::transport_proxy_kind::tor;
+                  rt_.proxy.proxy_host = "127.0.0.1";
+                  rt_.proxy.proxy_port = 9050;
+                } else if (rt_.proxy.kind == core::transport_proxy_kind::tor) {
+                  rt_.proxy.kind = core::transport_proxy_kind::socks5;
+                  rt_.proxy.proxy_host = "127.0.0.1";
+                  rt_.proxy.proxy_port = 1080;
+                } else if (rt_.proxy.kind == core::transport_proxy_kind::socks5) {
+                  rt_.proxy.kind = core::transport_proxy_kind::i2p;
+                  rt_.proxy.proxy_host = "127.0.0.1";
+                  rt_.proxy.proxy_port = 4444;
+                } else {
+                  rt_.proxy = {};
+                }
+                rt_.refresh_banner();
+              },
               [&](const cycle_surface_mode &) {
                 const auto next = (static_cast<std::uint8_t>(surface_mode_) + 1u) % 3u;
                 surface_mode_ = static_cast<theme::surface_mode>(next);
@@ -366,8 +425,31 @@ class program {
   }
 
   void sync_scene() {
-    scene_.root().sync(palette_, store_, wm_, rt_.status_banner, drawer_open_, width_, height_,
-                       &requests_);
+    ui::e2ee_panel_view info;
+    info.visible = e2ee_panel_open_;
+    if (rt_.e2ee_account) {
+      info.curve25519_short = rt_.e2ee_account->curve25519_b64().substr(0, 14) + "...";
+      info.ed25519_short = rt_.e2ee_account->ed25519_b64().substr(0, 14) + "...";
+    }
+    if (rt_.cross_signing)
+      info.cross_signing_short = rt_.cross_signing->master_b64().substr(0, 22) + "...";
+    info.recovery_key_short =
+        rt_.ssss_recovery_key.size() > 24 ? (rt_.ssss_recovery_key.substr(0, 24) + "...")
+                                         : rt_.ssss_recovery_key;
+    info.sas_preview = rt_.last_sas_preview;
+    switch (rt_.proxy.kind) {
+      case core::transport_proxy_kind::direct: info.proxy_label = "Direct"; break;
+      case core::transport_proxy_kind::http: info.proxy_label = "HTTP CONNECT"; break;
+      case core::transport_proxy_kind::socks5: info.proxy_label = "SOCKS5h (127.0.0.1:1080)"; break;
+      case core::transport_proxy_kind::tor: info.proxy_label = "Tor SOCKS5h (127.0.0.1:9050)"; break;
+      case core::transport_proxy_kind::i2p: info.proxy_label = "I2P HTTP (127.0.0.1:4444)"; break;
+      case core::transport_proxy_kind::yggdrasil: info.proxy_label = "Yggdrasil IPv6"; break;
+    }
+    info.tls_label = net::tls_supported() ? "Native TLS 1.2/1.3" : "Off";
+    info.test_status = rt_.last_e2ee_self_test;
+
+    scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, drawer_open_, width_,
+                       height_, &requests_);
   }
 };
 

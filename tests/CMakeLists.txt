@@ -17,6 +17,7 @@ endfunction()
 
 pchat_add_test(core pchat_core)
 pchat_add_test(crypto pchat_crypto)
+pchat_add_test(e2ee pchat_crypto pchat_proto pchat_runtime pchat_core pchat_net)
 pchat_add_test(net pchat_net)
 pchat_add_test(store pchat_store)
 pchat_add_test(proto pchat_proto)

@@ -110,9 +110,16 @@ target_compile_options(pchat_core PUBLIC ${pchat_std_flags})
 
 add_library(pchat_crypto STATIC)
 target_sources(pchat_crypto PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
-  FILES src/crypto/primitives.cc)
+  FILES src/crypto/primitives.cc
+        src/crypto/curve25519.cc
+        src/crypto/olm.cc
+        src/crypto/verification.cc)
+target_sources(pchat_crypto PRIVATE src/crypto/rng.cc)
 target_compile_features(pchat_crypto PUBLIC cxx_std_26)
 target_compile_options(pchat_crypto PUBLIC ${pchat_std_flags})
+if(WIN32)
+  target_link_libraries(pchat_crypto PRIVATE bcrypt)
+endif()
 
 add_library(pchat_theme STATIC)
 target_sources(pchat_theme PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
@@ -138,6 +145,9 @@ target_sources(pchat_net PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
 target_compile_features(pchat_net PUBLIC cxx_std_26)
 target_compile_options(pchat_net PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_net PUBLIC pchat_core pchat_crypto)
+if(WIN32)
+  target_link_libraries(pchat_net PRIVATE winhttp)
+endif()
 if(PCHAT_OPENSSL AND NOT PCHAT_BROWSER AND NOT WIN32)
   if(IOS AND PCHAT_IOS_OPENSSL_ROOT)
     add_library(pchat_ios_crypto STATIC IMPORTED)

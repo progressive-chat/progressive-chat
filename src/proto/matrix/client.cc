@@ -8,6 +8,9 @@ import std;
 import pchat.core.types;
 import pchat.core.json;
 import pchat.core.model;
+import pchat.crypto.primitives;
+import pchat.crypto.curve25519;
+import pchat.crypto.olm;
 import pchat.proto.matrix;
 import pchat.net.url;
 import pchat.net.http;
@@ -389,6 +392,408 @@ struct sync_outcome {
   if (eid.empty())
     return std::nullopt;
   return std::string(eid);
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 3: OIDC / MAS (MSC3861), QR Login (MSC4108), Pagination, Spaces
+// Hierarchy (MSC2946), /watch Peeking, and Matrix E2EE Key/Event Endpoints
+// ---------------------------------------------------------------------------
+
+struct oidc_metadata {
+  std::string issuer;
+  std::string authorization_endpoint;
+  std::string token_endpoint;
+  std::string registration_endpoint;
+  std::string revocation_endpoint;
+  bool valid = false;
+};
+
+struct pkce_challenge {
+  std::string verifier;
+  std::string challenge_s256;
+  std::string state;
+};
+
+[[nodiscard]] inline net::http_request build_auth_metadata_request(std::string_view homeserver_base) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v1/auth_metadata";
+  return req;
+}
+
+[[nodiscard]] inline oidc_metadata parse_oidc_metadata(std::string_view raw_json) {
+  oidc_metadata out;
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  out.issuer = std::string(doc->string_at("issuer", ""));
+  out.authorization_endpoint = std::string(doc->string_at("authorization_endpoint", ""));
+  out.token_endpoint = std::string(doc->string_at("token_endpoint", ""));
+  out.registration_endpoint = std::string(doc->string_at("registration_endpoint", ""));
+  out.revocation_endpoint = std::string(doc->string_at("revocation_endpoint", ""));
+  out.valid = !out.issuer.empty() && !out.authorization_endpoint.empty() && !out.token_endpoint.empty();
+  return out;
+}
+
+// Generate RFC 7636 PKCE verifier + S256 challenge + random OAuth state.
+[[nodiscard]] inline pkce_challenge generate_pkce_s256() {
+  std::array<std::uint8_t, 32> raw_v{};
+  std::array<std::uint8_t, 16> raw_s{};
+  crypto::random_bytes(raw_v);
+  crypto::random_bytes(raw_s);
+  pkce_challenge pkce;
+  pkce.verifier = crypto::base64url_encode(raw_v);
+  const auto digest = crypto::sha256(pkce.verifier);
+  pkce.challenge_s256 = crypto::base64url_encode(digest);
+  pkce.state = crypto::base64url_encode(raw_s);
+  return pkce;
+}
+
+[[nodiscard]] inline std::string build_oidc_authorize_url(
+    const oidc_metadata &meta, std::string_view client_id, std::string_view redirect_uri,
+    const pkce_challenge &pkce, std::string_view device_id = {}) {
+  std::string scope = "openid urn:matrix:org.matrix.msc2967.client:api:*";
+  if (!device_id.empty())
+    scope += " urn:matrix:org.matrix.msc2967.client:device:" + std::string(device_id);
+  return meta.authorization_endpoint + "?response_type=code&client_id=" +
+         net::url_encode(client_id) + "&redirect_uri=" + net::url_encode(redirect_uri) +
+         "&scope=" + net::url_encode(scope) + "&state=" + net::url_encode(pkce.state) +
+         "&code_challenge=" + net::url_encode(pkce.challenge_s256) +
+         "&code_challenge_method=S256";
+}
+
+[[nodiscard]] inline net::http_request build_oidc_token_request(
+    const oidc_metadata &meta, std::string_view client_id, std::string_view redirect_uri,
+    std::string_view code, std::string_view code_verifier) {
+  net::http_request req;
+  req.method = "POST";
+  req.url = meta.token_endpoint;
+  req.headers.push_back({"Content-Type", "application/x-www-form-urlencoded"});
+  req.body = "grant_type=authorization_code&client_id=" + net::url_encode(client_id) +
+             "&redirect_uri=" + net::url_encode(redirect_uri) + "&code=" + net::url_encode(code) +
+             "&code_verifier=" + net::url_encode(code_verifier);
+  return req;
+}
+
+// MSC4108 QR Code Login binary payload ("MATRIX" + version=0x02 + mode + 32B X25519 pub + rendezvous).
+struct qr_login_payload {
+  std::uint8_t mode = 0x03;  // 0x03 = new device shows QR, 0x04 = existing device shows QR
+  crypto::key32 ephemeral_public{};
+  std::string rendezvous_url;
+  bool valid = false;
+};
+
+[[nodiscard]] inline crypto::byte_vec encode_qr_login_payload(const qr_login_payload &p) {
+  crypto::byte_vec out;
+  out.reserve(6 + 1 + 1 + 32 + 2 + p.rendezvous_url.size());
+  const std::string_view prefix = "MATRIX";
+  out.insert(out.end(), prefix.begin(), prefix.end());
+  out.push_back(0x02u);  // MSC4108 version 2
+  out.push_back(p.mode);
+  out.insert(out.end(), p.ephemeral_public.begin(), p.ephemeral_public.end());
+  const std::uint16_t ulen = static_cast<std::uint16_t>(p.rendezvous_url.size());
+  out.push_back(static_cast<std::uint8_t>((ulen >> 8) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>(ulen & 0xFFu));
+  out.insert(out.end(), p.rendezvous_url.begin(), p.rendezvous_url.end());
+  return out;
+}
+
+[[nodiscard]] inline qr_login_payload decode_qr_login_payload(std::span<const std::uint8_t> raw) {
+  qr_login_payload out;
+  if (raw.size() < 42)
+    return out;
+  if (std::string_view(reinterpret_cast<const char *>(raw.data()), 6) != "MATRIX")
+    return out;
+  if (raw[6] != 0x02u)
+    return out;
+  out.mode = raw[7];
+  std::copy_n(raw.begin() + 8, 32, out.ephemeral_public.begin());
+  const std::size_t ulen =
+      (static_cast<std::size_t>(raw[40]) << 8) | static_cast<std::size_t>(raw[41]);
+  if (42 + ulen > raw.size())
+    return out;
+  out.rendezvous_url.assign(reinterpret_cast<const char *>(raw.data() + 42), ulen);
+  out.valid = !out.rendezvous_url.empty();
+  return out;
+}
+
+// Backward / forward timeline pagination & Voyage /watch read-only peeking.
+[[nodiscard]] inline net::http_request build_messages_pagination_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view from_token = {}, bool backward = true, std::int32_t limit = 50) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  std::string url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+                    "/messages?dir=" + (backward ? "b" : "f") +
+                    "&limit=" + std::to_string(std::clamp(limit, 1, 200));
+  if (!from_token.empty())
+    url += "&from=" + net::url_encode(from_token);
+  net::http_request req;
+  req.method = "GET";
+  req.url = std::move(url);
+  if (!access_token.empty())
+    req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+struct pagination_result {
+  std::string start_token;
+  std::string end_token;
+  std::size_t events_added = 0;
+  bool ok = false;
+  std::string error;
+};
+
+[[nodiscard]] inline pagination_result ingest_messages_response(
+    core::chat_store &store, const core::room_id &room, std::string_view self_user_id,
+    std::string_view raw_json, bool prepend_history = true) {
+  pagination_result out;
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object()) {
+    out.error = "invalid /messages JSON";
+    return out;
+  }
+  out.start_token = std::string(doc->string_at("start", ""));
+  out.end_token = std::string(doc->string_at("end", ""));
+  const json::value *chunk = doc->find("chunk");
+  if (!chunk || !chunk->is_array()) {
+    out.ok = true;
+    return out;
+  }
+  std::vector<core::timeline_event> batch;
+  for (const auto &ev : *chunk->as_array()) {
+    if (auto parsed = parse_message_event(room, ev, self_user_id))
+      batch.push_back(std::move(*parsed));
+  }
+  if (prepend_history) {
+    // /messages?dir=b returns newest-first; reverse so older messages stay chronological.
+    std::ranges::reverse(batch);
+    auto &tl = store.timelines[room.value];
+    tl.insert(tl.begin(), std::make_move_iterator(batch.begin()),
+              std::make_move_iterator(batch.end()));
+    out.events_added = batch.size();
+  } else {
+    for (auto &ev : batch) {
+      store.append_event(std::move(ev));
+      ++out.events_added;
+    }
+  }
+  out.ok = true;
+  return out;
+}
+
+// MSC2946 Spaces Hierarchy discovery.
+[[nodiscard]] inline net::http_request build_space_hierarchy_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view space_room_id,
+    std::int32_t limit = 50, std::int32_t max_depth = 2) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v1/rooms/" + net::url_encode(space_room_id) +
+            "/hierarchy?limit=" + std::to_string(limit) +
+            "&max_depth=" + std::to_string(max_depth);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline std::size_t ingest_space_hierarchy(core::chat_store &store,
+                                                        const core::space_id &parent_space,
+                                                        std::string_view raw_json) {
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return 0;
+  const json::value *rooms = doc->find("rooms");
+  if (!rooms || !rooms->is_array())
+    return 0;
+  std::size_t linked = 0;
+  for (const auto &r : *rooms->as_array()) {
+    const std::string_view rid = r.string_at("room_id", "");
+    if (rid.empty() || rid == parent_space.value)
+      continue;
+    core::room_summary *existing = store.find_room(rid);
+    if (!existing) {
+      core::room_summary created;
+      created.id = core::room_id{std::string(rid)};
+      created.protocol = core::protocol_kind::matrix;
+      created.name = std::string(r.string_at("name", rid));
+      created.topic_plain = std::string(r.string_at("topic", ""));
+      created.parent_spaces.push_back(parent_space);
+      store.rooms.push_back(std::move(created));
+    } else {
+      bool has = false;
+      for (const auto &ps : existing->parent_spaces)
+        if (ps == parent_space)
+          has = true;
+      if (!has)
+        existing->parent_spaces.push_back(parent_space);
+    }
+    ++linked;
+  }
+  return linked;
+}
+
+// Matrix E2EE: POST /_matrix/client/v3/keys/upload (device keys + Ed25519 self-signature + OTKs).
+[[nodiscard]] inline net::http_request build_keys_upload_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view device_id, const crypto::olm::olm_account &account,
+    const std::map<std::string, std::string> &one_time_keys = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::array algs;
+  algs.emplace_back("m.olm.v1.curve25519-aes-sha2");
+  algs.emplace_back("m.megolm.v1.aes-sha2");
+
+  json::object keys;
+  keys.insert_or_assign("curve25519:" + std::string(device_id), json::value(account.curve25519_b64()));
+  keys.insert_or_assign("ed25519:" + std::string(device_id), json::value(account.ed25519_b64()));
+
+  json::object dev_keys;
+  dev_keys.insert_or_assign("algorithms", json::value(std::move(algs)));
+  dev_keys.insert_or_assign("device_id", json::value(std::string(device_id)));
+  dev_keys.insert_or_assign("keys", json::value(std::move(keys)));
+  dev_keys.insert_or_assign("user_id", json::value(std::string(user_id)));
+
+  const std::string canonical = canonical_signing_json(dev_keys);
+  const std::string sig = account.sign_canonical(canonical);
+
+  json::object user_sigs;
+  user_sigs.insert_or_assign("ed25519:" + std::string(device_id), json::value(sig));
+  json::object sigs;
+  sigs.insert_or_assign(std::string(user_id), json::value(std::move(user_sigs)));
+  dev_keys.insert_or_assign("signatures", json::value(std::move(sigs)));
+
+  json::object body;
+  body.insert_or_assign("device_keys", json::value(std::move(dev_keys)));
+
+  if (!one_time_keys.empty()) {
+    json::object otks;
+    for (const auto &[kid, pub_b64] : one_time_keys) {
+      json::object kobj;
+      kobj.insert_or_assign("key", json::value(pub_b64));
+      const std::string otk_canon = canonical_signing_json(kobj);
+      const std::string otk_sig = account.sign_canonical(otk_canon);
+      json::object u_sig;
+      u_sig.insert_or_assign("ed25519:" + std::string(device_id), json::value(otk_sig));
+      json::object s_wrap;
+      s_wrap.insert_or_assign(std::string(user_id), json::value(std::move(u_sig)));
+      kobj.insert_or_assign("signatures", json::value(std::move(s_wrap)));
+      otks.insert_or_assign("signed_curve25519:" + kid, json::value(std::move(kobj)));
+    }
+    body.insert_or_assign("one_time_keys", json::value(std::move(otks)));
+  }
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/keys/upload";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// Matrix E2EE: PUT /_matrix/client/v3/sendToDevice/{eventType}/{txnId}.
+[[nodiscard]] inline net::http_request build_send_to_device_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view event_type,
+    std::string_view txn_id, std::string_view target_user, std::string_view target_device,
+    const json::object &payload) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object dev_map;
+  dev_map.insert_or_assign(std::string(target_device), json::value(payload));
+  json::object user_map;
+  user_map.insert_or_assign(std::string(target_user), json::value(std::move(dev_map)));
+  json::object body;
+  body.insert_or_assign("messages", json::value(std::move(user_map)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/sendToDevice/" + net::url_encode(event_type) + "/" +
+            net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// Matrix E2EE: Encrypt a room message with Megolm v1 and build PUT /send/m.room.encrypted/{txnId}.
+[[nodiscard]] inline net::http_request build_encrypted_room_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view sender_curve25519_b64, std::string_view device_id,
+    crypto::olm::megolm_outbound_session &megolm, std::string_view body_text) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::object inner_content;
+  inner_content.insert_or_assign("msgtype", json::value("m.text"));
+  inner_content.insert_or_assign("body", json::value(std::string(body_text)));
+
+  json::object inner_event;
+  inner_event.insert_or_assign("room_id", json::value(std::string(room_id)));
+  inner_event.insert_or_assign("type", json::value("m.room.message"));
+  inner_event.insert_or_assign("content", json::value(std::move(inner_content)));
+
+  const std::string inner_json = json::dump_canonical(json::value(std::move(inner_event)));
+  const std::string ciphertext = megolm.encrypt_text(inner_json);
+
+  json::object outer;
+  outer.insert_or_assign("algorithm", json::value("m.megolm.v1.aes-sha2"));
+  outer.insert_or_assign("ciphertext", json::value(ciphertext));
+  outer.insert_or_assign("device_id", json::value(std::string(device_id)));
+  outer.insert_or_assign("sender_key", json::value(std::string(sender_curve25519_b64)));
+  outer.insert_or_assign("session_id", json::value(megolm.session_id()));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.encrypted/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(outer)));
+  return req;
+}
+
+// Decrypt an m.room.encrypted Megolm v1 event JSON payload into a core::timeline_event.
+[[nodiscard]] inline std::optional<core::timeline_event> decrypt_megolm_event(
+    const core::room_id &room, const json::value &encrypted_ev, std::string_view self_user_id,
+    const crypto::olm::megolm_inbound_session &inbound) {
+  if (encrypted_ev.string_at("type", "") != "m.room.encrypted")
+    return std::nullopt;
+  const json::value *content = encrypted_ev.find("content");
+  if (!content || !content->is_object())
+    return std::nullopt;
+  if (content->string_at("algorithm", "") != "m.megolm.v1.aes-sha2")
+    return std::nullopt;
+  if (content->string_at("session_id", "") != inbound.session_id())
+    return std::nullopt;
+  const auto dec = inbound.decrypt(content->string_at("ciphertext", ""));
+  if (!dec)
+    return std::nullopt;
+  const std::string_view plain_json(reinterpret_cast<const char *>(dec->plaintext.data()),
+                                    dec->plaintext.size());
+  auto inner = json::parse(plain_json);
+  if (!inner || !inner->is_object())
+    return std::nullopt;
+  if (inner->string_at("room_id", "") != room.value)
+    return std::nullopt;  // Prevent cross-room ciphertext replay attacks.
+
+  json::object merged = *inner->as_object();
+  merged.insert_or_assign("event_id", json::value(std::string(encrypted_ev.string_at("event_id", ""))));
+  merged.insert_or_assign("sender", json::value(std::string(encrypted_ev.string_at("sender", ""))));
+  merged.insert_or_assign("origin_server_ts", json::value(encrypted_ev.int_at("origin_server_ts", 0)));
+  auto parsed = parse_message_event(room, json::value(std::move(merged)), self_user_id);
+  if (parsed)
+    parsed->encrypted = true;
+  return parsed;
 }
 
 }  // namespace pchat::proto::matrix

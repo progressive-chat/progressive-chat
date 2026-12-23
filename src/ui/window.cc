@@ -602,6 +602,132 @@ struct divider_bar : nodes::Box<> {
   divider_bar() : nodes::Box<>(0u) {}
 };
 
+// Snapshot passed from controller to render the Voyage E2EE & Transport Inspector overlay.
+struct e2ee_panel_view {
+  bool visible = false;
+  std::string curve25519_short;
+  std::string ed25519_short;
+  std::string cross_signing_short;
+  std::string recovery_key_short;
+  std::string sas_preview;
+  std::string proxy_label;
+  std::string tls_label;
+  std::string test_status;
+};
+
+struct e2ee_inspector_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"E2EE & Transport Security (0% Rust)", 14.0f, 0u, true};
+  nodes::Text line_keys{"", 12.0f, 0u, false};
+  nodes::Text line_xsign{"", 12.0f, 0u, false};
+  nodes::Text line_ssss{"", 12.0f, 0u, false};
+  nodes::Text line_sas{"", 12.0f, 0u, false};
+  nodes::Text line_net{"", 12.0f, 0u, false};
+  nodes::Text line_test{"", 12.0f, 0u, true};
+  label_button btn_rotate{};
+  label_button btn_proxy{};
+  label_button btn_test{};
+  label_button btn_close{};
+
+  e2ee_inspector_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    line_keys.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 42.0f});
+    line_xsign.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 64.0f});
+    line_ssss.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 86.0f});
+    line_sas.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 108.0f});
+    line_net.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 130.0f});
+    line_test.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 154.0f});
+  }
+
+  void sync(const theme::palette &pal, const e2ee_panel_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float panel_w = std::min(460.0f, std::max(300.0f, win_w - 32.0f));
+    const float panel_h = 228.0f;
+    this->apply({.anchor = scene::anchor::kTopRight,
+                 .origin = scene::anchor::kTopRight,
+                 .x = -16.0f,
+                 .y = 54.0f,
+                 .width = panel_w,
+                 .height = panel_h,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.accent);
+    heading.setColour(pal.text_primary);
+    line_keys.setText("Curve25519: " + info.curve25519_short + "  |  Ed25519: " + info.ed25519_short);
+    line_keys.setColour(pal.text_secondary);
+    line_xsign.setText("Cross-Signing MSK: " + info.cross_signing_short);
+    line_xsign.setColour(pal.text_secondary);
+    line_ssss.setText("SSSS Recovery Key: " + info.recovery_key_short);
+    line_ssss.setColour(pal.text_secondary);
+    std::string sas = "SAS v1: " + info.sas_preview;
+    if (sas.size() > 62)
+      sas = sas.substr(0, 59) + "...";
+    line_sas.setText(sas);
+    line_sas.setColour(pal.accent);
+    line_net.setText("Transport: " + info.proxy_label + "  |  TLS: " + info.tls_label);
+    line_net.setColour(pal.text_secondary);
+    line_test.setText("Self-Test: " + info.test_status);
+    line_test.setColour(pal.thought_green);
+
+    btn_rotate.sync(q, app::e2ee_rotate_keys{},
+                    {.anchor = scene::anchor::kBottomLeft,
+                     .origin = scene::anchor::kBottomLeft,
+                     .x = 16.0f,
+                     .y = -14.0f,
+                     .width = 98.0f,
+                     .height = 30.0f},
+                    "Rotate Keys", pal.toolbar, pal.text_primary);
+    btn_proxy.sync(q, app::cycle_proxy_mode{},
+                   {.anchor = scene::anchor::kBottomLeft,
+                    .origin = scene::anchor::kBottomLeft,
+                    .x = 122.0f,
+                    .y = -14.0f,
+                    .width = 96.0f,
+                    .height = 30.0f},
+                   "Cycle Proxy", pal.toolbar, pal.text_primary);
+    btn_test.sync(q, app::e2ee_run_self_test{},
+                  {.anchor = scene::anchor::kBottomLeft,
+                   .origin = scene::anchor::kBottomLeft,
+                   .x = 226.0f,
+                   .y = -14.0f,
+                   .width = 104.0f,
+                   .height = 30.0f},
+                  "Verify E2EE", pal.accent_fill, pal.on_accent);
+    btn_close.sync(q, app::toggle_e2ee_panel{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -14.0f,
+                    .y = -14.0f,
+                    .width = 64.0f,
+                    .height = 30.0f},
+                   "Close", pal.toolbar, pal.text_secondary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(line_keys);
+    f(line_xsign);
+    f(line_ssss);
+    f(line_sas);
+    f(line_net);
+    f(line_test);
+    f(btn_rotate);
+    f(btn_proxy);
+    f(btn_test);
+    f(btn_close);
+  }
+};
+
 // Complete Voyage + Quasi-WM application window.
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
@@ -609,6 +735,7 @@ struct voyage_window : scene::Node {
   icon_button menu_btn{icons::menu()};
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
   nodes::Text status_pill{"", 11.5f, 0u, false};
+  label_button e2ee_btn{};
   label_button preset_chat_btn{};
   label_button preset_tri_btn{};
   icon_button theme_btn{icons::theme_toggle()};
@@ -625,6 +752,7 @@ struct voyage_window : scene::Node {
   std::array<wm_pane_node, kMaxPanes> panes{};
   std::array<divider_bar, kMaxDividers> dividers{};
   classic_composer composer{};
+  e2ee_inspector_overlay e2ee_overlay{};
 
   voyage_window() {
     this->apply({.fill = true});
@@ -636,8 +764,9 @@ struct voyage_window : scene::Node {
   }
 
   void sync(const theme::palette &pal, const core::chat_store &store,
-            const wm::workspace_manager &wm_mgr, std::string_view status_banner, bool drawer_open,
-            float width, float height, app::request_queue *q) {
+            const wm::workspace_manager &wm_mgr, std::string_view status_banner,
+            const e2ee_panel_view &e2ee_info, bool drawer_open, float width, float height,
+            app::request_queue *q) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -651,10 +780,10 @@ struct voyage_window : scene::Node {
     backdrop.setColour(pal.canvas);
     top_chrome.setColour(pal.toolbar);
     brand_title.setColour(pal.text_primary);
-    status_pill.setVisible(w >= 920.0f);
+    status_pill.setVisible(w >= 960.0f);
     std::string banner_text(status_banner);
-    if (banner_text.size() > 48)
-      banner_text = banner_text.substr(0, 45) + "...";
+    if (banner_text.size() > 42)
+      banner_text = banner_text.substr(0, 39) + "...";
     status_pill.setText(banner_text);
     status_pill.setColour(pal.text_secondary);
 
@@ -662,6 +791,15 @@ struct voyage_window : scene::Node {
                   {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
                   0u, pal.accent);
 
+    e2ee_btn.sync(q, app::toggle_e2ee_panel{},
+                  {.anchor = scene::anchor::kTopRight,
+                   .origin = scene::anchor::kTopRight,
+                   .x = -312.0f,
+                   .y = 8.0f,
+                   .width = 58.0f,
+                   .height = 28.0f},
+                  "E2EE", e2ee_info.visible ? pal.accent_fill : pal.surface_raised,
+                  e2ee_info.visible ? pal.on_accent : pal.thought_green);
     preset_chat_btn.sync(q, app::wm_apply_preset{0},
                          {.anchor = scene::anchor::kTopRight,
                           .origin = scene::anchor::kTopRight,
@@ -799,6 +937,7 @@ struct voyage_window : scene::Node {
     }
 
     composer.sync(pal, active_room, composer_rect.x, composer_rect.y, composer_rect.w, q);
+    e2ee_overlay.sync(pal, e2ee_info, w, q);
   }
 
   void forEachChild(auto &&f) {
@@ -820,10 +959,12 @@ struct voyage_window : scene::Node {
     f(menu_btn);
     f(brand_title);
     f(status_pill);
+    f(e2ee_btn);
     f(preset_chat_btn);
     f(preset_tri_btn);
     f(accent_btn);
     f(theme_btn);
+    f(e2ee_overlay);
   }
 };
 

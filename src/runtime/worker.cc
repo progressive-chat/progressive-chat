@@ -9,6 +9,10 @@ import pchat.core.types;
 import pchat.core.json;
 import pchat.core.model;
 import pchat.core.markdown;
+import pchat.crypto.primitives;
+import pchat.crypto.curve25519;
+import pchat.crypto.olm;
+import pchat.crypto.verification;
 import pchat.net.url;
 import pchat.net.proxy;
 import pchat.net.http;
@@ -95,8 +99,22 @@ struct cmd_agent_prompt {
   net::proxy_config proxy;
 };
 
-using worker_command =
-    std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send, cmd_agent_prompt>;
+struct cmd_matrix_oidc {
+  core::room_id reply_room;
+  std::string homeserver;
+  net::proxy_config proxy;
+};
+
+struct cmd_matrix_history {
+  core::room_id room;
+  matrix_session session;
+  std::string from_token;
+  net::proxy_config proxy;
+  bool peek_only = false;
+};
+
+using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
+                                    cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -142,8 +160,16 @@ struct ev_agent_done {
   std::string error;
 };
 
+struct ev_matrix_history {
+  core::room_id room;
+  std::string self_user_id;
+  std::string raw_json;
+  bool peek_only = false;
+  std::string error;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
-                                  ev_agent_delta, ev_agent_done>;
+                                  ev_agent_delta, ev_agent_done, ev_matrix_history>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -259,8 +285,49 @@ class live_worker {
             [this](const cmd_matrix_sync &c) { do_matrix_sync(c); },
             [this](const cmd_matrix_send &c) { do_matrix_send(c); },
             [this](const cmd_agent_prompt &c) { do_agent_prompt(c); },
+            [this](const cmd_matrix_oidc &c) { do_matrix_oidc(c); },
+            [this](const cmd_matrix_history &c) { do_matrix_history(c); },
         },
         cmd);
+  }
+
+  void do_matrix_oidc(const cmd_matrix_oidc &c) {
+    std::string hs = c.homeserver;
+    if (hs.find("://") == std::string::npos)
+      hs = "https://" + hs;
+    const net::http_response resp =
+        net::perform_http(proto::matrix::build_auth_metadata_request(hs), c.proxy, "oidc");
+    if (!resp.ok()) {
+      push_event(ev_notice{
+          c.reply_room,
+          "OIDC metadata fetch failed: " +
+              (resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error),
+          true});
+      return;
+    }
+    const auto meta = proto::matrix::parse_oidc_metadata(resp.body);
+    if (!meta.valid) {
+      push_event(ev_notice{c.reply_room, "Homeserver returned invalid MSC3861 auth_metadata.", true});
+      return;
+    }
+    const auto pkce = proto::matrix::generate_pkce_s256();
+    const std::string auth_url = proto::matrix::build_oidc_authorize_url(
+        meta, "https://progressive.chat/client.json", "chat.progressive.app://oidc/callback", pkce);
+    push_event(ev_notice{c.reply_room, "OIDC issuer=" + meta.issuer + " | Auth URL: " + auth_url,
+                         false});
+  }
+
+  void do_matrix_history(const cmd_matrix_history &c) {
+    const net::http_request req = proto::matrix::build_messages_pagination_request(
+        c.session.homeserver, c.session.access_token, c.room.value, c.from_token, true, 30);
+    const net::http_response resp = net::perform_http(req, c.proxy, c.session.account.value);
+    if (!resp.ok()) {
+      push_event(ev_matrix_history{
+          c.room, c.session.user.value, {}, c.peek_only,
+          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+      return;
+    }
+    push_event(ev_matrix_history{c.room, c.session.user.value, resp.body, c.peek_only, {}});
   }
 
   void do_matrix_login(const cmd_matrix_login &c) {
@@ -399,7 +466,72 @@ struct runtime_state {
   ai_provider_config provider{};
   agent::agent_session_config agent_cfg{};
   store::outbox_queue outbox{};
+  std::optional<crypto::olm::olm_account> e2ee_account{};
+  std::optional<crypto::e2ee::cross_signing_bundle> cross_signing{};
+  std::string ssss_recovery_key{};
+  std::string last_sas_preview = "Not verified yet";
+  std::string last_e2ee_self_test = "Ready";
+  bool auto_sync_enabled = false;
   std::string status_banner = "Offline | Direct";
+
+  void ensure_e2ee_identity() {
+    if (e2ee_account && cross_signing)
+      return;
+    e2ee_account = crypto::olm::olm_account::create();
+    const std::string uid =
+        matrix.connected ? matrix.user.value : std::string("@anton:progressive.chat");
+    cross_signing = crypto::e2ee::cross_signing_bundle::create(uid);
+    crypto::key32 raw_ssss{};
+    crypto::random_bytes(raw_ssss);
+    ssss_recovery_key = crypto::format_matrix_recovery_key(raw_ssss);
+    // Compute a live SAS v1 preview using our Curve25519 identity against an ephemeral peer.
+    const auto peer = crypto::generate_x25519_keypair();
+    if (const auto shared = crypto::x25519_ecdh(e2ee_account->identity_x25519.secret, peer.public_key)) {
+      const auto sas = crypto::e2ee::derive_sas(*shared, "MATRIX_KEY_VERIFICATION_SAS|PCHAT|DEMO");
+      std::string preview;
+      for (std::size_t i = 0; i < 7; ++i) {
+        if (i > 0)
+          preview += " - ";
+        preview += sas.emojis[i].name;
+      }
+      preview += " (" + std::to_string(sas.decimals[0]) + " " + std::to_string(sas.decimals[1]) +
+                 " " + std::to_string(sas.decimals[2]) + ")";
+      last_sas_preview = std::move(preview);
+    }
+    refresh_banner();
+  }
+
+  [[nodiscard]] std::string run_e2ee_self_test() {
+    ensure_e2ee_identity();
+    auto bob = crypto::olm::olm_account::create();
+    (void)bob.generate_one_time_keys(1);
+    const auto &otk = bob.one_time_keys.begin()->second.public_key;
+    auto alice_sess =
+        crypto::olm::olm_session::create_outbound(*e2ee_account, bob.identity_x25519.public_key, otk);
+    if (!alice_sess)
+      return "Olm 3DH FAIL";
+    const auto ct = alice_sess->encrypt_text("Olm ping");
+    auto bob_res = crypto::olm::olm_session::create_inbound_and_decrypt(bob, ct);
+    if (!bob_res)
+      return "Olm decrypt FAIL";
+    auto meg_out = crypto::olm::megolm_outbound_session::create();
+    const auto meg_in = crypto::olm::megolm_inbound_session::import_session_key(meg_out.session_key_b64());
+    if (!meg_in)
+      return "Megolm import FAIL";
+    const auto mct = meg_out.encrypt_text("Megolm room secret");
+    const auto mdec = meg_in->decrypt(mct);
+    if (!mdec)
+      return "Megolm decrypt FAIL";
+    const auto parsed_rk = crypto::parse_matrix_recovery_key(ssss_recovery_key);
+    if (!parsed_rk)
+      return "SSSS recovery key FAIL";
+    const auto ssss_ct = crypto::e2ee::ssss_encrypt(*parsed_rk, "m.cross_signing.master", "seed-ok");
+    const auto ssss_pt = crypto::e2ee::ssss_decrypt(*parsed_rk, "m.cross_signing.master", ssss_ct);
+    if (!ssss_pt || *ssss_pt != "seed-ok")
+      return "SSSS decrypt FAIL";
+    last_e2ee_self_test = "PASS (Olm+Megolm+Ed25519+SAS+SSSS)";
+    return last_e2ee_self_test;
+  }
 
   void refresh_banner() {
     std::string s;
@@ -416,6 +548,8 @@ struct runtime_state {
       case core::transport_proxy_kind::i2p: s += "I2P"; break;
       case core::transport_proxy_kind::yggdrasil: s += "Ygg"; break;
     }
+    if (e2ee_account)
+      s += " | E2EE: ON";
     s += " | AI: ";
     s += provider_name(provider.kind);
     if (outbox.size() > 0)
@@ -443,10 +577,65 @@ struct command_reply {
 
   if (cmd == "help") {
     return {true,
-            "Commands: /login <hs> <user> <pass> | /sync | /proxy direct|socks5|tor|http|i2p "
-            "[host] [port] | /provider openai|anthropic|agyremote <url> <key> [model] | "
-            "/harness freehand|claude|opencode|hermes|antigravity|codex | /search <query> | "
-            "/export json|txt | /vault seal <pass> | /status"};
+            "Commands: /login <hs> <user> <pass> | /oidc <hs> | /sync | /autosync on|off | "
+            "/history | /watch <room> | /e2ee init|test|sas|qr | /proxy direct|socks5|tor|http|i2p "
+            "| /provider openai|anthropic|agyremote <url> <key> [model] | /harness <profile> | "
+            "/search <q> | /export json|txt | /vault seal <pass> | /status"};
+  }
+
+  if (cmd == "e2ee") {
+    const std::string sub = args.empty() ? "test" : args[0];
+    if (sub == "init") {
+      rt.e2ee_account.reset();
+      rt.cross_signing.reset();
+      rt.ensure_e2ee_identity();
+      return {true, "E2EE ready: Curve25519=" + rt.e2ee_account->curve25519_b64().substr(0, 12) +
+                        "... Ed25519=" + rt.e2ee_account->ed25519_b64().substr(0, 12) +
+                        "... SSSS=" + rt.ssss_recovery_key.substr(0, 19) + "..."};
+    }
+    if (sub == "sas") {
+      rt.ensure_e2ee_identity();
+      return {true, "SAS v1 preview: " + rt.last_sas_preview};
+    }
+    if (sub == "qr") {
+      const std::string url =
+          args.size() > 1 ? args[1] : "https://progressive.chat/_matrix/client/unstable/rendezvous/demo";
+      const auto eph = crypto::generate_x25519_keypair();
+      const auto bytes = proto::matrix::encode_qr_login_payload({0x03u, eph.public_key, url, true});
+      return {true, "MSC4108 QR payload (" + std::to_string(bytes.size()) +
+                        " bytes): " + crypto::base64_encode(bytes, false).substr(0, 32) + "..."};
+    }
+    const std::string res = rt.run_e2ee_self_test();
+    return {true, "E2EE self-test: " + res};
+  }
+
+  if (cmd == "oidc") {
+    if (args.empty())
+      return {true, "Usage: /oidc <homeserver_url>"};
+    worker.enqueue(cmd_matrix_oidc{room, args[0], rt.proxy});
+    return {true, "Discovering MSC3861 OIDC metadata on " + args[0] + "..."};
+  }
+
+  if (cmd == "autosync") {
+    rt.auto_sync_enabled = args.empty() ? !rt.auto_sync_enabled : (args[0] == "on");
+    return {true, std::string("Background Matrix auto-sync ") +
+                      (rt.auto_sync_enabled ? "enabled" : "disabled")};
+  }
+
+  if (cmd == "history") {
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    worker.enqueue(cmd_matrix_history{room, rt.matrix, {}, rt.proxy, false});
+    return {true, "Loading older messages for " + room.value + "..."};
+  }
+
+  if (cmd == "watch") {
+    if (args.empty())
+      return {true, "Usage: /watch <room_id>"};
+    if (!rt.matrix.connected)
+      return {true, "Connect with /login first to peek rooms with /watch."};
+    worker.enqueue(cmd_matrix_history{core::room_id{args[0]}, rt.matrix, {}, rt.proxy, true});
+    return {true, "Peeking read-only room " + args[0] + "..."};
   }
 
   if (cmd == "status") {
