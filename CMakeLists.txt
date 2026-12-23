@@ -77,6 +77,8 @@ if(UNIX AND NOT APPLE AND NOT ANDROID AND NOT PCHAT_BROWSER)
   set(pchat_openssl_default ON)
 endif()
 option(PCHAT_OPENSSL "Enable OpenSSL 3 TLS 1.2/1.3 transport in pchat_net" ${pchat_openssl_default})
+set(PCHAT_IOS_OPENSSL_ROOT "" CACHE PATH
+  "Optional prebuilt static OpenSSL 3 root directory for iOS arm64 builds")
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-modules-reduced-bmi>)
@@ -137,9 +139,23 @@ target_compile_features(pchat_net PUBLIC cxx_std_26)
 target_compile_options(pchat_net PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_net PUBLIC pchat_core pchat_crypto)
 if(PCHAT_OPENSSL AND NOT PCHAT_BROWSER AND NOT WIN32)
-  pchat_find_package(OpenSSL REQUIRED)
-  target_compile_definitions(pchat_net PRIVATE PCHAT_HAS_OPENSSL=1)
-  target_link_libraries(pchat_net PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  if(IOS AND PCHAT_IOS_OPENSSL_ROOT)
+    add_library(pchat_ios_crypto STATIC IMPORTED)
+    set_target_properties(pchat_ios_crypto PROPERTIES
+      IMPORTED_LOCATION "${PCHAT_IOS_OPENSSL_ROOT}/lib/libcrypto.a"
+      INTERFACE_INCLUDE_DIRECTORIES "${PCHAT_IOS_OPENSSL_ROOT}/include")
+    add_library(pchat_ios_ssl STATIC IMPORTED)
+    set_target_properties(pchat_ios_ssl PROPERTIES
+      IMPORTED_LOCATION "${PCHAT_IOS_OPENSSL_ROOT}/lib/libssl.a"
+      INTERFACE_INCLUDE_DIRECTORIES "${PCHAT_IOS_OPENSSL_ROOT}/include"
+      INTERFACE_LINK_LIBRARIES pchat_ios_crypto)
+    target_compile_definitions(pchat_net PRIVATE PCHAT_HAS_OPENSSL=1)
+    target_link_libraries(pchat_net PRIVATE pchat_ios_ssl pchat_ios_crypto)
+  else()
+    pchat_find_package(OpenSSL REQUIRED)
+    target_compile_definitions(pchat_net PRIVATE PCHAT_HAS_OPENSSL=1)
+    target_link_libraries(pchat_net PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  endif()
 endif()
 
 add_library(pchat_store STATIC)
@@ -176,6 +192,14 @@ target_compile_features(pchat_wm PUBLIC cxx_std_26)
 target_compile_options(pchat_wm PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_wm PUBLIC pchat_core)
 
+add_library(pchat_runtime STATIC)
+target_sources(pchat_runtime PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
+  FILES src/runtime/worker.cc)
+target_compile_features(pchat_runtime PUBLIC cxx_std_26)
+target_compile_options(pchat_runtime PUBLIC ${pchat_std_flags})
+target_link_libraries(pchat_runtime PUBLIC
+  pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
+
 if(IOS)
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist.in"
     "${CMAKE_CURRENT_BINARY_DIR}/ios/Info.plist" @ONLY)
@@ -184,7 +208,7 @@ if(IOS)
   target_compile_options(pchat_ios_core PUBLIC ${pchat_std_flags})
   target_include_directories(pchat_ios_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ios")
   target_link_libraries(pchat_ios_core PUBLIC
-    pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
+    pchat_runtime pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -267,7 +291,7 @@ if(PCHAT_UI)
   target_compile_features(pchat_app PUBLIC cxx_std_26)
   target_compile_options(pchat_app PUBLIC ${pchat_std_flags})
   target_link_libraries(pchat_app PUBLIC
-    pchat_ui pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme pchat_requests splice)
+    pchat_ui pchat_runtime pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme pchat_requests splice)
 
   if(PCHAT_BROWSER)
     add_executable(progressive-chat src/main.cc src/main_web.cc src/browser_host.cc)

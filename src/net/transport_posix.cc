@@ -300,4 +300,166 @@ export namespace pchat::net {
   return parse_http1_response(raw_response);
 }
 
+[[nodiscard]] http_response perform_http_stream(const http_request &req, http_stream_sink &sink,
+                                                const proxy_config &proxy = {},
+                                                std::string_view isolation_tag = {}) {
+  http_response out;
+  const parsed_url u = parse_url(req.url);
+  if (!u.valid || (u.scheme != "http" && u.scheme != "https")) {
+    out.error = "invalid HTTP/HTTPS URL";
+    return out;
+  }
+  const bool use_tls = (u.scheme == "https");
+#if !defined(PCHAT_HAS_OPENSSL)
+  if (use_tls) {
+    out.error = "OpenSSL TLS support is disabled in this build target";
+    return out;
+  }
+#endif
+
+  const resolved_route route = resolve_route(proxy, u.host, u.effective_port(), isolation_tag);
+  std::string err;
+  scoped_fd sock{connect_tcp(route.connect_host, route.connect_port, req.timeout_ms, err)};
+  if (sock.fd < 0) {
+    out.error = std::move(err);
+    return out;
+  }
+  if (!negotiate_proxy(sock.fd, route, err)) {
+    out.error = std::move(err);
+    return out;
+  }
+
+  const std::string wire = encode_http1_request(req, u);
+  std::string head_buf;
+  bool headers_parsed = false;
+  bool is_chunked = false;
+  bool aborted = false;
+  chunked_stream_decoder chunked;
+
+  auto feed_wire = [&](std::string_view slice) -> bool {
+    if (!headers_parsed) {
+      head_buf.append(slice);
+      const std::size_t sep = head_buf.find("\r\n\r\n");
+      if (sep == std::string::npos)
+        return head_buf.size() < 65536;
+      const http_response parsed = parse_http1_response(std::string_view(head_buf).substr(0, sep + 4));
+      out.status = parsed.status;
+      out.reason = parsed.reason;
+      out.headers_lower = parsed.headers_lower;
+      out.error = parsed.error;
+      if (!out.error.empty())
+        return false;
+      headers_parsed = true;
+      is_chunked =
+          ascii_lower(out.header("transfer-encoding")).find("chunked") != std::string::npos;
+      if (!sink.on_headers(out.status, out.headers_lower)) {
+        aborted = true;
+        return false;
+      }
+      const std::string_view leftover = std::string_view(head_buf).substr(sep + 4);
+      if (!leftover.empty()) {
+        if (is_chunked) {
+          const std::string dec = chunked.feed(leftover);
+          if (!dec.empty() && !sink.on_body_chunk(dec)) {
+            aborted = true;
+            return false;
+          }
+          if (chunked.done())
+            return false;
+        } else if (!sink.on_body_chunk(leftover)) {
+          aborted = true;
+          return false;
+        }
+      }
+      head_buf.clear();
+      return true;
+    }
+
+    if (is_chunked) {
+      const std::string dec = chunked.feed(slice);
+      if (!dec.empty() && !sink.on_body_chunk(dec)) {
+        aborted = true;
+        return false;
+      }
+      return !chunked.done();
+    }
+    if (!sink.on_body_chunk(slice)) {
+      aborted = true;
+      return false;
+    }
+    return true;
+  };
+
+  if (!use_tls) {
+    if (!send_all_raw(sock.fd,
+                      std::span<const std::uint8_t>(
+                          reinterpret_cast<const std::uint8_t *>(wire.data()), wire.size()))) {
+      out.error = "socket write failed";
+      return out;
+    }
+    char buf[4096];
+    for (;;) {
+      const ssize_t n = ::recv(sock.fd, buf, sizeof(buf), 0);
+      if (n <= 0)
+        break;
+      if (!feed_wire(std::string_view(buf, static_cast<std::size_t>(n))))
+        break;
+    }
+  } else {
+#if defined(PCHAT_HAS_OPENSSL)
+    SSL_CTX *ctx = ::SSL_CTX_new(::TLS_client_method());
+    if (!ctx) {
+      out.error = "SSL_CTX_new failed";
+      return out;
+    }
+    ::SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    ::SSL_CTX_set_default_verify_paths(ctx);
+    if (const char *ca_env = std::getenv("PCHAT_CA_BUNDLE"); ca_env && *ca_env)
+      (void)::SSL_CTX_load_verify_locations(ctx, ca_env, nullptr);
+    ::SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    SSL *ssl = ::SSL_new(ctx);
+    if (!ssl) {
+      ::SSL_CTX_free(ctx);
+      out.error = "SSL_new failed";
+      return out;
+    }
+    (void)::SSL_set_tlsext_host_name(ssl, u.host.c_str());
+    (void)::SSL_set1_host(ssl, u.host.c_str());
+    ::SSL_set_fd(ssl, sock.fd);
+    if (::SSL_connect(ssl) != 1) {
+      ::SSL_free(ssl);
+      ::SSL_CTX_free(ctx);
+      out.error = "TLS handshake failed";
+      return out;
+    }
+    std::size_t sent = 0;
+    while (sent < wire.size()) {
+      const int n = ::SSL_write(ssl, wire.data() + sent, static_cast<int>(wire.size() - sent));
+      if (n <= 0) {
+        ::SSL_free(ssl);
+        ::SSL_CTX_free(ctx);
+        out.error = "TLS write failed";
+        return out;
+      }
+      sent += static_cast<std::size_t>(n);
+    }
+    char buf[4096];
+    for (;;) {
+      const int n = ::SSL_read(ssl, buf, sizeof(buf));
+      if (n <= 0)
+        break;
+      if (!feed_wire(std::string_view(buf, static_cast<std::size_t>(n))))
+        break;
+    }
+    ::SSL_shutdown(ssl);
+    ::SSL_free(ssl);
+    ::SSL_CTX_free(ctx);
+#endif
+  }
+
+  if (!headers_parsed && out.error.empty())
+    out.error = aborted ? "stream aborted" : "incomplete HTTP headers";
+  return out;
+}
+
 }  // namespace pchat::net

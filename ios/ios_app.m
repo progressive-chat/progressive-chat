@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Minimal launchable iOS/iPadOS 15+ UIKit host invoking the pure C++26
-// Progressive Chat core (ready for SDL3 + Skia/Metal surface handoff).
+// Pure Objective-C UIKit host for iOS/iPadOS 15+ invoking the pure C++26
+// Progressive Chat engine via C ABI (zero Apple libc++ ABI mixing).
 #import <UIKit/UIKit.h>
 #include "ios_bridge.h"
 
@@ -29,7 +29,7 @@
   const char *ver = pchat_ios_core_version();
   UILabel *subtitle = [[UILabel alloc] init];
   subtitle.translatesAutoresizingMaskIntoConstraints = NO;
-  subtitle.text = [NSString stringWithFormat:@"Pure C++26 Modules · 0%% Rust\n%s",
+  subtitle.text = [NSString stringWithFormat:@"Pure C++26 Modules | 0%% Rust\n%s",
                                              ver ? ver : "0.1.0"];
   subtitle.textColor = [UIColor colorWithWhite:0.88 alpha:1.0];
   subtitle.font = [UIFont monospacedSystemFontOfSize:13.0 weight:UIFontWeightRegular];
@@ -55,6 +55,8 @@
 @implementation PChatAppDelegate
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+  (void)application;
+  (void)launchOptions;
   self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
   self.window.rootViewController = [[PChatViewController alloc] init];
   [self.window makeKeyAndVisible];

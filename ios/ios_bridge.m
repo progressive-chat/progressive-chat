@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Minimal Objective-C++ platform bridge for iOS/iPadOS 15+ (Safe Area, Haptics,
-// AudioSession). UI rendering stays 100% in pure C++26 via SDL3 + Skia/Metal + skiff.
+// Minimal pure Objective-C platform bridge for iOS/iPadOS 15+ (Safe Area,
+// Haptics, AudioSession) keeping UI and domain logic in pure C++26 modules.
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #include "ios_bridge.h"

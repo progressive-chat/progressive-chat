@@ -318,16 +318,52 @@ struct composer_submit {
   }
 };
 
+struct composer_send_button : scene::Node {
+  nodes::Icon glyph{icons::send(), 0u};
+  std::shared_ptr<composer_sink> sink;
+  std::string draft_text;
+
+  composer_send_button() {
+    glyph.apply({.anchor = scene::anchor::kCentre,
+                 .origin = scene::anchor::kCentre,
+                 .width = 16.0f,
+                 .height = 16.0f});
+  }
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool onClick(float, float) {
+    if (!sink || !sink->queue || sink->room.empty())
+      return true;
+    const auto first = draft_text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+      return true;
+    sink->queue->push(app::send_message{sink->room, draft_text});
+    sink->submitted = true;
+    return true;
+  }
+
+  void sync(std::shared_ptr<composer_sink> s, std::string text, const scene::Spec &where,
+            scene::Colour fg) {
+    sink = std::move(s);
+    draft_text = std::move(text);
+    this->apply(where);
+    glyph.setColour(fg);
+    this->setVisible(true);
+  }
+
+  void forEachChild(auto &&f) { f(glyph); }
+};
+
 // Voyage Classic Flat Composer (divider above, bare '+', flat text input, plain send plane).
 struct classic_composer : scene::Node {
   nodes::Box<> bg{0u};
   nodes::Box<> top_divider{0u};
   icon_button attach_btn{icons::plus()};
   std::shared_ptr<composer_sink> sink = std::make_shared<composer_sink>();
-  widgets::TextArea<composer_submit> input{widgets::Theme{}, "Message or /command...",
+  widgets::TextArea<composer_submit> input{widgets::Theme{}, "Message or /help...",
                                            composer_submit{sink}};
   nodes::Icon meter_ring{icons::context_ring(0.0f, 0u, 0u), 0u};
-  icon_button send_btn{icons::send()};
+  composer_send_button send_btn{};
 
   classic_composer() {
     bg.apply({.fill = true});
@@ -388,13 +424,13 @@ struct classic_composer : scene::Node {
       meter_ring.setColour(pal.accent);
     }
 
-    send_btn.sync(q, app::send_message{sink->room, std::string(input.plainText())},
+    send_btn.sync(sink, std::string(input.plainText()),
                   {.anchor = scene::anchor::kCentreRight,
                    .origin = scene::anchor::kCentreRight,
                    .x = -8.0f,
                    .width = 34.0f,
                    .height = 34.0f},
-                  0u, pal.accent);
+                  pal.accent);
   }
 
   void forEachChild(auto &&f) {
@@ -572,6 +608,7 @@ struct voyage_window : scene::Node {
   nodes::Box<> top_chrome{0u};
   icon_button menu_btn{icons::menu()};
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
+  nodes::Text status_pill{"", 11.5f, 0u, false};
   label_button preset_chat_btn{};
   label_button preset_tri_btn{};
   icon_button theme_btn{icons::theme_toggle()};
@@ -594,12 +631,13 @@ struct voyage_window : scene::Node {
     backdrop.apply({.fill = true});
     top_chrome.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 44.0f});
     brand_title.apply({.anchor = scene::anchor::kTopLeft, .x = 46.0f, .y = 13.0f});
+    status_pill.apply({.anchor = scene::anchor::kTopLeft, .x = 190.0f, .y = 15.0f});
     sidebar_heading.apply({.anchor = scene::anchor::kTopLeft, .x = 68.0f, .y = 56.0f});
   }
 
   void sync(const theme::palette &pal, const core::chat_store &store,
-            const wm::workspace_manager &wm_mgr, bool drawer_open, float width, float height,
-            app::request_queue *q) {
+            const wm::workspace_manager &wm_mgr, std::string_view status_banner, bool drawer_open,
+            float width, float height, app::request_queue *q) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -613,6 +651,12 @@ struct voyage_window : scene::Node {
     backdrop.setColour(pal.canvas);
     top_chrome.setColour(pal.toolbar);
     brand_title.setColour(pal.text_primary);
+    status_pill.setVisible(w >= 920.0f);
+    std::string banner_text(status_banner);
+    if (banner_text.size() > 48)
+      banner_text = banner_text.substr(0, 45) + "...";
+    status_pill.setText(banner_text);
+    status_pill.setColour(pal.text_secondary);
 
     menu_btn.sync(q, app::toggle_drawer{},
                   {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
@@ -775,6 +819,7 @@ struct voyage_window : scene::Node {
     f(top_chrome);
     f(menu_btn);
     f(brand_title);
+    f(status_pill);
     f(preset_chat_btn);
     f(preset_tri_btn);
     f(accent_btn);
