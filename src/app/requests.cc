@@ -53,11 +53,31 @@ struct wm_apply_preset {
   std::uint8_t preset_index = 0;  // 0 = Voyage Chat, 1 = Chat+Agent+Radio, 2 = Single
 };
 
+struct wm_equalize {};
+
+struct wm_nudge_split {
+  std::uint32_t split_id = 0;
+  float delta = 0.0f;
+};
+
+struct wm_toggle_radio_pip {};
+
+struct radio_toggle_play {};
+struct radio_next {};
+struct radio_prev {};
+struct radio_toggle_fav {};
+struct radio_toggle_mute {};
+struct radio_vol_delta {
+  int delta = 0;
+};
+
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
                              cycle_proxy_mode, cycle_surface_mode, cycle_accent, cycle_harness,
                              wm_split, wm_close_pane, wm_toggle_maximize, wm_focus_pane,
-                             wm_apply_preset>;
+                             wm_apply_preset, wm_equalize, wm_nudge_split, wm_toggle_radio_pip,
+                             radio_toggle_play, radio_next, radio_prev, radio_toggle_fav,
+                             radio_toggle_mute, radio_vol_delta>;
 
 class request_queue {
  public:

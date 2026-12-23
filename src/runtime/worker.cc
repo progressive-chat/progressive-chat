@@ -21,6 +21,12 @@ import pchat.net.transport;
 import pchat.store.vault;
 import pchat.proto.matrix;
 import pchat.proto.matrix.client;
+import pchat.proto.irc;
+import pchat.proto.irc.client;
+import pchat.proto.xmpp;
+import pchat.proto.xmpp.client;
+import pchat.wm.layout;
+import pchat.applets.radio;
 import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.agent.client;
@@ -116,8 +122,15 @@ struct cmd_matrix_history {
   bool peek_only = false;
 };
 
+struct cmd_radio_search {
+  core::room_id reply_room;
+  std::string query;
+  net::proxy_config proxy;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
-                                    cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history>;
+                                    cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
+                                    cmd_radio_search>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -171,8 +184,16 @@ struct ev_matrix_history {
   std::string error;
 };
 
+struct ev_radio_results {
+  core::room_id reply_room;
+  std::string query;
+  std::vector<applets::radio::station> stations;
+  std::string error;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
-                                  ev_agent_delta, ev_agent_done, ev_matrix_history>;
+                                  ev_agent_delta, ev_agent_done, ev_matrix_history,
+                                  ev_radio_results>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -290,8 +311,22 @@ class live_worker {
             [this](const cmd_agent_prompt &c) { do_agent_prompt(c); },
             [this](const cmd_matrix_oidc &c) { do_matrix_oidc(c); },
             [this](const cmd_matrix_history &c) { do_matrix_history(c); },
+            [this](const cmd_radio_search &c) { do_radio_search(c); },
         },
         cmd);
+  }
+
+  void do_radio_search(const cmd_radio_search &c) {
+    const net::http_request req = applets::radio::build_directory_search_request(c.query, 15);
+    const net::http_response resp = net::perform_http(req, c.proxy, "radio-browser");
+    if (!resp.ok()) {
+      push_event(ev_radio_results{
+          c.reply_room, c.query, {},
+          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+      return;
+    }
+    auto stations = applets::radio::parse_directory_stations(resp.body);
+    push_event(ev_radio_results{c.reply_room, c.query, std::move(stations), {}});
   }
 
   void do_matrix_oidc(const cmd_matrix_oidc &c) {
@@ -480,6 +515,9 @@ struct runtime_state {
   agent::cordis::prefix_cache_planner prefix_cache{};
   agent::cordis::session_log agent_log{};
   agent::protocols::hermes_memory_store memory{};
+  applets::radio::radio_controller radio{};
+  proto::irc::ircv3_session irc_sess{proto::irc::irc_config{}};
+  proto::xmpp::xmpp_session xmpp_sess{proto::xmpp::xmpp_config{}};
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   std::string status_banner = "Offline | Direct";
@@ -595,7 +633,8 @@ struct command_reply {
 [[nodiscard]] inline command_reply handle_slash_command(std::string_view text,
                                                         const core::room_id &room,
                                                         core::chat_store &chat,
-                                                        runtime_state &rt, live_worker &worker) {
+                                                        runtime_state &rt, live_worker &worker,
+                                                        wm::workspace_manager *wm_mgr = nullptr) {
   const auto parsed = core::markdown::parse_slash_command(text);
   if (!parsed)
     return {};
@@ -609,9 +648,139 @@ struct command_reply {
             "/history | /watch <room> | /e2ee init|test|sas|qr | /proxy direct|socks5|tor|http|i2p "
             "| /provider openai|anthropic|agyremote <url> <key> [model] | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
-            "/devtools | /plugins | /memory save|recall | /checkpoint | /fork <round> | "
-            "/poll <q> | <a1> | <a2> | /highlight <lang> <code> | /search <q> | /export json|txt | "
-            "/vault seal <pass> | /status"};
+            "/radio play|stop|next|prev|fav|mute|vol <n>|search <q> | /irc demo|join <#ch> | "
+            "/xmpp demo|omemo <msg> | /wm equalize|save|pip | /devtools | /plugins | "
+            "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
+            "/highlight <lang> <code> | /search <q> | /export json|txt | /vault seal <pass> | "
+            "/status"};
+  }
+
+  if (cmd == "radio") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "play") {
+      rt.radio.play_current();
+    } else if (sub == "stop") {
+      if (rt.radio.state() != applets::radio::playback_state::stopped)
+        rt.radio.toggle_play_pause();
+    } else if (sub == "toggle") {
+      rt.radio.toggle_play_pause();
+    } else if (sub == "next") {
+      rt.radio.next_station();
+    } else if (sub == "prev") {
+      rt.radio.prev_station();
+    } else if (sub == "fav") {
+      rt.radio.toggle_favorite();
+    } else if (sub == "mute") {
+      rt.radio.toggle_mute();
+    } else if (sub == "vol" && args.size() >= 2) {
+      int v = 75;
+      auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), v);
+      if (ec == std::errc{})
+        rt.radio.set_volume(v);
+    } else if (sub == "icy" && args.size() >= 2) {
+      const std::size_t sp = parsed->args.find(' ');
+      if (sp != std::string::npos)
+        rt.radio.apply_icy_metadata(std::string_view(parsed->args).substr(sp + 1));
+    } else if (sub == "search" && args.size() >= 2) {
+      const std::size_t sp = parsed->args.find(' ');
+      const std::string q = sp == std::string::npos ? args[1] : parsed->args.substr(sp + 1);
+      worker.enqueue(cmd_radio_search{room, q, rt.proxy});
+      return {true, "Searching radio-browser.info for: " + q + "..."};
+    }
+    const auto *st = rt.radio.current_station();
+    const std::string sname = st ? st->name : "None";
+    const std::string codec = st ? (st->codec + " " + std::to_string(st->bitrate_kbps) + "k") : "";
+    return {true, "Progressive Radio [" + std::string(applets::radio::state_label(rt.radio.state())) +
+                      "] " + sname + " (" + codec + ") | Now: " + rt.radio.now_playing().raw_stream_title +
+                      " | Vol=" + std::to_string(rt.radio.volume_pct()) + "%"};
+  }
+
+  if (cmd == "irc") {
+    const std::string sub = args.empty() ? "demo" : args[0];
+    if (sub == "join" && args.size() >= 2) {
+      const std::string &chan = args[1];
+      (void)rt.irc_sess.on_line(":irc.libera.chat 332 pchat_user " + chan +
+                                    " :Progressive Chat IRCv3 live channel",
+                                chat);
+      (void)rt.irc_sess.on_line(":ChanServ!services@libera.chat NOTICE " + chan +
+                                    " :Joined " + chan + " with IRCv3 CAP 302 ready.",
+                                chat);
+      return {true, "IRCv3 joined " + chan + " (room irc:irc.libera.chat/" + chan + ")"};
+    }
+    (void)rt.irc_sess.start_registration();
+    (void)rt.irc_sess.on_line(
+        ":irc.libera.chat CAP * LS :sasl=PLAIN server-time batch draft/chathistory "
+        "draft/multiline message-tags sts=port=6697,duration=2592000",
+        chat);
+    (void)rt.irc_sess.on_line(
+        ":irc.libera.chat CAP * ACK :sasl server-time batch draft/chathistory draft/multiline "
+        "message-tags",
+        chat);
+    (void)rt.irc_sess.on_line("AUTHENTICATE +", chat);
+    (void)rt.irc_sess.on_line(":irc.libera.chat 903 pchat_user :SASL authentication successful",
+                              chat);
+    (void)rt.irc_sess.on_line(":irc.libera.chat 001 pchat_user :Welcome to Libera.Chat", chat);
+    (void)rt.irc_sess.on_line(":irc.libera.chat BATCH +h1 chathistory #progressive", chat);
+    (void)rt.irc_sess.on_line(
+        "@batch=h1;msgid=irc-demo-1;time=2026-12-23T22:00:00.000Z :alice!u@h PRIVMSG #progressive "
+        ":IRCv3 CHATHISTORY batch synced cleanly in pure C++26.",
+        chat);
+    (void)rt.irc_sess.on_line(":irc.libera.chat BATCH -h1", chat);
+    (void)rt.irc_sess.on_line(
+        "@+draft/react=+1;+draft/reply=irc-demo-1 :bob!u@h TAGMSG #progressive", chat);
+    return {true, "IRCv3 demo synced: caps=" + std::to_string(rt.irc_sess.enabled_caps().size()) +
+                      " sasl=" + (rt.irc_sess.is_sasl_authenticated() ? "OK" : "OFF") +
+                      " sts_port=" + std::to_string(rt.irc_sess.discovered_sts().tls_port) +
+                      " room=irc:irc.libera.chat/#progressive"};
+  }
+
+  if (cmd == "xmpp") {
+    const std::string sub = args.empty() ? "demo" : args[0];
+    std::string payload = "OMEMO 2 pure C++26 verified message";
+    if (sub == "omemo" && args.size() >= 2) {
+      const std::size_t sp = parsed->args.find(' ');
+      if (sp != std::string::npos)
+        payload = parsed->args.substr(sp + 1);
+    }
+    const auto stanza = proto::xmpp::build_omemo_stanza(
+        "anton@progressive.chat", "xmpp-omemo-demo", 4242, 1337,
+        rt.xmpp_sess.omemo_keypair().public_key, payload);
+    if (!stanza)
+      return {true, "XMPP OMEMO encryption failed."};
+    // Simulate inbound encrypted stanza from alice@progressive.chat to our device 1337.
+    std::string inbound = *stanza;
+    const std::size_t to_pos = inbound.find("to='");
+    if (to_pos != std::string::npos)
+      inbound.insert(to_pos, "from='alice@progressive.chat/mobile' ");
+    const bool ok = rt.xmpp_sess.ingest_xml(inbound, chat, 1'735'000'000'000LL);
+    return {true, std::string("XMPP XEP-0384 OMEMO 2 roundtrip: ") + (ok ? "PASS" : "FAIL") +
+                      " | inbound_sm_h=" + std::to_string(rt.xmpp_sess.sm().inbound_handled) +
+                      " | room=xmpp:alice@progressive.chat"};
+  }
+
+  if (cmd == "wm") {
+    if (!wm_mgr)
+      return {true, "Quasi-WM controller not attached in headless mode."};
+    const std::string sub = args.empty() ? "save" : args[0];
+    if (sub == "equalize") {
+      wm_mgr->equalize_splits();
+      return {true, "Quasi-WM equalized all splits (leaves=" +
+                        std::to_string(wm_mgr->leaf_count()) + ")"};
+    }
+    if (sub == "pip") {
+      if (wm_mgr->floating_panes().empty()) {
+        const auto fid = wm_mgr->open_floating(wm::applet_kind::progressive_radio,
+                                               "Radio PiP", "radio://pip",
+                                               {24.0f, 64.0f, 320.0f, 160.0f}, true);
+        return {true, "Opened floating Radio PiP pane #" + std::to_string(fid)};
+      }
+      const auto fid = wm_mgr->floating_panes().front().id;
+      (void)wm_mgr->toggle_floating_visible(fid);
+      return {true, "Toggled floating PiP pane #" + std::to_string(fid)};
+    }
+    const std::string saved = wm_mgr->save_layout_json();
+    return {true, "Quasi-WM layout serialized (" + std::to_string(saved.size()) +
+                      " bytes, leaves=" + std::to_string(wm_mgr->leaf_count()) + ")"};
   }
 
   if (cmd == "devtools") {

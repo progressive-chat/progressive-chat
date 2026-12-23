@@ -5,6 +5,7 @@ export module pchat.wm.layout;
 
 import std;
 import pchat.core.types;
+import pchat.core.json;
 
 export namespace pchat::wm {
 
@@ -208,6 +209,124 @@ class workspace_manager {
     return true;
   }
 
+  bool nudge_split_ratio(std::uint32_t split_node_id, float delta) noexcept {
+    layout_node *node = find_node(root_.get(), split_node_id);
+    if (!node || !node->is_split)
+      return false;
+    node->ratio = std::clamp(node->ratio + delta, 0.15f, 0.85f);
+    return true;
+  }
+
+  void equalize_splits() noexcept { equalize_recursive(root_.get()); }
+
+  // Hit-test a divider bar with enlarged touch hit-slop (default 10px for iPad/phone touch).
+  [[nodiscard]] static std::optional<std::uint32_t> hit_test_divider(
+      const computed_layout &layout, float px, float py, float slop_px = 10.0f) noexcept {
+    for (const auto &d : layout.dividers) {
+      const rect hit{d.bounds.x - slop_px, d.bounds.y - slop_px, d.bounds.w + 2.0f * slop_px,
+                     d.bounds.h + 2.0f * slop_px};
+      if (hit.contains(px, py))
+        return d.split_node_id;
+    }
+    return std::nullopt;
+  }
+
+  // Update a split node's ratio live from pointer coordinates within its parent bounds.
+  bool drag_divider_to(std::uint32_t split_node_id, rect viewport, float px, float py) noexcept {
+    rect parent_bounds{};
+    if (!find_node_bounds(root_.get(), split_node_id, viewport, 4.0f, parent_bounds))
+      return false;
+    layout_node *node = find_node(root_.get(), split_node_id);
+    if (!node || !node->is_split)
+      return false;
+    const float r = (node->axis == split_axis::horizontal)
+                        ? ((px - parent_bounds.x) / std::max(parent_bounds.w, 1.0f))
+                        : ((py - parent_bounds.y) / std::max(parent_bounds.h, 1.0f));
+    node->ratio = std::clamp(r, 0.15f, 0.85f);
+    return true;
+  }
+
+  bool close_floating(std::uint32_t id) {
+    const auto old = floating_.size();
+    std::erase_if(floating_, [&](const floating_pane &f) { return f.id == id; });
+    return floating_.size() < old;
+  }
+
+  bool toggle_floating_visible(std::uint32_t id) noexcept {
+    for (auto &f : floating_) {
+      if (f.id == id) {
+        f.visible = !f.visible;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Serialize entire Quasi-WM layout tree + floating PiP panes to canonical JSON.
+  [[nodiscard]] std::string save_layout_json() const {
+    core::json::object obj;
+    obj.insert_or_assign("focused_pane", core::json::value(static_cast<std::int64_t>(focused_pane_)));
+    if (root_)
+      obj.insert_or_assign("root", serialize_node(*root_));
+    core::json::array flts;
+    for (const auto &f : floating_) {
+      core::json::object fo;
+      fo.insert_or_assign("id", core::json::value(static_cast<std::int64_t>(f.id)));
+      fo.insert_or_assign("kind", core::json::value(static_cast<std::int64_t>(f.tab.kind)));
+      fo.insert_or_assign("title", core::json::value(f.tab.title));
+      fo.insert_or_assign("ref", core::json::value(f.tab.target_ref));
+      fo.insert_or_assign("pip", core::json::value(f.pinned_pip));
+      fo.insert_or_assign("visible", core::json::value(f.visible));
+      fo.insert_or_assign("x", core::json::value(static_cast<std::int64_t>(f.bounds.x)));
+      fo.insert_or_assign("y", core::json::value(static_cast<std::int64_t>(f.bounds.y)));
+      fo.insert_or_assign("w", core::json::value(static_cast<std::int64_t>(f.bounds.w)));
+      fo.insert_or_assign("h", core::json::value(static_cast<std::int64_t>(f.bounds.h)));
+      flts.emplace_back(std::move(fo));
+    }
+    obj.insert_or_assign("floating", core::json::value(std::move(flts)));
+    return core::json::dump_canonical(core::json::value(std::move(obj)));
+  }
+
+  // Restore saved Quasi-WM split tree and floating PiP panes from JSON.
+  bool load_layout_json(std::string_view raw) {
+    auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_object())
+      return false;
+    const auto *root_val = doc->find("root");
+    if (!root_val || !root_val->is_object())
+      return false;
+    auto rebuilt = deserialize_node(*root_val);
+    if (!rebuilt)
+      return false;
+    root_ = std::move(rebuilt);
+    maximized_pane_.reset();
+    floating_.clear();
+    if (const auto *flts = doc->find("floating"); flts && flts->is_array()) {
+      for (const auto &fv : *flts->as_array()) {
+        if (!fv.is_object())
+          continue;
+        floating_pane fp;
+        fp.id = static_cast<std::uint32_t>(fv.int_at("id", next_id_++));
+        next_id_ = std::max(next_id_, fp.id + 1);
+        fp.tab.id = core::applet_id{"flt-" + std::to_string(fp.id)};
+        fp.tab.kind = static_cast<applet_kind>(fv.int_at("kind", 6));
+        fp.tab.title = std::string(fv.string_at("title", "Floating"));
+        fp.tab.target_ref = std::string(fv.string_at("ref", ""));
+        fp.pinned_pip = fv.bool_at("pip", true);
+        fp.visible = fv.bool_at("visible", true);
+        fp.bounds = {static_cast<float>(fv.int_at("x", 24)),
+                     static_cast<float>(fv.int_at("y", 64)),
+                     static_cast<float>(fv.int_at("w", 320)),
+                     static_cast<float>(fv.int_at("h", 160))};
+        floating_.push_back(std::move(fp));
+      }
+    }
+    focused_pane_ = static_cast<std::uint32_t>(doc->int_at("focused_pane", first_leaf_id(root_.get())));
+    if (!find_node(root_.get(), focused_pane_))
+      focused_pane_ = first_leaf_id(root_.get());
+    return true;
+  }
+
   bool close_pane(std::uint32_t target_pane_id) {
     if (!root_ || (!root_->is_split && root_->id == target_pane_id))
       return false;  // Keep at least one pane alive.
@@ -256,10 +375,24 @@ class workspace_manager {
 
   [[nodiscard]] std::size_t leaf_count() const noexcept { return count_leaves(root_.get()); }
 
-  [[nodiscard]] computed_layout compute(rect viewport, float divider_px = 4.0f) const {
+  [[nodiscard]] computed_layout compute(rect viewport, float divider_px = 4.0f,
+                                        float narrow_collapse_px = 0.0f) const {
     computed_layout out;
     if (!root_)
       return out;
+    // Adaptive narrow phone mode: collapse split tree to focused pane while preserving tree topology.
+    if (narrow_collapse_px > 0.0f && viewport.w < narrow_collapse_px) {
+      if (const layout_node *foc = find_node(root_.get(), focused_pane_); foc && !foc->is_split) {
+        out.panes.push_back(computed_pane_rect{
+            .pane_id = foc->id,
+            .bounds = viewport,
+            .focused = true,
+            .maximized = false,
+            .leaf = &foc->leaf,
+        });
+        return out;
+      }
+    }
     if (maximized_pane_) {
       if (const layout_node *max_node = find_node(root_.get(), *maximized_pane_);
           max_node && !max_node->is_split) {
@@ -297,6 +430,100 @@ class workspace_manager {
     tab.target_ref = std::move(target_ref);
     node->leaf.tabs.push_back(std::move(tab));
     node->leaf.active_tab = 0;
+    return node;
+  }
+
+  static void equalize_recursive(layout_node *node) noexcept {
+    if (!node || !node->is_split)
+      return;
+    node->ratio = 0.5f;
+    equalize_recursive(node->first.get());
+    equalize_recursive(node->second.get());
+  }
+
+  static bool find_node_bounds(const layout_node *node, std::uint32_t target_id, rect area,
+                               float divider_px, rect &out_bounds) noexcept {
+    if (!node)
+      return false;
+    if (node->id == target_id) {
+      out_bounds = area;
+      return true;
+    }
+    if (!node->is_split)
+      return false;
+    if (node->axis == split_axis::horizontal) {
+      const float usable = std::max(area.w - divider_px, 0.0f);
+      const float w1 = std::floor(usable * node->ratio);
+      const float w2 = std::max(usable - w1, 0.0f);
+      return find_node_bounds(node->first.get(), target_id, {area.x, area.y, w1, area.h},
+                              divider_px, out_bounds) ||
+             find_node_bounds(node->second.get(), target_id,
+                              {area.x + w1 + divider_px, area.y, w2, area.h}, divider_px,
+                              out_bounds);
+    }
+    const float usable = std::max(area.h - divider_px, 0.0f);
+    const float h1 = std::floor(usable * node->ratio);
+    const float h2 = std::max(usable - h1, 0.0f);
+    return find_node_bounds(node->first.get(), target_id, {area.x, area.y, area.w, h1}, divider_px,
+                            out_bounds) ||
+           find_node_bounds(node->second.get(), target_id,
+                            {area.x, area.y + h1 + divider_px, area.w, h2}, divider_px, out_bounds);
+  }
+
+  static core::json::value serialize_node(const layout_node &node) {
+    core::json::object o;
+    o.insert_or_assign("id", core::json::value(static_cast<std::int64_t>(node.id)));
+    o.insert_or_assign("split", core::json::value(node.is_split));
+    if (node.is_split) {
+      o.insert_or_assign("axis", core::json::value(static_cast<std::int64_t>(node.axis)));
+      o.insert_or_assign("ratio_bp", core::json::value(static_cast<std::int64_t>(node.ratio * 10000.0f)));
+      if (node.first)
+        o.insert_or_assign("first", serialize_node(*node.first));
+      if (node.second)
+        o.insert_or_assign("second", serialize_node(*node.second));
+    } else {
+      core::json::array tabs;
+      for (const auto &t : node.leaf.tabs) {
+        core::json::object to;
+        to.insert_or_assign("kind", core::json::value(static_cast<std::int64_t>(t.kind)));
+        to.insert_or_assign("title", core::json::value(t.title));
+        to.insert_or_assign("ref", core::json::value(t.target_ref));
+        tabs.emplace_back(std::move(to));
+      }
+      o.insert_or_assign("tabs", core::json::value(std::move(tabs)));
+    }
+    return core::json::value(std::move(o));
+  }
+
+  std::unique_ptr<layout_node> deserialize_node(const core::json::value &v) {
+    auto node = std::make_unique<layout_node>();
+    node->id = static_cast<std::uint32_t>(v.int_at("id", next_id_++));
+    next_id_ = std::max(next_id_, node->id + 1);
+    node->is_split = v.bool_at("split", false);
+    if (node->is_split) {
+      node->axis = static_cast<split_axis>(v.int_at("axis", 0));
+      node->ratio = std::clamp(static_cast<float>(v.int_at("ratio_bp", 5000)) / 10000.0f, 0.15f, 0.85f);
+      const auto *f = v.find("first");
+      const auto *s = v.find("second");
+      if (!f || !s)
+        return nullptr;
+      node->first = deserialize_node(*f);
+      node->second = deserialize_node(*s);
+      if (!node->first || !node->second)
+        return nullptr;
+    } else {
+      node->leaf.id = node->id;
+      if (const auto *tabs = v.find("tabs"); tabs && tabs->is_array()) {
+        for (const auto &tv : *tabs->as_array()) {
+          pane_tab tab;
+          tab.id = core::applet_id{"tab-" + std::to_string(next_id_++)};
+          tab.kind = static_cast<applet_kind>(tv.int_at("kind", 1));
+          tab.title = std::string(tv.string_at("title", "Pane"));
+          tab.target_ref = std::string(tv.string_at("ref", ""));
+          node->leaf.tabs.push_back(std::move(tab));
+        }
+      }
+    }
     return node;
   }
 

@@ -31,6 +31,7 @@ import pchat.store.vault;
 import pchat.runtime.worker;
 import pchat.wm.layout;
 import pchat.wm.applet;
+import pchat.applets.radio;
 import pchat.app.requests;
 import pchat.app.sample;
 import pchat.app.faces;
@@ -227,6 +228,21 @@ class program {
                   append_system_notice(hist.room, "Messages parse failed: " + res.error);
                 }
               },
+              [this](const runtime::ev_radio_results &rr) {
+                if (!rr.error.empty()) {
+                  append_system_notice(rr.reply_room, "Radio search error: " + rr.error);
+                  return;
+                }
+                if (rr.stations.empty()) {
+                  append_system_notice(rr.reply_room, "Radio search returned 0 stations for: " + rr.query);
+                  return;
+                }
+                const std::size_t count = rr.stations.size();
+                const std::string first_name = rr.stations.front().name;
+                rt_.radio.merge_directory_results(rr.stations);
+                append_system_notice(rr.reply_room, "Radio directory loaded " + std::to_string(count) +
+                                                        " station(s); tuned to " + first_name);
+              },
           },
           ev);
     }
@@ -251,9 +267,9 @@ class program {
     if (trimmed.find_first_not_of(" \t\r\n") == std::string_view::npos)
       return;
 
-    // Built-in live slash commands (/login, /sync, /proxy, /provider, /harness, /search, /export, /vault).
+    // Built-in live slash commands (/login, /sync, /proxy, /provider, /harness, /radio, /irc, /xmpp, /wm).
     if (const auto reply =
-            runtime::handle_slash_command(trimmed, msg.room, store_, rt_, worker_);
+            runtime::handle_slash_command(trimmed, msg.room, store_, rt_, worker_, &wm_);
         reply.handled) {
       append_system_notice(msg.room, reply.message);
       return;
@@ -421,6 +437,22 @@ class program {
                 else
                   wm_.apply_chat_preset(active);
               },
+              [&](const wm_equalize &) { wm_.equalize_splits(); },
+              [&](const wm_nudge_split &r) { (void)wm_.nudge_split_ratio(r.split_id, r.delta); },
+              [&](const wm_toggle_radio_pip &) {
+                if (wm_.floating_panes().empty()) {
+                  (void)wm_.open_floating(wm::applet_kind::progressive_radio, "Radio PiP",
+                                          "radio://pip", {24.0f, 64.0f, 320.0f, 160.0f}, true);
+                } else {
+                  (void)wm_.toggle_floating_visible(wm_.floating_panes().front().id);
+                }
+              },
+              [&](const radio_toggle_play &) { rt_.radio.toggle_play_pause(); },
+              [&](const radio_next &) { rt_.radio.next_station(); },
+              [&](const radio_prev &) { rt_.radio.prev_station(); },
+              [&](const radio_toggle_fav &) { rt_.radio.toggle_favorite(); },
+              [&](const radio_toggle_mute &) { rt_.radio.toggle_mute(); },
+              [&](const radio_vol_delta &r) { rt_.radio.adjust_volume(r.delta); },
           },
           req);
     }
@@ -450,7 +482,24 @@ class program {
     info.tls_label = net::tls_supported() ? "Native TLS 1.2/1.3" : "Off";
     info.test_status = rt_.last_e2ee_self_test;
 
-    scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, drawer_open_, width_,
+    ui::radio_view rview;
+    if (const auto *st = rt_.radio.current_station()) {
+      rview.station_name = st->name;
+      rview.stream_meta = st->codec + " " + std::to_string(st->bitrate_kbps) + "k | " + st->tags;
+      if (rview.stream_meta.size() > 46)
+        rview.stream_meta = rview.stream_meta.substr(0, 43) + "...";
+      rview.favorite = st->favorite;
+    } else {
+      rview.station_name = "Progressive Radio";
+      rview.stream_meta = "No station selected";
+    }
+    rview.state_label = std::string(applets::radio::state_label(rt_.radio.state()));
+    rview.now_playing = rt_.radio.now_playing().raw_stream_title;
+    rview.volume_pct = rt_.radio.volume_pct();
+    rview.playing = (rt_.radio.state() == applets::radio::playback_state::playing);
+    rview.muted = rt_.radio.muted();
+
+    scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, drawer_open_, width_,
                        height_, &requests_);
   }
 };

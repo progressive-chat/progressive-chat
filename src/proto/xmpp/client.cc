@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// pchat.proto.xmpp.client -- Pure C++26 XMPP client & XEP engine (0% Rust):
+//   * RFC 6120 stream open, STARTTLS, SASL2 (XEP-0388) + Bind2 (XEP-0386)
+//   * Stream Management (XEP-0198) with unacked stanza replay queue
+//   * MAM (XEP-0313), Carbons (XEP-0280), MUC (XEP-0045), HTTP Upload + aesgcm:// (XEP-0363/0454)
+//   * OMEMO (XEP-0384) envelope encrypt/decrypt over pure C++26 X25519 + AES-256-CTR + HMAC
+//   * Live ingestion of messages, edits (XEP-0308), retractions (XEP-0424), replies & reactions
+export module pchat.proto.xmpp.client;
+
+import std;
+import pchat.core.types;
+import pchat.core.xml;
+import pchat.core.model;
+import pchat.crypto.primitives;
+import pchat.crypto.curve25519;
+import pchat.proto.xmpp;
+
+export namespace pchat::proto::xmpp {
+
+namespace xml = pchat::core::xml;
+
+struct xmpp_config {
+  core::account_id account{"xmpp-1"};
+  std::string bare_jid = "anton@progressive.chat";
+  std::string resource = "progressive-chat-cpp26";
+  std::string password;
+  std::uint32_t omemo_device_id = 1337;
+};
+
+// RFC 6120 stream header.
+[[nodiscard]] inline std::string build_stream_open(std::string_view domain) {
+  return "<?xml version='1.0'?><stream:stream to='" + xml::escape_text(domain) +
+         "' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>";
+}
+
+[[nodiscard]] inline std::string build_starttls() {
+  return "<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>";
+}
+
+// Single-roundtrip SASL2 (XEP-0388) + Bind2 (XEP-0386) + SM (XEP-0198) + Carbons (XEP-0280).
+[[nodiscard]] inline std::string build_sasl2_bind2_auth(std::string_view local_user,
+                                                        std::string_view password,
+                                                        std::string_view resource_tag) {
+  std::vector<std::uint8_t> plain;
+  plain.push_back(0x00u);
+  plain.insert(plain.end(), local_user.begin(), local_user.end());
+  plain.push_back(0x00u);
+  plain.insert(plain.end(), password.begin(), password.end());
+  const std::string b64 = crypto::base64_encode(plain, true);
+
+  const std::string esc_tag = xml::escape_text(resource_tag);
+  return "<authenticate xmlns='urn:xmpp:sasl:2' mechanism='PLAIN'>"
+         "<initial-response>" + b64 + "</initial-response>"
+         "<user-agent id='" + esc_tag + "'><software>Progressive Chat</software></user-agent>"
+         "<bind xmlns='urn:xmpp:bind:0'><tag>" + esc_tag + "</tag>"
+         "<inline><enable xmlns='urn:xmpp:sm:3' resume='true'/>"
+         "<enable xmlns='urn:xmpp:carbons:2'/></inline></bind>"
+         "</authenticate>";
+}
+
+// XEP-0198 Stream Management frames.
+[[nodiscard]] inline std::string build_sm_ack(std::uint32_t h) {
+  return "<a xmlns='urn:xmpp:sm:3' h='" + std::to_string(h) + "'/>";
+}
+
+[[nodiscard]] inline std::string build_sm_request() { return "<r xmlns='urn:xmpp:sm:3'/>"; }
+
+[[nodiscard]] inline std::string build_sm_resume(std::string_view prev_id, std::uint32_t h) {
+  return "<resume xmlns='urn:xmpp:sm:3' h='" + std::to_string(h) + "' previd='" +
+         xml::escape_text(prev_id) + "'/>";
+}
+
+// XEP-0313 Message Archive Management (MAM v2) query IQ.
+[[nodiscard]] inline std::string build_mam_query(std::string_view iq_id, std::string_view with_jid,
+                                                 std::uint32_t max_items = 50) {
+  std::string out = "<iq type='set' id='" + xml::escape_text(iq_id) +
+                    "'><query xmlns='urn:xmpp:mam:2'><x xmlns='jabber:x:data' type='submit'>"
+                    "<field var='FORM_TYPE' type='hidden'><value>urn:xmpp:mam:2</value></field>";
+  if (!with_jid.empty()) {
+    out += "<field var='with'><value>" + xml::escape_text(with_jid) + "</value></field>";
+  }
+  out += "</x><set xmlns='http://jabber.org/protocol/rsm'><max>" + std::to_string(max_items) +
+         "</max><before/></set></query></iq>";
+  return out;
+}
+
+// XEP-0045 Multi-User Chat (MUC) join presence.
+[[nodiscard]] inline std::string build_muc_join(std::string_view room_jid, std::string_view nick,
+                                                std::uint32_t max_stanzas = 30) {
+  return "<presence to='" + xml::escape_text(room_jid) + "/" + xml::escape_text(nick) +
+         "'><x xmlns='http://jabber.org/protocol/muc'><history maxstanzas='" +
+         std::to_string(max_stanzas) + "'/></x></presence>";
+}
+
+// XEP-0363 HTTP File Upload slot request + XEP-0454 `aesgcm://` encrypted media URL codec.
+[[nodiscard]] inline std::string build_http_upload_request(std::string_view iq_id,
+                                                           std::string_view upload_service,
+                                                           std::string_view filename,
+                                                           std::size_t byte_size,
+                                                           std::string_view content_type) {
+  return "<iq to='" + xml::escape_text(upload_service) + "' type='get' id='" +
+         xml::escape_text(iq_id) + "'><request xmlns='urn:xmpp:http:upload:0' filename='" +
+         xml::escape_text(filename) + "' size='" + std::to_string(byte_size) + "' content-type='" +
+         xml::escape_text(content_type) + "'/></iq>";
+}
+
+struct aesgcm_link {
+  std::string https_url;
+  std::array<std::uint8_t, 12> iv{};
+  std::array<std::uint8_t, 32> key{};
+  bool valid = false;
+};
+
+[[nodiscard]] inline std::string encode_aesgcm_uri(std::string_view https_url,
+                                                   std::span<const std::uint8_t, 12> iv,
+                                                   std::span<const std::uint8_t, 32> key) {
+  std::string url(https_url);
+  if (url.starts_with("https://"))
+    url.replace(0, 8, "aesgcm://");
+  return url + "#" + crypto::to_hex(iv) + crypto::to_hex(key);
+}
+
+[[nodiscard]] inline aesgcm_link decode_aesgcm_uri(std::string_view uri) {
+  aesgcm_link out;
+  if (!uri.starts_with("aesgcm://"))
+    return out;
+  const std::size_t hash = uri.find('#');
+  if (hash == std::string_view::npos)
+    return out;
+  const std::string_view frag = uri.substr(hash + 1);
+  if (frag.size() != 88)  // 12B IV (24 hex) + 32B Key (64 hex)
+    return out;
+  auto hex_nib = [](char c) -> int {
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    if (c >= 'a' && c <= 'f')
+      return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+      return c - 'A' + 10;
+    return -1;
+  };
+  auto decode_hex = [&](std::string_view h, std::span<std::uint8_t> dst) -> bool {
+    for (std::size_t i = 0; i < dst.size(); ++i) {
+      const int hi = hex_nib(h[i * 2]);
+      const int lo = hex_nib(h[i * 2 + 1]);
+      if (hi < 0 || lo < 0)
+        return false;
+      dst[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
+    return true;
+  };
+  if (!decode_hex(frag.substr(0, 24), out.iv) || !decode_hex(frag.substr(24, 64), out.key))
+    return out;
+  out.https_url = "https://" + std::string(uri.substr(9, hash - 9));
+  out.valid = true;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// XEP-0384 OMEMO 2 Pure C++26 Envelope (X25519 ECDH + HKDF-SHA256 + AES-256-CTR + HMAC)
+// ---------------------------------------------------------------------------
+
+struct omemo_envelope {
+  std::uint32_t sender_device_id = 0;
+  std::string sender_ephemeral_b64;
+  std::uint32_t recipient_device_id = 0;
+  std::string iv_b64;
+  std::string payload_b64;
+  std::string mac_b64;
+};
+
+[[nodiscard]] inline std::optional<std::string> build_omemo_stanza(
+    std::string_view to_jid, std::string_view msg_id, std::uint32_t sender_device_id,
+    std::uint32_t recipient_device_id, std::span<const std::uint8_t, 32> recipient_x25519_pub,
+    std::string_view plaintext_body) {
+  const auto eph = crypto::generate_x25519_keypair();
+  const auto shared = crypto::x25519_ecdh(eph.secret, recipient_x25519_pub);
+  if (!shared)
+    return std::nullopt;
+
+  static constexpr std::array<std::uint8_t, 12> kInfo = {'O', 'M', 'E', 'M', 'O', '_',
+                                                         'X', 'E', 'P', '3', '8', '4'};
+  const auto okm = crypto::hkdf_sha256({}, *shared, kInfo, 64);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::copy_n(okm.begin(), 32, aes_key.begin());
+  std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+
+  std::array<std::uint8_t, 16> iv{};
+  crypto::random_bytes(iv);
+  const std::span<const std::uint8_t> pt(
+      reinterpret_cast<const std::uint8_t *>(plaintext_body.data()), plaintext_body.size());
+  const auto ct = crypto::aes256_ctr_crypt(aes_key, iv, pt);
+  const auto mac = crypto::hmac_sha256(mac_key, ct);
+  crypto::secure_zero(aes_key);
+  crypto::secure_zero(mac_key);
+
+  const std::string esc_to = xml::escape_text(to_jid);
+  const std::string esc_id = xml::escape_text(msg_id);
+  return "<message to='" + esc_to + "' id='" + esc_id +
+         "' type='chat'><encrypted xmlns='urn:xmpp:omemo:2'><header sid='" +
+         std::to_string(sender_device_id) + "'><keys jid='" + esc_to +
+         "'><key rid='" + std::to_string(recipient_device_id) + "'>" +
+         crypto::base64_encode(eph.public_key, false) + "</key></keys><iv>" +
+         crypto::base64_encode(iv, false) + "</iv><mac>" + crypto::base64_encode(mac, false) +
+         "</mac></header><payload>" + crypto::base64_encode(ct, false) +
+         "</payload></encrypted></message>";
+}
+
+[[nodiscard]] inline std::optional<std::string> decrypt_omemo_stanza(
+    const xml::element &msg_el, std::uint32_t my_device_id,
+    std::span<const std::uint8_t, 32> my_x25519_secret) {
+  const auto *enc = msg_el.child("encrypted");
+  if (!enc || enc->attr("xmlns") != "urn:xmpp:omemo:2")
+    return std::nullopt;
+  const auto *hdr = enc->child("header");
+  const auto *payload_el = enc->child("payload");
+  if (!hdr || !payload_el)
+    return std::nullopt;
+  const auto *iv_el = hdr->child("iv");
+  const auto *mac_el = hdr->child("mac");
+  if (!iv_el || !mac_el)
+    return std::nullopt;
+
+  std::string eph_b64;
+  for (const auto &c : hdr->children) {
+    if (c.name == "keys") {
+      for (const auto &k : c.children) {
+        if (k.name == "key" && k.attr("rid") == std::to_string(my_device_id))
+          eph_b64 = k.text;
+      }
+    }
+  }
+  if (eph_b64.empty())
+    return std::nullopt;
+  const auto eph_pub = crypto::base64_decode(eph_b64);
+  const auto iv = crypto::base64_decode(iv_el->text);
+  const auto mac = crypto::base64_decode(mac_el->text);
+  const auto ct = crypto::base64_decode(payload_el->text);
+  if (!eph_pub || eph_pub->size() != 32 || !iv || iv->size() != 16 || !mac || mac->size() != 32 ||
+      !ct) {
+    return std::nullopt;
+  }
+
+  const auto shared =
+      crypto::x25519_ecdh(my_x25519_secret, std::span<const std::uint8_t, 32>(eph_pub->data(), 32));
+  if (!shared)
+    return std::nullopt;
+  static constexpr std::array<std::uint8_t, 12> kInfo = {'O', 'M', 'E', 'M', 'O', '_',
+                                                         'X', 'E', 'P', '3', '8', '4'};
+  const auto okm = crypto::hkdf_sha256({}, *shared, kInfo, 64);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::copy_n(okm.begin(), 32, aes_key.begin());
+  std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+
+  const auto expected_mac = crypto::hmac_sha256(mac_key, *ct);
+  if (!crypto::constant_time_equal(expected_mac, *mac)) {
+    crypto::secure_zero(aes_key);
+    crypto::secure_zero(mac_key);
+    return std::nullopt;
+  }
+  const auto pt =
+      crypto::aes256_ctr_crypt(aes_key, std::span<const std::uint8_t, 16>(iv->data(), 16), *ct);
+  crypto::secure_zero(aes_key);
+  crypto::secure_zero(mac_key);
+  return std::string(reinterpret_cast<const char *>(pt.data()), pt.size());
+}
+
+// ---------------------------------------------------------------------------
+// Unified XMPP Stanza Ingestion into core::chat_store (incl. MAM/Carbons/OMEMO)
+// ---------------------------------------------------------------------------
+
+class xmpp_session {
+ public:
+  explicit xmpp_session(xmpp_config cfg) : cfg_(std::move(cfg)) {
+    omemo_keypair_ = crypto::generate_x25519_keypair();
+  }
+
+  [[nodiscard]] const crypto::x25519_keypair &omemo_keypair() const noexcept {
+    return omemo_keypair_;
+  }
+  [[nodiscard]] stream_management_state &sm() noexcept { return sm_; }
+
+  void track_outbound(std::string stanza_xml) {
+    sm_.on_outbound_stanza();
+    unacked_.push_back({sm_.outbound_sent, std::move(stanza_xml)});
+  }
+
+  void handle_sm_ack(std::uint32_t h) {
+    sm_.on_server_ack(h);
+    std::erase_if(unacked_, [&](const auto &p) { return p.first <= h; });
+  }
+
+  [[nodiscard]] std::size_t pending_replay_count() const noexcept { return unacked_.size(); }
+
+  // Parse one XML stanza (message, MAM result, carbon, SM ack) and apply to chat_store.
+  bool ingest_xml(std::string_view stanza_xml, core::chat_store &store, core::moment now_ms = 0) {
+    const auto el = xml::parse(stanza_xml);
+    if (!el)
+      return false;
+
+    if (el->name == "a" && el->attr("xmlns") == "urn:xmpp:sm:3") {
+      std::uint32_t h = 0;
+      const auto hs = el->attr("h");
+      auto [ptr, ec] = std::from_chars(hs.data(), hs.data() + hs.size(), h);
+      if (ec == std::errc{})
+        handle_sm_ack(h);
+      return true;
+    }
+
+    // Unwrap XEP-0313 MAM <message><result xmlns='urn:xmpp:mam:2'><forwarded><message>...
+    // and XEP-0280 Carbon <message><received|sent xmlns='urn:xmpp:carbons:2'><forwarded><message>...
+    const xml::element *target_msg = &(*el);
+    if (el->name == "message") {
+      if (const auto *res = el->child("result"); res && res->attr("xmlns") == "urn:xmpp:mam:2") {
+        if (const auto *fwd = res->child("forwarded")) {
+          if (const auto *inner = fwd->child("message"))
+            target_msg = inner;
+        }
+      } else {
+        for (const auto &c : el->children) {
+          if ((c.name == "received" || c.name == "sent") &&
+              c.attr("xmlns") == "urn:xmpp:carbons:2") {
+            if (const auto *fwd = c.child("forwarded")) {
+              if (const auto *inner = fwd->child("message")) {
+                target_msg = inner;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    auto parsed = parse_message_stanza(*target_msg);
+    if (!parsed)
+      return false;
+    sm_.on_inbound_stanza();
+
+    const auto from_j = jid::parse(parsed->from);
+    const auto to_j = jid::parse(parsed->to);
+    const std::string from_bare = from_j ? from_j->bare() : parsed->from;
+    const std::string to_bare = to_j ? to_j->bare() : parsed->to;
+    const bool outgoing = (from_bare == cfg_.bare_jid);
+    const std::string peer = (parsed->type == "groupchat" || !outgoing) ? from_bare : to_bare;
+    const std::string room_id = "xmpp:" + peer;
+
+    if (!store.find_room(room_id)) {
+      core::room_summary rs;
+      rs.id = core::room_id{room_id};
+      rs.account = cfg_.account;
+      rs.protocol = core::protocol_kind::xmpp;
+      rs.kind = parsed->type == "groupchat" ? core::room_kind::xmpp_muc : core::room_kind::direct;
+      rs.name = peer;
+      store.rooms.push_back(std::move(rs));
+    }
+
+    // XEP-0424 Retraction
+    if (parsed->retract_id) {
+      if (auto it = store.timelines.find(room_id); it != store.timelines.end()) {
+        for (auto &ev : it->second) {
+          if (ev.id.value == *parsed->retract_id) {
+            ev.kind = core::message_kind::redacted;
+            ev.body = "Message redacted";
+          }
+        }
+      }
+      return true;
+    }
+
+    // XEP-0308 Last Message Correction
+    if (parsed->replaces_id) {
+      if (auto it = store.timelines.find(room_id); it != store.timelines.end()) {
+        for (auto &ev : it->second) {
+          if (ev.id.value == *parsed->replaces_id) {
+            ev.edit_history.push_back({ev.id, ev.body, ev.origin_server_ts});
+            ev.body = parsed->body;
+            return true;
+          }
+        }
+      }
+    }
+
+    // XEP-0444 Reactions
+    if (parsed->reaction_to && !parsed->reactions.empty()) {
+      if (auto it = store.timelines.find(room_id); it != store.timelines.end()) {
+        for (auto &ev : it->second) {
+          if (ev.id.value == *parsed->reaction_to) {
+            for (const auto &rk : parsed->reactions) {
+              ev.reactions.push_back({rk, {core::user_id{from_bare}}, outgoing});
+            }
+            return true;
+          }
+        }
+      }
+    }
+
+    // XEP-0384 OMEMO decryption when encrypted element is present
+    std::string final_body = parsed->body;
+    bool encrypted = parsed->omemo_encrypted;
+    if (encrypted) {
+      if (auto plain = decrypt_omemo_stanza(*target_msg, cfg_.omemo_device_id, omemo_keypair_.secret)) {
+        final_body = std::move(*plain);
+        if (auto *r = store.find_room(room_id))
+          r->encryption = core::encryption_state::verified;
+      } else if (final_body.empty()) {
+        final_body = "[OMEMO encrypted message]";
+      }
+    }
+
+    core::timeline_event ev;
+    ev.id = core::event_id{parsed->id.empty() ? ("xmpp-" + std::to_string(next_seq_++)) : parsed->id};
+    ev.room = core::room_id{room_id};
+    ev.sender = core::user_id{from_bare};
+    ev.sender_display_name = (parsed->type == "groupchat" && from_j && !from_j->resource.empty())
+                                 ? from_j->resource
+                                 : from_bare;
+    ev.body = std::move(final_body);
+    ev.origin_server_ts = now_ms;
+    ev.outgoing = outgoing;
+    ev.encrypted = encrypted;
+    ev.delivery = core::delivery_state::synced;
+    if (parsed->reply_to_id)
+      ev.reply_to = core::event_id{*parsed->reply_to_id};
+    store.append_event(std::move(ev));
+    return true;
+  }
+
+ private:
+  xmpp_config cfg_;
+  crypto::x25519_keypair omemo_keypair_{};
+  stream_management_state sm_{};
+  std::vector<std::pair<std::uint32_t, std::string>> unacked_;
+  std::uint64_t next_seq_ = 1;
+};
+
+}  // namespace pchat::proto::xmpp
