@@ -10,6 +10,7 @@ import pchat.core.json;
 import pchat.core.model;
 import pchat.core.markdown;
 import pchat.core.rich_text;
+import pchat.core.i18n;
 import pchat.crypto.primitives;
 import pchat.crypto.curve25519;
 import pchat.crypto.olm;
@@ -34,6 +35,7 @@ import pchat.agent.wire;
 import pchat.agent.client;
 import pchat.agent.cordis;
 import pchat.agent.protocols;
+import pchat.agent.executor;
 
 export namespace pchat::runtime {
 
@@ -724,6 +726,12 @@ struct runtime_state {
   agent::protocols::hermes_memory_store memory{};
   applets::radio::radio_controller radio{};
   applets::browser::browser_controller browser{};
+  core::i18n::catalog i18n{};
+  agent::exec::tool_executor executor{[] {
+    std::error_code ec;
+    auto p = std::filesystem::current_path(ec);
+    return ec ? std::filesystem::path(".") : p;
+  }()};
   proto::irc::ircv3_session irc_sess{proto::irc::irc_config{}};
   proto::xmpp::xmpp_session xmpp_sess{proto::xmpp::xmpp_config{}};
   proto::matrix::rtc::rtc_call_session rtc_call{};
@@ -918,10 +926,80 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q> | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|status | /wm equalize|save|pip | /devtools | /plugins | "
+            "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec|diff | "
+            "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|seal <args> | "
             "/status"};
+  }
+
+  if (cmd == "lang") {
+    const std::string code = args.empty() ? "en" : args[0];
+    if (code == "en") {
+      rt.i18n.load_english_defaults();
+      return {true, "UI language set to en (" + std::to_string(rt.i18n.entry_count()) + " keys)."};
+    }
+    const std::filesystem::path rel = std::filesystem::path("l10n") / "ui" / (code + ".json");
+    if (rt.i18n.load_file(code, rel) || rt.i18n.load_file(code, ".." / rel)) {
+      return {true, "UI language loaded: " + code + " (" +
+                        std::to_string(rt.i18n.entry_count()) + " keys)."};
+    }
+    return {true, "Localization bundle not found: " + rel.generic_string()};
+  }
+
+  if (cmd == "term") {
+    if (!args.empty() && args[0] == "demo") {
+      rt.executor.terminal().feed("\x1b[32m$ progressive-chat --status\x1b[0m\r\n");
+      rt.executor.terminal().feed("Pure C++26 modules | 0% Rust | Cordis sandbox active\r\n");
+      return {true, "Fed VT100 demo output to terminal buffer (" +
+                        std::to_string(rt.executor.terminal().lines().size()) + " lines)."};
+    }
+    return {true, "Terminal buffer lines=" + std::to_string(rt.executor.terminal().lines().size())};
+  }
+
+  if (cmd == "diff") {
+    if (rt.executor.last_diff().empty())
+      return {true, "No unified diff recorded yet. Run /tool patch or apply_patch."};
+    return {true, "Latest diff (" + rt.executor.last_diff_path() + ", " +
+                      std::to_string(rt.executor.last_diff().size()) + " bytes)"};
+  }
+
+  if (cmd == "tool") {
+    if (args.empty())
+      return {true, "Usage: /tool list [dir] | read <path> | search <query> | exec <cmd>"};
+    agent::tool_request tr;
+    tr.call_id = "slash-" + std::to_string(rt.current_round++);
+    core::json::object a;
+    if (args[0] == "list") {
+      tr.tool_name = "list_dir";
+      tr.risk = agent::tool_risk::read_only;
+      a.insert_or_assign("path", core::json::value(args.size() >= 2 ? args[1] : "."));
+    } else if (args[0] == "read" && args.size() >= 2) {
+      tr.tool_name = "read_file";
+      tr.risk = agent::tool_risk::read_only;
+      a.insert_or_assign("path", core::json::value(args[1]));
+      a.insert_or_assign("max_lines", core::json::value(20));
+    } else if (args[0] == "search" && args.size() >= 2) {
+      tr.tool_name = "search_files";
+      tr.risk = agent::tool_risk::read_only;
+      a.insert_or_assign("query", core::json::value(args[1]));
+    } else if (args[0] == "exec" && args.size() >= 2) {
+      tr.tool_name = "run_command";
+      tr.risk = agent::tool_risk::shell_exec;
+      const std::size_t sp = parsed->args.find(' ');
+      a.insert_or_assign("command",
+                         core::json::value(sp == std::string::npos ? args[1] : parsed->args.substr(sp + 1)));
+    } else {
+      return {true, "Unknown /tool subcommand: " + args[0]};
+    }
+    tr.arguments_json = core::json::dump_canonical(core::json::value(std::move(a)));
+    const auto res = rt.executor.execute(rt.agent_cfg, tr);
+    if (!res.ok)
+      return {true, "Tool " + tr.tool_name + " blocked/failed: " + res.error};
+    std::string out = res.output;
+    if (out.size() > 240)
+      out = out.substr(0, 237) + "...";
+    return {true, "Tool " + tr.tool_name + " OK: " + out};
   }
 
   if (cmd == "browse" || cmd == "browser") {

@@ -18,6 +18,7 @@ import skiff.platform.events;
 import pchat.core.types;
 import pchat.core.model;
 import pchat.core.markdown;
+import pchat.core.i18n;
 import pchat.theme.palette;
 import pchat.crypto.primitives;
 import pchat.crypto.olm;
@@ -27,6 +28,8 @@ import pchat.net.http;
 import pchat.net.transport;
 import pchat.agent.harness;
 import pchat.agent.wire;
+import pchat.agent.protocols;
+import pchat.agent.executor;
 import pchat.proto.matrix.client;
 import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
@@ -39,6 +42,7 @@ import pchat.applets.browser;
 import pchat.app.requests;
 import pchat.app.sample;
 import pchat.app.faces;
+import pchat.platform.audio;
 import pchat.ui;
 
 export namespace pchat::app {
@@ -96,6 +100,7 @@ class program {
   wm::applet_registry applets_;
   runtime::runtime_state rt_{};
   runtime::live_worker worker_{};
+  platform::sdl_radio_audio audio_{};
   theme::surface_mode surface_mode_ = theme::surface_mode::dark;
   theme::accent_preset accent_preset_ = theme::accent_preset::cyan;
   theme::palette palette_;
@@ -518,16 +523,48 @@ class program {
                   (void)wm_.toggle_floating_visible(wm_.floating_panes().front().id);
                 }
               },
-              [&](const radio_toggle_play &) { rt_.radio.toggle_play_pause(); },
-              [&](const radio_next &) { rt_.radio.next_station(); },
-              [&](const radio_prev &) { rt_.radio.prev_station(); },
+              [&](const radio_toggle_play &) {
+                rt_.radio.toggle_play_pause();
+                audio_.set_volume(rt_.radio.volume_pct(), rt_.radio.muted());
+                audio_.set_playing(rt_.radio.state() == applets::radio::playback_state::playing);
+              },
+              [&](const radio_next &) {
+                rt_.radio.next_station();
+                if (rt_.radio.state() == applets::radio::playback_state::playing)
+                  audio_.set_playing(true);
+              },
+              [&](const radio_prev &) {
+                rt_.radio.prev_station();
+                if (rt_.radio.state() == applets::radio::playback_state::playing)
+                  audio_.set_playing(true);
+              },
               [&](const radio_toggle_fav &) { rt_.radio.toggle_favorite(); },
-              [&](const radio_toggle_mute &) { rt_.radio.toggle_mute(); },
-              [&](const radio_vol_delta &r) { rt_.radio.adjust_volume(r.delta); },
+              [&](const radio_toggle_mute &) {
+                rt_.radio.toggle_mute();
+                audio_.set_volume(rt_.radio.volume_pct(), rt_.radio.muted());
+              },
+              [&](const radio_vol_delta &r) {
+                rt_.radio.adjust_volume(r.delta);
+                audio_.set_volume(rt_.radio.volume_pct(), rt_.radio.muted());
+              },
               [&](const wm_cycle_tab &r) { (void)wm_.cycle_tab(r.pane_id); },
               [&](const wm_add_browser_tab &r) {
                 (void)wm_.add_tab(r.pane_id, wm::applet_kind::progressive_browser,
                                   "Progressive Browser", "about:progressive");
+              },
+              [&](const wm_add_terminal_tab &r) {
+                (void)wm_.add_tab(r.pane_id, wm::applet_kind::terminal_pty, "Terminal",
+                                  "pty://sandbox");
+              },
+              [&](const wm_add_diff_tab &r) {
+                (void)wm_.add_tab(r.pane_id, wm::applet_kind::code_diff, "Diff", "diff://latest");
+              },
+              [&](const term_run_demo &) {
+                rt_.executor.terminal().feed("\x1b[32m$ pchat --sandbox-check\x1b[0m\r\n");
+                rt_.executor.terminal().feed("Cordis monotonic sandbox OK | 0% Rust\r\n");
+              },
+              [&](const term_clear &) {
+                rt_.executor.terminal() = agent::protocols::terminal_buffer{300};
               },
               [&](const browser_back &) {
                 const std::string u = rt_.browser.go_back();
@@ -658,8 +695,24 @@ class program {
       cview.video_on = rt_.rtc_call.video_enabled();
     }
 
+    ui::terminal_view tview;
+    tview.lines = rt_.executor.terminal().lines();
+
+    ui::diff_view dview;
+    dview.path = rt_.executor.last_diff_path();
+    {
+      const std::string &raw_diff = rt_.executor.last_diff();
+      std::size_t pos = 0;
+      while (pos < raw_diff.size() && dview.lines.size() < ui::kMaxCodeLines) {
+        const std::size_t nl = raw_diff.find('\n', pos);
+        dview.lines.push_back(nl == std::string::npos ? raw_diff.substr(pos)
+                                                      : raw_diff.substr(pos, nl - pos));
+        pos = nl == std::string::npos ? raw_diff.size() : nl + 1;
+      }
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
-                       drawer_open_, width_, height_, &requests_);
+                       tview, dview, rt_.i18n, drawer_open_, width_, height_, &requests_);
   }
 };
 

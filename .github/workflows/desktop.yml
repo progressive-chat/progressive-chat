@@ -82,6 +82,8 @@ jobs:
               done
           cp LICENSE "$staging/LICENSE"
           cp fonts/OFL "$staging/OFL.OpenSans" 2>/dev/null || true
+          mkdir -p "$staging/l10n"
+          cp -r l10n/* "$staging/l10n/" 2>/dev/null || true
           tar -czf "${staging}.tar.gz" -C build-desktop "${name}"
       - name: Upload
         uses: actions/upload-artifact@v4

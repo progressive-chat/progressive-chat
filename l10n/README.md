@@ -1,13 +1,11 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-# Localization (`l10n/`)
+# Progressive Chat Localization (`l10n/`)
 
-All repository source code, comments, documentation, filenames, commit titles,
-commit bodies, pull requests, and issues are strictly English-only (enforced by
-local git hooks and CI).
+User-facing UI translation catalogs are isolated under `l10n/ui/<lang>.json`.
 
-Translated user-facing UI strings and translated user guides live exclusively
-under `l10n/`:
-
-- `l10n/ui/en.json` — canonical English UI string catalog (strictly English-only).
-- `l10n/ui/<lang>.json` — translated UI string catalogs (exempt from the
-  English-only content gate; paths must remain printable ASCII).
+- `l10n/ui/en.json` is the canonical English source catalog and is enforced by
+  `tools/check_english_only.py`.
+- Additional languages (such as `l10n/ui/ru.json`) are loaded dynamically at
+  runtime by `pchat.core.i18n::catalog` via `/lang <code>`.
+- All C++26 source files, headers, tests, build scripts, and commit messages
+  remain strictly English-only.

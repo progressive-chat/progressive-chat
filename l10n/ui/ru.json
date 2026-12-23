@@ -1,0 +1,18 @@
+{
+  "app.title": "Прогрессив Чат",
+  "nav.all_chats": "ВСЕ ЧАТЫ",
+  "btn.e2ee": "Шифр",
+  "btn.call": "Звонок",
+  "btn.pip": "PiP",
+  "btn.eq": "Выровн",
+  "btn.voyage": "Вояж",
+  "btn.tri_preset": "Чат+ИИ+Радио",
+  "btn.accent": "Акцент",
+  "btn.web": "Веб",
+  "radio.play": "Играть",
+  "radio.stop": "Стоп",
+  "radio.prev": "Пред",
+  "radio.next": "След",
+  "composer.placeholder": "Сообщение или /help...",
+  "status.typing": "печатает..."
+}

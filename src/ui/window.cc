@@ -9,6 +9,7 @@ import skiff.nodes;
 import skiff.widgets.textarea;
 import pchat.core.types;
 import pchat.core.model;
+import pchat.core.i18n;
 import pchat.theme.palette;
 import pchat.wm.layout;
 import pchat.app.requests;
@@ -498,6 +499,18 @@ struct call_view {
   bool video_on = false;
 };
 
+// Snapshots for Quasi-WM Terminal PTY and Code Diff viewer applets.
+struct terminal_view {
+  std::vector<std::string> lines;
+};
+
+struct diff_view {
+  std::string path;
+  std::vector<std::string> lines;
+};
+
+inline constexpr std::size_t kMaxCodeLines = 6;
+
 // One tiled Quasi-WM leaf pane (header with tabs + Web + Split H/V/Max/Close + content).
 struct wm_pane_node : scene::Node {
   nodes::Box<> bg{0u};
@@ -515,6 +528,13 @@ struct wm_pane_node : scene::Node {
   nodes::Text radio_meta_line{"", 11.5f, 0u, false};
   nodes::Text browser_p2_line{"", 11.5f, 0u, false};
   nodes::Text typing_line{"", 11.0f, 0u, false};
+  std::array<nodes::Text, kMaxCodeLines> code_lines{
+      nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
+  };
+  label_button term_demo_btn{};
+  label_button term_clear_btn{};
   label_button radio_prev_btn{};
   label_button radio_play_btn{};
   label_button radio_next_btn{};
@@ -538,12 +558,20 @@ struct wm_pane_node : scene::Node {
     applet_detail.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 70.0f});
     radio_meta_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 92.0f});
     browser_p2_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 112.0f});
+    for (std::size_t i = 0; i < kMaxCodeLines; ++i) {
+      code_lines[i].apply(
+          {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 72.0f + static_cast<float>(i) * 18.0f});
+    }
   }
 
   void hide_applet_controls() {
     radio_meta_line.setVisible(false);
     browser_p2_line.setVisible(false);
     typing_line.setVisible(false);
+    for (auto &cl : code_lines)
+      cl.setVisible(false);
+    term_demo_btn.setVisible(false);
+    term_clear_btn.setVisible(false);
     radio_prev_btn.setVisible(false);
     radio_play_btn.setVisible(false);
     radio_next_btn.setVisible(false);
@@ -560,7 +588,8 @@ struct wm_pane_node : scene::Node {
 
   void sync(const theme::palette &pal, const wm::computed_pane_rect &pane,
             const core::chat_store &store, const core::room_summary *active_room,
-            const radio_view &radio, const browser_view &browser, bool show_composer_reserve,
+            const radio_view &radio, const browser_view &browser, const terminal_view &term,
+            const diff_view &diff, const core::i18n::catalog &i18n, bool show_composer_reserve,
             app::request_queue *q) {
     this->apply({.anchor = scene::anchor::kTopLeft,
                  .x = pane.bounds.x,
@@ -609,7 +638,7 @@ struct wm_pane_node : scene::Node {
                         .y = 6.0f,
                         .width = 38.0f,
                         .height = 22.0f},
-                       "Web", pal.surface_raised, pal.text_secondary);
+                       i18n.tr("btn.web", "Web"), pal.surface_raised, pal.text_secondary);
     } else {
       btn_add_web.setVisible(false);
     }
@@ -686,7 +715,8 @@ struct wm_pane_node : scene::Node {
                              .origin = scene::anchor::kBottomLeft,
                              .x = 14.0f,
                              .y = show_composer_reserve ? -54.0f : -6.0f});
-          typing_line.setText(shown_room->typing_users.front() + " is typing...");
+          typing_line.setText(shown_room->typing_users.front() + " " +
+                              std::string(i18n.tr("status.typing", "is typing...")));
           typing_line.setColour(pal.text_tertiary);
           typing_line.setVisible(true);
         }
@@ -712,15 +742,16 @@ struct wm_pane_node : scene::Node {
         const float by = 118.0f;
         radio_prev_btn.sync(q, app::radio_prev{},
                             {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = by, .width = 48.0f, .height = 28.0f},
-                            "Prev", pal.surface_raised, pal.text_primary);
+                            i18n.tr("radio.prev", "Prev"), pal.surface_raised, pal.text_primary);
         radio_play_btn.sync(q, app::radio_toggle_play{},
                             {.anchor = scene::anchor::kTopLeft, .x = 70.0f, .y = by, .width = 58.0f, .height = 28.0f},
-                            radio.playing ? "Stop" : "Play",
+                            radio.playing ? i18n.tr("radio.stop", "Stop")
+                                          : i18n.tr("radio.play", "Play"),
                             radio.playing ? pal.accent_fill : pal.surface_raised,
                             radio.playing ? pal.on_accent : pal.accent);
         radio_next_btn.sync(q, app::radio_next{},
                             {.anchor = scene::anchor::kTopLeft, .x = 134.0f, .y = by, .width = 48.0f, .height = 28.0f},
-                            "Next", pal.surface_raised, pal.text_primary);
+                            i18n.tr("radio.next", "Next"), pal.surface_raised, pal.text_primary);
         if (pane.bounds.w >= 340.0f) {
           radio_vol_down_btn.sync(q, app::radio_vol_delta{-10},
                                   {.anchor = scene::anchor::kTopLeft, .x = 190.0f, .y = by, .width = 42.0f, .height = 28.0f},
@@ -774,8 +805,49 @@ struct wm_pane_node : scene::Node {
         }
       }
     } else if (kind == wm::applet_kind::terminal_pty) {
-      applet_subtitle.setText("Terminal / PTY Applet (SSH | AgyRemote | Local Sandbox)");
-      applet_detail.setText("Connect to AgyRemote or SSH host for live streaming agent terminals.");
+      applet_subtitle.setText("Terminal / PTY (VT100 | Cordis Sandbox)");
+      applet_detail.setVisible(false);
+      const std::size_t start =
+          term.lines.size() > kMaxCodeLines ? (term.lines.size() - kMaxCodeLines) : 0;
+      for (std::size_t i = 0; i < kMaxCodeLines && (start + i) < term.lines.size(); ++i) {
+        std::string ln = term.lines[start + i];
+        if (ln.size() > 84)
+          ln = ln.substr(0, 81) + "...";
+        code_lines[i].setText(ln);
+        code_lines[i].setColour(ln.starts_with("$") ? pal.accent : pal.thought_green);
+        code_lines[i].setVisible(true);
+      }
+      if (pane.bounds.h >= 210.0f) {
+        term_demo_btn.sync(q, app::term_run_demo{},
+                           {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 184.0f, .width = 64.0f, .height = 24.0f},
+                           "Demo", pal.surface_raised, pal.accent);
+        term_clear_btn.sync(q, app::term_clear{},
+                            {.anchor = scene::anchor::kTopLeft, .x = 86.0f, .y = 184.0f, .width = 56.0f, .height = 24.0f},
+                            "Clear", pal.toolbar, pal.text_secondary);
+      }
+    } else if (kind == wm::applet_kind::code_diff) {
+      applet_subtitle.setText(diff.path.empty() ? "Code Diff Viewer (apply_patch)"
+                                                : ("Diff: " + diff.path));
+      applet_detail.setVisible(diff.lines.empty());
+      if (diff.lines.empty()) {
+        applet_detail.setText("Run apply_patch or /tool patch to inspect unified diffs.");
+      } else {
+        for (std::size_t i = 0; i < kMaxCodeLines && i < diff.lines.size(); ++i) {
+          std::string ln = diff.lines[i];
+          if (ln.size() > 84)
+            ln = ln.substr(0, 81) + "...";
+          code_lines[i].setText(ln);
+          if (ln.starts_with("+"))
+            code_lines[i].setColour(pal.thought_green);
+          else if (ln.starts_with("-"))
+            code_lines[i].setColour(pal.highlight_bg);
+          else if (ln.starts_with("@@"))
+            code_lines[i].setColour(pal.accent);
+          else
+            code_lines[i].setColour(pal.text_secondary);
+          code_lines[i].setVisible(true);
+        }
+      }
     } else {
       applet_subtitle.setText(std::string(wm::applet_kind_name(kind)));
       applet_detail.setText("Use the pane header buttons to split, maximize, or close.");
@@ -800,6 +872,10 @@ struct wm_pane_node : scene::Node {
     f(radio_meta_line);
     f(browser_p2_line);
     f(typing_line);
+    for (auto &cl : code_lines)
+      f(cl);
+    f(term_demo_btn);
+    f(term_clear_btn);
     f(radio_prev_btn);
     f(radio_play_btn);
     f(radio_next_btn);
@@ -1140,8 +1216,10 @@ struct voyage_window : scene::Node {
   void sync(const theme::palette &pal, const core::chat_store &store,
             const wm::workspace_manager &wm_mgr, std::string_view status_banner,
             const e2ee_panel_view &e2ee_info, const radio_view &radio_info,
-            const browser_view &browser_info, const call_view &call_info, bool drawer_open,
-            float width, float height, app::request_queue *q) {
+            const browser_view &browser_info, const call_view &call_info,
+            const terminal_view &term_info, const diff_view &diff_info,
+            const core::i18n::catalog &i18n, bool drawer_open, float width, float height,
+            app::request_queue *q) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -1155,7 +1233,9 @@ struct voyage_window : scene::Node {
 
     backdrop.setColour(pal.canvas);
     top_chrome.setColour(pal.toolbar);
+    brand_title.setText(std::string(i18n.tr("app.title", "Progressive Chat")));
     brand_title.setColour(pal.text_primary);
+    sidebar_heading.setText(std::string(i18n.tr("nav.all_chats", "ALL CHATS")));
     status_pill.setVisible(w >= 1040.0f);
     std::string banner_text(status_banner);
     if (banner_text.size() > 34)
@@ -1174,7 +1254,8 @@ struct voyage_window : scene::Node {
                    .y = 8.0f,
                    .width = 50.0f,
                    .height = 28.0f},
-                  "E2EE", e2ee_info.visible ? pal.accent_fill : pal.surface_raised,
+                  i18n.tr("btn.e2ee", "E2EE"),
+                  e2ee_info.visible ? pal.accent_fill : pal.surface_raised,
                   e2ee_info.visible ? pal.on_accent : pal.thought_green);
     call_btn.sync(q, app::call_toggle_join{},
                   {.anchor = scene::anchor::kTopRight,
@@ -1183,7 +1264,8 @@ struct voyage_window : scene::Node {
                    .y = 8.0f,
                    .width = 44.0f,
                    .height = 28.0f},
-                  "Call", call_info.active ? pal.thought_green : pal.surface_raised,
+                  i18n.tr("btn.call", "Call"),
+                  call_info.active ? pal.thought_green : pal.surface_raised,
                   call_info.active ? 0xFF000000u : pal.text_primary);
     pip_btn.sync(q, app::wm_toggle_radio_pip{},
                  {.anchor = scene::anchor::kTopRight,
@@ -1192,7 +1274,7 @@ struct voyage_window : scene::Node {
                   .y = 8.0f,
                   .width = 38.0f,
                   .height = 28.0f},
-                 "PiP", pal.surface_raised, pal.accent);
+                 i18n.tr("btn.pip", "PiP"), pal.surface_raised, pal.accent);
     eq_btn.sync(q, app::wm_equalize{},
                 {.anchor = scene::anchor::kTopRight,
                  .origin = scene::anchor::kTopRight,
@@ -1200,7 +1282,7 @@ struct voyage_window : scene::Node {
                  .y = 8.0f,
                  .width = 36.0f,
                  .height = 28.0f},
-                "Eq", pal.surface_raised, pal.text_secondary);
+                i18n.tr("btn.eq", "Eq"), pal.surface_raised, pal.text_secondary);
     preset_chat_btn.sync(q, app::wm_apply_preset{0},
                          {.anchor = scene::anchor::kTopRight,
                           .origin = scene::anchor::kTopRight,
@@ -1208,7 +1290,7 @@ struct voyage_window : scene::Node {
                           .y = 8.0f,
                           .width = 66.0f,
                           .height = 28.0f},
-                         "Voyage", pal.surface_raised, pal.text_primary);
+                         i18n.tr("btn.voyage", "Voyage"), pal.surface_raised, pal.text_primary);
     preset_tri_btn.sync(q, app::wm_apply_preset{1},
                         {.anchor = scene::anchor::kTopRight,
                          .origin = scene::anchor::kTopRight,
@@ -1216,7 +1298,7 @@ struct voyage_window : scene::Node {
                          .y = 8.0f,
                          .width = 104.0f,
                          .height = 28.0f},
-                        "Chat+AI+Radio", pal.surface_raised, pal.accent);
+                        i18n.tr("btn.tri_preset", "Chat+AI+Radio"), pal.surface_raised, pal.accent);
     accent_btn.sync(q, app::cycle_accent{},
                     {.anchor = scene::anchor::kTopRight,
                      .origin = scene::anchor::kTopRight,
@@ -1224,7 +1306,7 @@ struct voyage_window : scene::Node {
                      .y = 8.0f,
                      .width = 64.0f,
                      .height = 28.0f},
-                    "Accent", pal.accent_fill, pal.on_accent);
+                    i18n.tr("btn.accent", "Accent"), pal.accent_fill, pal.on_accent);
     theme_btn.sync(q, app::cycle_surface_mode{},
                    {.anchor = scene::anchor::kTopRight,
                     .origin = scene::anchor::kTopRight,
@@ -1320,7 +1402,8 @@ struct voyage_window : scene::Node {
     for (std::size_t i = 0; i < layout.panes.size() && i < kMaxPanes; ++i) {
       const auto &p = layout.panes[i];
       const bool is_focused_chat = p.focused || (!has_composer_pane && i == 0);
-      panes[i].sync(pal, p, store, active_room, radio_info, browser_info, is_focused_chat, q);
+      panes[i].sync(pal, p, store, active_room, radio_info, browser_info, term_info, diff_info,
+                    i18n, is_focused_chat, q);
       if (is_focused_chat) {
         composer_rect = {p.bounds.x, p.bounds.y + p.bounds.h - 50.0f, p.bounds.w, 50.0f};
         has_composer_pane = true;
