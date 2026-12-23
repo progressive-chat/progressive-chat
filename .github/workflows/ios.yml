@@ -29,7 +29,7 @@ permissions:
 jobs:
   ios-arm64:
     name: iOS / iPadOS 15+ arm64 IPA
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
@@ -37,7 +37,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pchat-ios-toolchain
-          key: toolchain-ios15-cmake-4.4.4-libcxx-openssl-3.5.8-v1
+          key: toolchain-ios15-${{ runner.arch }}-cmake-4.4.4-libcxx-openssl-3.5.8-v1
       - name: Install LLVM 23, CMake 4.4.4, and Ninja
         shell: bash
         run: |

@@ -155,7 +155,7 @@ class program {
                     if (m.id.value == sent.local_event_id) {
                       if (sent.error.empty()) {
                         m.id = core::event_id{sent.remote_event_id};
-                        m.delivery = core::delivery_state::sent;
+                        m.delivery = core::delivery_state::synced;
                         (void)rt_.outbox.acknowledge(sent.txn_id);
                       } else {
                         m.delivery = core::delivery_state::offline_queued;
