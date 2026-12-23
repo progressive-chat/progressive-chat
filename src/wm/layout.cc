@@ -201,6 +201,24 @@ class workspace_manager {
     return true;
   }
 
+  bool select_tab(std::uint32_t target_pane_id, std::size_t tab_index) noexcept {
+    layout_node *node = find_node(root_.get(), target_pane_id);
+    if (!node || node->is_split || tab_index >= node->leaf.tabs.size())
+      return false;
+    node->leaf.active_tab = tab_index;
+    focused_pane_ = target_pane_id;
+    return true;
+  }
+
+  bool cycle_tab(std::uint32_t target_pane_id) noexcept {
+    layout_node *node = find_node(root_.get(), target_pane_id);
+    if (!node || node->is_split || node->leaf.tabs.empty())
+      return false;
+    node->leaf.active_tab = (node->leaf.active_tab + 1u) % node->leaf.tabs.size();
+    focused_pane_ = target_pane_id;
+    return true;
+  }
+
   bool set_split_ratio(std::uint32_t split_node_id, float ratio) noexcept {
     layout_node *node = find_node(root_.get(), split_node_id);
     if (!node || !node->is_split)

@@ -76,6 +76,7 @@ export namespace pchat::app {
   mtx_room.highlight_count = 1;
   mtx_room.pinned = true;
   mtx_room.encryption = core::encryption_state::verified;
+  mtx_room.typing_users.push_back("@alice:matrix.org");
   mtx_room.parent_spaces.push_back(core::space_id{"sp-matrix"});
   store.rooms.push_back(mtx_room);
 
@@ -130,6 +131,7 @@ export namespace pchat::app {
       .body = "Welcome to the rebooted pure C++26 Progressive Chat! Voyage layout + Quasi-WM split panes.",
       .origin_server_ts = 1798049800000LL,
       .encrypted = true,
+      .reactions = {core::reaction_group{"+1", {core::user_id{"@anton:progressive.chat"}, core::user_id{"@bob:matrix.org"}}, true}},
   });
   store.append_event({
       .id = core::event_id{"$ev2"},
@@ -137,10 +139,11 @@ export namespace pchat::app {
       .sender = core::user_id{"@anton:progressive.chat"},
       .sender_display_name = "Anton",
       .kind = core::message_kind::text,
-      .body = "Pure C++26 modules, 0% Rust E2EE, and Progressive Radio mounted right inside a split pane.",
+      .body = "Pure C++26 modules, 0% Rust E2EE, Progressive Radio & Progressive Browser mounted right inside Quasi-WM.",
       .origin_server_ts = 1798049900000LL,
       .outgoing = true,
       .encrypted = true,
+      .reply_to = core::event_id{"$ev1"},
   });
   store.append_event({
       .id = core::event_id{"$ev3"},

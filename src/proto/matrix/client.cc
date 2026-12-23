@@ -55,9 +55,70 @@ struct sync_outcome {
   std::vector<sync_gap_report> gaps;
   std::size_t rooms_updated = 0;
   std::size_t events_added = 0;
+  std::size_t decrypted_events = 0;
+  std::size_t room_keys_imported = 0;
   bool ok = false;
   std::string error;
 };
+
+// Pure C++26 Megolm room keyring for live E2EE /sync decryption and encrypted send.
+class megolm_keyring {
+ public:
+  bool import_inbound_key(std::string_view room_id, std::string_view session_key_b64) {
+    auto sess = crypto::olm::megolm_inbound_session::import_session_key(session_key_b64);
+    if (!sess)
+      return false;
+    const std::string sid = sess->session_id();
+    inbound_keys_b64_.insert_or_assign(std::string(room_id) + "|" + sid,
+                                       std::string(session_key_b64));
+    inbound_.insert_or_assign(sid, std::move(*sess));
+    return true;
+  }
+
+  crypto::olm::megolm_outbound_session &ensure_outbound(std::string_view room_id) {
+    const std::string key(room_id);
+    if (auto it = outbound_.find(key); it != outbound_.end())
+      return it->second;
+    auto created = crypto::olm::megolm_outbound_session::create();
+    const std::string skey = created.session_key_b64();
+    (void)import_inbound_key(room_id, skey);
+    auto [it, _] = outbound_.emplace(key, std::move(created));
+    return it->second;
+  }
+
+  [[nodiscard]] const crypto::olm::megolm_inbound_session *find_inbound(
+      std::string_view session_id) const noexcept {
+    auto it = inbound_.find(std::string(session_id));
+    return it == inbound_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] std::size_t inbound_count() const noexcept { return inbound_.size(); }
+  [[nodiscard]] std::size_t outbound_count() const noexcept { return outbound_.size(); }
+
+  [[nodiscard]] const std::map<std::string, std::string, std::less<>> &exported_inbound_keys()
+      const noexcept {
+    return inbound_keys_b64_;
+  }
+
+  void restore_inbound_keys(const std::map<std::string, std::string, std::less<>> &saved) {
+    for (const auto &[compound, b64] : saved) {
+      const std::size_t bar = compound.find('|');
+      const std::string_view rid =
+          bar == std::string::npos ? std::string_view{} : std::string_view(compound).substr(0, bar);
+      (void)import_inbound_key(rid, b64);
+    }
+  }
+
+ private:
+  std::map<std::string, crypto::olm::megolm_outbound_session> outbound_;
+  std::map<std::string, crypto::olm::megolm_inbound_session> inbound_;
+  std::map<std::string, std::string, std::less<>> inbound_keys_b64_;
+};
+
+// Forward declaration for live Megolm decryption inside ingest_sync_response.
+[[nodiscard]] inline std::optional<core::timeline_event> decrypt_megolm_event(
+    const core::room_id &room, const json::value &encrypted_ev, std::string_view self_user_id,
+    const crypto::olm::megolm_inbound_session &inbound);
 
 // Parse /.well-known/matrix/client homeserver base_url.
 [[nodiscard]] inline std::optional<std::string> parse_well_known_homeserver(
@@ -177,10 +238,12 @@ struct sync_outcome {
   return req;
 }
 
-// Ingest a Matrix /sync JSON response directly into core::chat_store.
+// Ingest a Matrix /sync JSON response directly into core::chat_store (with
+// optional live Megolm to_device key import and automatic m.room.encrypted decryption).
 [[nodiscard]] inline sync_outcome ingest_sync_response(
     core::chat_store &store, const core::account_id &account, std::string_view self_user_id,
-    std::string_view raw_json, sync_metrics *metrics = nullptr) {
+    std::string_view raw_json, sync_metrics *metrics = nullptr,
+    megolm_keyring *keyring = nullptr) {
   sync_outcome out;
   auto doc = json::parse(raw_json);
   if (!doc || !doc->is_object()) {
@@ -188,6 +251,27 @@ struct sync_outcome {
     return out;
   }
   out.next_batch = std::string(doc->string_at("next_batch", ""));
+
+  // Import Megolm room keys from to_device events first so room timeline events decrypt immediately.
+  if (keyring) {
+    if (const json::value *td = doc->find("to_device"); td && td->is_object()) {
+      if (const json::value *evs = td->find("events"); evs && evs->is_array()) {
+        for (const auto &ev : *evs->as_array()) {
+          if (ev.string_at("type", "") != "m.room_key")
+            continue;
+          const json::value *content = ev.find("content");
+          if (!content || !content->is_object())
+            continue;
+          if (content->string_at("algorithm", "") != "m.megolm.v1.aes-sha2")
+            continue;
+          const std::string_view rid = content->string_at("room_id", "");
+          const std::string_view skey = content->string_at("session_key", "");
+          if (!rid.empty() && !skey.empty() && keyring->import_inbound_key(rid, skey))
+            ++out.room_keys_imported;
+        }
+      }
+    }
+  }
 
   const json::value *rooms = doc->find("rooms");
   const json::value *join = rooms ? rooms->find("join") : nullptr;
@@ -303,6 +387,20 @@ struct sync_outcome {
                 }
               }
               continue;
+            }
+            if (etype == "m.room.encrypted" && keyring) {
+              if (const json::value *content = ev.find("content"); content && content->is_object()) {
+                const std::string_view sid = content->string_at("session_id", "");
+                if (const auto *inb = keyring->find_inbound(sid)) {
+                  if (auto dec = decrypt_megolm_event(core::room_id{rid}, ev, self_user_id, *inb)) {
+                    store.append_event(std::move(*dec));
+                    ++gap.events_ingested;
+                    ++out.events_added;
+                    ++out.decrypted_events;
+                    continue;
+                  }
+                }
+              }
             }
             if (auto parsed = parse_message_event(core::room_id{rid}, ev, self_user_id)) {
               store.append_event(std::move(*parsed));

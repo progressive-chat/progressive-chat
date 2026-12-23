@@ -62,6 +62,14 @@ struct wm_nudge_split {
 
 struct wm_toggle_radio_pip {};
 
+struct wm_cycle_tab {
+  std::uint32_t pane_id = 0;
+};
+
+struct wm_add_browser_tab {
+  std::uint32_t pane_id = 0;
+};
+
 struct radio_toggle_play {};
 struct radio_next {};
 struct radio_prev {};
@@ -71,13 +79,28 @@ struct radio_vol_delta {
   int delta = 0;
 };
 
+struct browser_back {};
+struct browser_forward {};
+struct browser_reload {};
+struct browser_toggle_bookmark {};
+struct browser_open_url {
+  std::string url;
+};
+
+struct call_toggle_join {};
+struct call_toggle_mute {};
+struct call_toggle_video {};
+
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
                              cycle_proxy_mode, cycle_surface_mode, cycle_accent, cycle_harness,
                              wm_split, wm_close_pane, wm_toggle_maximize, wm_focus_pane,
                              wm_apply_preset, wm_equalize, wm_nudge_split, wm_toggle_radio_pip,
-                             radio_toggle_play, radio_next, radio_prev, radio_toggle_fav,
-                             radio_toggle_mute, radio_vol_delta>;
+                             wm_cycle_tab, wm_add_browser_tab, radio_toggle_play, radio_next,
+                             radio_prev, radio_toggle_fav, radio_toggle_mute, radio_vol_delta,
+                             browser_back, browser_forward, browser_reload, browser_toggle_bookmark,
+                             browser_open_url, call_toggle_join, call_toggle_mute,
+                             call_toggle_video>;
 
 class request_queue {
  public:

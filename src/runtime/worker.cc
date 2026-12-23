@@ -28,6 +28,7 @@ import pchat.proto.xmpp;
 import pchat.proto.xmpp.client;
 import pchat.wm.layout;
 import pchat.applets.radio;
+import pchat.applets.browser;
 import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.agent.client;
@@ -98,6 +99,8 @@ struct cmd_matrix_send {
   std::string body;
   matrix_session session;
   net::proxy_config proxy;
+  bool encrypt_megolm = false;
+  std::string prebuilt_encrypted_body;
 };
 
 struct cmd_agent_prompt {
@@ -150,10 +153,16 @@ struct cmd_matrix_rtc_join {
   net::proxy_config proxy;
 };
 
+struct cmd_browser_fetch {
+  core::room_id reply_room;
+  std::string url;
+  net::proxy_config proxy;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
-                                    cmd_matrix_rtc_join>;
+                                    cmd_matrix_rtc_join, cmd_browser_fetch>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -234,9 +243,18 @@ struct ev_rtc_focus {
   std::string error;
 };
 
+struct ev_browser_loaded {
+  core::room_id reply_room;
+  std::string url;
+  int status = 0;
+  std::string html;
+  std::string error;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
                                   ev_agent_delta, ev_agent_done, ev_matrix_history,
-                                  ev_radio_results, ev_irc_lines, ev_xmpp_stanzas, ev_rtc_focus>;
+                                  ev_radio_results, ev_irc_lines, ev_xmpp_stanzas, ev_rtc_focus,
+                                  ev_browser_loaded>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -358,8 +376,25 @@ class live_worker {
             [this](const cmd_irc_connect &c) { do_irc_connect(c); },
             [this](const cmd_xmpp_connect &c) { do_xmpp_connect(c); },
             [this](const cmd_matrix_rtc_join &c) { do_matrix_rtc_join(c); },
+            [this](const cmd_browser_fetch &c) { do_browser_fetch(c); },
         },
         cmd);
+  }
+
+  void do_browser_fetch(const cmd_browser_fetch &c) {
+    net::http_request req;
+    req.method = "GET";
+    req.url = c.url;
+    req.timeout_ms = 12'000;
+    req.headers.push_back({"Accept", "text/html,application/xhtml+xml,text/plain;q=0.9"});
+    const net::http_response resp = net::perform_http(req, c.proxy, "progressive-browser");
+    if (!resp.ok()) {
+      push_event(ev_browser_loaded{
+          c.reply_room, c.url, resp.status, {},
+          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+      return;
+    }
+    push_event(ev_browser_loaded{c.reply_room, c.url, resp.status, resp.body, {}});
   }
 
   void do_irc_connect(const cmd_irc_connect &c) {
@@ -564,8 +599,21 @@ class live_worker {
   }
 
   void do_matrix_send(const cmd_matrix_send &c) {
-    const net::http_request req = proto::matrix::build_send_message_request(
-        c.session.homeserver, c.session.access_token, c.room.value, c.txn_id, c.body);
+    net::http_request req;
+    if (c.encrypt_megolm && !c.prebuilt_encrypted_body.empty()) {
+      std::string base = c.session.homeserver;
+      while (!base.empty() && base.back() == '/')
+        base.pop_back();
+      req.method = "PUT";
+      req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(c.room.value) +
+                "/send/m.room.encrypted/" + net::url_encode(c.txn_id);
+      req.headers.push_back({"Authorization", "Bearer " + c.session.access_token});
+      req.headers.push_back({"Content-Type", "application/json"});
+      req.body = c.prebuilt_encrypted_body;
+    } else {
+      req = proto::matrix::build_send_message_request(
+          c.session.homeserver, c.session.access_token, c.room.value, c.txn_id, c.body);
+    }
     const net::http_response resp = net::perform_http(req, c.proxy, c.session.account.value);
     if (auto eid = proto::matrix::parse_send_event_id(resp)) {
       push_event(ev_matrix_sent{c.room, c.local_event_id, c.txn_id, *eid, {}});
@@ -666,18 +714,81 @@ struct runtime_state {
   std::string last_sas_preview = "Not verified yet";
   std::string last_e2ee_self_test = "Ready";
   bool auto_sync_enabled = false;
+  bool autosync_in_flight = false;
+  core::moment last_autosync_ms = 0;
+  proto::matrix::megolm_keyring megolm{};
   agent::cordis::plugin_context plugins{};
   agent::cordis::control_plane_auth control_auth = agent::cordis::control_plane_auth::create();
   agent::cordis::prefix_cache_planner prefix_cache{};
   agent::cordis::session_log agent_log{};
   agent::protocols::hermes_memory_store memory{};
   applets::radio::radio_controller radio{};
+  applets::browser::browser_controller browser{};
   proto::irc::ircv3_session irc_sess{proto::irc::irc_config{}};
   proto::xmpp::xmpp_session xmpp_sess{proto::xmpp::xmpp_config{}};
   proto::matrix::rtc::rtc_call_session rtc_call{};
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   std::string status_banner = "Offline | Direct";
+
+  [[nodiscard]] bool should_poll_autosync(core::moment now_ms,
+                                          core::moment interval_ms = 5'000) const noexcept {
+    return auto_sync_enabled && matrix.connected && !autosync_in_flight &&
+           (now_ms - last_autosync_ms >= interval_ms);
+  }
+
+  [[nodiscard]] store::workspace_snapshot capture_snapshot(
+      const wm::workspace_manager *wm_mgr = nullptr) const {
+    store::workspace_snapshot s;
+    s.matrix_homeserver = matrix.homeserver;
+    s.matrix_user = matrix.user.value;
+    s.matrix_device_id = matrix.device_id;
+    s.matrix_access_token = matrix.access_token;
+    s.matrix_since_token = matrix.since_token;
+    if (wm_mgr)
+      s.wm_layout_json = wm_mgr->save_layout_json();
+    s.active_harness = std::string(agent::harness_name(agent_cfg.profile));
+    switch (proxy.kind) {
+      case core::transport_proxy_kind::direct: s.proxy_mode = "direct"; break;
+      case core::transport_proxy_kind::http: s.proxy_mode = "http"; break;
+      case core::transport_proxy_kind::socks5: s.proxy_mode = "socks5"; break;
+      case core::transport_proxy_kind::tor: s.proxy_mode = "tor"; break;
+      case core::transport_proxy_kind::i2p: s.proxy_mode = "i2p"; break;
+      case core::transport_proxy_kind::yggdrasil: s.proxy_mode = "yggdrasil"; break;
+    }
+    s.proxy_host = proxy.proxy_host;
+    s.proxy_port = proxy.proxy_port;
+    s.radio_volume_pct = radio.volume_pct();
+    s.radio_muted = radio.muted();
+    for (const auto &st : radio.stations())
+      if (st.favorite)
+        s.radio_favorites.push_back(st.uuid);
+    s.megolm_inbound_keys = megolm.exported_inbound_keys();
+    s.browser_bookmarks = browser.bookmarks();
+    if (const auto *bt = browser.active_tab())
+      s.browser_last_url = bt->url;
+    return s;
+  }
+
+  void apply_snapshot(const store::workspace_snapshot &s, wm::workspace_manager *wm_mgr = nullptr) {
+    if (!s.matrix_homeserver.empty() && !s.matrix_access_token.empty()) {
+      matrix.homeserver = s.matrix_homeserver;
+      matrix.user = core::user_id{s.matrix_user};
+      matrix.device_id = s.matrix_device_id;
+      matrix.access_token = s.matrix_access_token;
+      matrix.since_token = s.matrix_since_token;
+      matrix.connected = true;
+    }
+    if (wm_mgr && !s.wm_layout_json.empty())
+      (void)wm_mgr->load_layout_json(s.wm_layout_json);
+    megolm.restore_inbound_keys(s.megolm_inbound_keys);
+    radio.set_volume(s.radio_volume_pct);
+    if (s.radio_muted && !radio.muted())
+      radio.toggle_mute();
+    if (!s.browser_bookmarks.empty())
+      browser.set_bookmarks(s.browser_bookmarks);
+    refresh_banner();
+  }
 
   void ensure_cordis_defaults() {
     if (cordis_initialized)
@@ -807,10 +918,47 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q> | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/wm equalize|save|pip | /devtools | /plugins | "
+            "/browse <url> | /browser back|forward|bookmark|status | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
-            "/highlight <lang> <code> | /search <q> | /export json|txt | /vault seal <pass> | "
+            "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|seal <args> | "
             "/status"};
+  }
+
+  if (cmd == "browse" || cmd == "browser") {
+    if (cmd == "browse") {
+      if (args.empty())
+        return {true, "Usage: /browse <url>"};
+      const std::string fetch_url = rt.browser.begin_navigate(args[0]);
+      if (!fetch_url.empty())
+        worker.enqueue(cmd_browser_fetch{room, fetch_url, rt.proxy});
+      return {true, fetch_url.empty() ? "Progressive Browser opened " + args[0]
+                                      : "Progressive Browser fetching " + fetch_url + "..."};
+    }
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "back") {
+      const std::string u = rt.browser.go_back();
+      if (!u.empty())
+        worker.enqueue(cmd_browser_fetch{room, u, rt.proxy});
+      return {true, u.empty() ? "Progressive Browser: back" : "Progressive Browser loading " + u};
+    }
+    if (sub == "forward") {
+      const std::string u = rt.browser.go_forward();
+      if (!u.empty())
+        worker.enqueue(cmd_browser_fetch{room, u, rt.proxy});
+      return {true, u.empty() ? "Progressive Browser: forward" : "Progressive Browser loading " + u};
+    }
+    if (sub == "bookmark") {
+      rt.browser.toggle_bookmark();
+      return {true, "Progressive Browser bookmarks=" + std::to_string(rt.browser.bookmarks().size())};
+    }
+    if (sub == "tab") {
+      rt.browser.add_tab(args.size() >= 2 ? args[1] : "about:progressive");
+      return {true, "Progressive Browser tabs=" + std::to_string(rt.browser.tabs().size())};
+    }
+    const auto *bt = rt.browser.active_tab();
+    return {true, "Progressive Browser [" + std::to_string(rt.browser.tabs().size()) + " tab(s)] " +
+                      (bt ? (bt->title + " (" + bt->url + ")") : "empty") +
+                      " | bookmarks=" + std::to_string(rt.browser.bookmarks().size())};
   }
 
   if (cmd == "radio") {
@@ -1321,6 +1469,21 @@ struct command_reply {
   }
 
   if (cmd == "vault") {
+    if (args.size() >= 3 && args[0] == "save") {
+      const auto snap = rt.capture_snapshot(wm_mgr);
+      const bool ok = store::save_encrypted_vault_file(args[1], snap, args[2]);
+      return {true, std::string("PCV1 disk vault save ") + (ok ? "OK: " : "FAILED: ") + args[1] +
+                        " (megolm_keys=" + std::to_string(snap.megolm_inbound_keys.size()) + ")"};
+    }
+    if (args.size() >= 3 && args[0] == "load") {
+      const auto snap = store::load_encrypted_vault_file(args[1], args[2]);
+      if (!snap)
+        return {true, "PCV1 disk vault load FAILED (wrong passphrase or missing file): " + args[1]};
+      rt.apply_snapshot(*snap, wm_mgr);
+      return {true, "PCV1 disk vault restored from " + args[1] +
+                        " (megolm_keys=" + std::to_string(rt.megolm.inbound_count()) +
+                        ", bookmarks=" + std::to_string(rt.browser.bookmarks().size()) + ")"};
+    }
     const std::string pass = args.size() > 1 ? args[1] : "progressive-chat-session";
     const auto *rs = chat.find_room(room.value);
     const auto *tl = chat.timeline_of(room.value);

@@ -23,6 +23,7 @@ import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
 import pchat.proto.xmpp.client;
 import pchat.applets.radio;
+import pchat.applets.browser;
 import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.agent.client;
@@ -141,7 +142,7 @@ struct ios_engine {
                 }
                 rt.sync_stats.record_latency(sy.latency_ms);
                 const auto res = proto::matrix::ingest_sync_response(
-                    store, sy.account, sy.self_user_id, sy.raw_json, &rt.sync_stats);
+                    store, sy.account, sy.self_user_id, sy.raw_json, &rt.sync_stats, &rt.megolm);
                 if (res.ok && !res.next_batch.empty())
                   rt.matrix.since_token = res.next_batch;
                 rt.refresh_banner();
@@ -222,6 +223,13 @@ struct ios_engine {
                   append_notice(rf.room,
                                 "MatrixRTC focus: " + rf.foci.front().livekit_service_url);
                 }
+              },
+              [this](const runtime::ev_browser_loaded &bl) {
+                rt.browser.on_http_loaded(bl.url, bl.status, bl.html, bl.error);
+                if (!bl.error.empty())
+                  append_notice(bl.reply_room, "Browser error: " + bl.error);
+                else
+                  append_notice(bl.reply_room, "Browser loaded: " + bl.url);
               },
           },
           ev);

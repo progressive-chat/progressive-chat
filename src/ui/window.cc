@@ -226,17 +226,20 @@ struct message_row_node : scene::Node {
   nodes::Text sender_line{"", 12.0f, 0u, true};
   nodes::Text trace_line{"", 11.5f, 0u, false};
   nodes::Text body_line{"", 14.0f, 0u, false};
+  nodes::Text meta_footer{"", 11.0f, 0u, false};
 
   message_row_node() {
     sender_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 6.0f});
     trace_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 22.0f});
     body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 24.0f});
+    meta_footer.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 44.0f});
   }
 
   void sync(const theme::palette &pal, const core::timeline_event &ev, float y, float width) {
     const bool is_agent = (ev.kind == core::message_kind::agent_response);
     const bool has_trace = ev.agent_meta.has_value();
-    const float row_h = has_trace ? 76.0f : 56.0f;
+    const bool has_footer = ev.reply_to.has_value() || !ev.reactions.empty();
+    const float row_h = (has_trace ? 76.0f : 56.0f) + (has_footer ? 16.0f : 0.0f);
     const float margin = 12.0f;
     const float box_w = std::max(width - 2.0f * margin, 120.0f);
 
@@ -287,6 +290,25 @@ struct message_row_node : scene::Node {
     body_line.setText(text);
     body_line.setColour(ev.kind == core::message_kind::redacted ? pal.text_tertiary
                                                                 : pal.text_primary);
+
+    if (has_footer) {
+      std::string foot;
+      if (ev.reply_to)
+        foot += "Reply to " + ev.reply_to->value;
+      for (const auto &rx : ev.reactions) {
+        if (!foot.empty())
+          foot += "  ";
+        foot += "[" + rx.key + " x" + std::to_string(rx.senders.size()) + "]";
+      }
+      meta_footer.apply({.anchor = scene::anchor::kTopLeft,
+                         .x = 12.0f,
+                         .y = has_trace ? 60.0f : 46.0f});
+      meta_footer.setText(foot);
+      meta_footer.setColour(pal.accent);
+      meta_footer.setVisible(true);
+    } else {
+      meta_footer.setVisible(false);
+    }
   }
 
   void hide() { this->setVisible(false); }
@@ -296,6 +318,7 @@ struct message_row_node : scene::Node {
     f(sender_line);
     f(trace_line);
     f(body_line);
+    f(meta_footer);
   }
 };
 
@@ -455,12 +478,34 @@ struct radio_view {
   bool muted = false;
 };
 
-// One tiled Quasi-WM leaf pane (header with applet title + Split H/V/Max/Close + content).
+// Snapshot passed from controller to render the compiled-in Progressive Browser slot.
+struct browser_view {
+  std::string url;
+  std::string title;
+  std::string line1;
+  std::string line2;
+  std::string meta_line;
+  bool is_https = false;
+  bool loading = false;
+  bool bookmarked = false;
+};
+
+// Snapshot for active MatrixRTC / Element Call bar.
+struct call_view {
+  bool active = false;
+  std::string summary;
+  bool muted = false;
+  bool video_on = false;
+};
+
+// One tiled Quasi-WM leaf pane (header with tabs + Web + Split H/V/Max/Close + content).
 struct wm_pane_node : scene::Node {
   nodes::Box<> bg{0u};
   nodes::Box<> header{0u};
   nodes::Box<> focus_bar{0u};
   nodes::Text header_title{"", 12.5f, 0u, true};
+  label_button btn_tab_cycle{};
+  label_button btn_add_web{};
   icon_button btn_split_h{icons::split_h()};
   icon_button btn_split_v{icons::split_v()};
   icon_button btn_max{icons::maximize()};
@@ -468,6 +513,8 @@ struct wm_pane_node : scene::Node {
   nodes::Text applet_subtitle{"", 13.0f, 0u, true};
   nodes::Text applet_detail{"", 12.0f, 0u, false};
   nodes::Text radio_meta_line{"", 11.5f, 0u, false};
+  nodes::Text browser_p2_line{"", 11.5f, 0u, false};
+  nodes::Text typing_line{"", 11.0f, 0u, false};
   label_button radio_prev_btn{};
   label_button radio_play_btn{};
   label_button radio_next_btn{};
@@ -475,6 +522,11 @@ struct wm_pane_node : scene::Node {
   label_button radio_vol_up_btn{};
   label_button radio_fav_btn{};
   label_button radio_mute_btn{};
+  label_button browser_back_btn{};
+  label_button browser_fwd_btn{};
+  label_button browser_reload_btn{};
+  label_button browser_bkmk_btn{};
+  label_button browser_home_btn{};
   std::array<message_row_node, kMaxMessages> messages{};
 
   wm_pane_node() {
@@ -485,10 +537,13 @@ struct wm_pane_node : scene::Node {
     applet_subtitle.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 48.0f});
     applet_detail.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 70.0f});
     radio_meta_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 92.0f});
+    browser_p2_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 112.0f});
   }
 
-  void hide_radio_controls() {
+  void hide_applet_controls() {
     radio_meta_line.setVisible(false);
+    browser_p2_line.setVisible(false);
+    typing_line.setVisible(false);
     radio_prev_btn.setVisible(false);
     radio_play_btn.setVisible(false);
     radio_next_btn.setVisible(false);
@@ -496,11 +551,17 @@ struct wm_pane_node : scene::Node {
     radio_vol_up_btn.setVisible(false);
     radio_fav_btn.setVisible(false);
     radio_mute_btn.setVisible(false);
+    browser_back_btn.setVisible(false);
+    browser_fwd_btn.setVisible(false);
+    browser_reload_btn.setVisible(false);
+    browser_bkmk_btn.setVisible(false);
+    browser_home_btn.setVisible(false);
   }
 
   void sync(const theme::palette &pal, const wm::computed_pane_rect &pane,
             const core::chat_store &store, const core::room_summary *active_room,
-            const radio_view &radio, bool show_composer_reserve, app::request_queue *q) {
+            const radio_view &radio, const browser_view &browser, bool show_composer_reserve,
+            app::request_queue *q) {
     this->apply({.anchor = scene::anchor::kTopLeft,
                  .x = pane.bounds.x,
                  .y = pane.bounds.y,
@@ -524,6 +585,34 @@ struct wm_pane_node : scene::Node {
     }
     header_title.setText(title);
     header_title.setColour(pal.text_primary);
+
+    if (pane.leaf && pane.leaf->tabs.size() > 1 && pane.bounds.w >= 300.0f) {
+      const std::string tab_lbl = std::to_string(pane.leaf->active_tab + 1u) + "/" +
+                                  std::to_string(pane.leaf->tabs.size());
+      btn_tab_cycle.sync(q, app::wm_cycle_tab{pane.pane_id},
+                         {.anchor = scene::anchor::kTopRight,
+                          .origin = scene::anchor::kTopRight,
+                          .x = -168.0f,
+                          .y = 6.0f,
+                          .width = 36.0f,
+                          .height = 22.0f},
+                         tab_lbl, pal.surface_raised, pal.accent);
+    } else {
+      btn_tab_cycle.setVisible(false);
+    }
+
+    if (pane.bounds.w >= 260.0f) {
+      btn_add_web.sync(q, app::wm_add_browser_tab{pane.pane_id},
+                       {.anchor = scene::anchor::kTopRight,
+                        .origin = scene::anchor::kTopRight,
+                        .x = -126.0f,
+                        .y = 6.0f,
+                        .width = 38.0f,
+                        .height = 22.0f},
+                       "Web", pal.surface_raised, pal.text_secondary);
+    } else {
+      btn_add_web.setVisible(false);
+    }
 
     btn_split_h.sync(q, app::wm_split{pane.pane_id, wm::split_axis::horizontal,
                                       wm::applet_kind::agent_session},
@@ -562,7 +651,7 @@ struct wm_pane_node : scene::Node {
 
     for (auto &m : messages)
       m.hide();
-    hide_radio_controls();
+    hide_applet_controls();
 
     const bool is_timeline =
         (kind == wm::applet_kind::chat_timeline || kind == wm::applet_kind::agent_session);
@@ -577,17 +666,29 @@ struct wm_pane_node : scene::Node {
         applet_detail.setVisible(false);
         const auto *tl = store.timeline_of(shown_room->id.value);
         if (tl) {
-          const float usable_h = pane.bounds.h - 42.0f - (show_composer_reserve ? 54.0f : 0.0f);
+          const float typing_reserve = shown_room->typing_users.empty() ? 0.0f : 18.0f;
+          const float usable_h =
+              pane.bounds.h - 42.0f - (show_composer_reserve ? 54.0f : 0.0f) - typing_reserve;
           float y = 42.0f;
           const std::size_t start = tl->size() > kMaxMessages ? tl->size() - kMaxMessages : 0;
           std::size_t slot = 0;
           for (std::size_t i = start; i < tl->size() && slot < kMaxMessages; ++i, ++slot) {
-            const float step = (*tl)[i].agent_meta ? 82.0f : 62.0f;
+            const bool has_foot = (*tl)[i].reply_to.has_value() || !(*tl)[i].reactions.empty();
+            const float step = ((*tl)[i].agent_meta ? 82.0f : 62.0f) + (has_foot ? 16.0f : 0.0f);
             if (y + step > 42.0f + usable_h)
               break;
             messages[slot].sync(pal, (*tl)[i], y, pane.bounds.w);
             y += step;
           }
+        }
+        if (!shown_room->typing_users.empty()) {
+          typing_line.apply({.anchor = scene::anchor::kBottomLeft,
+                             .origin = scene::anchor::kBottomLeft,
+                             .x = 14.0f,
+                             .y = show_composer_reserve ? -54.0f : -6.0f});
+          typing_line.setText(shown_room->typing_users.front() + " is typing...");
+          typing_line.setColour(pal.text_tertiary);
+          typing_line.setVisible(true);
         }
         return;
       }
@@ -639,8 +740,39 @@ struct wm_pane_node : scene::Node {
         }
       }
     } else if (kind == wm::applet_kind::progressive_browser) {
-      applet_subtitle.setText("Progressive Browser Applet (ecosystem slot)");
-      applet_detail.setText("Quasi-WM pane reserved for the upcoming Progressive Browser module.");
+      const std::string badge = browser.loading ? "[LOADING] "
+                                                : (browser.is_https ? "[HTTPS] " : "[READER] ");
+      applet_subtitle.setText(badge + browser.title);
+      applet_detail.setText(browser.url + "  |  " + browser.meta_line);
+      radio_meta_line.setVisible(true);
+      radio_meta_line.setText(browser.line1);
+      radio_meta_line.setColour(pal.text_primary);
+      browser_p2_line.setVisible(!browser.line2.empty());
+      browser_p2_line.setText(browser.line2);
+      browser_p2_line.setColour(pal.text_secondary);
+      if (pane.bounds.h >= 170.0f) {
+        const float by = 138.0f;
+        browser_back_btn.sync(q, app::browser_back{},
+                              {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = by, .width = 48.0f, .height = 26.0f},
+                              "Back", pal.surface_raised, pal.text_primary);
+        browser_fwd_btn.sync(q, app::browser_forward{},
+                             {.anchor = scene::anchor::kTopLeft, .x = 70.0f, .y = by, .width = 44.0f, .height = 26.0f},
+                             "Fwd", pal.surface_raised, pal.text_primary);
+        browser_reload_btn.sync(q, app::browser_reload{},
+                                {.anchor = scene::anchor::kTopLeft, .x = 120.0f, .y = by, .width = 56.0f, .height = 26.0f},
+                                "Reload", pal.surface_raised, pal.accent);
+        if (pane.bounds.w >= 310.0f) {
+          browser_bkmk_btn.sync(q, app::browser_toggle_bookmark{},
+                                {.anchor = scene::anchor::kTopLeft, .x = 182.0f, .y = by, .width = 52.0f, .height = 26.0f},
+                                browser.bookmarked ? "*Bkmk" : "Bkmk", pal.toolbar,
+                                browser.bookmarked ? pal.accent : pal.text_secondary);
+        }
+        if (pane.bounds.w >= 400.0f) {
+          browser_home_btn.sync(q, app::browser_open_url{"https://progressive.chat"},
+                                {.anchor = scene::anchor::kTopLeft, .x = 240.0f, .y = by, .width = 112.0f, .height = 26.0f},
+                                "progressive.chat", pal.accent_fill, pal.on_accent);
+        }
+      }
     } else if (kind == wm::applet_kind::terminal_pty) {
       applet_subtitle.setText("Terminal / PTY Applet (SSH | AgyRemote | Local Sandbox)");
       applet_detail.setText("Connect to AgyRemote or SSH host for live streaming agent terminals.");
@@ -657,6 +789,8 @@ struct wm_pane_node : scene::Node {
     f(header);
     f(focus_bar);
     f(header_title);
+    f(btn_tab_cycle);
+    f(btn_add_web);
     f(btn_split_h);
     f(btn_split_v);
     f(btn_max);
@@ -664,6 +798,8 @@ struct wm_pane_node : scene::Node {
     f(applet_subtitle);
     f(applet_detail);
     f(radio_meta_line);
+    f(browser_p2_line);
+    f(typing_line);
     f(radio_prev_btn);
     f(radio_play_btn);
     f(radio_next_btn);
@@ -671,8 +807,163 @@ struct wm_pane_node : scene::Node {
     f(radio_vol_up_btn);
     f(radio_fav_btn);
     f(radio_mute_btn);
+    f(browser_back_btn);
+    f(browser_fwd_btn);
+    f(browser_reload_btn);
+    f(browser_bkmk_btn);
+    f(browser_home_btn);
     for (auto &m : messages)
       f(m);
+  }
+};
+
+// Active MatrixRTC / Element Call bar pinned cleanly under top chrome when in a call.
+struct call_status_bar : scene::Node {
+  nodes::Box<> bg{0u};
+  nodes::Text summary{"", 12.0f, 0u, true};
+  label_button mute_btn{};
+  label_button cam_btn{};
+  label_button leave_btn{};
+
+  call_status_bar() {
+    bg.apply({.fill = true});
+    summary.apply({.anchor = scene::anchor::kCentreLeft,
+                   .origin = scene::anchor::kCentreLeft,
+                   .x = 14.0f});
+  }
+
+  void sync(const theme::palette &pal, const call_view &call, float x, float y, float w,
+            app::request_queue *q) {
+    if (!call.active) {
+      this->setVisible(false);
+      return;
+    }
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = x,
+                 .y = y,
+                 .width = w,
+                 .height = 34.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    bg.setColour(pal.surface_raised);
+    summary.setText(call.summary);
+    summary.setColour(pal.thought_green);
+    mute_btn.sync(q, app::call_toggle_mute{},
+                  {.anchor = scene::anchor::kCentreRight,
+                   .origin = scene::anchor::kCentreRight,
+                   .x = -134.0f,
+                   .width = 52.0f,
+                   .height = 24.0f},
+                  call.muted ? "Unmt" : "Mute", call.muted ? pal.accent_fill : pal.toolbar,
+                  call.muted ? pal.on_accent : pal.text_primary);
+    cam_btn.sync(q, app::call_toggle_video{},
+                 {.anchor = scene::anchor::kCentreRight,
+                  .origin = scene::anchor::kCentreRight,
+                  .x = -76.0f,
+                  .width = 50.0f,
+                  .height = 24.0f},
+                 call.video_on ? "Cam*" : "Cam", call.video_on ? pal.accent_fill : pal.toolbar,
+                 call.video_on ? pal.on_accent : pal.text_primary);
+    leave_btn.sync(q, app::call_toggle_join{},
+                   {.anchor = scene::anchor::kCentreRight,
+                    .origin = scene::anchor::kCentreRight,
+                    .x = -10.0f,
+                    .width = 58.0f,
+                    .height = 24.0f},
+                   "Leave", pal.highlight_bg, 0xFFFFFFFFu);
+  }
+
+  void forEachChild(auto &&f) {
+    f(bg);
+    f(summary);
+    f(mute_btn);
+    f(cam_btn);
+    f(leave_btn);
+  }
+};
+
+// Floating Quasi-WM PiP overlay card (e.g. Progressive Radio PiP in bottom-right).
+struct floating_pip_card : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> accent_bar{0u};
+  nodes::Text heading{"", 12.5f, 0u, true};
+  nodes::Text subline{"", 11.5f, 0u, false};
+  label_button play_btn{};
+  label_button next_btn{};
+  label_button close_btn{};
+
+  floating_pip_card() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    accent_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 10.0f});
+    subline.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 30.0f});
+  }
+
+  void sync(const theme::palette &pal, const wm::workspace_manager &wm_mgr,
+            const radio_view &radio, app::request_queue *q) {
+    const wm::floating_pane *active = nullptr;
+    for (const auto &fp : wm_mgr.floating_panes()) {
+      if (fp.visible) {
+        active = &fp;
+        break;
+      }
+    }
+    if (!active) {
+      this->setVisible(false);
+      return;
+    }
+    this->apply({.anchor = scene::anchor::kBottomRight,
+                 .origin = scene::anchor::kBottomRight,
+                 .x = -16.0f,
+                 .y = -62.0f,
+                 .width = 290.0f,
+                 .height = 88.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    accent_bar.setColour(pal.accent);
+    heading.setText("PiP: " + radio.station_name);
+    heading.setColour(pal.text_primary);
+    std::string sub = radio.now_playing;
+    if (sub.size() > 36)
+      sub = sub.substr(0, 33) + "...";
+    subline.setText(sub);
+    subline.setColour(pal.text_secondary);
+
+    play_btn.sync(q, app::radio_toggle_play{},
+                  {.anchor = scene::anchor::kBottomLeft,
+                   .origin = scene::anchor::kBottomLeft,
+                   .x = 12.0f,
+                   .y = -10.0f,
+                   .width = 64.0f,
+                   .height = 26.0f},
+                  radio.playing ? "Stop" : "Play", pal.accent_fill, pal.on_accent);
+    next_btn.sync(q, app::radio_next{},
+                  {.anchor = scene::anchor::kBottomLeft,
+                   .origin = scene::anchor::kBottomLeft,
+                   .x = 84.0f,
+                   .y = -10.0f,
+                   .width = 56.0f,
+                   .height = 26.0f},
+                  "Next", pal.toolbar, pal.text_primary);
+    close_btn.sync(q, app::wm_toggle_radio_pip{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -12.0f,
+                    .y = -10.0f,
+                    .width = 52.0f,
+                    .height = 26.0f},
+                   "Hide", pal.toolbar, pal.text_secondary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(accent_bar);
+    f(heading);
+    f(subline);
+    f(play_btn);
+    f(next_btn);
+    f(close_btn);
   }
 };
 
@@ -814,6 +1105,8 @@ struct voyage_window : scene::Node {
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
   nodes::Text status_pill{"", 11.5f, 0u, false};
   label_button e2ee_btn{};
+  label_button call_btn{};
+  label_button pip_btn{};
   label_button eq_btn{};
   label_button preset_chat_btn{};
   label_button preset_tri_btn{};
@@ -831,6 +1124,8 @@ struct voyage_window : scene::Node {
   std::array<wm_pane_node, kMaxPanes> panes{};
   std::array<divider_bar, kMaxDividers> dividers{};
   classic_composer composer{};
+  call_status_bar call_bar{};
+  floating_pip_card pip_card{};
   e2ee_inspector_overlay e2ee_overlay{};
 
   voyage_window() {
@@ -844,11 +1139,13 @@ struct voyage_window : scene::Node {
 
   void sync(const theme::palette &pal, const core::chat_store &store,
             const wm::workspace_manager &wm_mgr, std::string_view status_banner,
-            const e2ee_panel_view &e2ee_info, const radio_view &radio_info, bool drawer_open,
+            const e2ee_panel_view &e2ee_info, const radio_view &radio_info,
+            const browser_view &browser_info, const call_view &call_info, bool drawer_open,
             float width, float height, app::request_queue *q) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
+    const float call_h = call_info.active ? 34.0f : 0.0f;
     const bool wide = w >= 860.0f;
     const bool show_nav = wide || drawer_open;
     const float rail_w = show_nav ? 56.0f : 0.0f;
@@ -859,10 +1156,10 @@ struct voyage_window : scene::Node {
     backdrop.setColour(pal.canvas);
     top_chrome.setColour(pal.toolbar);
     brand_title.setColour(pal.text_primary);
-    status_pill.setVisible(w >= 960.0f);
+    status_pill.setVisible(w >= 1040.0f);
     std::string banner_text(status_banner);
-    if (banner_text.size() > 42)
-      banner_text = banner_text.substr(0, 39) + "...";
+    if (banner_text.size() > 34)
+      banner_text = banner_text.substr(0, 31) + "...";
     status_pill.setText(banner_text);
     status_pill.setColour(pal.text_secondary);
 
@@ -873,18 +1170,35 @@ struct voyage_window : scene::Node {
     e2ee_btn.sync(q, app::toggle_e2ee_panel{},
                   {.anchor = scene::anchor::kTopRight,
                    .origin = scene::anchor::kTopRight,
-                   .x = -350.0f,
+                   .x = -436.0f,
                    .y = 8.0f,
-                   .width = 54.0f,
+                   .width = 50.0f,
                    .height = 28.0f},
                   "E2EE", e2ee_info.visible ? pal.accent_fill : pal.surface_raised,
                   e2ee_info.visible ? pal.on_accent : pal.thought_green);
+    call_btn.sync(q, app::call_toggle_join{},
+                  {.anchor = scene::anchor::kTopRight,
+                   .origin = scene::anchor::kTopRight,
+                   .x = -386.0f,
+                   .y = 8.0f,
+                   .width = 44.0f,
+                   .height = 28.0f},
+                  "Call", call_info.active ? pal.thought_green : pal.surface_raised,
+                  call_info.active ? 0xFF000000u : pal.text_primary);
+    pip_btn.sync(q, app::wm_toggle_radio_pip{},
+                 {.anchor = scene::anchor::kTopRight,
+                  .origin = scene::anchor::kTopRight,
+                  .x = -342.0f,
+                  .y = 8.0f,
+                  .width = 38.0f,
+                  .height = 28.0f},
+                 "PiP", pal.surface_raised, pal.accent);
     eq_btn.sync(q, app::wm_equalize{},
                 {.anchor = scene::anchor::kTopRight,
                  .origin = scene::anchor::kTopRight,
                  .x = -300.0f,
                  .y = 8.0f,
-                 .width = 44.0f,
+                 .width = 36.0f,
                  .height = 28.0f},
                 "Eq", pal.surface_raised, pal.text_secondary);
     preset_chat_btn.sync(q, app::wm_apply_preset{0},
@@ -990,7 +1304,8 @@ struct voyage_window : scene::Node {
     }
 
     // Quasi-WM tiled workspace area
-    const wm::rect wm_viewport{wm_x, top_h, wm_w, std::max(h - top_h, 80.0f)};
+    call_bar.sync(pal, call_info, wm_x, top_h, wm_w, q);
+    const wm::rect wm_viewport{wm_x, top_h + call_h, wm_w, std::max(h - top_h - call_h, 80.0f)};
     const wm::computed_layout layout = wm_mgr.compute(wm_viewport, 3.0f, 520.0f);
     const core::room_summary *active_room =
         store.active_room ? store.find_room(store.active_room->value) : nullptr;
@@ -1005,7 +1320,7 @@ struct voyage_window : scene::Node {
     for (std::size_t i = 0; i < layout.panes.size() && i < kMaxPanes; ++i) {
       const auto &p = layout.panes[i];
       const bool is_focused_chat = p.focused || (!has_composer_pane && i == 0);
-      panes[i].sync(pal, p, store, active_room, radio_info, is_focused_chat, q);
+      panes[i].sync(pal, p, store, active_room, radio_info, browser_info, is_focused_chat, q);
       if (is_focused_chat) {
         composer_rect = {p.bounds.x, p.bounds.y + p.bounds.h - 50.0f, p.bounds.w, 50.0f};
         has_composer_pane = true;
@@ -1024,6 +1339,7 @@ struct voyage_window : scene::Node {
     }
 
     composer.sync(pal, active_room, composer_rect.x, composer_rect.y, composer_rect.w, q);
+    pip_card.sync(pal, wm_mgr, radio_info, q);
     e2ee_overlay.sync(pal, e2ee_info, w, q);
   }
 
@@ -1034,6 +1350,7 @@ struct voyage_window : scene::Node {
     for (auto &d : dividers)
       f(d);
     f(composer);
+    f(call_bar);
     f(spaces_rail);
     for (auto &sb : space_buttons)
       f(sb);
@@ -1047,11 +1364,14 @@ struct voyage_window : scene::Node {
     f(brand_title);
     f(status_pill);
     f(e2ee_btn);
+    f(call_btn);
+    f(pip_btn);
     f(eq_btn);
     f(preset_chat_btn);
     f(preset_tri_btn);
     f(accent_btn);
     f(theme_btn);
+    f(pip_card);
     f(e2ee_overlay);
   }
 };

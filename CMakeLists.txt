@@ -217,7 +217,8 @@ target_link_libraries(pchat_wm PUBLIC pchat_core)
 
 add_library(pchat_applets STATIC)
 target_sources(pchat_applets PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
-  FILES src/applets/radio.cc)
+  FILES src/applets/radio.cc
+        src/applets/browser.cc)
 target_compile_features(pchat_applets PUBLIC cxx_std_26)
 target_compile_options(pchat_applets PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_applets PUBLIC pchat_core pchat_net)
