@@ -16,6 +16,9 @@ import pchat.net.transport;
 import pchat.store.vault;
 import pchat.proto.matrix;
 import pchat.proto.matrix.client;
+import pchat.proto.irc.client;
+import pchat.proto.xmpp.client;
+import pchat.applets.radio;
 import pchat.agent.harness;
 import pchat.agent.client;
 import pchat.runtime.worker;
@@ -35,9 +38,12 @@ extern "C" const char *pchat_ios_core_version(void) {
     const auto opened = pchat::store::open_vault(sealed, "ios-probe");
     const bool vault_ok = opened.has_value() && opened->size() == 2 &&
                           (*opened)[0] == 'o' && (*opened)[1] == 'k';
+    pchat::applets::radio::radio_controller radio;
+    const auto radio_ok = radio.current_station() != nullptr;
     return std::string(pchat::version_string()) + " | panes=" + std::to_string(wm.leaf_count()) +
            " | tls=" + (pchat::net::tls_supported() ? "openssl3" : "off") +
            " | vault=" + (vault_ok ? "ok" : "bad") +
+           " | radio=" + (radio_ok ? "ok" : "bad") +
            " | url=" + (u.valid ? "ok" : "bad") +
            " | accent=" + std::to_string(pal.accent);
   }();

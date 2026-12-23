@@ -185,6 +185,7 @@ jobs:
             "$root/ios_app.o" "$root/ios_bridge.o" \
             build-ios/libpchat_ios_core.a \
             build-ios/libpchat_runtime.a \
+            build-ios/libpchat_applets.a \
             build-ios/libpchat_agent.a \
             build-ios/libpchat_proto.a \
             build-ios/libpchat_store.a \

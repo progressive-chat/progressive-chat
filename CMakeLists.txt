@@ -182,7 +182,9 @@ target_sources(pchat_proto PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/proto/matrix/matrix.cc
         src/proto/matrix/client.cc
         src/proto/irc/irc.cc
-        src/proto/xmpp/xmpp.cc)
+        src/proto/irc/client.cc
+        src/proto/xmpp/xmpp.cc
+        src/proto/xmpp/client.cc)
 target_compile_features(pchat_proto PUBLIC cxx_std_26)
 target_compile_options(pchat_proto PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_proto PUBLIC pchat_core pchat_crypto pchat_net)
@@ -206,13 +208,20 @@ target_compile_features(pchat_wm PUBLIC cxx_std_26)
 target_compile_options(pchat_wm PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_wm PUBLIC pchat_core)
 
+add_library(pchat_applets STATIC)
+target_sources(pchat_applets PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
+  FILES src/applets/radio.cc)
+target_compile_features(pchat_applets PUBLIC cxx_std_26)
+target_compile_options(pchat_applets PUBLIC ${pchat_std_flags})
+target_link_libraries(pchat_applets PUBLIC pchat_core pchat_net)
+
 add_library(pchat_runtime STATIC)
 target_sources(pchat_runtime PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/runtime/worker.cc)
 target_compile_features(pchat_runtime PUBLIC cxx_std_26)
 target_compile_options(pchat_runtime PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_runtime PUBLIC
-  pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
+  pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_applets pchat_theme)
 
 if(IOS)
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist.in"
@@ -222,7 +231,7 @@ if(IOS)
   target_compile_options(pchat_ios_core PUBLIC ${pchat_std_flags})
   target_include_directories(pchat_ios_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ios")
   target_link_libraries(pchat_ios_core PUBLIC
-    pchat_runtime pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
+    pchat_runtime pchat_applets pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -294,7 +303,7 @@ if(PCHAT_UI)
   target_compile_features(pchat_ui PUBLIC cxx_std_26)
   target_compile_options(pchat_ui PUBLIC ${pchat_std_flags})
   target_link_libraries(pchat_ui PUBLIC
-    pchat_core pchat_theme pchat_wm pchat_requests
+    pchat_core pchat_theme pchat_wm pchat_applets pchat_requests
     SDL3::SDL3 skiff::skiff skiff::widgets skiff::window)
 
   add_library(pchat_app OBJECT)
@@ -305,7 +314,7 @@ if(PCHAT_UI)
   target_compile_features(pchat_app PUBLIC cxx_std_26)
   target_compile_options(pchat_app PUBLIC ${pchat_std_flags})
   target_link_libraries(pchat_app PUBLIC
-    pchat_ui pchat_runtime pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme pchat_requests splice)
+    pchat_ui pchat_runtime pchat_applets pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme pchat_requests splice)
 
   if(PCHAT_BROWSER)
     add_executable(progressive-chat src/main.cc src/main_web.cc src/browser_host.cc)
