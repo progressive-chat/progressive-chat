@@ -1,1 +1,0 @@
-{"op":"sanitizeProxy","config":{"type":"HTTP","host":"proxy.test","port":0,"username":"","password":"","bypass":[]},"outcome":{"config":null}}

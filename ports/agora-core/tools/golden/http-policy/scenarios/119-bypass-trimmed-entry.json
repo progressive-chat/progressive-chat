@@ -1,7 +1,0 @@
-{
-  "op": "isProxyBypassed",
-  "host": "api.example.com",
-  "bypass": [
-    "  API.EXAMPLE.COM  "
-  ]
-}

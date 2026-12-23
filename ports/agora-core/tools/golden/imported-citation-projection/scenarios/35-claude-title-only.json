@@ -1,8 +1,0 @@
-{
-  "op": "claude",
-  "citation": {
-    "title": "Only title"
-  },
-  "startIndex": 0,
-  "answerText": "answer"
-}

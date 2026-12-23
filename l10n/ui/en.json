@@ -1,0 +1,16 @@
+{
+  "app.name": "Progressive Chat",
+  "app.tagline": "Multi-protocol chat and agentic workspace in pure C++26",
+  "nav.spaces": "Spaces",
+  "nav.all_chats": "All Chats",
+  "nav.agents": "Agents",
+  "nav.workspaces": "Workspaces",
+  "nav.settings": "Settings",
+  "composer.placeholder": "Send a message or /command...",
+  "composer.agent_placeholder": "Ask agent or run /tool...",
+  "wm.split_horizontal": "Split Horizontal",
+  "wm.split_vertical": "Split Vertical",
+  "wm.close_pane": "Close Pane",
+  "wm.toggle_maximize": "Toggle Maximize",
+  "wm.add_applet": "Open Applet"
+}

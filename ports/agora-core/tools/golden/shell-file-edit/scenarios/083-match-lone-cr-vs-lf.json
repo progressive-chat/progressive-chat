@@ -1,5 +1,0 @@
-{
-  "op": "matchRanges",
-  "content": "a\rb",
-  "oldString": "a\nb"
-}

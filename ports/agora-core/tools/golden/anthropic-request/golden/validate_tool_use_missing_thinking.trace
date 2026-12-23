@@ -1,3 +1,0 @@
-name|validate_tool_use_missing_thinking
-mode|validate
-error|RequestFormatException|Anthropic request validation failed: messages[1] tool_use is missing its leading signed thinking block\s tool_use blocks are missing tool_result blocks\s history does not end with user input

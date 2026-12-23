@@ -1,6 +1,0 @@
-{
-  "name": "term_token_cap",
-  "mode": "termination",
-  "sawTerminalMarker": true,
-  "stopReason": "length"
-}

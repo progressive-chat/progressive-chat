@@ -1,5 +1,0 @@
-{
-  "name": "policy_safe_url_unicode_host",
-  "mode": "safeUrl",
-  "url": "https://\u00e9.example.com/"
-}

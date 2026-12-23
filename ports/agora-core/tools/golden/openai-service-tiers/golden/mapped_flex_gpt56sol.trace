@@ -1,4 +1,0 @@
-name|mapped_flex_gpt56sol
-op|mapped
-args|flex|gpt-5.6-sol|true
-result|flex

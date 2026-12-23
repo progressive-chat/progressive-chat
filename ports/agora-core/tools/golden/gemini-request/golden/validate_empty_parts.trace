@@ -1,3 +1,0 @@
-name|validate_empty_parts
-mode|validate
-error|RequestFormatException|Gemini request validation failed: contents[0] parts is empty

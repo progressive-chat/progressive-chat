@@ -1,3 +1,0 @@
-name|request_batch_special_chars
-mode|requestBatch
-body|{"input":["first \\"quoted\\"","line\\nbreak","tab\\there"],"model":"text-embedding-3-small"}

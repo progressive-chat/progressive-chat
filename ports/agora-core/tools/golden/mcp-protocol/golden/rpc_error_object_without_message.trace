@@ -1,3 +1,0 @@
-name|rpc_error_object_without_message
-mode|rpcResponse
-error|IOException|MCP tools/call failed: {"code":-1}

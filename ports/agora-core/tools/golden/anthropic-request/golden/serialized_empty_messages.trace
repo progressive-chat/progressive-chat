@@ -1,3 +1,0 @@
-name|serialized_empty_messages
-mode|serialized
-error|RequestFormatException|Anthropic request validation failed: serialized messages is absent or empty

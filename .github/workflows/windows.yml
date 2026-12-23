@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Windows (x86_64 llvm-mingw)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/windows.yml'
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows (x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cached toolchain downloads
+        uses: actions/cache@v4
+        with:
+          path: ~\pchat-toolchain
+          key: toolchain-windows-x86_64-llvm-mingw-20261202-cmake-4.4.4
+      - name: Install llvm-mingw, CMake 4.4.4, Ninja, and gn
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          if (Test-Path "C:\Program Files\Git\usr\bin") {
+            "C:\Program Files\Git\usr\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          $root = "$env:USERPROFILE\pchat-toolchain"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $mingw = "$root\llvm-mingw"
+          if (!(Test-Path "$mingw\bin\clang++.exe")) {
+            $zip = "$root\llvm-mingw-20261202-ucrt-x86_64.zip"
+            curl.exe -fsSL --retry 5 --retry-delay 10 `
+              -o $zip "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-x86_64.zip"
+            7z x -y -o"$root\mingw-unpack" $zip | Out-Null
+            $inner = Get-ChildItem "$root\mingw-unpack" -Directory | Select-Object -First 1
+            Move-Item $inner.FullName $mingw
+          }
+          $cmake = "$root\cmake"
+          if (!(Test-Path "$cmake\bin\cmake.exe")) {
+            $zip = "$root\cmake-4.4.4-windows-x86_64.zip"
+            curl.exe -fsSL --retry 5 --retry-delay 10 `
+              -o $zip "https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-windows-x86_64.zip"
+            7z x -y -o"$root\cmake-unpack" $zip | Out-Null
+            $inner = Get-ChildItem "$root\cmake-unpack" -Directory | Select-Object -First 1
+            Move-Item $inner.FullName $cmake
+          }
+          $ninja = "$root\ninja"
+          New-Item -ItemType Directory -Force -Path $ninja | Out-Null
+          if (!(Test-Path "$ninja\ninja.exe")) {
+            $nzip = "$root\ninja-win.zip"
+            curl.exe -fsSL --retry 5 --retry-delay 10 -o $nzip 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip'
+            7z x -y -o"$ninja" $nzip | Out-Null
+          }
+          $gn = "$root\gn"
+          New-Item -ItemType Directory -Force -Path $gn | Out-Null
+          if (!(Test-Path "$gn\gn.exe")) {
+            $gzip = "$root\gn.zip"
+            curl.exe -fsSL --retry 5 --retry-delay 10 `
+              -o $gzip "https://chrome-infra-packages.appspot.com/dl/gn/gn/windows-amd64/+/latest"
+            7z x -y -o"$gn" $gzip | Out-Null
+          }
+          "$mingw\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$cmake\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$ninja" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$gn" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Configure and build headless C++26 tests + desktop app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:USERPROFILE\pchat-toolchain"
+          $mj = Get-ChildItem "$root\llvm-mingw" -Recurse -Filter "libc++.modules.json" | Select-Object -First 1
+          $rev = (git rev-parse --short=12 HEAD).Trim()
+          cmake -S . -B build-win -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            "-DCMAKE_CXX_FLAGS_DEBUG=-O3 -g0" `
+            "-DCMAKE_C_FLAGS_DEBUG=-O3 -g0" `
+            -DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang.exe `
+            -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++.exe `
+            "-DCMAKE_CXX_FLAGS=-stdlib=libc++ -pthread -DSK_ALWAYS_INLINE=inline" `
+            "-DCMAKE_CXX_STDLIB_MODULES_JSON=$($mj.FullName)" `
+            -DPCHAT_TESTS=ON `
+            -DPCHAT_UI=OFF `
+            "-DPCHAT_REVISION=$rev"
+          cmake --build build-win --target pchat-tests --parallel 4
+          ctest --test-dir build-win --output-on-failure

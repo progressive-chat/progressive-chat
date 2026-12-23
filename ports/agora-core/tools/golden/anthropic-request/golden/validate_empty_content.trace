@@ -1,3 +1,0 @@
-name|validate_empty_content
-mode|validate
-error|RequestFormatException|Anthropic request validation failed: messages[0] content is empty

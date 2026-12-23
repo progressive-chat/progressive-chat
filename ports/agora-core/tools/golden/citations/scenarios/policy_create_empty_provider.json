@@ -1,7 +1,0 @@
-{
-  "name": "policy_create_empty_provider",
-  "mode": "create",
-  "provider": "",
-  "kind": "url",
-  "title": "T"
-}

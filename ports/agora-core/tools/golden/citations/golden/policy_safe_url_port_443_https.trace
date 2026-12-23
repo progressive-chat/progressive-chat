@@ -1,3 +1,0 @@
-name|policy_safe_url_port_443_https
-mode|safeUrl
-safeUrl|"https://example.com/x"

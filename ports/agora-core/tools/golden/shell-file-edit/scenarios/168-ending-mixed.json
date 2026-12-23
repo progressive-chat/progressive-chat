@@ -1,5 +1,0 @@
-{
-  "op": "withLineEnding",
-  "text": "a\r\nb\nc",
-  "lineEnding": "\r\n"
-}

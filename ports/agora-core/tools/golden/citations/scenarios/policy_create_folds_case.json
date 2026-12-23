@@ -1,7 +1,0 @@
-{
-  "name": "policy_create_folds_case",
-  "mode": "create",
-  "provider": "Anthropic",
-  "kind": "URL",
-  "title": "T"
-}

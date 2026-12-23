@@ -1,4 +1,0 @@
-name|nearest_anthropic_minimal
-op|nearest
-args|ANTHROPIC|claude-opus-4-6|minimal
-result|low

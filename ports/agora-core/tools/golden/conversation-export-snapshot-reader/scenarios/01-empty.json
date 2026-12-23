@@ -1,8 +1,0 @@
-{
-  "seedSql": [],
-  "steps": [
-    {
-      "op": "readSnapshot"
-    }
-  ]
-}

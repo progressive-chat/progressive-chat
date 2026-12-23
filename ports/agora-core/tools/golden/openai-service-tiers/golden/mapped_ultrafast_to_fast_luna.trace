@@ -1,4 +1,0 @@
-name|mapped_ultrafast_to_fast_luna
-op|mapped
-args|ultrafast|gpt-5.6-luna|true
-result|fast

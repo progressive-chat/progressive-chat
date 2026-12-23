@@ -1,2 +1,0 @@
-L data: {"type":"message_start","message":{"usage":{"input_tokens":2},"stop_reason":"end_turn"}}
-L data: {"type":"message_delta","usage":{}}

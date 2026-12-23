@@ -1,5 +1,0 @@
-name|term_cap_overrides_no_terminal
-mode|termination
-truncated|1
-retryable|0
-error|outputTruncated|OpenAI|length

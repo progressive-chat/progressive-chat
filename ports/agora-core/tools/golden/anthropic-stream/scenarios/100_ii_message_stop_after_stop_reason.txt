@@ -1,2 +1,0 @@
-L data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
-L data: {"type":"message_stop"}

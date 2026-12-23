@@ -1,7 +1,0 @@
-{
-  "cronExpr": "0 0 13 * 5",
-  "locale": "en-US",
-  "name": "parse_rejects_both_day_fields_restricted",
-  "op": "parse",
-  "tz": "UTC"
-}

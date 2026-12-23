@@ -1,9 +1,0 @@
-{
-  "op": "sandbox_file_grep",
-  "pattern": "x",
-  "path": "",
-  "glob": "",
-  "sandbox": {
-    "file_grep_failure": "grep unavailable"
-  }
-}

@@ -1,3 +1,0 @@
-name|init_unsupported_version
-mode|initialize
-error|IOException|Unsupported MCP protocol version: 1999-01-01

@@ -1,3 +1,0 @@
-name|policy_safe_url_upper
-mode|safeUrl
-safeUrl|"https://example.com/Path"

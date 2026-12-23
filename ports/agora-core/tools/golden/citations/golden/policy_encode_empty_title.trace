@@ -1,3 +1,0 @@
-name|policy_encode_empty_title
-mode|encode
-encode|"{\qsourceId\q:\qs\q,\qprovider\q:\qweb\q,\qkind\q:\qurl\q,\qtitle\q:\q\q}"

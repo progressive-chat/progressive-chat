@@ -1,1 +1,0 @@
-{"op":"output_snapshot","scenario":{"op":"output_snapshot","raw":"{\"output\":\"😀\",\"output_bytes\":4}"},"outcome":{"snapshot":{"text":"😀","output_bytes":4,"truncated":false}}}

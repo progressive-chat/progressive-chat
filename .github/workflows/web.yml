@@ -1,10 +1,28 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-name: web
+name: Web (WASM + GitHub Pages)
 
 on:
   push:
     branches: [main]
+    paths:
+      - 'src/**'
+      - 'web/**'
+      - 'cmake/**'
+      - 'tools/**'
+      - 'fonts/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/web.yml'
+      - '.github/actions/**'
   pull_request:
+    paths:
+      - 'src/**'
+      - 'web/**'
+      - 'cmake/**'
+      - 'tools/**'
+      - 'fonts/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/web.yml'
+      - '.github/actions/**'
   workflow_dispatch:
 
 concurrency:
@@ -16,10 +34,6 @@ permissions:
   pages: write
   id-token: write
 
-# The same program, for a browser: Emscripten compiles it, and GitHub Pages
-# serves it. Pages sets no headers of its own, so the cross-origin isolation
-# that shared memory needs is answered by a service worker of the page's own
-# (web/worker.js), which the bootstrap registers before it loads the client.
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -27,10 +41,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/desktop-setup
       - uses: ./.github/actions/web-setup
-      # CMake asks the compiler where its standard library's modules are;
-      # em++ is a driver rather than a clang, and answers nothing. So the
-      # file is looked for in the sysroot it will read them from instead.
-      - name: Where the standard library's modules are
+      - name: Locate libc++.modules.json in Emscripten sysroot
         run: |
           set -euo pipefail
           json="$(em++ -print-file-name=libc++.modules.json 2>/dev/null || true)"
@@ -39,10 +50,9 @@ jobs:
               -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
           fi
           if [ ! -f "$json" ]; then
-            echo "::error::no libc++.modules.json came with this SDK"
+            echo "::error::missing libc++.modules.json in Emscripten SDK"
             exit 1
           fi
-          echo "found $json"
           echo "PCHAT_MODULES_JSON=$json" >> "$GITHUB_ENV"
       - name: Configure
         run: |
@@ -57,11 +67,7 @@ jobs:
             -DPCHAT_TESTS=OFF
       - name: Build
         run: cmake --build build-web --target progressive-chat -- -k 0
-      - name: Say how big it came out
-        run: ls -l build-web/*.wasm build-web/*.js 2>/dev/null || true
-      - name: Say how the page came out
-        run: ls -l build-web/web
-      - name: Upload the page
+      - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v4
         with:
           path: build-web/web

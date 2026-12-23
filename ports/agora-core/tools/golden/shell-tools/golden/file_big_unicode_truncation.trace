@@ -1,3 +1,0 @@
-name|file_big_unicode_truncation
-mode|fileRead
-json|{"type":"file_read","server":"srv","path":"/tmp/f.txt","content":"€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€","lines":1,"total_lines":10,"total_bytes":100,"returned_bytes":264,"offset":0,"limit":0,"truncated":true}

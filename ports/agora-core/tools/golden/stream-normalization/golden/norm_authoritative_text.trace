@@ -1,3 +1,0 @@
-name|norm_authoritative_text
-mode|normalizer
-text|<tool_call>{"name":"calc","arguments":"{}"}</tool_call>

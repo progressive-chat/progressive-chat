@@ -1,7 +1,0 @@
-{
-  "name": "builtin_anthropic_disabled",
-  "providerName": "Anthropic",
-  "customProviders": [],
-  "builtInAnthropicEnabled": false,
-  "builtInTtl": "5m"
-}

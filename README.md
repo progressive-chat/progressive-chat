@@ -1,280 +1,85 @@
-# 📈 Progressive Chat
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+# Progressive Chat
 
-A client for talking to a model: the conversations of one account, the
-messages in one of them, and the appearance of both. It is a **new front end
-for the Agora look**, written from nothing on the stack
-[mux](https://github.com/j4niwzis/mux) uses -- C++26 modules, clang, CMake,
-Ninja, SDL3 and Skia through skiff -- so it builds for the desktop, for
-the web and for Android from one set of files.
+[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL_3.0_only-blue.svg)](LICENSE)
+[![C++26 Modules](https://img.shields.io/badge/C%2B%2B-26%20Modules-00599C.svg)](docs/ARCHITECTURE.md)
+[![English-Only Policy](https://img.shields.io/badge/Policy-Strict%20English-2ea44f.svg)](CONTRIBUTING.md)
 
-Started **3 November 2026, 21:07 UTC** -- the repository's first commit.
+**Progressive Chat** is a ground-up, pure **C++26** cross-platform super-client unifying **multi-protocol human messaging** (Matrix, IRCv3, XMPP) and **agentic AI workspaces** inside an **in-app quasi-multi-window tiling manager**, styled after **[Voyage](https://github.com/VoyageClient/Voyage)** and built on the pure-C++26 cross-platform stack pioneered by **[mux](https://github.com/j4niwzis/mux)** (`skiff`, `skiff-widgets`, `skiff-framework`, `splice`, `cmake-everywhere`, SDL3, and Skia).
 
-The back end is not here yet, and it is being written apart from this tree, in
-C++: what the screens show alongside it is a sample, kept in
-`src/app/sample.cc`, and every change the screens ask for is answered in
-memory. What a **model** is asked, though, is asked for real: on the page it
-is carried by the browser's own fetch to the server that served it, answered
-a piece at a time, and written into the room as it comes
-(`docs/PROTOCOL.md`). A desk and a phone do not carry anything yet, and every
-build says so rather than pretending otherwise.
+> **Legacy Archive Notice:** The earlier LLM-only prototype previously on `main` is preserved intact on the [`legacydraft`](../../tree/legacydraft) branch. Legacy organization repositories (`progressive-android`, `progressive-core`, `progressive-cli`, `progressive-qt`, `voyage-ios`, `progressive-server`) remain untouched while all unified cross-platform development proceeds here.
 
-## Why it is called Progressive Chat
+---
 
-Because it is meant to be seen improving. **Progressive**: each day this is a
-program it is a better one, and the progression is meant to be visible to
-everybody who looks -- in what it draws, in what it answers, and in what
-stands said here. Development is **twenty-four hours a day, three hundred and
-sixty-five days a year**, and this section of the README accumulates the
-record of that: one paragraph for every day of it, added at 21:00 UTC.
+## Core Pillars
 
-Roughly: the main concepts are expected to take **about a year**. The hope is
-that it is already amazing in **half** of that -- somewhere in, or a little
-before, **summer**. Until then what is in this repository is **not yet a
-product**: it is a test bench. Everything in it may be rewritten, and what it
-draws today is here so the next thing has something to be drawn over.
+1. **Pure C++26 Modules Everywhere (0% Rust, Zero JVM UI)**
+   - Built with Clang 23 (`import std;`), CMake 4+, Ninja, `skiff`, SDL3, and Skia from a single codebase.
+   - End-to-end encryption (Olm, Megolm, Cross-Signing, SAS Emoji Verification, SSSS Secret Storage, and future MLS) is implemented natively in pure C++26 over OpenSSL 3 with zero Rust/Cargo toolchain overhead.
+   - Primary initial targets: **iOS / iPadOS 15+** (SDL3 + Skia/Metal + minimal Obj-C++ platform bridge, TrollStore/AltStore/SideStore sideloadable) and **Android** (zero-Java pure C++26 DEX + SDL3 NativeActivity + Skia GLES), alongside **Linux** (`x86_64`, `arm64`), **macOS** (`arm64`, `x86_64`), **Windows** (`x86_64`, `arm64`), and **Web** (Emscripten WASM + `skiff::browser`).
 
-## Why this project exists
+2. **Voyage-Inspired Power-User Design**
+   - Default **Dark + Cyan (`#00BCD4`)** theme alongside **Pure Black OLED** and **Light** modes, 30-color accent picker with monochrome contrast split, 8 deterministic MXID colors, power-level username coloring, and 18 syntax-highlighting palettes.
+   - **Classic Flat Composer** (horizontal divider, bare `+`, flat input, outside emoji toggle, plain paper-plane send), compact reply/edit bar, full-width `/ @ # :` autocompletion, sed substitutions (`s/old/new/g`), RLO bidi-spoofing defense, and dense sectioned room lists.
 
-It did not begin as this. What was wanted first was a modern client for
-talking to **people**, written in C++ and built for every platform from one
-set of files. That was begun, and then it was left alone: what was needed, it
-turned out, was not another place to talk to people, but a client to talk to
-a **model** -- an agentic one, meant to be used on a phone, so small and
-friendly enough to be opened there. Work on the chat client stopped.
+3. **Full Multi-Protocol Human Chat (Matrix + IRCv3 + XMPP)**
+   - **Matrix**: Targeting superset parity across all existing Matrix clients (Element/Element X, Voyage, SchildiChat, Cinny/Sable, Nheko, NeoChat, Mux, Gomuks, iamb, Robrix, Commet, FluffyChat, Circles, Ement.el, Draupnir) — Sliding Sync (MSC4186), Threads, Spaces, Polls (MSC3381), Custom Emoji/Stickers (MSC2545), Intentional Mentions (MSC3952), Rich Topics (MSC3765), Encrypted Bundled Link Previews (MSC4095), Scheduled Events & Temp Bans (MSC4140), Bot Commands (MSC4391), Authenticated Media (MSC3916), Hidden Read Receipts (MSC2285), MatrixRTC (MSC3401/4143), Offline-First Backdated Outbox, Desync Detection, and Tor/I2P/Yggdrasil proxy routing.
+   - **IRCv3**: CAP 302, SASL, STS, `message-tags`, `server-time`, `batch`, `chathistory`, `echo-message`, `labeled-response`, `draft/multiline`, `draft/reply`, `draft/react`, `draft/typing`, `draft/read-marker`, and bouncers (Soju, ZNC, Ergo).
+   - **XMPP**: RFC 6120/6121, SASL2/Bind2/FAST, Stream Management (XEP-0198), MAM (XEP-0313), Carbons (XEP-0280), OMEMO (XEP-0384), MUC/MIX, Corrections (XEP-0308), Retractions (XEP-0424), Replies (XEP-0461), Reactions (XEP-0444), HTTP Upload (XEP-0363), and Jingle A/V.
 
-Months later, looking for what may have been written since, there was mux:
-[found in a conversation with a model](docs/how-mux-was-found.md) that had the
-web to search, and kept for what it is made of rather than for what it is --
-C++26 modules, clang, Skia through skiff, one program built for a window, for
-a page and for a phone. Its stack is the stack here; it is what made starting
-again worth it.
+4. **Unified Agentic AI Harness (AGPL-3.0-only)**
+   - Synthesizes best practices from **FreeHand** (Bitter Lesson single-shell + model-managed context + meter), **OpenCode** (LSP awareness, Plan/Build/Explore modes, git snapshots, doom-loop guard), **Antigravity** (subagents, swarms, artifacts, skills/rules, [`agyremote`](https://github.com/MaurerAnton) Connect-JSON + SSH bootstrap + offline egress tunnel), **Claude Code** (hooks, permission modes, hierarchical `CLAUDE.md`, worktrees), **Hermes Agent** (cross-session persistent memory, self-evolving skills, cron), and **Codex** (`apply_patch`, sandboxed execution, approval tiers).
+   - Supports direct **OpenAI Chat/Responses**, **Anthropic Messages** (ephemeral prompt cache + adaptive thinking), **Gemini API**, **Ollama / vLLM / embedded `llama.cpp`**, **AgyRemote**, **code-server**, **SSH/SFTP/PTY**, **Local PTY**, **MCP**, **ACP**, and **LSP** — plus permission-gated `/agent` participation inside human chat rooms.
 
-So what this repository is, now, is that client in its beginning: the look of
-[Agora](https://github.com/MaurerAnton/agora) drawn again on it, and no back
-end yet. It is **not** designed for people to talk to each other in.
+5. **In-App Quasi-Multi-Window Tiling Manager & Progressive Ecosystem**
+   - OS-independent binary split-tree window manager (`pchat.wm`) with horizontal/vertical splits, drag-resize dividers, per-pane tabs, maximize/zoom, floating/PiP panes, and saved workspace presets across iPadOS, iOS, Android, Desktop, and Web.
+   - Hybrid `WorkspaceApplet` contract allowing compiled-in C++26 Progressive ecosystem modules — starting with **[Progressive Radio](https://github.com/MaurerAnton/progressive-radio)** and the upcoming **Progressive Browser** — to mount directly as native `skiff` panes alongside optional desktop IPC surfaces.
 
-## Platform support
+---
 
-| Platform | Status | Notes |
-|----------|--------|-------|
-| GNU/Linux desktop | ✅ works | SDL3 + Skia, Wayland/X11 |
-| Android | ✅ works | NativeActivity, forked SDL3 |
-| Web (WASM/Emscripten) | ✅ works | skiff.web backend |
-| Windows | 🚫 not yet | no build target yet |
-| iPhone (iOS simulator) | 🧪 testing | Linux build, macOS run, SDL3 + `import std`; device not yet |
-| Samsung One UI | ❌ broken | Android works but One UI shell breaks layout/input |
+## Documentation & Deep Research
 
-## Where it stands
+| Document | Description |
+| --- | --- |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Six-layer C++26 module architecture, zero-Rust E2EE, protocol & agent layers, and platform bridges |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | 12-month / 500k+ LOC milestone roadmap (`M0`–`M12`) |
+| [`docs/LICENSE_AUDIT.md`](docs/LICENSE_AUDIT.md) | Strict `AGPL-3.0-only` dependency compatibility audit |
+| [`docs/research/MATRIX_CLIENTS_AND_MSCS.md`](docs/research/MATRIX_CLIENTS_AND_MSCS.md) | Encyclopedic survey of Matrix clients (mainstream, native, terminal, obscure) and Matrix 1.13 / MSC master matrix |
+| [`docs/research/IRC_XMPP_AND_LEGACY_AUDIT.md`](docs/research/IRC_XMPP_AND_LEGACY_AUDIT.md) | IRCv3 & XMPP XEP specification map plus feature audit of legacy `progressive-chat` repositories |
+| [`docs/research/AGENTIC_HARNESSES_AND_BACKENDS.md`](docs/research/AGENTIC_HARNESSES_AND_BACKENDS.md) | Comparative study of FreeHand, OpenCode, Antigravity, Claude Code, Hermes, Codex, remote backends, and mobile UX |
+| [`docs/research/VOYAGE_UI_STACK_AND_QUASI_WM.md`](docs/research/VOYAGE_UI_STACK_AND_QUASI_WM.md) | Voyage UI anatomy, `mux`/`progressive-radio` C++26 pins, `WorkspaceApplet` contract, and iOS/Android build blueprints |
+| [`CODE_STYLE.md`](CODE_STYLE.md) & [`CONTRIBUTING.md`](CONTRIBUTING.md) | C++26 module conventions and 4-level English-only + SPDX enforcement |
 
-Said again every day this has been a program, newest first: what it was on
-that day, not what it is meant to be one day.
+---
 
-This section is that accumulating: one paragraph for every twenty-four hours
-of this program's development, left where it was put. Nothing written here is
-rewritten to say something truer later -- what was true of it on a day stands
-said of that day.
+## Building & Multi-Level Policy Verification
 
-It (this readme section's workdays summaries) is written by hand. Nothing
-writes here that is not that hand, and no paragraph of it is written by a
-model, an agent or a script on its own.
+### Install Local Git Hooks (Required for Contributors)
 
-### 2026-11-10
-
-10th November… The project is halfway to its first useful function. My first
-experimental iOS builds are successful. Since yesterday: +2,104 lines of code,
-+30 commits.
-
-### 2026-11-09
-
-Started organizing the builds on the releases page. Brought the site up and
-did some cosmetics of the project. The code got closer to the first useful use
-of the program. Since yesterday: +2,750 lines of code, +8 commits.
-
-### 2026-11-08
-
-The GitHub repository has been created with the code that exists at this point.
-The git repository keeps its creation date of November 3, and the whole of its
-history comes over with it. Today's work was on automating testing on Android,
-cloud-based among it, with different tasks in front of it -- for example to
-tell quickly that the application does not start on Android. Various
-functionality was also written, for example data export. Work was done on the
-documentation. From the next day on I will count the number of lines exactly,
-and of commits too, every day. This day two thousand lines were written.
-Some git SHAs were changed.
-
-### 2026-11-07
-
-The last 24h gave only a thousand of new code lines. But I fixed many things
-in the UI, and I am currently working on bringing better Material Design 3
-in C++ to this project.
-
-### 2026-11-06
-
-Source code volume grew ~3× versus day one; incremental merge of the client
-backend (Agora C++ Core) began; UI debugging is in full swing.
-
-### 2026-11-05
-
-The amount of source code more than doubled. The build system works and the
-app runs. A (test) UI skeleton is almost there.
-
-### 2026-11-04
-
-Thousands of lines of code were written in 24 hours. The build is almost
-fully debugged across desktop, web, and Android. We are near a runnable
-app.
-
-## What it is made of
-
-```mermaid
-flowchart LR
-  entry["main_desktop.cc · main_web.cc · main_android.cc"] --> app["pchat_app<br/>src/app: program, screens, sample"]
-  app --> ui["pchat_ui<br/>src/ui.cc, src/ui/* -- skiff over Skia"]
-  app --> requests["pchat_requests<br/>src/app/requests.cc"]
-  app --> provider["pchat_provider<br/>anthropic · gemini · http<br/>stream, run, loop, budget"]
-  app --> platform["pchat_platform<br/>src/platform/carry.cc<br/>curl · fetch · HttpURLConnection"]
-  app --> tools["pchat_tools<br/>src/tools.cc"]
-  ui --> core["pchat_core<br/>core, config, theme, tokens, json"]
-  requests --> core
-  provider --> core
-  tools --> core
-  core --> agora["agora_core_lib<br/>ports/agora-core"]
+```bash
+./tools/install_hooks.sh
+python3 tests/test_policy_checks.py -v
 ```
 
-Three targets, one program:
+### Build & Test (Clang 23 + libc++ + CMake 4.4+ + Ninja)
 
-| target  | how it is built                         | what it is                             |
-| ------- | --------------------------------------- | -------------------------------------- |
-| desktop | `cmake` + Ninja, clang 23, SDL3         | its own window: x86_64 and arm64  |
-| web     | the same cmake through Emscripten       | a page served by GitHub Pages          |
-| android | the same cmake through a self-built NDK | an APK                                 |
-
-The page is built and published by `web.yml`, and is served at
-<https://progressive-chat.github.io/progressive-chat/>.
-
-A desktop build is carried home with what only its own machine had: clang
-23's own C++ library, `libc++.so.1` and `libc++abi.so.1`, put beside the
-program and found there by its `$ORIGIN`, because no distribution keeps them
-but the one it was built on and a machine without them says
-`libc++.so.1: cannot open shared object file` before the program says a
-word. Run it from the directory it came in.
-
-Everything else is indexed at [docs/README.md](docs/README.md): the docs, the
-two rules the tree is built by, one change from nothing to done, and the
-words this tree says things in.
-
-## What is known broken, and where to look first
-
-Short: nothing is known broken on the page any more, and the phone is where
-every question is. All of this has been seen, either on the deployed build
-driven by hand in a browser, or in `adb logcat` from the APK -- none of it is
-guessed at.
-
-**The page asks, is answered, and says it.** Seen whole, end to end: one
-`POST` to `/v1/chat/completions`, a stream answered back, the answer written
-into the room as it arrives, and what it thought and what it cost written
-under it (`Thought for 51 ms · 0 tool calls`, `haiku-4 31% of its window`).
-Two things were wrong until today, and neither was the transport: an asking
-was never told it was being carried, so every byte that arrived was dropped
-by the one line that decides whether a byte is taken; and the asking itself
-is a `provider::run`, which is what `test/provider_run_test.cc` feeds the
-same three frames to and reads back.
-
-**The phone starts slowly and answers nothing.** An APK is built by
-`android.yml` for `arm64-v8a` and `armeabi-v7a`. It draws, then:
-
-* it takes **about twenty seconds** before anything is drawn. Nothing in the
-  tree explains that yet: the shared object is 13 MB, the fonts are baked
-  into the binary, and there is no network to wait for;
-* it **answers no press**, and Android says it is not responding.
-
-Two answers have been ruled out since, by reading mux rather than by
-guessing -- mux draws on the same phone without either of them:
-
-* what the GPU compiled is **kept between runs**. Skia
-  was compiling every program it needed at every start, because nothing told
-  the window where to keep them; mux tells it, and now so does the window
-  (`src/platform/kept.cc`). A phone is slow at compiling them, and until that
-  is read off the machine it is the best candidate there is;
-* what the window itself says is **heard**. Both SDL and
-  skiff print to stderr -- among the rest the one line saying whether it is
-  drawn through OpenGL or in software -- and Android throws stderr away; mux
-  pipes it into logcat, and so does this now. Every question above could have
-  been answered from that line, and none of them could be before it.
-
-So: `adb logcat -d -s progressive-chat`, started twice -- the first run fills
-what is kept, and the second is the one that says anything.
-
-Where to look, when something else is wrong: everything above the transport
-is covered by tests (`test/provider_run_test.cc`, the tools and the loop), so
-the remaining questions are either in `src/platform/carry.cc`, which is what
-hands a body over per platform, or in what a host does with a frame.
-
-## To build it
-
-What has to be on the machine is what mux asks for: **clang 23** with its
-libc++ (there is no `import std` without one), **CMake 4.3.4 or newer**,
-**Ninja**, and **gn** for Skia. `.github/actions/desktop-setup` is what the
-check builds itself with, and says each of them.
-
-```sh
+```bash
 cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_FLAGS_DEBUG='-O3 -g0' \
+  -DCMAKE_C_FLAGS_DEBUG='-O3 -g0' \
+  -DCMAKE_C_COMPILER=clang \
   -DCMAKE_CXX_COMPILER=clang++ \
-  -DCMAKE_CXX_FLAGS="-stdlib=libc++"
-cmake --build build --target progressive-chat
+  -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+  -DPCHAT_TESTS=ON
+cmake --build build --target pchat-tests progressive-chat --parallel 4
+ctest --test-dir build --output-on-failure
 ```
 
-The web and the APK cross-compile from the same cmake: `-DCMAKE_TOOLCHAIN_FILE`
-of Emscripten's own for the page, and of a clang-23 NDK made from
-`minimal-android-ndk.cpp` for Android (which `.github/workflows/android.yml`
-does). The APK is the artifact that build publishes: `cmake/android-apk.cmake`
-links the manifest of `android/AndroidManifest.xml` against the platform's own
-resource package, and has the activity's classes written out by a script of the
-SDL fork's -- no Java is compiled here, that script emits a dex itself --
-`tools/android_apk.py` puts those two and every library they load with into an
-archive, which `zipalign` lines up and `apksigner` signs. One key of this
-build's own is made for it, so what an Android refuses -- an APK no key
-was put to -- is not what comes out. There is one installable per ABI, and
-each named with the commit it was built from: 64-bit ARM, and the 32-bit ARM
-a great many phones still are. They are the `progressive-chat-android-*` artifact of the newest android run:
+Heavy cross-compilation (iOS/iPadOS 15+ arm64, Android arm64-v8a/armeabi-v7a, Linux x86_64/arm64, macOS, Windows, and WebAssembly) runs automatically in GitHub Actions workflows under `.github/workflows/`.
 
-<https://github.com/progressive-chat/progressive-chat/actions/workflows/android.yml>
-
-The page is its own four files beside the linked client: `web/index.html`,
-the element skiff writes the window into, `web/bootstrap.js`, which isolates
-the page and loads the client, and `web/worker.js`, the service worker that
-answers the isolation headers -- the client is linked with threads, and threads
-are not a page's to have without them, which a host that only serves files
-cannot say. `tools/package_web.py` puts the four and the client together into
-one directory, named by what the client is made of so a page left open
-does not keep one that has been replaced.
+---
 
 ## License
 
-Two licenses, said file by file in every one's first line:
-
-- **`AGPL-3.0-only`** -- the infrastructure of this repository: the model, the
-  settings, the palettes, the program, the build and its scripts (`LICENSE`).
-- **`GPL-3.0-only`** -- the files that draw the interface as Agora draws it
-  (`LICENSE-GPL-3.0`), which follow Agora's own terms.
-
-The whole is therefore **GPL v3**, and only GPL v3: nothing here may be used
-under any later version of either, and nothing here is dual-licensed.
-
-The icon the app carries (`android/icon-source.png`, cut to every density and
-both shapes by `tools/make_icons.py`) is progressive-chat's own: the picture
-`progressive-chat/progressive-android` ships. The one the page carries with it
-(`web/icon.svg`) is not it yet.
-
-The one thing here that is neither is `fonts/`: Open Sans, regular and
-semibold, embedded in the binary as every piece of text in the window is
-drawn with them, and licensed to anyone under the SIL Open Font License 1.1
-(`fonts/OFL`), which is compatible with both.
-
-## Thanks
-
-The stack is [mux](https://github.com/j4niwzis/mux)'s, and the way this build
-is written -- the modules, their partitions, cmake-everywhere, one `std` in
-the whole build -- is learned from it. The interface is drawn from
-[Agora](https://github.com/MaurerAnton/agora)'s.
+Licensed under the **GNU Affero General Public License v3.0 only** (`AGPL-3.0-only`). See [LICENSE](LICENSE).

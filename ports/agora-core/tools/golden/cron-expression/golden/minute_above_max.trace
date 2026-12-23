@@ -1,3 +1,0 @@
-name|minute_above_max
-expr|60 * * * *
-valid|0

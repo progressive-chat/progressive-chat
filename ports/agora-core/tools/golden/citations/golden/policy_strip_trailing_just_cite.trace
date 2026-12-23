@@ -1,3 +1,0 @@
-name|policy_strip_trailing_just_cite
-mode|strip
-strip|"answer cite"

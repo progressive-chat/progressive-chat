@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// pchat.core.model -- Unified multi-protocol and agentic domain model.
+export module pchat.core.model;
+
+import std;
+import pchat.core.types;
+
+export namespace pchat::core {
+
+struct reaction_group {
+  std::string key;  // Emoji or custom MSC2545 mxc:// shortcode.
+  std::vector<user_id> senders;
+  bool self_reacted = false;
+};
+
+struct edit_revision {
+  event_id revision_event_id;
+  std::string body;
+  moment edited_at = 0;
+};
+
+struct link_preview {
+  std::string url;
+  std::string title;
+  std::string description;
+  std::string site_name;
+  std::string image_mxc;
+  bool embedded_encrypted = false;  // MSC4095 client-side preview.
+};
+
+struct agent_tool_trace {
+  std::string call_id;
+  std::string tool_name;
+  std::string arguments_summary;
+  std::string result_summary;
+  std::int64_t duration_ms = 0;
+  bool succeeded = true;
+};
+
+struct agent_turn_meta {
+  std::string model_id;
+  std::string harness_profile;
+  std::string thinking_text;
+  std::int64_t thinking_ms = 0;
+  std::uint32_t input_tokens = 0;
+  std::uint32_t output_tokens = 0;
+  std::vector<agent_tool_trace> tool_calls;
+  bool thinking_expanded = false;
+};
+
+enum class message_kind : std::uint8_t {
+  text = 0,
+  notice = 1,
+  emote = 2,
+  media = 3,
+  poll = 4,
+  location = 5,
+  state = 6,
+  agent_response = 7,
+  agent_diff = 8,
+  agent_terminal = 9,
+  redacted = 10,
+};
+
+struct timeline_event {
+  event_id id;
+  room_id room;
+  user_id sender;
+  std::string sender_display_name;
+  message_kind kind = message_kind::text;
+  std::string body;
+  std::string formatted_html;
+  moment origin_server_ts = 0;
+  moment local_backdate_ts = 0;  // Preserved when queued offline.
+  delivery_state delivery = delivery_state::synced;
+  bool outgoing = false;
+  bool encrypted = false;
+  bool spoiler = false;
+  std::string spoiler_reason;
+  std::optional<event_id> reply_to;
+  std::optional<thread_id> thread_root;
+  std::vector<user_id> intentional_mentions;  // MSC3952
+  bool mentions_room = false;
+  std::vector<reaction_group> reactions;
+  std::vector<edit_revision> edit_history;  // AyuGram / mux style edit history
+  std::vector<link_preview> previews;
+  std::optional<agent_turn_meta> agent_meta;
+};
+
+struct power_levels {
+  std::int32_t users_default = 0;
+  std::int32_t events_default = 0;
+  std::int32_t state_default = 50;
+  std::int32_t ban = 50;
+  std::int32_t kick = 50;
+  std::int32_t redact = 50;
+  std::int32_t invite = 0;
+  std::map<std::string, std::int32_t, std::less<>> users;
+
+  [[nodiscard]] std::int32_t level_of(std::string_view uid) const noexcept {
+    auto it = users.find(uid);
+    return it == users.end() ? users_default : it->second;
+  }
+
+  [[nodiscard]] bool can_send(std::string_view uid) const noexcept {
+    return level_of(uid) >= events_default;
+  }
+
+  [[nodiscard]] bool can_redact(std::string_view uid) const noexcept {
+    return level_of(uid) >= redact;
+  }
+
+  [[nodiscard]] bool can_kick(std::string_view uid) const noexcept {
+    return level_of(uid) >= kick;
+  }
+
+  [[nodiscard]] bool can_ban(std::string_view uid) const noexcept {
+    return level_of(uid) >= ban;
+  }
+};
+
+struct room_summary {
+  room_id id;
+  account_id account;
+  protocol_kind protocol = protocol_kind::matrix;
+  room_kind kind = room_kind::group;
+  std::string name;
+  std::string canonical_alias;
+  std::string topic_plain;
+  std::string topic_html;  // MSC3765 rich topic
+  std::string last_preview;
+  moment last_activity_ts = 0;
+  std::uint32_t unread_count = 0;
+  std::uint32_t highlight_count = 0;
+  std::uint32_t thread_unread_count = 0;
+  std::uint32_t member_count = 0;
+  bool pinned = false;
+  bool favourite = false;
+  bool low_priority = false;
+  bool has_draft = false;
+  encryption_state encryption = encryption_state::none;
+  notification_level notifications = notification_level::all_messages;
+  std::vector<space_id> parent_spaces;
+  std::vector<event_id> pinned_events;
+  std::vector<std::string> typing_users;
+  power_levels powers;
+  // Agentic room metadata when protocol == protocol_kind::agent.
+  std::string active_model;
+  std::string harness_profile;
+  std::uint32_t context_used_tokens = 0;
+  std::uint32_t context_limit_tokens = 200'000;
+};
+
+struct account_profile {
+  account_id id;
+  protocol_kind protocol = protocol_kind::matrix;
+  user_id self_user;
+  std::string display_name;
+  std::string homeserver_or_endpoint;
+  std::string device_id;
+  bool enabled = true;
+  bool connected = false;
+  transport_proxy_kind proxy_kind = transport_proxy_kind::direct;
+  std::string proxy_uri;
+  notification_level notifications = notification_level::all_messages;
+};
+
+struct space_node {
+  space_id id;
+  std::string name;
+  std::string icon_label;
+  std::optional<space_id> parent;
+  std::vector<room_id> child_rooms;
+  std::uint32_t unread_count = 0;
+  std::uint32_t highlight_count = 0;
+};
+
+struct chat_store {
+  std::vector<account_profile> accounts;
+  std::vector<space_node> spaces;
+  std::vector<room_summary> rooms;
+  std::map<std::string, std::vector<timeline_event>, std::less<>> timelines;
+  std::map<std::string, std::string, std::less<>> drafts;
+  std::vector<timeline_event> offline_outbox;
+  std::optional<room_id> active_room;
+  std::optional<space_id> active_space;
+  moment last_list_refresh_ts = 0;
+
+  [[nodiscard]] const room_summary *find_room(std::string_view rid) const noexcept {
+    for (const auto &r : rooms)
+      if (r.id.value == rid)
+        return &r;
+    return nullptr;
+  }
+
+  [[nodiscard]] room_summary *find_room(std::string_view rid) noexcept {
+    for (auto &r : rooms)
+      if (r.id.value == rid)
+        return &r;
+    return nullptr;
+  }
+
+  [[nodiscard]] const std::vector<timeline_event> *timeline_of(
+      std::string_view rid) const noexcept {
+    auto it = timelines.find(rid);
+    return it == timelines.end() ? nullptr : &it->second;
+  }
+
+  void append_event(timeline_event ev) {
+    const std::string key = ev.room.value;
+    if (auto *room = find_room(key)) {
+      room->last_preview = ev.kind == message_kind::redacted ? "Message redacted" : ev.body;
+      room->last_activity_ts = std::max(room->last_activity_ts, ev.origin_server_ts);
+    }
+    if (ev.delivery == delivery_state::offline_queued)
+      offline_outbox.push_back(ev);
+    timelines[key].push_back(std::move(ev));
+  }
+
+  // Deterministic Voyage / Progressive-Android inspired room comparator:
+  // pinned > favourite > unread highlight > unread > recent activity > name.
+  void sort_rooms() {
+    std::ranges::sort(rooms, [](const room_summary &a, const room_summary &b) {
+      if (a.pinned != b.pinned)
+        return a.pinned > b.pinned;
+      if (a.favourite != b.favourite)
+        return a.favourite > b.favourite;
+      if (a.low_priority != b.low_priority)
+        return a.low_priority < b.low_priority;
+      if (a.last_activity_ts != b.last_activity_ts)
+        return a.last_activity_ts > b.last_activity_ts;
+      return a.name < b.name;
+    });
+  }
+};
+
+}  // namespace pchat::core

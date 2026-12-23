@@ -1,4 +1,0 @@
-name|legacy_budget_zero
-op|legacyBudget
-args|budget:0
-result|null

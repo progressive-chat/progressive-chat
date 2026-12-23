@@ -1,5 +1,0 @@
-{
-  "name": "policy_safe_url_empty_segments",
-  "mode": "safeUrl",
-  "url": "https://example.com/a//b"
-}

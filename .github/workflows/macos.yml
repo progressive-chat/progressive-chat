@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: macOS (arm64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/macos.yml'
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macos (arm64)
+    runs-on: macos-15
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cached toolchain downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pchat-macos-toolchain
+          key: toolchain-macos-cmake-4.4.4-gn-v1
+      - name: Install LLVM 23, CMake 4.4.4, Ninja, and gn
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm ninja || true
+          llvm="$(brew --prefix llvm)"
+          mkdir -p "$HOME/.cache/pchat-macos-toolchain"
+          cmake_dir="$HOME/.cache/pchat-macos-toolchain/cmake-4.4.4-macos-universal"
+          if [ ! -x "$cmake_dir/CMake.app/Contents/bin/cmake" ]; then
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o "$HOME/.cache/pchat-macos-toolchain/cmake.tar.gz" \
+              "https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-macos-universal.tar.gz"
+            tar xzf "$HOME/.cache/pchat-macos-toolchain/cmake.tar.gz" \
+              -C "$HOME/.cache/pchat-macos-toolchain"
+          fi
+          gn="$HOME/.cache/pchat-macos-toolchain/gn-mac-arm64"
+          if [ ! -x "$gn" ]; then
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o "$HOME/.cache/pchat-macos-toolchain/gn.zip" \
+              "https://chrome-infra-packages.appspot.com/dl/gn/gn/mac-arm64/+/latest"
+            python3 -c "import zipfile; zipfile.ZipFile('$HOME/.cache/pchat-macos-toolchain/gn.zip').extract('gn', '$HOME/.cache/pchat-macos-toolchain/gn-unpacked')"
+            install -m 755 "$HOME/.cache/pchat-macos-toolchain/gn-unpacked/gn" "$gn"
+          fi
+          sudo mkdir -p /usr/local/bin
+          sudo ln -sf "$gn" /usr/local/bin/gn
+          echo "$llvm/bin" >> "$GITHUB_PATH"
+          echo "$cmake_dir/CMake.app/Contents/bin" >> "$GITHUB_PATH"
+          echo "PCHAT_LLVM_PREFIX=$llvm" >> "$GITHUB_ENV"
+      - name: Configure and build macOS arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$PCHAT_LLVM_PREFIX"
+          json="$(find -L "$llvm" -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
+          linker_flags="-arch arm64 -nostdlib++"
+          if [ -f "$llvm/lib/c++/libc++.a" ] && [ -f "$llvm/lib/c++/libc++abi.a" ]; then
+            linker_flags="$linker_flags $llvm/lib/c++/libc++.a $llvm/lib/c++/libc++abi.a"
+          else
+            linker_flags="$linker_flags -L$llvm/lib/c++ -L$llvm/lib/unwind -lc++ -lc++abi"
+          fi
+          cmake -S . -B build-macos-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_C_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_C_COMPILER="$llvm/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+            -DCMAKE_C_FLAGS="-arch arm64" \
+            -DCMAKE_CXX_FLAGS="-arch arm64 -stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY -nostdinc++ -isystem $llvm/include/c++/v1" \
+            -DCMAKE_EXE_LINKER_FLAGS="$linker_flags" \
+            -DCMAKE_CXX_STDLIB_MODULES_JSON="$json" \
+            -DCME_SYSTEM=NEVER \
+            -DPKG_CONFIG_EXECUTABLE=/usr/bin/false \
+            -DPCHAT_GL=OFF \
+            -DPCHAT_TESTS=ON \
+            -DPCHAT_REVISION="$(git rev-parse --short=12 HEAD)"
+          cmake --build build-macos-arm64 --target pchat-tests progressive-chat --parallel 4
+          ctest --test-dir build-macos-arm64 --output-on-failure

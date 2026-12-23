@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 CMakeLists.txt.user
 *.user
 /build/
@@ -10,16 +11,11 @@ CMakeLists.txt.user
 /.vscode/
 compile_commands.json
 /cme-lock.json
-/build-android*/
-/android/smoke/cme-lock.json
 __pycache__/
 *.pyc
 *.swp
 .DS_Store
-session.db
-session.db-shm
-session.db-wal
+*.db
+*.db-shm
+*.db-wal
 *.log
-
-# downloaded CI artifacts (github-pages build), never source
-art5/

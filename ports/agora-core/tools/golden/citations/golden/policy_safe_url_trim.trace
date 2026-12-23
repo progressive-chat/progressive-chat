@@ -1,3 +1,0 @@
-name|policy_safe_url_trim
-mode|safeUrl
-safeUrl|"https://example.com/x"

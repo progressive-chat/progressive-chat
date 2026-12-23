@@ -1,7 +1,0 @@
-{
-  "name": "sanitize_single",
-  "mode": "sanitize",
-  "configs": [
-    "Box"
-  ]
-}

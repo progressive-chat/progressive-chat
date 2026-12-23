@@ -1,1 +1,0 @@
-{"op":"output_cursor","scenario":{"op":"output_cursor","payloads":["{\"output\":\"def\",\"output_bytes\":6}"]},"outcome":{"updates":[{"delta":"def","lost_bytes":3}]}}

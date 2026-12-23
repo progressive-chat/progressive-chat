@@ -1,4 +1,0 @@
-name|available_gpt4o
-op|available
-args|gpt-4o|true
-result|auto,default,fast

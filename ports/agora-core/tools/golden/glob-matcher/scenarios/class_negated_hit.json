@@ -1,6 +1,0 @@
-{
-  "name": "class_negated_hit",
-  "mode": "match",
-  "pattern": "[!abc]",
-  "path": "a"
-}

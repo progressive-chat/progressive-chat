@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+ZERO="0000000000000000000000000000000000000000"
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "${local_sha}" = "${ZERO}" ]; then
+    continue
+  fi
+  if [ "${remote_sha}" = "${ZERO}" ]; then
+    RANGE="${local_sha}"
+  else
+    RANGE="${remote_sha}..${local_sha}"
+  fi
+  python3 "${ROOT}/tools/check_english_only.py" --repo-root "${ROOT}" --commit-range "${RANGE}"
+done

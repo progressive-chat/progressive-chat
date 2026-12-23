@@ -1,4 +1,0 @@
-name|gemini_thinking_level_form
-mode|factory
-contents|[{"role":"user","parts":[{"text":"Hi"}]}]
-body|{"contents":[{"role":"user","parts":[{"text":"Hi"}]}],"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}}}

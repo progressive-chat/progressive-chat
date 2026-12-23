@@ -1,5 +1,0 @@
-name|term_token_cap_anthropic
-mode|termination
-truncated|1
-retryable|0
-error|outputTruncated|OpenAI|max_tokens

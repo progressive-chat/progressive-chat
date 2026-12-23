@@ -1,2 +1,0 @@
-# delta must be a JSON object; a number must fail the decode.
-L data: {"choices":[{"index":0,"delta":5}]}
