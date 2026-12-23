@@ -331,7 +331,7 @@ class live_worker {
       req = agent::client::build_anthropic_http(c.provider.base_url, c.provider.secret,
                                                 c.provider.model_id, preamble, c.turns);
     } else if (c.provider.kind == ai_provider_kind::agyremote) {
-      const std::string prompt = c.turns.empty() ? "" : c.turns.back().content;
+      const std::string prompt = c.turns.empty() ? "" : c.turns.back().text;
       core::json::object obj;
       obj.insert_or_assign("prompt", core::json::value(prompt));
       obj.insert_or_assign("model", core::json::value(c.provider.model_id));
@@ -398,7 +398,7 @@ struct runtime_state {
   proto::matrix::sync_metrics sync_stats{};
   ai_provider_config provider{};
   agent::agent_session_config agent_cfg{};
-  store::offline_outbox outbox{};
+  store::outbox_queue outbox{};
   std::string status_banner = "Offline | Direct";
 
   void refresh_banner() {
@@ -418,7 +418,7 @@ struct runtime_state {
     }
     s += " | AI: ";
     s += provider_name(provider.kind);
-    if (!outbox.empty())
+    if (outbox.size() > 0)
       s += " | Outbox: " + std::to_string(outbox.size());
     status_banner = std::move(s);
   }
@@ -466,21 +466,23 @@ struct command_reply {
       rt.proxy = {};
     } else if (mode == "tor") {
       rt.proxy.kind = core::transport_proxy_kind::tor;
-      rt.proxy.host = args.size() > 1 ? args[1] : "127.0.0.1";
-      rt.proxy.port = args.size() > 2 ? parse_port_or(args[2], 9050) : 9050;
-      rt.proxy.tor_stream_isolation = true;
+      rt.proxy.proxy_host = args.size() > 1 ? args[1] : "127.0.0.1";
+      rt.proxy.proxy_port = args.size() > 2 ? parse_port_or(args[2], 9050) : 9050;
+      rt.proxy.tor_socks_port = rt.proxy.proxy_port;
+      rt.proxy.auto_route_onion = true;
     } else if (mode == "socks5") {
       rt.proxy.kind = core::transport_proxy_kind::socks5;
-      rt.proxy.host = args.size() > 1 ? args[1] : "127.0.0.1";
-      rt.proxy.port = args.size() > 2 ? parse_port_or(args[2], 1080) : 1080;
+      rt.proxy.proxy_host = args.size() > 1 ? args[1] : "127.0.0.1";
+      rt.proxy.proxy_port = args.size() > 2 ? parse_port_or(args[2], 1080) : 1080;
     } else if (mode == "http") {
       rt.proxy.kind = core::transport_proxy_kind::http;
-      rt.proxy.host = args.size() > 1 ? args[1] : "127.0.0.1";
-      rt.proxy.port = args.size() > 2 ? parse_port_or(args[2], 8080) : 8080;
+      rt.proxy.proxy_host = args.size() > 1 ? args[1] : "127.0.0.1";
+      rt.proxy.proxy_port = args.size() > 2 ? parse_port_or(args[2], 8080) : 8080;
     } else if (mode == "i2p") {
       rt.proxy.kind = core::transport_proxy_kind::i2p;
-      rt.proxy.host = args.size() > 1 ? args[1] : "127.0.0.1";
-      rt.proxy.port = args.size() > 2 ? parse_port_or(args[2], 4444) : 4444;
+      rt.proxy.proxy_host = args.size() > 1 ? args[1] : "127.0.0.1";
+      rt.proxy.proxy_port = args.size() > 2 ? parse_port_or(args[2], 4444) : 4444;
+      rt.proxy.i2p_http_port = rt.proxy.proxy_port;
     } else {
       return {true, "Unknown proxy mode: " + mode};
     }
@@ -495,7 +497,7 @@ struct command_reply {
     if (h == "freehand")
       rt.agent_cfg.profile = agent::harness_profile::freehand;
     else if (h == "claude" || h == "structured")
-      rt.agent_cfg.profile = agent::harness_profile::structured_claude;
+      rt.agent_cfg.profile = agent::harness_profile::structured;
     else if (h == "opencode")
       rt.agent_cfg.profile = agent::harness_profile::opencode;
     else if (h == "hermes")
@@ -545,7 +547,11 @@ struct command_reply {
   }
 
   if (cmd == "search") {
-    const auto hits = store::search_room_events(chat, room.value, parsed->args);
+    const auto *tl = chat.timeline_of(room.value);
+    if (!tl)
+      return {true, "Search returned 0 matches for: " + parsed->args};
+    const auto q = store::parse_search_query(parsed->args);
+    const auto hits = store::search_timeline(*tl, q);
     if (hits.empty())
       return {true, "Search returned 0 matches for: " + parsed->args};
     std::string summary = "Search (" + std::to_string(hits.size()) + " match";
@@ -556,28 +562,45 @@ struct command_reply {
     for (std::size_t i = 0; i < shown; ++i) {
       if (i > 0)
         summary += " | ";
-      summary += hits[i].sender + ": " + hits[i].excerpt;
+      std::string snippet = hits[i]->body;
+      if (snippet.size() > 48)
+        snippet = snippet.substr(0, 45) + "...";
+      summary += hits[i]->sender_display_name + ": " + snippet;
     }
     return {true, summary};
   }
 
   if (cmd == "export") {
+    const auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "Room not found: " + room.value};
+    const auto *tl = chat.timeline_of(room.value);
+    const std::span<const core::timeline_event> evs =
+        tl ? std::span<const core::timeline_event>(*tl) : std::span<const core::timeline_event>{};
     const bool as_txt = !args.empty() && args[0] == "txt";
     const std::string exported =
-        as_txt ? store::export_room_text(chat, room.value) : store::export_room_json(chat, room.value);
+        as_txt ? store::export_room_text(*rs, evs) : store::export_room_json(*rs, evs);
     return {true, "Exported " + std::to_string(exported.size()) + " bytes (" +
                       (as_txt ? "TXT" : "JSON") + ") for " + room.value};
   }
 
   if (cmd == "vault") {
     const std::string pass = args.size() > 1 ? args[1] : "progressive-chat-session";
-    const std::string payload = store::export_room_json(chat, room.value);
+    const auto *rs = chat.find_room(room.value);
+    const auto *tl = chat.timeline_of(room.value);
+    const std::span<const core::timeline_event> evs =
+        tl ? std::span<const core::timeline_event>(*tl) : std::span<const core::timeline_event>{};
+    const std::string payload = rs ? store::export_room_json(*rs, evs) : std::string("{}");
     const std::array<std::uint8_t, 16> salt = {0x50, 0x43, 0x56, 0x31, 0x11, 0x22, 0x33, 0x44,
                                                0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC};
-    const auto sealed = store::seal_vault(pass, salt, payload);
-    const auto opened = store::open_vault(pass, sealed);
+    const std::span<const std::uint8_t> plain_bytes(
+        reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size());
+    const auto sealed = store::seal_vault(plain_bytes, pass, salt);
+    const auto opened = store::open_vault(sealed, pass);
+    const bool ok = opened.has_value() && opened->size() == plain_bytes.size() &&
+                    std::equal(opened->begin(), opened->end(), plain_bytes.begin());
     return {true, "PCV1 vault sealed " + std::to_string(sealed.size()) + " bytes (verify=" +
-                      (opened && *opened == payload ? "OK" : "FAIL") + ")"};
+                      (ok ? "OK" : "FAIL") + ")"};
   }
 
   return {};

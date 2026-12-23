@@ -27,11 +27,14 @@ extern "C" const char *pchat_ios_core_version(void) {
     wm.apply_chat_agent_radio_preset("!prog:matrix", "agent:pchat-core");
     const auto u = pchat::net::parse_url("https://progressive.chat/_matrix/client/v3/sync");
     const std::array<std::uint8_t, 16> salt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    const auto sealed = pchat::store::seal_vault("ios-probe", salt, "ok");
-    const auto opened = pchat::store::open_vault("ios-probe", sealed);
+    static constexpr std::array<std::uint8_t, 2> kProbe = {'o', 'k'};
+    const auto sealed = pchat::store::seal_vault(kProbe, "ios-probe", salt);
+    const auto opened = pchat::store::open_vault(sealed, "ios-probe");
+    const bool vault_ok = opened.has_value() && opened->size() == 2 &&
+                          (*opened)[0] == 'o' && (*opened)[1] == 'k';
     return std::string(pchat::version_string()) + " | panes=" + std::to_string(wm.leaf_count()) +
            " | tls=" + (pchat::net::tls_supported() ? "openssl3" : "off") +
-           " | vault=" + (opened && *opened == "ok" ? "ok" : "bad") +
+           " | vault=" + (vault_ok ? "ok" : "bad") +
            " | url=" + (u.valid ? "ok" : "bad") +
            " | accent=" + std::to_string(pal.accent);
   }();
