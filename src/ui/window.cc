@@ -52,10 +52,10 @@ struct icon_button : scene::Node {
   nodes::Icon glyph{icons::plus(), 0u};
 
   explicit icon_button(nodes::IconShape shape = icons::plus()) : glyph(std::move(shape), 0u) {
-    glyph.apply({.width = 16.0f,
-                 .height = 16.0f,
-                 .anchor = scene::anchor::kCentre,
-                 .origin = scene::anchor::kCentre});
+    glyph.apply({.anchor = scene::anchor::kCentre,
+                 .origin = scene::anchor::kCentre,
+                 .width = 16.0f,
+                 .height = 16.0f});
   }
 
   [[nodiscard]] bool acceptsInput() const { return true; }
@@ -156,9 +156,9 @@ struct room_row_node : scene::Node {
     this->apply({.anchor = scene::anchor::kTopLeft,
                  .x = x,
                  .y = y,
-                 .relativeSize = scene::axes::kNone,
                  .width = w,
                  .height = 62.0f,
+                 .relativeSize = scene::axes::kNone,
                  .visible = true});
     hit.bind(q, app::select_room{room.id},
              {.fill = true, .background = selected ? pal.surface_raised : 0u});
@@ -243,9 +243,9 @@ struct message_row_node : scene::Node {
     this->apply({.anchor = scene::anchor::kTopLeft,
                  .x = margin,
                  .y = y,
-                 .relativeSize = scene::axes::kNone,
                  .width = box_w,
                  .height = row_h,
+                 .relativeSize = scene::axes::kNone,
                  .visible = true});
 
     if (is_agent) {
@@ -345,9 +345,9 @@ struct classic_composer : scene::Node {
     this->apply({.anchor = scene::anchor::kTopLeft,
                  .x = x,
                  .y = y,
-                 .relativeSize = scene::axes::kNone,
                  .width = w,
                  .height = 50.0f,
+                 .relativeSize = scene::axes::kNone,
                  .visible = true});
     bg.setColour(pal.composer_bg);
     top_divider.setColour(pal.divider);
@@ -436,9 +436,9 @@ struct wm_pane_node : scene::Node {
     this->apply({.anchor = scene::anchor::kTopLeft,
                  .x = pane.bounds.x,
                  .y = pane.bounds.y,
-                 .relativeSize = scene::axes::kNone,
                  .width = pane.bounds.w,
                  .height = pane.bounds.h,
+                 .relativeSize = scene::axes::kNone,
                  .visible = true});
     bg.setColour(pal.canvas);
     header.setColour(pal.toolbar);
@@ -562,6 +562,10 @@ struct wm_pane_node : scene::Node {
   }
 };
 
+struct divider_bar : nodes::Box<> {
+  divider_bar() : nodes::Box<>(0u) {}
+};
+
 // Complete Voyage + Quasi-WM application window.
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
@@ -582,7 +586,7 @@ struct voyage_window : scene::Node {
   std::array<room_row_node, kMaxRooms> room_rows{};
 
   std::array<wm_pane_node, kMaxPanes> panes{};
-  std::array<nodes::Box<>, kMaxDividers> dividers{};
+  std::array<divider_bar, kMaxDividers> dividers{};
   classic_composer composer{};
 
   voyage_window() {
@@ -651,25 +655,25 @@ struct voyage_window : scene::Node {
     spaces_rail.apply({.anchor = scene::anchor::kTopLeft,
                        .x = 0.0f,
                        .y = top_h,
-                       .relativeSize = scene::axes::kNone,
                        .width = rail_w,
                        .height = h - top_h,
+                       .relativeSize = scene::axes::kNone,
                        .background = pal.rail,
                        .visible = show_nav});
     sidebar_bg.apply({.anchor = scene::anchor::kTopLeft,
                       .x = rail_w,
                       .y = top_h,
-                      .relativeSize = scene::axes::kNone,
                       .width = list_w,
                       .height = h - top_h,
+                      .relativeSize = scene::axes::kNone,
                       .background = pal.sidebar,
                       .visible = show_nav});
     sidebar_divider.apply({.anchor = scene::anchor::kTopLeft,
                            .x = rail_w + list_w - 1.0f,
                            .y = top_h,
-                           .relativeSize = scene::axes::kNone,
                            .width = 1.0f,
                            .height = h - top_h,
+                           .relativeSize = scene::axes::kNone,
                            .background = pal.divider,
                            .visible = show_nav});
     sidebar_heading.setVisible(show_nav);
@@ -743,9 +747,9 @@ struct voyage_window : scene::Node {
       dividers[i].apply({.anchor = scene::anchor::kTopLeft,
                          .x = div.bounds.x,
                          .y = div.bounds.y,
-                         .relativeSize = scene::axes::kNone,
                          .width = div.bounds.w,
                          .height = div.bounds.h,
+                         .relativeSize = scene::axes::kNone,
                          .background = pal.wm_divider,
                          .visible = true});
     }
