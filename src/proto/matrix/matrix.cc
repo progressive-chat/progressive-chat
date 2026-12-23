@@ -223,4 +223,142 @@ inline void apply_rich_topic(core::room_summary &room, const json::value &conten
   return content;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 5: MSC3381 Polls, MSC3488 Locations, and Draupnir Policy Rules
+// ---------------------------------------------------------------------------
+
+struct poll_answer {
+  std::string id;
+  std::string text;
+};
+
+struct poll_state {
+  core::event_id poll_event_id;
+  std::string question;
+  std::uint32_t max_selections = 1;
+  bool disclosed = true;
+  bool closed = false;
+  std::vector<poll_answer> answers;
+  std::map<std::string, std::pair<core::moment, std::vector<std::string>>> votes_by_user;
+
+  void record_vote(std::string_view sender, core::moment ts, std::vector<std::string> answer_ids) {
+    if (closed)
+      return;
+    if (answer_ids.size() > max_selections)
+      answer_ids.resize(max_selections);
+    auto it = votes_by_user.find(std::string(sender));
+    if (it == votes_by_user.end() || ts >= it->second.first)
+      votes_by_user.insert_or_assign(std::string(sender), std::make_pair(ts, std::move(answer_ids)));
+  }
+
+  void retract_vote(std::string_view sender) { votes_by_user.erase(std::string(sender)); }
+
+  [[nodiscard]] std::map<std::string, std::size_t> tally() const {
+    std::map<std::string, std::size_t> counts;
+    for (const auto &a : answers)
+      counts[a.id] = 0;
+    for (const auto &[user, vote] : votes_by_user) {
+      for (const auto &aid : vote.second)
+        if (counts.contains(aid))
+          ++counts[aid];
+    }
+    return counts;
+  }
+};
+
+[[nodiscard]] inline std::optional<poll_state> parse_poll_start(const json::value &ev) {
+  const std::string_view type = ev.string_at("type", "");
+  if (type != "m.poll.start" && type != "org.matrix.msc3381.poll.start")
+    return std::nullopt;
+  const json::value *content = ev.find("content");
+  if (!content)
+    return std::nullopt;
+  const json::value *poll = content->find("m.poll");
+  if (!poll)
+    poll = content->find("org.matrix.msc3381.poll.start");
+  if (!poll || !poll->is_object())
+    return std::nullopt;
+
+  poll_state out;
+  out.poll_event_id = core::event_id{std::string(ev.string_at("event_id", ""))};
+  out.max_selections = static_cast<std::uint32_t>(std::max<std::int64_t>(1, poll->int_at("max_selections", 1)));
+  out.disclosed = poll->string_at("kind", "m.poll.disclosed") != "m.poll.undisclosed";
+  if (const json::value *q = poll->find("question"); q && q->is_object())
+    out.question = std::string(q->string_at("m.text", q->string_at("org.matrix.msc1767.text", q->string_at("body", ""))));
+  if (const json::value *ans = poll->find("answers"); ans && ans->is_array()) {
+    for (const auto &a : *ans->as_array()) {
+      const std::string id(a.string_at("id", ""));
+      const std::string txt(a.string_at("m.text", a.string_at("org.matrix.msc1767.text", "")));
+      if (!id.empty())
+        out.answers.push_back({id, txt});
+    }
+  }
+  return out.question.empty() || out.answers.empty() ? std::nullopt : std::optional<poll_state>(std::move(out));
+}
+
+struct geo_location {
+  double latitude = 0.0;
+  double longitude = 0.0;
+  double uncertainty_meters = 0.0;
+  bool valid = false;
+};
+
+// Parse RFC 5870 / MSC3488 geo URI (`geo:52.5200,13.4050;u=12.5`).
+[[nodiscard]] inline geo_location parse_geo_uri(std::string_view uri) {
+  geo_location out;
+  if (!uri.starts_with("geo:"))
+    return out;
+  uri.remove_prefix(4);
+  const std::size_t semi = uri.find(';');
+  const std::string_view coords = semi == std::string_view::npos ? uri : uri.substr(0, semi);
+  const std::size_t comma = coords.find(',');
+  if (comma == std::string_view::npos)
+    return out;
+  auto parse_num = [](std::string_view s, double &dst) -> bool {
+    const std::string tmp(s);
+    char *end = nullptr;
+    dst = std::strtod(tmp.c_str(), &end);
+    return end != tmp.c_str() && *end == '\0';
+  };
+  if (!parse_num(coords.substr(0, comma), out.latitude) ||
+      !parse_num(coords.substr(comma + 1), out.longitude))
+    return out;
+  if (semi != std::string_view::npos) {
+    const std::string_view params = uri.substr(semi + 1);
+    if (const std::size_t u = params.find("u="); u != std::string_view::npos) {
+      const std::size_t end = params.find(';', u + 2);
+      const std::string_view uv =
+          end == std::string_view::npos ? params.substr(u + 2) : params.substr(u + 2, end - (u + 2));
+      (void)parse_num(uv, out.uncertainty_meters);
+    }
+  }
+  out.valid = out.latitude >= -90.0 && out.latitude <= 90.0 &&
+              out.longitude >= -180.0 && out.longitude <= 180.0;
+  return out;
+}
+
+// Draupnir / Mjolnir policy glob matcher (`*` and `?` wildcards for m.policy.rule.*).
+[[nodiscard]] inline bool policy_glob_match(std::string_view pattern,
+                                            std::string_view entity) noexcept {
+  std::size_t pi = 0, ei = 0;
+  std::size_t star_p = std::string_view::npos, star_e = 0;
+  while (ei < entity.size()) {
+    if (pi < pattern.size() && (pattern[pi] == '?' || pattern[pi] == entity[ei])) {
+      ++pi;
+      ++ei;
+    } else if (pi < pattern.size() && pattern[pi] == '*') {
+      star_p = pi++;
+      star_e = ei;
+    } else if (star_p != std::string_view::npos) {
+      pi = star_p + 1;
+      ei = ++star_e;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.size() && pattern[pi] == '*')
+    ++pi;
+  return pi == pattern.size();
+}
+
 }  // namespace pchat::proto::matrix

@@ -11,13 +11,17 @@ import pchat.core.types;
 export namespace pchat::agent {
 
 enum class harness_profile : std::uint8_t {
-  freehand = 0,     // Bitter Lesson: single shell tool, minimal prompt, model-managed context
-  structured = 1,   // Claude Code style: typed tools, hooks, permissions, worktrees
-  opencode = 2,     // Plan/Build/Explore modes, LSP-aware, git snapshots, doom-loop guard
-  hermes = 3,       // Cross-session episodic/semantic memory, self-evolving skills, cron
-  antigravity = 4,  // Multi-agent subagents, swarms, artifacts, agyremote/custom-models
-  codex = 5,        // Sandboxed exec, apply_patch diffs, approval tiers, Responses API
+  freehand = 0,          // Bitter Lesson: single shell tool, minimal prompt, model-managed context
+  structured = 1,        // Claude Code style: typed tools, hooks, permissions, worktrees
+  opencode = 2,          // Plan/Build/Explore modes, LSP-aware, git snapshots, doom-loop guard
+  hermes = 3,            // Cross-session episodic/semantic memory, self-evolving skills, cron
+  antigravity = 4,       // Multi-agent subagents, swarms, artifacts, agyremote/custom-models
+  codex = 5,             // Sandboxed exec, apply_patch diffs, approval tiers, Responses API
+  deepseek = 6,          // Cordis scoped plugins, append-only log, Rounds/Steps, immutable prefix cache
+  progressive_ultra = 7, // Zero-flaw synthesis of all harnesses (Cordis + anti-CVE + LSP/MCP + Hermes)
 };
+
+inline constexpr std::uint8_t kHarnessProfileCount = 8;
 
 [[nodiscard]] constexpr std::string_view harness_name(harness_profile p) noexcept {
   switch (p) {
@@ -33,6 +37,10 @@ enum class harness_profile : std::uint8_t {
       return "Antigravity";
     case harness_profile::codex:
       return "Codex";
+    case harness_profile::deepseek:
+      return "DeepSeek-Hardened";
+    case harness_profile::progressive_ultra:
+      return "Progressive-Ultra";
   }
   return "Unknown";
 }
@@ -223,6 +231,14 @@ struct agent_session_config {
     case harness_profile::structured:
       return "You operate in Structured Coding mode with PreToolUse/PostToolUse hooks, "
              "hierarchical project instructions, and verified test loops.";
+    case harness_profile::deepseek:
+      return "You operate in Hardened DeepSeek mode: Cordis-scoped plugins, append-only session "
+             "log, Round/Step Goal execution, pinned KV prefix cache, monotonic sandbox security, "
+             "and protected verification artifacts.";
+    case harness_profile::progressive_ultra:
+      return "You operate in Progressive-Ultra mode combining Cordis scoped plugins, append-only "
+             "forkable session logs, immutable prefix caching, monotonic anti-escalation sandbox, "
+             "LSP/MCP tooling, Hermes persistent memory, and multi-agent swarm delegation.";
   }
   return {};
 }

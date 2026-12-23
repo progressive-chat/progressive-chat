@@ -53,6 +53,7 @@ class program {
     applets_.register_defaults();
     wm_.apply_chat_agent_radio_preset("!prog:matrix", "agent:pchat-core");
     rt_.ensure_e2ee_identity();
+    rt_.ensure_cordis_defaults();
     rt_.refresh_banner();
     sync_scene();
   }
@@ -399,7 +400,8 @@ class program {
                 palette_ = theme::build_palette(surface_mode_, accent_preset_);
               },
               [&](const cycle_harness &) {
-                const auto next = (static_cast<std::uint8_t>(rt_.agent_cfg.profile) + 1u) % 6u;
+                const auto next = (static_cast<std::uint8_t>(rt_.agent_cfg.profile) + 1u) %
+                                  agent::kHarnessProfileCount;
                 rt_.agent_cfg.profile = static_cast<agent::harness_profile>(next);
               },
               [&](const wm_split &r) {

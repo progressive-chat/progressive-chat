@@ -467,7 +467,27 @@ Model existing local C++26 translators in `/home/user/.gemini/antigravity/scratc
 
 ---
 
-## 8. Source Verification & References
+## 8. DeepSeek Harness (`dsh`) & Zero-Flaw C++26 Synthesis
+
+### 8.1 Architectural Breakthroughs Adopted from DeepSeek Harness (`dsh`)
+**DeepSeek Harness (`dsh`)** (MIT-licensed, DeepSeek-AI & Peking University) introduces four architectural breakthroughs that Progressive Chat implements cleanly in pure C++26 (`pchat.agent.cordis`):
+- **Cordis Spatiotemporal Plugin Composability ("Everything Is a Plugin")**: No rigid monolithic kernel; tools, lifecycle hooks, session projections, sandbox guardrails, and model adapters register inside scoped lifecycles. Disposing a scope rolls back every registration cleanly with zero side-effect leakage.
+- **Append-Only Event-Sourced Session Log**: Every prompt, `reasoning_content` block, tool call, tool output, and checkpoint is recorded in an immutable append-only JSONL log supporting lossless replay, inspection, and trajectory forking from any historical round or step.
+- **Structured Temporal Execution (`Rounds`, `Steps`, `Goal Rounds` / `Ralph Runs`)**: Each Round pairs one LLM inference with its triggered tool Steps; autonomous Goal Rounds iterate with explicit verification gates and cost caps.
+- **Creator Mode**: Natural-language plugin/tool synthesis with scoped hot-registration and deterministic rollback.
+
+### 8.2 Known Flaws Eliminated by Construction in Progressive Chat
+| Flaw in DeepSeek Harness / CLI Agent Wrappers | Progressive Chat Pure C++26 Mitigation |
+|---|---|
+| **CVE-2026-82533 (CVSS 9.4 — Sandbox Self-Elevation)**: Unauthenticated loopback control-plane API trusted client `Host` headers, allowing a sandboxed shell command to flip its own session to `danger-full-access`. | **256-bit CSPRNG capability token** (constant-time MAC check, ignores `Host`) + **monotonic privilege non-escalation** (`can_transition_approval_policy` mathematically forbids agent/sandbox/loopback callers from weakening approval tiers; only direct human UI gestures can relax policy). |
+| **Interleaved `reasoning_content` vs Tool-Call Corruption**: Mixing DeepSeek V4/R1 thinking streams with JSON tool arguments breaks naive SSE decoders. | **Tri-channel SSE parser** (`pchat.agent.wire`) isolating `thinking_delta` (`reasoning_content`), `text_delta`, and indexed `tool_call_delta` (`tool_call_id` + `tool_name` + `tool_args_delta`). |
+| **Implicit Prefix-Cache Thrashing**: Mid-session system prompt mutation invalidates DeepSeek implicit KV prefix caching and spikes TTFT. | **`prefix_cache_planner`** locks an immutable SHA-256-hashed system+tools prefix and isolates dynamic state in a volatile trailing suffix. |
+| **Sub-CLI "Ghost Turns"**: Wrapped CLIs run hidden loops and return empty assistant responses. | **`ghost_turn_guard`** detects empty/invisible turns and forbids blanket auto-approve sub-provider flags. |
+| **"Over-Tidy" Verification Artifact Deletion**: Agents prematurely delete temporary test files or logs needed by verifiers. | **`protected_artifact_guard`** marks verification artifacts as deletion-protected during active Goal/Ralph rounds. |
+
+---
+
+## 9. Source Verification & References
 
 - Local `AGPL-3.0-only` C++26 repositories:
   - `/home/user/.gemini/antigravity/scratch/antigravity-remote-server` (`docs/ARCHITECTURE.md`, `docs/EGRESS_LOGGING.md`, `README.md`, `src/*`)
