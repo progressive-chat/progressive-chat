@@ -29,7 +29,7 @@ permissions:
 jobs:
   ios-arm64:
     name: iOS / iPadOS 15+ arm64 IPA
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
@@ -37,7 +37,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pchat-ios-toolchain
-          key: toolchain-ios15-cmake-4.4.4-libcxx-v1
+          key: toolchain-ios15-cmake-4.4.4-libcxx-openssl-3.5.8-v1
       - name: Install LLVM 23, CMake 4.4.4, and Ninja
         shell: bash
         run: |
@@ -59,7 +59,7 @@ jobs:
           echo "PCHAT_LLVM_PREFIX=$llvm" >> "$GITHUB_ENV"
           echo "PCHAT_LLVM_VER=$llvm_ver" >> "$GITHUB_ENV"
           "$llvm/bin/clang++" --version
-      - name: Build static LLVM 23 libc++ for iOS 15 arm64
+      - name: Build static LLVM 23 libc++ and OpenSSL 3.5.8 for iOS 15 arm64
         shell: bash
         run: |
           set -euo pipefail
@@ -104,29 +104,59 @@ jobs:
             cmake --build /tmp/llvm-libcxx-build --target install --parallel 4
             rm -rf /tmp/llvm-src /tmp/llvm-libcxx-build
           fi
+          openssl_prefix="$HOME/.cache/pchat-ios-toolchain/openssl-3.5.8-ios15-arm64"
+          if [ ! -f "$openssl_prefix/lib/libssl.a" ] || [ ! -f "$openssl_prefix/lib/libcrypto.a" ]; then
+            rm -rf /tmp/openssl-src "$openssl_prefix"
+            mkdir -p /tmp/openssl-src
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o /tmp/openssl-3.5.8.tar.gz \
+              "https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz"
+            echo "a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2  /tmp/openssl-3.5.8.tar.gz" | shasum -a 256 -c -
+            tar xzf /tmp/openssl-3.5.8.tar.gz -C /tmp/openssl-src --strip-components=1
+            (
+              cd /tmp/openssl-src
+              ./Configure ios64-xcrun no-asm no-shared no-apps no-tests no-docs \
+                --cross-compile-prefix="" \
+                --prefix="$openssl_prefix" --libdir=lib --openssldir=/etc/ssl \
+                -miphoneos-version-min=15.0 -fPIC
+              make -j4 build_libs
+              make install_dev
+            )
+            rm -rf /tmp/openssl-src /tmp/openssl-3.5.8.tar.gz
+          fi
+          lipo -info "$libcxx_prefix/lib/libc++.a" "$openssl_prefix/lib/libssl.a" "$openssl_prefix/lib/libcrypto.a"
           echo "PCHAT_LIBCXX_IOS=$libcxx_prefix" >> "$GITHUB_ENV"
+          echo "PCHAT_OPENSSL_IOS=$openssl_prefix" >> "$GITHUB_ENV"
       - name: Build pure C++26 modules and package iOS/iPadOS 15+ IPA
         shell: bash
         run: |
           set -euo pipefail
           llvm="$PCHAT_LLVM_PREFIX"
           libcxx="$PCHAT_LIBCXX_IOS"
+          openssl_ios="$PCHAT_OPENSSL_IOS"
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
-          json="$(find "$libcxx" -name 'libc++.modules.json' -print -quit)"
+          json="$(find -L "$libcxx" -name 'libc++.modules.json' -print -quit)"
           cmake -S . -B build-ios -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_OSX_SYSROOT="$sdk" \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_C_COMPILER="$llvm/bin/clang" \
             -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+            -DCMAKE_ASM_COMPILER="$llvm/bin/clang" \
             -DCMAKE_C_FLAGS="-arch arm64 -miphoneos-version-min=15.0 -isysroot $sdk" \
             -DCMAKE_CXX_FLAGS="-arch arm64 -miphoneos-version-min=15.0 -isysroot $sdk -stdlib=libc++ -nostdinc++ -isystem $libcxx/include/c++/v1 -D_LIBCPP_DISABLE_AVAILABILITY" \
+            -DCMAKE_ASM_FLAGS="-arch arm64 -miphoneos-version-min=15.0 -isysroot $sdk" \
+            -DCMAKE_EXE_LINKER_FLAGS="-arch arm64 -miphoneos-version-min=15.0 -isysroot $sdk -nostdlib++ $libcxx/lib/libc++.a $libcxx/lib/libc++abi.a" \
             -DCMAKE_CXX_STDLIB_MODULES_JSON="$json" \
+            -DCME_SYSTEM=NEVER \
+            -DPKG_CONFIG_EXECUTABLE=/usr/bin/false \
             -DPCHAT_UI=OFF \
             -DPCHAT_TESTS=OFF \
-            -DPCHAT_OPENSSL=OFF \
+            -DPCHAT_OPENSSL=ON \
+            -DPCHAT_IOS_OPENSSL_ROOT="$openssl_ios" \
             -DPCHAT_REVISION="$(git rev-parse --short=12 HEAD)"
           cmake --build build-ios --target pchat_ios_core --parallel 4
 
@@ -138,10 +168,11 @@ jobs:
           rm -rf "$root"
           mkdir -p "$app/assets"
 
-          xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=15.0 \
-            -isysroot "$sdk" -fobjc-arc -O2 -Iios -c ios/ios_bridge.mm -o "$root/ios_bridge.o"
-          xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=15.0 \
-            -isysroot "$sdk" -fobjc-arc -O2 -Iios -c ios/ios_app.mm -o "$root/ios_app.o"
+          # Compile pure Objective-C UIKit host with Apple Clang (zero Apple libc++ mixing).
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
+            -isysroot "$sdk" -fobjc-arc -O2 -Iios -c ios/ios_bridge.m -o "$root/ios_bridge.o"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
+            -isysroot "$sdk" -fobjc-arc -O2 -Iios -c ios/ios_app.m -o "$root/ios_app.o"
 
           std_objs=()
           while IFS= read -r -d '' f; do
@@ -153,6 +184,7 @@ jobs:
             -o "$app/progressive-chat" \
             "$root/ios_app.o" "$root/ios_bridge.o" \
             build-ios/libpchat_ios_core.a \
+            build-ios/libpchat_runtime.a \
             build-ios/libpchat_agent.a \
             build-ios/libpchat_proto.a \
             build-ios/libpchat_store.a \
@@ -161,6 +193,8 @@ jobs:
             build-ios/libpchat_theme.a \
             build-ios/libpchat_crypto.a \
             build-ios/libpchat_core.a \
+            "$openssl_ios/lib/libssl.a" \
+            "$openssl_ios/lib/libcrypto.a" \
             "${std_objs[@]}" \
             "$libcxx/lib/libc++.a" \
             "$libcxx/lib/libc++abi.a" \

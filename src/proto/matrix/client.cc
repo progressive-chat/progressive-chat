@@ -323,4 +323,72 @@ struct sync_outcome {
   return out;
 }
 
+// Build PUT /_matrix/client/v3/rooms/{roomId}/send/m.room.message/{txnId}.
+[[nodiscard]] inline net::http_request build_send_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view body_text, std::string_view formatted_html = {},
+    std::string_view reply_to_event_id = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::object content;
+  content.insert_or_assign("msgtype", json::value("m.text"));
+  content.insert_or_assign("body", json::value(std::string(body_text)));
+  if (!formatted_html.empty()) {
+    content.insert_or_assign("format", json::value("org.matrix.custom.html"));
+    content.insert_or_assign("formatted_body", json::value(std::string(formatted_html)));
+  }
+  if (!reply_to_event_id.empty()) {
+    json::object in_reply;
+    in_reply.insert_or_assign("event_id", json::value(std::string(reply_to_event_id)));
+    json::object relates;
+    relates.insert_or_assign("m.in_reply_to", json::value(std::move(in_reply)));
+    content.insert_or_assign("m.relates_to", json::value(std::move(relates)));
+  }
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.message/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(content)));
+  return req;
+}
+
+// Build PUT /_matrix/client/v3/rooms/{roomId}/redact/{eventId}/{txnId}.
+[[nodiscard]] inline net::http_request build_redact_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view event_id, std::string_view txn_id, std::string_view reason = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::object body;
+  if (!reason.empty())
+    body.insert_or_assign("reason", json::value(std::string(reason)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/redact/" +
+            net::url_encode(event_id) + "/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::optional<std::string> parse_send_event_id(const net::http_response &resp) {
+  if (!resp.ok())
+    return std::nullopt;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const std::string_view eid = doc->string_at("event_id", "");
+  if (eid.empty())
+    return std::nullopt;
+  return std::string(eid);
+}
+
 }  // namespace pchat::proto::matrix

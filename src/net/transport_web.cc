@@ -18,4 +18,10 @@ export namespace pchat::net {
   return resp;
 }
 
+[[nodiscard]] http_response perform_http_stream(const http_request &req, http_stream_sink &,
+                                                const proxy_config &proxy = {},
+                                                std::string_view isolation_tag = {}) {
+  return perform_http(req, proxy, isolation_tag);
+}
+
 }  // namespace pchat::net

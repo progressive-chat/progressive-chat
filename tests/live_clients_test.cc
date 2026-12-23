@@ -21,6 +21,7 @@ import pchat.net.transport;
 import pchat.proto.matrix.client;
 import pchat.agent.wire;
 import pchat.agent.client;
+import pchat.runtime.worker;
 
 int main() {
   using namespace pchat;
@@ -104,6 +105,44 @@ int main() {
   acc.feed_bytes("data: {\"type\":\"message_stop\"}\n\n");
   PCHAT_EXPECT(acc.thinking() == "Plan" && acc.text() == "Done!" && acc.finished());
 
+  // 2b. Matrix send/redact builders, chunked stream decoder, and slash command routing
+  const auto send_req = proto::matrix::build_send_message_request(
+      "https://progressive.chat", "tok", "!dev:progressive.chat", "txn-1", "Hello",
+      "<b>Hello</b>", "$parent");
+  PCHAT_EXPECT(send_req.method == "PUT" &&
+               send_req.url.find("/send/m.room.message/txn-1") != std::string::npos &&
+               send_req.body.find("m.in_reply_to") != std::string::npos);
+
+  const auto redact_req = proto::matrix::build_redact_request(
+      "https://progressive.chat", "tok", "!dev:progressive.chat", "$bad", "txn-2", "spam");
+  PCHAT_EXPECT(redact_req.method == "PUT" &&
+               redact_req.url.find("/redact/%24bad/txn-2") != std::string::npos);
+
+  net::chunked_stream_decoder cdec;
+  std::string streamed = cdec.feed("5\r\nHel");
+  streamed += cdec.feed("lo\r\n6\r\n World\r\n0\r\n\r\n");
+  PCHAT_EXPECT(streamed == "Hello World" && cdec.done() && !cdec.failed());
+
+  runtime::runtime_state rt;
+  runtime::live_worker worker;
+  const core::room_id test_room{"!dev:progressive.chat"};
+  PCHAT_EXPECT(runtime::handle_slash_command("/help", test_room, store, rt, worker).handled);
+  const auto proxy_rep =
+      runtime::handle_slash_command("/proxy tor 127.0.0.1 9050", test_room, store, rt, worker);
+  PCHAT_EXPECT(proxy_rep.handled && rt.proxy.kind == core::transport_proxy_kind::tor);
+  const auto harness_rep =
+      runtime::handle_slash_command("/harness hermes", test_room, store, rt, worker);
+  PCHAT_EXPECT(harness_rep.handled && rt.agent_cfg.profile == agent::harness_profile::hermes);
+  const auto search_rep =
+      runtime::handle_slash_command("/search First", test_room, store, rt, worker);
+  PCHAT_EXPECT(search_rep.handled && search_rep.message.find("1 match") != std::string::npos);
+  const auto export_rep =
+      runtime::handle_slash_command("/export txt", test_room, store, rt, worker);
+  PCHAT_EXPECT(export_rep.handled && export_rep.message.find("TXT") != std::string::npos);
+  const auto vault_rep =
+      runtime::handle_slash_command("/vault seal secret-pass", test_room, store, rt, worker);
+  PCHAT_EXPECT(vault_rep.handled && vault_rep.message.find("verify=OK") != std::string::npos);
+
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
   // 3. Real localhost POSIX loopback HTTP roundtrip verifying pchat::net::perform_http
   int srv = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -138,6 +177,66 @@ int main() {
     server_thread.join();
     const auto login = proto::matrix::parse_login_response(http_resp);
     PCHAT_EXPECT(login.ok && login.access_token == "syt_loopback" && login.device_id == "DEV1");
+  }
+
+  // 4. Real localhost POSIX loopback chunked SSE streaming through runtime::live_worker
+  int sse_srv = ::socket(AF_INET, SOCK_STREAM, 0);
+  PCHAT_EXPECT(sse_srv >= 0);
+  if (sse_srv >= 0) {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    PCHAT_EXPECT(::bind(sse_srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    PCHAT_EXPECT(::listen(sse_srv, 1) == 0);
+    socklen_t len = sizeof(addr);
+    PCHAT_EXPECT(::getsockname(sse_srv, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+    const std::uint16_t port = ::ntohs(addr.sin_port);
+
+    std::thread sse_thread([sse_srv] {
+      int client_fd = ::accept(sse_srv, nullptr, nullptr);
+      if (client_fd >= 0) {
+        char req_buf[2048];
+        (void)::recv(client_fd, req_buf, sizeof(req_buf), 0);
+        const std::string c1 =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Stream\"}}]}\n\n";
+        const std::string c2 =
+            "data: {\"choices\":[{\"delta\":{\"content\":\" OK\"}}]}\n\n"
+            "data: [DONE]\n\n";
+        auto hex_len = [](std::size_t n) {
+          std::ostringstream oss;
+          oss << std::hex << n;
+          return oss.str();
+        };
+        const std::string reply =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n" +
+            hex_len(c1.size()) + "\r\n" + c1 + "\r\n" +
+            hex_len(c2.size()) + "\r\n" + c2 + "\r\n0\r\n\r\n";
+        (void)::send(client_fd, reply.data(), reply.size(), 0);
+        ::close(client_fd);
+      }
+      ::close(sse_srv);
+    });
+
+    runtime::ai_provider_config prov;
+    prov.kind = runtime::ai_provider_kind::openai;
+    prov.base_url = "http://127.0.0.1:" + std::to_string(port);
+    prov.secret = "test-key";
+    prov.model_id = "gpt-test";
+    worker.execute_sync(runtime::cmd_agent_prompt{
+        test_room, "$ev-stream", prov, rt.agent_cfg, {{"user", "ping"}}, {}});
+    sse_thread.join();
+
+    std::string combined;
+    bool saw_done = false;
+    for (const auto &ev : worker.drain_events()) {
+      if (const auto *d = std::get_if<runtime::ev_agent_delta>(&ev))
+        combined += d->text_delta;
+      else if (const auto *done = std::get_if<runtime::ev_agent_done>(&ev))
+        saw_done = done->error.empty();
+    }
+    PCHAT_EXPECT(combined == "Stream OK" && saw_done);
   }
 #endif
 

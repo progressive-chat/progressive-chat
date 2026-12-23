@@ -176,6 +176,78 @@ struct sse_event {
   std::string id;
 };
 
+// Incremental HTTP/1.1 Transfer-Encoding: chunked decoder for live streaming.
+class chunked_stream_decoder {
+ public:
+  [[nodiscard]] std::string feed(std::string_view input) {
+    buf_.append(input);
+    std::string out;
+    while (!done_) {
+      if (need_crlf_) {
+        if (buf_.size() < 2)
+          break;
+        buf_.erase(0, 2);
+        need_crlf_ = false;
+      }
+      if (remaining_ == 0) {
+        const std::size_t crlf = buf_.find("\r\n");
+        if (crlf == std::string::npos)
+          break;
+        std::string_view size_str(buf_.data(), crlf);
+        if (const std::size_t semi = size_str.find(';'); semi != std::string_view::npos)
+          size_str = size_str.substr(0, semi);
+        std::size_t len = 0;
+        auto [ptr, ec] =
+            std::from_chars(size_str.data(), size_str.data() + size_str.size(), len, 16);
+        buf_.erase(0, crlf + 2);
+        if (ec != std::errc{}) {
+          failed_ = true;
+          done_ = true;
+          break;
+        }
+        if (len == 0) {
+          done_ = true;
+          break;
+        }
+        remaining_ = len;
+      }
+      if (remaining_ > 0) {
+        if (buf_.empty())
+          break;
+        const std::size_t take = std::min(remaining_, buf_.size());
+        out.append(buf_.data(), take);
+        buf_.erase(0, take);
+        remaining_ -= take;
+        if (remaining_ == 0)
+          need_crlf_ = true;
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] bool done() const noexcept { return done_; }
+  [[nodiscard]] bool failed() const noexcept { return failed_; }
+
+ private:
+  std::string buf_;
+  std::size_t remaining_ = 0;
+  bool need_crlf_ = false;
+  bool done_ = false;
+  bool failed_ = false;
+};
+
+// Streaming HTTP response receiver (avoids std::function in transport boundaries).
+struct http_stream_sink {
+  virtual ~http_stream_sink() = default;
+  virtual bool on_headers(int status,
+                          const std::map<std::string, std::string, std::less<>> &headers_lower) {
+    (void)status;
+    (void)headers_lower;
+    return true;
+  }
+  virtual bool on_body_chunk(std::string_view chunk) = 0;
+};
+
 class sse_parser {
  public:
   [[nodiscard]] std::vector<sse_event> feed(std::string_view chunk) {
