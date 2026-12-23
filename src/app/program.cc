@@ -22,6 +22,7 @@ import pchat.theme.palette;
 import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.proto.matrix.client;
+import pchat.store.vault;
 import pchat.runtime.worker;
 import pchat.wm.layout;
 import pchat.wm.applet;
@@ -155,10 +156,10 @@ class program {
                       if (sent.error.empty()) {
                         m.id = core::event_id{sent.remote_event_id};
                         m.delivery = core::delivery_state::sent;
-                        rt_.outbox.mark_sent(sent.txn_id);
+                        (void)rt_.outbox.acknowledge(sent.txn_id);
                       } else {
                         m.delivery = core::delivery_state::offline_queued;
-                        rt_.outbox.mark_failed(sent.txn_id, now_ms(), sent.error);
+                        rt_.outbox.mark_retry(sent.txn_id, now_ms(), 5'000);
                       }
                       break;
                     }
@@ -269,7 +270,7 @@ class program {
 
     // Send live over Matrix when connected and targeting a Matrix room.
     if (rt_.matrix.connected && room && room->protocol == core::protocol_kind::matrix) {
-      rt_.outbox.enqueue({txn_id, rt_.matrix.account, msg.room, msg.text, ts, ts, 0, {}});
+      (void)rt_.outbox.enqueue({txn_id, msg.room, msg.text, ts, 0, ts});
       rt_.refresh_banner();
       worker_.enqueue(
           runtime::cmd_matrix_send{msg.room, local_id, txn_id, msg.text, rt_.matrix, rt_.proxy});
