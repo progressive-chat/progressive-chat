@@ -21,6 +21,7 @@ import pchat.net.transport;
 import pchat.store.vault;
 import pchat.proto.matrix;
 import pchat.proto.matrix.client;
+import pchat.proto.matrix.rtc;
 import pchat.proto.irc;
 import pchat.proto.irc.client;
 import pchat.proto.xmpp;
@@ -128,9 +129,31 @@ struct cmd_radio_search {
   net::proxy_config proxy;
 };
 
+struct cmd_irc_connect {
+  core::room_id reply_room;
+  proto::irc::irc_config config;
+  net::proxy_config proxy;
+};
+
+struct cmd_xmpp_connect {
+  core::room_id reply_room;
+  proto::xmpp::xmpp_config config;
+  std::string host;
+  std::uint16_t port = 5222;
+  bool direct_tls = false;
+  net::proxy_config proxy;
+};
+
+struct cmd_matrix_rtc_join {
+  core::room_id room;
+  std::string homeserver;
+  net::proxy_config proxy;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
-                                    cmd_radio_search>;
+                                    cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
+                                    cmd_matrix_rtc_join>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -191,9 +214,29 @@ struct ev_radio_results {
   std::string error;
 };
 
+struct ev_irc_lines {
+  core::room_id reply_room;
+  std::string server_host;
+  std::vector<std::string> lines;
+  std::string error;
+};
+
+struct ev_xmpp_stanzas {
+  core::room_id reply_room;
+  std::string domain;
+  std::vector<std::string> stanzas;
+  std::string error;
+};
+
+struct ev_rtc_focus {
+  core::room_id room;
+  std::vector<proto::matrix::rtc::rtc_focus> foci;
+  std::string error;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
                                   ev_agent_delta, ev_agent_done, ev_matrix_history,
-                                  ev_radio_results>;
+                                  ev_radio_results, ev_irc_lines, ev_xmpp_stanzas, ev_rtc_focus>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -312,8 +355,121 @@ class live_worker {
             [this](const cmd_matrix_oidc &c) { do_matrix_oidc(c); },
             [this](const cmd_matrix_history &c) { do_matrix_history(c); },
             [this](const cmd_radio_search &c) { do_radio_search(c); },
+            [this](const cmd_irc_connect &c) { do_irc_connect(c); },
+            [this](const cmd_xmpp_connect &c) { do_xmpp_connect(c); },
+            [this](const cmd_matrix_rtc_join &c) { do_matrix_rtc_join(c); },
         },
         cmd);
+  }
+
+  void do_irc_connect(const cmd_irc_connect &c) {
+    net::stream_socket sock;
+    if (!sock.connect(c.config.server_host, c.config.port, c.config.use_tls, c.proxy, 8'000,
+                      "irc-" + c.config.server_host)) {
+      push_event(ev_irc_lines{c.reply_room, c.config.server_host, {}, sock.last_error()});
+      return;
+    }
+    proto::irc::ircv3_session sess(c.config);
+    for (const auto &line : sess.start_registration()) {
+      if (!sock.write_text(line)) {
+        push_event(ev_irc_lines{c.reply_room, c.config.server_host, {}, sock.last_error()});
+        return;
+      }
+    }
+    std::vector<std::string> captured;
+    std::string pending;
+    std::array<std::uint8_t, 2048> buf{};
+    core::chat_store scratch;
+    for (int iter = 0; iter < 8 && captured.size() < 40; ++iter) {
+      const std::ptrdiff_t n = sock.read_some(buf);
+      if (n <= 0)
+        break;
+      pending.append(reinterpret_cast<const char *>(buf.data()), static_cast<std::size_t>(n));
+      std::size_t pos = 0;
+      while (true) {
+        const std::size_t nl = pending.find('\n', pos);
+        if (nl == std::string::npos)
+          break;
+        std::string line = pending.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r')
+          line.pop_back();
+        pos = nl + 1;
+        if (line.empty())
+          continue;
+        captured.push_back(line);
+        for (const auto &reply : sess.on_line(line, scratch))
+          (void)sock.write_text(reply);
+      }
+      pending.erase(0, pos);
+      if (sess.is_registered())
+        break;
+    }
+    sock.close();
+    push_event(ev_irc_lines{c.reply_room, c.config.server_host, std::move(captured), {}});
+  }
+
+  void do_xmpp_connect(const cmd_xmpp_connect &c) {
+    const auto parsed_jid = proto::xmpp::jid::parse(c.config.bare_jid);
+    const std::string domain = parsed_jid ? parsed_jid->domain : c.host;
+    const std::string host = c.host.empty() ? domain : c.host;
+    net::stream_socket sock;
+    if (!sock.connect(host, c.port, c.direct_tls, c.proxy, 8'000, "xmpp-" + domain)) {
+      push_event(ev_xmpp_stanzas{c.reply_room, domain, {}, sock.last_error()});
+      return;
+    }
+    if (!sock.write_text(proto::xmpp::build_stream_open(domain))) {
+      push_event(ev_xmpp_stanzas{c.reply_room, domain, {}, sock.last_error()});
+      return;
+    }
+    std::vector<std::string> chunks;
+    std::array<std::uint8_t, 4096> buf{};
+    const std::ptrdiff_t n = sock.read_some(buf);
+    if (n > 0) {
+      std::string initial(reinterpret_cast<const char *>(buf.data()), static_cast<std::size_t>(n));
+      chunks.push_back(initial);
+      if (!c.direct_tls && initial.find("urn:ietf:params:xml:ns:xmpp-tls") != std::string::npos) {
+        if (sock.write_text(proto::xmpp::build_starttls())) {
+          const std::ptrdiff_t n2 = sock.read_some(buf);
+          if (n2 > 0 && std::string_view(reinterpret_cast<const char *>(buf.data()),
+                                         static_cast<std::size_t>(n2))
+                                .find("proceed") != std::string_view::npos) {
+            if (sock.upgrade_to_tls(domain)) {
+              (void)sock.write_text(proto::xmpp::build_stream_open(domain));
+              const std::ptrdiff_t n3 = sock.read_some(buf);
+              if (n3 > 0) {
+                chunks.emplace_back(reinterpret_cast<const char *>(buf.data()),
+                                    static_cast<std::size_t>(n3));
+              }
+            }
+          }
+        }
+      }
+    }
+    sock.close();
+    push_event(ev_xmpp_stanzas{c.reply_room, domain, std::move(chunks), {}});
+  }
+
+  void do_matrix_rtc_join(const cmd_matrix_rtc_join &c) {
+    std::string hs = c.homeserver;
+    if (hs.empty()) {
+      push_event(ev_rtc_focus{c.room, {}, "homeserver not configured; using offline focus preview"});
+      return;
+    }
+    if (hs.find("://") == std::string::npos)
+      hs = "https://" + hs;
+    net::http_request wk;
+    wk.method = "GET";
+    wk.url = hs + "/.well-known/matrix/client";
+    wk.timeout_ms = 8'000;
+    const net::http_response resp = net::perform_http(wk, c.proxy, "matrix-rtc");
+    if (!resp.ok()) {
+      push_event(ev_rtc_focus{
+          c.room, {},
+          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+      return;
+    }
+    auto foci = proto::matrix::rtc::parse_well_known_rtc_foci(resp.body);
+    push_event(ev_rtc_focus{c.room, std::move(foci), {}});
   }
 
   void do_radio_search(const cmd_radio_search &c) {
@@ -518,6 +674,7 @@ struct runtime_state {
   applets::radio::radio_controller radio{};
   proto::irc::ircv3_session irc_sess{proto::irc::irc_config{}};
   proto::xmpp::xmpp_session xmpp_sess{proto::xmpp::xmpp_config{}};
+  proto::matrix::rtc::rtc_call_session rtc_call{};
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   std::string status_banner = "Offline | Direct";
@@ -648,8 +805,9 @@ struct command_reply {
             "/history | /watch <room> | /e2ee init|test|sas|qr | /proxy direct|socks5|tor|http|i2p "
             "| /provider openai|anthropic|agyremote <url> <key> [model] | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
-            "/radio play|stop|next|prev|fav|mute|vol <n>|search <q> | /irc demo|join <#ch> | "
-            "/xmpp demo|omemo <msg> | /wm equalize|save|pip | /devtools | /plugins | "
+            "/radio play|stop|next|prev|fav|mute|vol <n>|search <q> | /irc demo|join <#ch>|connect <host> | "
+            "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
+            "/wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault seal <pass> | "
             "/status"};
@@ -697,6 +855,19 @@ struct command_reply {
 
   if (cmd == "irc") {
     const std::string sub = args.empty() ? "demo" : args[0];
+    if (sub == "connect" && args.size() >= 2) {
+      proto::irc::irc_config cfg;
+      cfg.server_host = args[1];
+      cfg.port = args.size() >= 3 ? parse_port_or(args[2], 6697) : 6697;
+      cfg.use_tls = (cfg.port != 6667);
+      if (args.size() >= 4)
+        cfg.nick = args[3];
+      if (args.size() >= 5)
+        cfg.auto_join_channels.push_back(args[4]);
+      worker.enqueue(cmd_irc_connect{room, cfg, rt.proxy});
+      return {true, "Connecting live IRCv3 socket to " + cfg.server_host + ":" +
+                        std::to_string(cfg.port) + (cfg.use_tls ? " (TLS)..." : " (TCP)...")};
+    }
     if (sub == "join" && args.size() >= 2) {
       const std::string &chan = args[1];
       (void)rt.irc_sess.on_line(":irc.libera.chat 332 pchat_user " + chan +
@@ -736,6 +907,14 @@ struct command_reply {
 
   if (cmd == "xmpp") {
     const std::string sub = args.empty() ? "demo" : args[0];
+    if (sub == "connect" && args.size() >= 3) {
+      proto::xmpp::xmpp_config cfg;
+      cfg.bare_jid = args[2].find('@') != std::string::npos ? args[2] : (args[2] + "@" + args[1]);
+      cfg.password = args.size() >= 4 ? args[3] : "";
+      worker.enqueue(cmd_xmpp_connect{room, cfg, args[1], 5222, false, rt.proxy});
+      return {true, "Connecting live XMPP socket to " + args[1] + ":5222 (STARTTLS) as " +
+                        cfg.bare_jid + "..."};
+    }
     std::string payload = "OMEMO 2 pure C++26 verified message";
     if (sub == "omemo" && args.size() >= 2) {
       const std::size_t sp = parsed->args.find(' ');
@@ -756,6 +935,54 @@ struct command_reply {
     return {true, std::string("XMPP XEP-0384 OMEMO 2 roundtrip: ") + (ok ? "PASS" : "FAIL") +
                       " | inbound_sm_h=" + std::to_string(rt.xmpp_sess.sm().inbound_handled) +
                       " | room=xmpp:alice@progressive.chat"};
+  }
+
+  if (cmd == "call") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "join") {
+      const core::room_id target = args.size() >= 2 ? core::room_id{args[1]} : room;
+      const std::string uid =
+          rt.matrix.connected ? rt.matrix.user.value : std::string("@anton:progressive.chat");
+      const std::string dev =
+          rt.matrix.device_id.empty() ? std::string("PCHAT_CPP26") : rt.matrix.device_id;
+      rt.rtc_call.begin_join(target, uid, dev, 1'735'000'000'000LL);
+      if (rt.matrix.connected && !rt.matrix.homeserver.empty()) {
+        worker.enqueue(cmd_matrix_rtc_join{target, rt.matrix.homeserver, rt.proxy});
+      } else {
+        rt.rtc_call.set_discovered_focus(
+            {"livekit", "https://livekit-jwt.call.matrix.org", target.value});
+        rt.rtc_call.mark_connected({"wss://livekit.call.matrix.org", "demo-jwt", true},
+                                   1'735'000'000'000LL);
+      }
+      return {true, "MatrixRTC (MSC3401/MSC4143) call [" +
+                        std::string(proto::matrix::rtc::call_phase_name(rt.rtc_call.phase())) +
+                        "] room=" + target.value + " e2ee_epoch=" +
+                        std::to_string(rt.rtc_call.media_key().index)};
+    }
+    if (sub == "leave") {
+      rt.rtc_call.leave();
+      return {true, "MatrixRTC call ended."};
+    }
+    if (sub == "mute") {
+      rt.rtc_call.toggle_mute();
+      return {true, std::string("MatrixRTC mic: ") + (rt.rtc_call.muted() ? "MUTED" : "LIVE")};
+    }
+    if (sub == "video") {
+      rt.rtc_call.toggle_video();
+      return {true, std::string("MatrixRTC camera: ") +
+                        (rt.rtc_call.video_enabled() ? "ON" : "OFF")};
+    }
+    if (sub == "rotate") {
+      rt.rtc_call.rotate_media_key(1'735'000'001'000LL);
+      return {true, "MatrixRTC MSC3898 E2EE media key ratcheted to epoch #" +
+                        std::to_string(rt.rtc_call.media_key().index)};
+    }
+    return {true, "MatrixRTC [" +
+                      std::string(proto::matrix::rtc::call_phase_name(rt.rtc_call.phase())) +
+                      "] participants=" + std::to_string(rt.rtc_call.participants().size()) +
+                      " mic=" + (rt.rtc_call.muted() ? "muted" : "live") +
+                      " cam=" + (rt.rtc_call.video_enabled() ? "on" : "off") +
+                      " e2ee_epoch=" + std::to_string(rt.rtc_call.media_key().index)};
   }
 
   if (cmd == "wm") {

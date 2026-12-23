@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// C ABI bridge exposing pure C++26 core, E2EE (X25519/Ed25519/Olm/Megolm/SAS/SSSS),
-// net/TLS, store, protocol, agent, runtime, WM, and theme diagnostics for iOS/iPadOS 15+.
+// C ABI bridge exposing the full pure C++26 Progressive Chat engine (Core, E2EE,
+// OpenSSL 3.5.8 TLS, Matrix/MatrixRTC, IRCv3, XMPP/OMEMO 2, 8 Agent Harnesses,
+// Quasi-WM, Voyage Theme, and Compiled-In Progressive Radio) to iOS/iPadOS 15+.
 #include "ios_bridge.h"
 
 import std;
 import pchat.version;
 import pchat.core.types;
+import pchat.core.model;
+import pchat.core.markdown;
 import pchat.crypto.primitives;
 import pchat.crypto.curve25519;
 import pchat.crypto.olm;
@@ -16,48 +19,406 @@ import pchat.net.transport;
 import pchat.store.vault;
 import pchat.proto.matrix;
 import pchat.proto.matrix.client;
+import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
 import pchat.proto.xmpp.client;
 import pchat.applets.radio;
 import pchat.agent.harness;
+import pchat.agent.wire;
 import pchat.agent.client;
 import pchat.runtime.worker;
 import pchat.wm.layout;
 import pchat.theme.palette;
 
-extern "C" const char *pchat_ios_core_version(void) {
-  static const std::string cached = [] {
-    const auto pal = pchat::theme::build_palette(pchat::theme::surface_mode::dark,
-                                                 pchat::theme::accent_preset::cyan);
-    pchat::wm::workspace_manager wm;
+namespace {
+
+using namespace pchat;
+
+struct ios_engine {
+  core::chat_store store;
+  wm::workspace_manager wm;
+  runtime::runtime_state rt;
+  runtime::live_worker worker;
+  theme::surface_mode surface = theme::surface_mode::dark;
+  theme::accent_preset accent = theme::accent_preset::cyan;
+  std::uint64_t next_seq = 1;
+  bool initialized = false;
+
+  std::string timeline_cache;
+  std::string room_label_cache;
+  std::string version_cache;
+  std::string diag_cache;
+
+  void init() {
+    if (initialized)
+      return;
+    initialized = true;
+
+    auto add_room = [&](std::string id, core::protocol_kind proto, core::room_kind kind,
+                        std::string name, std::string topic, std::string welcome) {
+      core::room_summary r;
+      r.id = core::room_id{id};
+      r.protocol = proto;
+      r.kind = kind;
+      r.name = std::move(name);
+      r.topic_plain = std::move(topic);
+      if (proto == core::protocol_kind::matrix || proto == core::protocol_kind::xmpp)
+        r.encryption = core::encryption_state::verified;
+      store.rooms.push_back(std::move(r));
+
+      core::timeline_event ev;
+      ev.id = core::event_id{"$init-" + std::to_string(next_seq++)};
+      ev.room = core::room_id{id};
+      ev.sender = core::user_id{"@system:progressive.chat"};
+      ev.sender_display_name = "System";
+      ev.kind = core::message_kind::notice;
+      ev.body = std::move(welcome);
+      ev.encrypted = (proto == core::protocol_kind::matrix || proto == core::protocol_kind::xmpp);
+      store.append_event(std::move(ev));
+    };
+
+    add_room("!prog:matrix", core::protocol_kind::matrix, core::room_kind::group,
+             "Progressive HQ", "Matrix E2EE + MatrixRTC",
+             "Welcome to Progressive Chat on iOS/iPadOS 15+ (Pure C++26, 0% Rust, OpenSSL 3.5.8 "
+             "TLS 1.3). Try /help, /login, /e2ee test, /call join, /irc demo, /xmpp omemo Hi.");
+    add_room("agent:pchat-core", core::protocol_kind::agent, core::room_kind::agent_session,
+             "Agent Workspace", "8 Harnesses (DeepSeek-Hardened + Ultra)",
+             "Configure a live AI backend with /provider openai|anthropic|agyremote <url> <key> "
+             "[model] or switch harness via /harness deepseek|ultra|claude|freehand.");
+    add_room("irc:irc.libera.chat/#progressive", core::protocol_kind::irc,
+             core::room_kind::irc_channel, "#progressive", "IRCv3 CAP 302 + SASL + CHATHISTORY",
+             "Run /irc demo or /irc connect irc.libera.chat 6697 yournick #progressive.");
+    add_room("xmpp:alice@progressive.chat", core::protocol_kind::xmpp, core::room_kind::direct,
+             "alice@progressive.chat", "XMPP SASL2 + XEP-0384 OMEMO 2",
+             "Run /xmpp omemo <secret> or /xmpp connect <domain> <user> <pass>.");
+
+    store.active_room = core::room_id{"!prog:matrix"};
     wm.apply_chat_agent_radio_preset("!prog:matrix", "agent:pchat-core");
-    const auto u = pchat::net::parse_url("https://progressive.chat/_matrix/client/v3/sync");
-    const std::array<std::uint8_t, 16> salt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    static constexpr std::array<std::uint8_t, 2> kProbe = {'o', 'k'};
-    const auto sealed = pchat::store::seal_vault(kProbe, "ios-probe", salt);
-    const auto opened = pchat::store::open_vault(sealed, "ios-probe");
-    const bool vault_ok = opened.has_value() && opened->size() == 2 &&
-                          (*opened)[0] == 'o' && (*opened)[1] == 'k';
-    pchat::applets::radio::radio_controller radio;
-    const auto radio_ok = radio.current_station() != nullptr;
-    return std::string(pchat::version_string()) + " | panes=" + std::to_string(wm.leaf_count()) +
-           " | tls=" + (pchat::net::tls_supported() ? "openssl3" : "off") +
-           " | vault=" + (vault_ok ? "ok" : "bad") +
-           " | radio=" + (radio_ok ? "ok" : "bad") +
-           " | url=" + (u.valid ? "ok" : "bad") +
-           " | accent=" + std::to_string(pal.accent);
-  }();
-  return cached.c_str();
+    rt.ensure_e2ee_identity();
+    rt.ensure_cordis_defaults();
+    rt.refresh_banner();
+  }
+
+  void append_notice(const core::room_id &room, std::string text) {
+    core::timeline_event ev;
+    ev.id = core::event_id{"$sys-" + std::to_string(next_seq++)};
+    ev.room = room.empty() && store.active_room ? *store.active_room : room;
+    ev.sender = core::user_id{"@system:progressive.chat"};
+    ev.sender_display_name = "System";
+    ev.kind = core::message_kind::notice;
+    ev.body = std::move(text);
+    store.append_event(std::move(ev));
+  }
+
+  int drain_worker() {
+    auto events = worker.drain_events();
+    if (events.empty())
+      return 0;
+    for (const auto &ev : events) {
+      std::visit(
+          runtime::overloaded{
+              [this](const runtime::ev_notice &n) { append_notice(n.room, n.text); },
+              [this](const runtime::ev_matrix_logged_in &lg) {
+                if (lg.result.ok) {
+                  rt.matrix.homeserver = lg.homeserver;
+                  rt.matrix.user = lg.result.user;
+                  rt.matrix.access_token = lg.result.access_token;
+                  rt.matrix.device_id = lg.result.device_id;
+                  rt.matrix.connected = true;
+                  rt.refresh_banner();
+                  append_notice(lg.reply_room,
+                                "Matrix logged in as " + lg.result.user.value + " (" +
+                                    lg.result.device_id + "). Syncing...");
+                  worker.enqueue(runtime::cmd_matrix_sync{lg.reply_room, rt.matrix, rt.proxy, 0});
+                } else {
+                  append_notice(lg.reply_room, "Matrix login failed: " + lg.result.error);
+                }
+              },
+              [this](const runtime::ev_matrix_synced &sy) {
+                if (!sy.error.empty()) {
+                  append_notice(sy.reply_room, "Matrix /sync error: " + sy.error);
+                  return;
+                }
+                rt.sync_stats.record_latency(sy.latency_ms);
+                const auto res = proto::matrix::ingest_sync_response(
+                    store, sy.account, sy.self_user_id, sy.raw_json, &rt.sync_stats);
+                if (res.ok && !res.next_batch.empty())
+                  rt.matrix.since_token = res.next_batch;
+                rt.refresh_banner();
+                append_notice(sy.reply_room,
+                              "Synced " + std::to_string(res.rooms_updated) + " room(s), " +
+                                  std::to_string(res.events_added) + " event(s) in " +
+                                  std::to_string(sy.latency_ms) + "ms.");
+              },
+              [this](const runtime::ev_matrix_sent &sent) {
+                if (!sent.error.empty())
+                  append_notice(sent.room, "Send queued offline: " + sent.error);
+              },
+              [this](const runtime::ev_agent_delta &d) {
+                auto it = store.timelines.find(d.room.value);
+                if (it == store.timelines.end())
+                  return;
+                for (auto &m : it->second) {
+                  if (m.id.value == d.event_id) {
+                    if (m.body == "Streaming response...")
+                      m.body.clear();
+                    m.body += d.text_delta;
+                    break;
+                  }
+                }
+              },
+              [this](const runtime::ev_agent_done &done) {
+                if (!done.error.empty())
+                  append_notice(done.room, "Agent error: " + done.error);
+              },
+              [this](const runtime::ev_matrix_history &hist) {
+                if (!hist.error.empty()) {
+                  append_notice(hist.room, "History error: " + hist.error);
+                  return;
+                }
+                const auto res = proto::matrix::ingest_messages_response(
+                    store, hist.room, hist.self_user_id, hist.raw_json, !hist.peek_only);
+                append_notice(hist.room,
+                              "Loaded " + std::to_string(res.events_added) + " message(s).");
+              },
+              [this](const runtime::ev_radio_results &rr) {
+                if (!rr.error.empty()) {
+                  append_notice(rr.reply_room, "Radio search error: " + rr.error);
+                  return;
+                }
+                if (!rr.stations.empty()) {
+                  rt.radio.merge_directory_results(rr.stations);
+                  append_notice(rr.reply_room, "Radio directory loaded " +
+                                                   std::to_string(rr.stations.size()) +
+                                                   " stations; tuned to " +
+                                                   rr.stations.front().name);
+                }
+              },
+              [this](const runtime::ev_irc_lines &il) {
+                if (!il.error.empty()) {
+                  append_notice(il.reply_room, "IRCv3 connect error: " + il.error);
+                  return;
+                }
+                for (const auto &l : il.lines)
+                  (void)rt.irc_sess.on_line(l, store);
+                append_notice(il.reply_room, "IRCv3 " + il.server_host + ": processed " +
+                                                 std::to_string(il.lines.size()) + " line(s).");
+              },
+              [this](const runtime::ev_xmpp_stanzas &xs) {
+                if (!xs.error.empty()) {
+                  append_notice(xs.reply_room, "XMPP connect error: " + xs.error);
+                  return;
+                }
+                append_notice(xs.reply_room, "XMPP " + xs.domain + ": received " +
+                                                 std::to_string(xs.stanzas.size()) + " frame(s).");
+              },
+              [this](const runtime::ev_rtc_focus &rf) {
+                if (!rf.error.empty()) {
+                  append_notice(rf.room, "MatrixRTC focus: " + rf.error);
+                  return;
+                }
+                if (!rf.foci.empty()) {
+                  rt.rtc_call.set_discovered_focus(rf.foci.front());
+                  append_notice(rf.room,
+                                "MatrixRTC focus: " + rf.foci.front().livekit_service_url);
+                }
+              },
+          },
+          ev);
+    }
+    return 1;
+  }
+};
+
+ios_engine &eng() {
+  static ios_engine instance;
+  instance.init();
+  return instance;
 }
 
-extern "C" const char *pchat_ios_run_e2ee_diagnostics(void) {
-  static std::string latest;
-  pchat::runtime::runtime_state rt;
-  rt.ensure_e2ee_identity();
-  const std::string res = rt.run_e2ee_self_test();
-  latest = "E2EE: " + res + "\nCurve25519: " + rt.e2ee_account->curve25519_b64().substr(0, 16) +
-           "...\nEd25519: " + rt.e2ee_account->ed25519_b64().substr(0, 16) +
-           "...\nSSSS: " + rt.ssss_recovery_key.substr(0, 24) +
-           "...\nSAS: " + rt.last_sas_preview;
-  return latest.c_str();
+}  // namespace
+
+extern "C" {
+
+void pchat_ios_engine_init(void) { (void)eng(); }
+
+const char *pchat_ios_core_version(void) {
+  auto &e = eng();
+  if (e.version_cache.empty()) {
+    const auto u = net::parse_url("https://progressive.chat/_matrix/client/v3/sync");
+    e.version_cache = std::string(pchat::version_string()) + " | panes=" +
+                      std::to_string(e.wm.leaf_count()) +
+                      " | tls=" + (net::tls_supported() ? "openssl3" : "off") +
+                      " | radio=" + (e.rt.radio.current_station() ? "ok" : "bad") +
+                      " | url=" + (u.valid ? "ok" : "bad");
+  }
+  return e.version_cache.c_str();
 }
+
+const char *pchat_ios_run_e2ee_diagnostics(void) {
+  auto &e = eng();
+  e.rt.ensure_e2ee_identity();
+  const std::string res = e.rt.run_e2ee_self_test();
+  e.diag_cache = "E2EE: " + res + "\nCurve25519: " +
+                 e.rt.e2ee_account->curve25519_b64().substr(0, 16) +
+                 "...\nEd25519: " + e.rt.e2ee_account->ed25519_b64().substr(0, 16) +
+                 "...\nSSSS: " + e.rt.ssss_recovery_key.substr(0, 24) +
+                 "...\nSAS: " + e.rt.last_sas_preview +
+                 "\nTLS: " + (net::tls_supported() ? "OpenSSL 3.5.8 TLS 1.2/1.3" : "Off");
+  return e.diag_cache.c_str();
+}
+
+const char *pchat_ios_status_banner(void) {
+  auto &e = eng();
+  e.rt.refresh_banner();
+  return e.rt.status_banner.c_str();
+}
+
+pchat_ios_palette pchat_ios_current_palette(void) {
+  auto &e = eng();
+  const auto pal = theme::build_palette(e.surface, e.accent);
+  return {pal.canvas,         pal.toolbar,      pal.sidebar,       pal.surface_raised,
+          pal.accent,         pal.text_primary, pal.text_secondary, pal.thought_green};
+}
+
+void pchat_ios_cycle_theme(void) {
+  auto &e = eng();
+  e.surface = static_cast<theme::surface_mode>((static_cast<std::uint8_t>(e.surface) + 1u) % 3u);
+}
+
+void pchat_ios_cycle_accent(void) {
+  auto &e = eng();
+  e.accent = static_cast<theme::accent_preset>((static_cast<std::uint8_t>(e.accent) + 1u) %
+                                               static_cast<std::uint8_t>(theme::voyage_accents.size()));
+}
+
+size_t pchat_ios_room_count(void) { return eng().store.rooms.size(); }
+
+const char *pchat_ios_room_label(size_t idx) {
+  auto &e = eng();
+  if (idx >= e.store.rooms.size())
+    return "";
+  const auto &r = e.store.rooms[idx];
+  e.room_label_cache = "[" + std::string(core::protocol_badge(r.protocol)) + "] " + r.name;
+  return e.room_label_cache.c_str();
+}
+
+size_t pchat_ios_active_room_index(void) {
+  auto &e = eng();
+  if (!e.store.active_room)
+    return 0;
+  for (std::size_t i = 0; i < e.store.rooms.size(); ++i) {
+    if (e.store.rooms[i].id == *e.store.active_room)
+      return i;
+  }
+  return 0;
+}
+
+void pchat_ios_select_room(size_t idx) {
+  auto &e = eng();
+  if (idx < e.store.rooms.size())
+    e.store.active_room = e.store.rooms[idx].id;
+}
+
+const char *pchat_ios_active_timeline_text(void) {
+  auto &e = eng();
+  e.timeline_cache.clear();
+  if (!e.store.active_room)
+    return "";
+  const auto *tl = e.store.timeline_of(e.store.active_room->value);
+  if (!tl)
+    return "";
+  for (const auto &m : *tl) {
+    e.timeline_cache += m.sender_display_name;
+    if (m.encrypted)
+      e.timeline_cache += " [E2EE]";
+    e.timeline_cache += ":\n  " + m.body + "\n\n";
+  }
+  return e.timeline_cache.c_str();
+}
+
+void pchat_ios_submit_input(const char *text) {
+  if (!text || !*text)
+    return;
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const std::string input(text);
+
+  if (const auto reply = runtime::handle_slash_command(input, room, e.store, e.rt, e.worker, &e.wm);
+      reply.handled) {
+    e.append_notice(room, reply.message);
+    return;
+  }
+
+  const std::string local_id = "$ios-" + std::to_string(e.next_seq++);
+  const std::string txn_id = "ios-" + std::to_string(e.next_seq++);
+  core::timeline_event ev;
+  ev.id = core::event_id{local_id};
+  ev.room = room;
+  ev.sender = e.rt.matrix.connected ? e.rt.matrix.user : core::user_id{"@anton:progressive.chat"};
+  ev.sender_display_name = "You";
+  ev.body = input;
+  ev.outgoing = true;
+  e.store.append_event(std::move(ev));
+
+  const auto *rs = e.store.find_room(room.value);
+  if (e.rt.matrix.connected && rs && rs->protocol == core::protocol_kind::matrix) {
+    e.worker.enqueue(
+        runtime::cmd_matrix_send{room, local_id, txn_id, input, e.rt.matrix, e.rt.proxy});
+  } else if (rs && rs->protocol == core::protocol_kind::agent) {
+    const std::string rid = "$agent-" + std::to_string(e.next_seq++);
+    core::timeline_event reply;
+    reply.id = core::event_id{rid};
+    reply.room = room;
+    reply.sender = core::user_id{"agent:" + e.rt.agent_cfg.model_id};
+    reply.sender_display_name = "Agent";
+    reply.kind = core::message_kind::agent_response;
+    if (e.rt.provider.kind != runtime::ai_provider_kind::none) {
+      reply.body = "Streaming response...";
+      e.store.append_event(std::move(reply));
+      std::vector<agent::wire::chat_turn> turns = {{"user", input}};
+      e.worker.enqueue(runtime::cmd_agent_prompt{room, rid, e.rt.provider, e.rt.agent_cfg,
+                                                 std::move(turns), e.rt.proxy});
+    } else {
+      reply.body = "Offline preview under " +
+                   std::string(agent::harness_name(e.rt.agent_cfg.profile)) +
+                   " harness. Configure /provider openai|anthropic|agyremote <url> <key> [model].";
+      e.store.append_event(std::move(reply));
+    }
+  }
+}
+
+int pchat_ios_poll_worker(void) { return eng().drain_worker(); }
+
+const char *pchat_ios_radio_station_name(void) {
+  const auto *st = eng().rt.radio.current_station();
+  return st ? st->name.c_str() : "Progressive Radio";
+}
+
+const char *pchat_ios_radio_now_playing(void) {
+  return eng().rt.radio.now_playing().raw_stream_title.c_str();
+}
+
+const char *pchat_ios_radio_stream_url(void) {
+  const auto *st = eng().rt.radio.current_station();
+  return st ? st->stream_url.c_str() : "";
+}
+
+int pchat_ios_radio_is_playing(void) {
+  return eng().rt.radio.state() == applets::radio::playback_state::playing ? 1 : 0;
+}
+
+int pchat_ios_radio_volume_pct(void) { return eng().rt.radio.volume_pct(); }
+
+void pchat_ios_radio_toggle_play(void) { eng().rt.radio.toggle_play_pause(); }
+void pchat_ios_radio_next(void) { eng().rt.radio.next_station(); }
+void pchat_ios_radio_prev(void) { eng().rt.radio.prev_station(); }
+void pchat_ios_radio_vol_delta(int delta) { eng().rt.radio.adjust_volume(delta); }
+
+void pchat_ios_radio_apply_icy(const char *raw_icy) {
+  if (raw_icy)
+    eng().rt.radio.apply_icy_metadata(raw_icy);
+}
+
+}  // extern "C"

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // pchat.net.transport -- POSIX TCP + OpenSSL 3 TLS 1.2/1.3 transport with
-// SOCKS5h/Tor and HTTP CONNECT proxy tunneling and incremental streaming.
+// SOCKS5h/Tor and HTTP CONNECT proxy tunneling, persistent stream_socket
+// (with STARTTLS upgrade for XMPP and direct TLS for IRCv3), Android CA roots,
+// and incremental HTTP/SSE streaming.
 module;
 
 #include <arpa/inet.h>
@@ -189,6 +191,21 @@ bool negotiate_proxy(int fd, const pchat::net::resolved_route &route, std::strin
   return true;
 }
 
+#if defined(PCHAT_HAS_OPENSSL)
+void configure_ssl_ctx_ca(SSL_CTX *ctx) {
+  ::SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  ::SSL_CTX_set_default_verify_paths(ctx);
+#if defined(__ANDROID__)
+  // Android 10-15 system CA roots reside in Conscrypt APEX and /system/etc/security/cacerts.
+  (void)::SSL_CTX_load_verify_locations(ctx, nullptr, "/apex/com.android.conscrypt/cacerts");
+  (void)::SSL_CTX_load_verify_locations(ctx, nullptr, "/system/etc/security/cacerts");
+#endif
+  if (const char *ca_env = std::getenv("PCHAT_CA_BUNDLE"); ca_env && *ca_env)
+    (void)::SSL_CTX_load_verify_locations(ctx, ca_env, nullptr);
+  ::SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+}
+#endif
+
 }  // namespace
 
 export namespace pchat::net {
@@ -200,6 +217,166 @@ export namespace pchat::net {
   return false;
 #endif
 }
+
+// Persistent bidirectional TCP/TLS stream socket supporting proxy tunneling and
+// STARTTLS upgrade (used by live IRCv3, XMPP, and Icecast ICY audio sessions).
+class stream_socket {
+ public:
+  stream_socket() = default;
+  ~stream_socket() { close(); }
+
+  stream_socket(const stream_socket &) = delete;
+  stream_socket &operator=(const stream_socket &) = delete;
+
+  bool connect(std::string_view host, std::uint16_t port, bool direct_tls,
+               const proxy_config &proxy = {}, std::int32_t timeout_ms = 10'000,
+               std::string_view isolation_tag = {}) {
+    close();
+    last_error_.clear();
+    const resolved_route route = resolve_route(proxy, host, port, isolation_tag);
+    std::string err;
+    fd_ = connect_tcp(route.connect_host, route.connect_port, timeout_ms, err);
+    if (fd_ < 0) {
+      last_error_ = std::move(err);
+      return false;
+    }
+    if (!negotiate_proxy(fd_, route, err)) {
+      close();
+      last_error_ = std::move(err);
+      return false;
+    }
+    if (direct_tls) {
+      if (!upgrade_to_tls(host)) {
+        close();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool upgrade_to_tls(std::string_view sni_host) {
+    if (fd_ < 0) {
+      last_error_ = "socket not connected";
+      return false;
+    }
+    if (tls_active_)
+      return true;
+#if defined(PCHAT_HAS_OPENSSL)
+    SSL_CTX *ctx = ::SSL_CTX_new(::TLS_client_method());
+    if (!ctx) {
+      last_error_ = "SSL_CTX_new failed";
+      return false;
+    }
+    configure_ssl_ctx_ca(ctx);
+    SSL *ssl = ::SSL_new(ctx);
+    if (!ssl) {
+      ::SSL_CTX_free(ctx);
+      last_error_ = "SSL_new failed";
+      return false;
+    }
+    const std::string host_str(sni_host);
+    (void)::SSL_set_tlsext_host_name(ssl, host_str.c_str());
+    (void)::SSL_set1_host(ssl, host_str.c_str());
+    ::SSL_set_fd(ssl, fd_);
+    if (::SSL_connect(ssl) != 1) {
+      ::SSL_free(ssl);
+      ::SSL_CTX_free(ctx);
+      last_error_ = "TLS handshake failed";
+      return false;
+    }
+    ssl_ctx_ = ctx;
+    ssl_ = ssl;
+    tls_active_ = true;
+    return true;
+#else
+    (void)sni_host;
+    last_error_ = "OpenSSL TLS support is disabled in this build target";
+    return false;
+#endif
+  }
+
+  bool write_all(std::span<const std::uint8_t> data) {
+    if (fd_ < 0) {
+      last_error_ = "socket closed";
+      return false;
+    }
+    if (!tls_active_) {
+      if (!send_all_raw(fd_, data)) {
+        last_error_ = "TCP write failed";
+        return false;
+      }
+      return true;
+    }
+#if defined(PCHAT_HAS_OPENSSL)
+    auto *ssl = static_cast<SSL *>(ssl_);
+    std::size_t sent = 0;
+    while (sent < data.size()) {
+      const int n =
+          ::SSL_write(ssl, data.data() + sent, static_cast<int>(data.size() - sent));
+      if (n <= 0) {
+        last_error_ = "TLS write failed";
+        return false;
+      }
+      sent += static_cast<std::size_t>(n);
+    }
+    return true;
+#else
+    return false;
+#endif
+  }
+
+  bool write_text(std::string_view text) {
+    return write_all(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(text.data()), text.size()));
+  }
+
+  [[nodiscard]] std::ptrdiff_t read_some(std::span<std::uint8_t> buf) {
+    if (fd_ < 0 || buf.empty())
+      return -1;
+    if (!tls_active_) {
+      const ssize_t n = ::recv(fd_, buf.data(), buf.size(), 0);
+      return static_cast<std::ptrdiff_t>(n);
+    }
+#if defined(PCHAT_HAS_OPENSSL)
+    auto *ssl = static_cast<SSL *>(ssl_);
+    const int n = ::SSL_read(ssl, buf.data(), static_cast<int>(buf.size()));
+    return static_cast<std::ptrdiff_t>(n);
+#else
+    return -1;
+#endif
+  }
+
+  void close() noexcept {
+#if defined(PCHAT_HAS_OPENSSL)
+    if (ssl_) {
+      auto *ssl = static_cast<SSL *>(ssl_);
+      ::SSL_shutdown(ssl);
+      ::SSL_free(ssl);
+      ssl_ = nullptr;
+    }
+    if (ssl_ctx_) {
+      ::SSL_CTX_free(static_cast<SSL_CTX *>(ssl_ctx_));
+      ssl_ctx_ = nullptr;
+    }
+#endif
+    tls_active_ = false;
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return fd_ >= 0; }
+  [[nodiscard]] bool is_tls() const noexcept { return tls_active_; }
+  [[nodiscard]] const std::string &last_error() const noexcept { return last_error_; }
+
+ private:
+  int fd_ = -1;
+  void *ssl_ctx_ = nullptr;
+  void *ssl_ = nullptr;
+  bool tls_active_ = false;
+  std::string last_error_;
+};
 
 [[nodiscard]] http_response perform_http(const http_request &req,
                                          const proxy_config &proxy = {},
@@ -254,9 +431,7 @@ export namespace pchat::net {
       out.error = "SSL_CTX_new failed";
       return out;
     }
-    ::SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-    ::SSL_CTX_set_default_verify_paths(ctx);
-    ::SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    configure_ssl_ctx_ca(ctx);
     SSL *ssl = ::SSL_new(ctx);
     if (!ssl) {
       ::SSL_CTX_free(ctx);
@@ -342,7 +517,8 @@ export namespace pchat::net {
       const std::size_t sep = head_buf.find("\r\n\r\n");
       if (sep == std::string::npos)
         return head_buf.size() < 65536;
-      const http_response parsed = parse_http1_response(std::string_view(head_buf).substr(0, sep + 4));
+      const http_response parsed =
+          parse_http1_response(std::string_view(head_buf).substr(0, sep + 4));
       out.status = parsed.status;
       out.reason = parsed.reason;
       out.headers_lower = parsed.headers_lower;
@@ -412,11 +588,7 @@ export namespace pchat::net {
       out.error = "SSL_CTX_new failed";
       return out;
     }
-    ::SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-    ::SSL_CTX_set_default_verify_paths(ctx);
-    if (const char *ca_env = std::getenv("PCHAT_CA_BUNDLE"); ca_env && *ca_env)
-      (void)::SSL_CTX_load_verify_locations(ctx, ca_env, nullptr);
-    ::SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    configure_ssl_ctx_ca(ctx);
     SSL *ssl = ::SSL_new(ctx);
     if (!ssl) {
       ::SSL_CTX_free(ctx);

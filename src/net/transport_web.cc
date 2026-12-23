@@ -11,6 +11,29 @@ export namespace pchat::net {
 
 [[nodiscard]] bool tls_supported() noexcept { return true; }
 
+class stream_socket {
+ public:
+  bool connect(std::string_view, std::uint16_t, bool, const proxy_config & = {},
+               std::int32_t = 10'000, std::string_view = {}) {
+    last_error_ = "raw TCP sockets require WebSocket/WebTransport bridge in browser builds";
+    return false;
+  }
+  bool upgrade_to_tls(std::string_view) {
+    last_error_ = "TLS upgrade is managed by the browser sandbox";
+    return false;
+  }
+  bool write_all(std::span<const std::uint8_t>) { return false; }
+  bool write_text(std::string_view) { return false; }
+  [[nodiscard]] std::ptrdiff_t read_some(std::span<std::uint8_t>) { return -1; }
+  void close() noexcept {}
+  [[nodiscard]] bool is_open() const noexcept { return false; }
+  [[nodiscard]] bool is_tls() const noexcept { return false; }
+  [[nodiscard]] const std::string &last_error() const noexcept { return last_error_; }
+
+ private:
+  std::string last_error_;
+};
+
 [[nodiscard]] http_response perform_http(const http_request &, const proxy_config & = {},
                                          std::string_view = {}) {
   http_response resp;

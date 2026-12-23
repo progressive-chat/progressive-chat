@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // pchat.net.transport -- Native Windows WinHTTP TLS 1.2/1.3 & streaming
-// HTTP/1.1/2 transport overlay.
+// HTTP/1.1/2 transport + Winsock2 persistent TCP stream_socket overlay.
 module;
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 
@@ -17,6 +19,14 @@ import pchat.net.proxy;
 import pchat.net.http;
 
 namespace {
+
+void ensure_winsock_init() {
+  static const bool initialized = [] {
+    WSADATA data{};
+    return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  (void)initialized;
+}
 
 std::wstring utf8_to_wide(std::string_view s) {
   if (s.empty())
@@ -179,6 +189,115 @@ pchat::net::http_response run_winhttp(const pchat::net::http_request &req,
 export namespace pchat::net {
 
 [[nodiscard]] bool tls_supported() noexcept { return true; }
+
+class stream_socket {
+ public:
+  stream_socket() = default;
+  ~stream_socket() { close(); }
+
+  stream_socket(const stream_socket &) = delete;
+  stream_socket &operator=(const stream_socket &) = delete;
+
+  bool connect(std::string_view host, std::uint16_t port, bool direct_tls,
+               const proxy_config &proxy = {}, std::int32_t timeout_ms = 10'000,
+               std::string_view isolation_tag = {}) {
+    close();
+    ensure_winsock_init();
+    last_error_.clear();
+    const resolved_route route = resolve_route(proxy, host, port, isolation_tag);
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    const std::string port_str = std::to_string(route.connect_port);
+    addrinfo *res = nullptr;
+    if (::getaddrinfo(route.connect_host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+      last_error_ = "DNS resolution failed";
+      return false;
+    }
+    SOCKET s = INVALID_SOCKET;
+    for (addrinfo *p = res; p != nullptr; p = p->ai_next) {
+      SOCKET cand = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+      if (cand == INVALID_SOCKET)
+        continue;
+      const DWORD tv = static_cast<DWORD>(std::max(timeout_ms, 500));
+      (void)::setsockopt(cand, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv),
+                         sizeof(tv));
+      (void)::setsockopt(cand, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&tv),
+                         sizeof(tv));
+      if (::connect(cand, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+        s = cand;
+        break;
+      }
+      ::closesocket(cand);
+    }
+    ::freeaddrinfo(res);
+    if (s == INVALID_SOCKET) {
+      last_error_ = "TCP connect failed";
+      return false;
+    }
+    sock_ = static_cast<std::uintptr_t>(s);
+    open_ = true;
+    if (direct_tls) {
+      if (!upgrade_to_tls(host)) {
+        close();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool upgrade_to_tls(std::string_view) {
+    last_error_ = "raw Schannel STARTTLS upgrade is pending; use WinHTTP HTTPS or POSIX OpenSSL 3";
+    return false;
+  }
+
+  bool write_all(std::span<const std::uint8_t> data) {
+    if (!open_)
+      return false;
+    std::size_t off = 0;
+    while (off < data.size()) {
+      const int n = ::send(static_cast<SOCKET>(sock_),
+                           reinterpret_cast<const char *>(data.data() + off),
+                           static_cast<int>(data.size() - off), 0);
+      if (n <= 0) {
+        last_error_ = "TCP write failed";
+        return false;
+      }
+      off += static_cast<std::size_t>(n);
+    }
+    return true;
+  }
+
+  bool write_text(std::string_view text) {
+    return write_all(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(text.data()), text.size()));
+  }
+
+  [[nodiscard]] std::ptrdiff_t read_some(std::span<std::uint8_t> buf) {
+    if (!open_ || buf.empty())
+      return -1;
+    return static_cast<std::ptrdiff_t>(::recv(static_cast<SOCKET>(sock_),
+                                              reinterpret_cast<char *>(buf.data()),
+                                              static_cast<int>(buf.size()), 0));
+  }
+
+  void close() noexcept {
+    if (open_) {
+      ::closesocket(static_cast<SOCKET>(sock_));
+      sock_ = 0;
+      open_ = false;
+    }
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return open_; }
+  [[nodiscard]] bool is_tls() const noexcept { return false; }
+  [[nodiscard]] const std::string &last_error() const noexcept { return last_error_; }
+
+ private:
+  std::uintptr_t sock_ = 0;
+  bool open_ = false;
+  std::string last_error_;
+};
 
 [[nodiscard]] http_response perform_http(const http_request &req,
                                          const proxy_config &proxy = {},

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Minimal C ABI bridge for iOS/iPadOS 15+ platform capabilities (Safe Area,
-// Keychain, Haptics, Audio Session, and C++26 core library probe).
+// C ABI bridge for iOS/iPadOS 15+ connecting pure Objective-C UIKit/AVFoundation
+// host code to the pure C++26 Progressive Chat modules (zero Apple libc++ ABI mixing).
 #pragma once
 
 #include <stddef.h>
@@ -17,10 +17,52 @@ typedef struct pchat_safe_area {
   float right;
 } pchat_safe_area;
 
+typedef struct pchat_ios_palette {
+  uint32_t canvas;
+  uint32_t toolbar;
+  uint32_t sidebar;
+  uint32_t surface_raised;
+  uint32_t accent;
+  uint32_t text_primary;
+  uint32_t text_secondary;
+  uint32_t thought_green;
+} pchat_ios_palette;
+
+// Objective-C platform primitives (implemented in ios/ios_bridge.m).
 pchat_safe_area pchat_ios_safe_area(void);
 void pchat_ios_haptic_light(void);
+void pchat_ios_audio_play_url(const char *url, float volume);
+void pchat_ios_audio_stop(void);
+void pchat_ios_audio_set_volume(float volume);
+
+// Pure C++26 core & live workspace facade (implemented in ios/ios_core_probe.cc).
+void pchat_ios_engine_init(void);
 const char *pchat_ios_core_version(void);
 const char *pchat_ios_run_e2ee_diagnostics(void);
+const char *pchat_ios_status_banner(void);
+pchat_ios_palette pchat_ios_current_palette(void);
+void pchat_ios_cycle_theme(void);
+void pchat_ios_cycle_accent(void);
+
+size_t pchat_ios_room_count(void);
+const char *pchat_ios_room_label(size_t idx);
+size_t pchat_ios_active_room_index(void);
+void pchat_ios_select_room(size_t idx);
+const char *pchat_ios_active_timeline_text(void);
+void pchat_ios_submit_input(const char *text);
+int pchat_ios_poll_worker(void);
+
+// Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
+const char *pchat_ios_radio_station_name(void);
+const char *pchat_ios_radio_now_playing(void);
+const char *pchat_ios_radio_stream_url(void);
+int pchat_ios_radio_is_playing(void);
+int pchat_ios_radio_volume_pct(void);
+void pchat_ios_radio_toggle_play(void);
+void pchat_ios_radio_next(void);
+void pchat_ios_radio_prev(void);
+void pchat_ios_radio_vol_delta(int delta);
+void pchat_ios_radio_apply_icy(const char *raw_icy);
 
 #ifdef __cplusplus
 }

@@ -1,91 +1,461 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Pure Objective-C UIKit host for iOS/iPadOS 15+ invoking the pure C++26
-// Progressive Chat engine via C ABI (zero Apple libc++ ABI mixing).
+// Native iOS/iPadOS 15+ Voyage multi-protocol chat, agentic workspace &
+// Progressive Radio host (pure Objective-C UIKit calling pure C++26 engine).
 #import <UIKit/UIKit.h>
 #include "ios_bridge.h"
 
-@interface PChatViewController : UIViewController
-@property(strong, nonatomic) UILabel *diagLabel;
+static UIColor *PChatColorFromARGB(uint32_t argb) {
+  CGFloat a = ((argb >> 24) & 0xFF) / 255.0;
+  CGFloat r = ((argb >> 16) & 0xFF) / 255.0;
+  CGFloat g = ((argb >> 8) & 0xFF) / 255.0;
+  CGFloat b = (argb & 0xFF) / 255.0;
+  return [UIColor colorWithRed:r green:g blue:b alpha:a];
+}
+
+@interface PChatViewController
+    : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
+@property(strong, nonatomic) UIView *topBar;
+@property(strong, nonatomic) UILabel *titleLabel;
+@property(strong, nonatomic) UILabel *statusLabel;
+@property(strong, nonatomic) UIButton *roomsBtn;
+@property(strong, nonatomic) UIButton *e2eeBtn;
+@property(strong, nonatomic) UIButton *radioToggleBtn;
+@property(strong, nonatomic) UIButton *themeBtn;
+@property(strong, nonatomic) UIButton *accentBtn;
+
+@property(strong, nonatomic) UITableView *roomTable;
+@property(strong, nonatomic) UITextView *timelineView;
+
+@property(strong, nonatomic) UIView *radioCard;
+@property(strong, nonatomic) UILabel *radioStationLabel;
+@property(strong, nonatomic) UILabel *radioTrackLabel;
+@property(strong, nonatomic) UIButton *radioPlayBtn;
+@property(strong, nonatomic) NSArray<UIButton *> *radioSecondaryBtns;
+
+@property(strong, nonatomic) UIView *composerBar;
+@property(strong, nonatomic) UITextField *composerField;
+@property(strong, nonatomic) UIButton *sendBtn;
+
+@property(strong, nonatomic) NSLayoutConstraint *sidebarWidthConstraint;
+@property(strong, nonatomic) NSLayoutConstraint *radioHeightConstraint;
+@property(strong, nonatomic) NSLayoutConstraint *composerBottomConstraint;
+@property(strong, nonatomic) NSTimer *pollTimer;
+@property(assign, nonatomic) BOOL drawerOpen;
+@property(assign, nonatomic) BOOL radioVisible;
 @end
 
 @implementation PChatViewController
+
+- (UIButton *)makeChip:(NSString *)title action:(SEL)sel {
+  UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+  b.translatesAutoresizingMaskIntoConstraints = NO;
+  [b setTitle:title forState:UIControlStateNormal];
+  b.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+  b.layer.cornerRadius = 6.0;
+  b.contentEdgeInsets = UIEdgeInsetsMake(5.0, 9.0, 5.0, 9.0);
+  [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+  return b;
+}
+
 - (void)viewDidLoad {
   [super viewDidLoad];
-  // Voyage default Dark (#212121) + Cyan (#00BCD4) surface.
-  self.view.backgroundColor = [UIColor colorWithRed:0x21 / 255.0
-                                              green:0x21 / 255.0
-                                               blue:0x21 / 255.0
-                                              alpha:1.0];
+  pchat_ios_engine_init();
+  self.radioVisible = YES;
+  self.drawerOpen = NO;
 
-  UILabel *title = [[UILabel alloc] init];
-  title.translatesAutoresizingMaskIntoConstraints = NO;
-  title.text = @"Progressive Chat";
-  title.textColor = [UIColor colorWithRed:0x00 / 255.0
-                                    green:0xBC / 255.0
-                                     blue:0xD4 / 255.0
-                                    alpha:1.0];
-  title.font = [UIFont boldSystemFontOfSize:28.0];
-  title.textAlignment = NSTextAlignmentCenter;
+  // Top Voyage chrome bar
+  self.topBar = [[UIView alloc] init];
+  self.topBar.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.view addSubview:self.topBar];
 
-  const char *ver = pchat_ios_core_version();
-  UILabel *subtitle = [[UILabel alloc] init];
-  subtitle.translatesAutoresizingMaskIntoConstraints = NO;
-  subtitle.text = [NSString stringWithFormat:@"Pure C++26 Modules | 0%% Rust\n%s",
-                                             ver ? ver : "0.1.0"];
-  subtitle.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
-  subtitle.font = [UIFont monospacedSystemFontOfSize:13.0 weight:UIFontWeightRegular];
-  subtitle.numberOfLines = 0;
-  subtitle.textAlignment = NSTextAlignmentCenter;
+  self.roomsBtn = [self makeChip:@"Chats" action:@selector(onToggleDrawer)];
+  self.titleLabel = [[UILabel alloc] init];
+  self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+  self.titleLabel.text = @"Progressive Chat";
+  self.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
 
-  self.diagLabel = [[UILabel alloc] init];
-  self.diagLabel.translatesAutoresizingMaskIntoConstraints = NO;
-  const char *e2ee = pchat_ios_run_e2ee_diagnostics();
-  self.diagLabel.text = [NSString stringWithUTF8String:(e2ee ? e2ee : "")];
-  self.diagLabel.textColor = [UIColor colorWithRed:0x8B / 255.0
-                                             green:0xC3 / 255.0
-                                              blue:0x4A / 255.0
-                                             alpha:1.0];
-  self.diagLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightRegular];
-  self.diagLabel.numberOfLines = 0;
-  self.diagLabel.textAlignment = NSTextAlignmentCenter;
+  self.statusLabel = [[UILabel alloc] init];
+  self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+  self.statusLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
 
-  UIButton *retestBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-  retestBtn.translatesAutoresizingMaskIntoConstraints = NO;
-  [retestBtn setTitle:@"Run Pure C++26 E2EE + TLS Self-Test" forState:UIControlStateNormal];
-  [retestBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
-  retestBtn.backgroundColor = [UIColor colorWithRed:0x00 / 255.0
-                                              green:0xBC / 255.0
-                                               blue:0xD4 / 255.0
-                                              alpha:1.0];
-  retestBtn.layer.cornerRadius = 8.0;
-  retestBtn.contentEdgeInsets = UIEdgeInsetsMake(10.0, 18.0, 10.0, 18.0);
-  retestBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14.0];
-  [retestBtn addTarget:self action:@selector(onRetestTapped) forControlEvents:UIControlEventTouchUpInside];
+  self.e2eeBtn = [self makeChip:@"E2EE" action:@selector(onShowE2EE)];
+  self.radioToggleBtn = [self makeChip:@"Radio" action:@selector(onToggleRadioCard)];
+  self.themeBtn = [self makeChip:@"Theme" action:@selector(onCycleTheme)];
+  self.accentBtn = [self makeChip:@"Accent" action:@selector(onCycleAccent)];
 
-  [self.view addSubview:title];
-  [self.view addSubview:subtitle];
-  [self.view addSubview:self.diagLabel];
-  [self.view addSubview:retestBtn];
+  for (UIView *v in @[
+         self.roomsBtn, self.titleLabel, self.statusLabel, self.e2eeBtn, self.radioToggleBtn,
+         self.themeBtn, self.accentBtn
+       ]) {
+    [self.topBar addSubview:v];
+  }
+
+  // Rooms sidebar
+  self.roomTable = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+  self.roomTable.translatesAutoresizingMaskIntoConstraints = NO;
+  self.roomTable.dataSource = self;
+  self.roomTable.delegate = self;
+  self.roomTable.separatorStyle = UITableViewCellSeparatorStyleNone;
+  [self.view addSubview:self.roomTable];
+
+  // Live timeline
+  self.timelineView = [[UITextView alloc] init];
+  self.timelineView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.timelineView.editable = NO;
+  self.timelineView.font = [UIFont systemFontOfSize:14.5];
+  self.timelineView.textContainerInset = UIEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
+  [self.view addSubview:self.timelineView];
+
+  // Compiled-in Progressive Radio Quasi-WM dock with real AVPlayer playback
+  self.radioCard = [[UIView alloc] init];
+  self.radioCard.translatesAutoresizingMaskIntoConstraints = NO;
+  self.radioCard.clipsToBounds = YES;
+  [self.view addSubview:self.radioCard];
+
+  self.radioStationLabel = [[UILabel alloc] init];
+  self.radioStationLabel.translatesAutoresizingMaskIntoConstraints = NO;
+  self.radioStationLabel.font = [UIFont boldSystemFontOfSize:13.0];
+
+  self.radioTrackLabel = [[UILabel alloc] init];
+  self.radioTrackLabel.translatesAutoresizingMaskIntoConstraints = NO;
+  self.radioTrackLabel.font = [UIFont systemFontOfSize:12.0];
+
+  UIButton *prevBtn = [self makeChip:@"Prev" action:@selector(onRadioPrev)];
+  self.radioPlayBtn = [self makeChip:@"Play" action:@selector(onRadioPlayToggle)];
+  UIButton *nextBtn = [self makeChip:@"Next" action:@selector(onRadioNext)];
+  UIButton *volDownBtn = [self makeChip:@"V-" action:@selector(onRadioVolDown)];
+  UIButton *volUpBtn = [self makeChip:@"V+" action:@selector(onRadioVolUp)];
+  self.radioSecondaryBtns = @[ prevBtn, nextBtn, volDownBtn, volUpBtn ];
+
+  UIStackView *radioBtns = [[UIStackView alloc]
+      initWithArrangedSubviews:@[ prevBtn, self.radioPlayBtn, nextBtn, volDownBtn, volUpBtn ]];
+  radioBtns.translatesAutoresizingMaskIntoConstraints = NO;
+  radioBtns.axis = UILayoutConstraintAxisHorizontal;
+  radioBtns.spacing = 6.0;
+
+  [self.radioCard addSubview:self.radioStationLabel];
+  [self.radioCard addSubview:self.radioTrackLabel];
+  [self.radioCard addSubview:radioBtns];
+
+  // Voyage Classic Flat Composer
+  self.composerBar = [[UIView alloc] init];
+  self.composerBar.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.view addSubview:self.composerBar];
+
+  self.composerField = [[UITextField alloc] init];
+  self.composerField.translatesAutoresizingMaskIntoConstraints = NO;
+  self.composerField.placeholder = @"Message or /help, /login, /e2ee, /call, /irc, /xmpp, /radio...";
+  self.composerField.font = [UIFont systemFontOfSize:15.0];
+  self.composerField.returnKeyType = UIReturnKeySend;
+  self.composerField.autocorrectionType = UITextAutocorrectionTypeNo;
+  self.composerField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+  self.composerField.delegate = self;
+
+  self.sendBtn = [self makeChip:@"Send" action:@selector(onSendTapped)];
+  [self.composerBar addSubview:self.composerField];
+  [self.composerBar addSubview:self.sendBtn];
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  self.sidebarWidthConstraint = [self.roomTable.widthAnchor constraintEqualToConstant:0.0];
+  self.radioHeightConstraint = [self.radioCard.heightAnchor constraintEqualToConstant:68.0];
+  self.composerBottomConstraint =
+      [self.composerBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor];
 
   [NSLayoutConstraint activateConstraints:@[
-    [title.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-    [title.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor constant:-100.0],
-    [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:12.0],
-    [subtitle.leadingAnchor constraintEqualToAnchor:self.view.layoutMarginsGuide.leadingAnchor],
-    [subtitle.trailingAnchor constraintEqualToAnchor:self.view.layoutMarginsGuide.trailingAnchor],
-    [self.diagLabel.topAnchor constraintEqualToAnchor:subtitle.bottomAnchor constant:18.0],
-    [self.diagLabel.leadingAnchor constraintEqualToAnchor:self.view.layoutMarginsGuide.leadingAnchor],
-    [self.diagLabel.trailingAnchor constraintEqualToAnchor:self.view.layoutMarginsGuide.trailingAnchor],
-    [retestBtn.topAnchor constraintEqualToAnchor:self.diagLabel.bottomAnchor constant:22.0],
-    [retestBtn.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+    // Top bar
+    [self.topBar.topAnchor constraintEqualToAnchor:safe.topAnchor],
+    [self.topBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.topBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.topBar.heightAnchor constraintEqualToConstant:52.0],
+
+    [self.roomsBtn.leadingAnchor constraintEqualToAnchor:self.topBar.leadingAnchor constant:10.0],
+    [self.roomsBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+    [self.titleLabel.leadingAnchor constraintEqualToAnchor:self.roomsBtn.trailingAnchor constant:10.0],
+    [self.titleLabel.topAnchor constraintEqualToAnchor:self.topBar.topAnchor constant:7.0],
+    [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
+    [self.statusLabel.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:2.0],
+
+    [self.accentBtn.trailingAnchor constraintEqualToAnchor:self.topBar.trailingAnchor constant:-10.0],
+    [self.accentBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+    [self.themeBtn.trailingAnchor constraintEqualToAnchor:self.accentBtn.leadingAnchor constant:-6.0],
+    [self.themeBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+    [self.radioToggleBtn.trailingAnchor constraintEqualToAnchor:self.themeBtn.leadingAnchor constant:-6.0],
+    [self.radioToggleBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+    [self.e2eeBtn.trailingAnchor constraintEqualToAnchor:self.radioToggleBtn.leadingAnchor constant:-6.0],
+    [self.e2eeBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+
+    // Sidebar + Main timeline
+    [self.roomTable.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor],
+    [self.roomTable.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.roomTable.bottomAnchor constraintEqualToAnchor:self.composerBar.topAnchor],
+    self.sidebarWidthConstraint,
+
+    [self.timelineView.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor],
+    [self.timelineView.leadingAnchor constraintEqualToAnchor:self.roomTable.trailingAnchor],
+    [self.timelineView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.timelineView.bottomAnchor constraintEqualToAnchor:self.radioCard.topAnchor],
+
+    // Progressive Radio dock
+    [self.radioCard.leadingAnchor constraintEqualToAnchor:self.roomTable.trailingAnchor],
+    [self.radioCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.radioCard.bottomAnchor constraintEqualToAnchor:self.composerBar.topAnchor],
+    self.radioHeightConstraint,
+
+    [self.radioStationLabel.topAnchor constraintEqualToAnchor:self.radioCard.topAnchor constant:8.0],
+    [self.radioStationLabel.leadingAnchor constraintEqualToAnchor:self.radioCard.leadingAnchor constant:12.0],
+    [self.radioStationLabel.trailingAnchor constraintLessThanOrEqualToAnchor:radioBtns.leadingAnchor constant:-8.0],
+    [self.radioTrackLabel.topAnchor constraintEqualToAnchor:self.radioStationLabel.bottomAnchor constant:2.0],
+    [self.radioTrackLabel.leadingAnchor constraintEqualToAnchor:self.radioStationLabel.leadingAnchor],
+    [self.radioTrackLabel.trailingAnchor constraintLessThanOrEqualToAnchor:radioBtns.leadingAnchor constant:-8.0],
+    [radioBtns.trailingAnchor constraintEqualToAnchor:self.radioCard.trailingAnchor constant:-10.0],
+    [radioBtns.centerYAnchor constraintEqualToAnchor:self.radioCard.centerYAnchor],
+
+    // Composer
+    [self.composerBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.composerBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.composerBar.heightAnchor constraintEqualToConstant:50.0],
+    self.composerBottomConstraint,
+
+    [self.composerField.leadingAnchor constraintEqualToAnchor:self.composerBar.leadingAnchor constant:12.0],
+    [self.composerField.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
+    [self.composerField.trailingAnchor constraintEqualToAnchor:self.sendBtn.leadingAnchor constant:-8.0],
+    [self.sendBtn.trailingAnchor constraintEqualToAnchor:self.composerBar.trailingAnchor constant:-10.0],
+    [self.sendBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
   ]];
+
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(onKeyboardFrame:)
+                                               name:UIKeyboardWillChangeFrameNotification
+                                             object:nil];
+
+  self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
+                                                    target:self
+                                                  selector:@selector(onPollTick)
+                                                  userInfo:nil
+                                                   repeats:YES];
+  [self refreshUI];
 }
 
-- (void)onRetestTapped {
-  pchat_ios_haptic_light();
-  const char *e2ee = pchat_ios_run_e2ee_diagnostics();
-  self.diagLabel.text = [NSString stringWithUTF8String:(e2ee ? e2ee : "")];
+- (void)viewDidLayoutSubviews {
+  [super viewDidLayoutSubviews];
+  BOOL wide = self.view.bounds.size.width >= 720.0;
+  self.sidebarWidthConstraint.constant = (wide || self.drawerOpen) ? 240.0 : 0.0;
+  self.roomsBtn.hidden = wide;
 }
+
+- (void)onKeyboardFrame:(NSNotification *)note {
+  CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+  CGRect local = [self.view convertRect:endFrame fromView:nil];
+  CGFloat overlap = MAX(0.0, CGRectGetMaxY(self.view.safeAreaLayoutGuide.layoutFrame) - local.origin.y);
+  self.composerBottomConstraint.constant = -overlap;
+  [self.view layoutIfNeeded];
+}
+
+- (void)onPollTick {
+  if (pchat_ios_poll_worker() != 0)
+    [self refreshUI];
+}
+
+- (void)refreshUI {
+  pchat_ios_palette pal = pchat_ios_current_palette();
+  UIColor *cCanvas = PChatColorFromARGB(pal.canvas);
+  UIColor *cToolbar = PChatColorFromARGB(pal.toolbar);
+  UIColor *cSidebar = PChatColorFromARGB(pal.sidebar);
+  UIColor *cRaised = PChatColorFromARGB(pal.surface_raised);
+  UIColor *cAccent = PChatColorFromARGB(pal.accent);
+  UIColor *cText = PChatColorFromARGB(pal.text_primary);
+  UIColor *cSub = PChatColorFromARGB(pal.text_secondary);
+  UIColor *cGreen = PChatColorFromARGB(pal.thought_green);
+
+  self.view.backgroundColor = cCanvas;
+  self.topBar.backgroundColor = cToolbar;
+  self.titleLabel.textColor = cText;
+  self.statusLabel.textColor = cSub;
+  const char *banner = pchat_ios_status_banner();
+  self.statusLabel.text = banner ? [NSString stringWithUTF8String:banner] : @"";
+
+  for (UIButton *b in @[ self.roomsBtn, self.radioToggleBtn, self.themeBtn ]) {
+    b.backgroundColor = cRaised;
+    [b setTitleColor:cText forState:UIControlStateNormal];
+  }
+  self.e2eeBtn.backgroundColor = cRaised;
+  [self.e2eeBtn setTitleColor:cGreen forState:UIControlStateNormal];
+  self.accentBtn.backgroundColor = cAccent;
+  [self.accentBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+
+  self.roomTable.backgroundColor = cSidebar;
+  [self.roomTable reloadData];
+
+  self.timelineView.backgroundColor = cCanvas;
+  self.timelineView.textColor = cText;
+  const char *tl = pchat_ios_active_timeline_text();
+  self.timelineView.text = tl ? [NSString stringWithUTF8String:tl] : @"";
+  if (self.timelineView.text.length > 0) {
+    NSRange end = NSMakeRange(self.timelineView.text.length - 1, 1);
+    [self.timelineView scrollRangeToVisible:end];
+  }
+
+  self.radioCard.backgroundColor = cToolbar;
+  self.radioHeightConstraint.constant = self.radioVisible ? 68.0 : 0.0;
+  const char *stName = pchat_ios_radio_station_name();
+  const char *track = pchat_ios_radio_now_playing();
+  BOOL playing = pchat_ios_radio_is_playing() != 0;
+  int vol = pchat_ios_radio_volume_pct();
+  self.radioStationLabel.text = [NSString
+      stringWithFormat:@"%s [%@] | Vol %d%%", stName ? stName : "Radio",
+                       playing ? @"Playing" : @"Stopped", vol];
+  self.radioStationLabel.textColor = cAccent;
+  self.radioTrackLabel.text =
+      [NSString stringWithFormat:@"Now: %s", track ? track : ""];
+  self.radioTrackLabel.textColor = cSub;
+  [self.radioPlayBtn setTitle:(playing ? @"Stop" : @"Play") forState:UIControlStateNormal];
+  self.radioPlayBtn.backgroundColor = playing ? cAccent : cRaised;
+  [self.radioPlayBtn setTitleColor:(playing ? [UIColor blackColor] : cAccent)
+                          forState:UIControlStateNormal];
+  for (UIButton *b in self.radioSecondaryBtns) {
+    b.backgroundColor = cRaised;
+    [b setTitleColor:cText forState:UIControlStateNormal];
+  }
+
+  self.composerBar.backgroundColor = cToolbar;
+  self.composerField.textColor = cText;
+  self.sendBtn.backgroundColor = cAccent;
+  [self.sendBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+}
+
+- (void)syncRadioAudio {
+  if (pchat_ios_radio_is_playing() != 0) {
+    const char *url = pchat_ios_radio_stream_url();
+    float vol = (float)pchat_ios_radio_volume_pct() / 100.0f;
+    pchat_ios_audio_play_url(url, vol);
+  } else {
+    pchat_ios_audio_stop();
+  }
+}
+
+- (void)onToggleDrawer {
+  pchat_ios_haptic_light();
+  self.drawerOpen = !self.drawerOpen;
+  [self.view setNeedsLayout];
+}
+
+- (void)onToggleRadioCard {
+  pchat_ios_haptic_light();
+  self.radioVisible = !self.radioVisible;
+  [self refreshUI];
+}
+
+- (void)onCycleTheme {
+  pchat_ios_haptic_light();
+  pchat_ios_cycle_theme();
+  [self refreshUI];
+}
+
+- (void)onCycleAccent {
+  pchat_ios_haptic_light();
+  pchat_ios_cycle_accent();
+  [self refreshUI];
+}
+
+- (void)onShowE2EE {
+  pchat_ios_haptic_light();
+  const char *ver = pchat_ios_core_version();
+  const char *diag = pchat_ios_run_e2ee_diagnostics();
+  NSString *msg = [NSString stringWithFormat:@"%s\n\n%s", ver ? ver : "", diag ? diag : ""];
+  UIAlertController *alert =
+      [UIAlertController alertControllerWithTitle:@"Pure C++26 E2EE + OpenSSL 3.5.8"
+                                          message:msg
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                            style:UIAlertActionStyleDefault
+                                          handler:nil]];
+  [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)onRadioPlayToggle {
+  pchat_ios_haptic_light();
+  pchat_ios_radio_toggle_play();
+  [self syncRadioAudio];
+  [self refreshUI];
+}
+
+- (void)onRadioNext {
+  pchat_ios_haptic_light();
+  pchat_ios_radio_next();
+  [self syncRadioAudio];
+  [self refreshUI];
+}
+
+- (void)onRadioPrev {
+  pchat_ios_haptic_light();
+  pchat_ios_radio_prev();
+  [self syncRadioAudio];
+  [self refreshUI];
+}
+
+- (void)onRadioVolDown {
+  pchat_ios_radio_vol_delta(-10);
+  pchat_ios_audio_set_volume((float)pchat_ios_radio_volume_pct() / 100.0f);
+  [self refreshUI];
+}
+
+- (void)onRadioVolUp {
+  pchat_ios_radio_vol_delta(10);
+  pchat_ios_audio_set_volume((float)pchat_ios_radio_volume_pct() / 100.0f);
+  [self refreshUI];
+}
+
+- (void)onSendTapped {
+  NSString *txt = [self.composerField.text
+      stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (txt.length == 0)
+    return;
+  pchat_ios_haptic_light();
+  pchat_ios_submit_input(txt.UTF8String);
+  self.composerField.text = @"";
+  [self refreshUI];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+  (void)textField;
+  [self onSendTapped];
+  return YES;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+  (void)tableView;
+  (void)section;
+  return (NSInteger)pchat_ios_room_count();
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"room"];
+  if (!cell) {
+    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                  reuseIdentifier:@"room"];
+  }
+  pchat_ios_palette pal = pchat_ios_current_palette();
+  BOOL selected = ((size_t)indexPath.row == pchat_ios_active_room_index());
+  cell.backgroundColor =
+      selected ? PChatColorFromARGB(pal.surface_raised) : PChatColorFromARGB(pal.sidebar);
+  cell.textLabel.textColor =
+      selected ? PChatColorFromARGB(pal.accent) : PChatColorFromARGB(pal.text_primary);
+  cell.textLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+  const char *lbl = pchat_ios_room_label((size_t)indexPath.row);
+  cell.textLabel.text = lbl ? [NSString stringWithUTF8String:lbl] : @"";
+  return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+  (void)tableView;
+  pchat_ios_haptic_light();
+  pchat_ios_select_room((size_t)indexPath.row);
+  self.drawerOpen = NO;
+  [self.view setNeedsLayout];
+  [self refreshUI];
+}
+
 @end
 
 @interface PChatAppDelegate : UIResponder <UIApplicationDelegate>

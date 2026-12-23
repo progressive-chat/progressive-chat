@@ -43,6 +43,50 @@ jobs:
       - uses: ./.github/actions/android-setup
         with:
           abi: ${{ matrix.abi }}
+      - name: Cached static OpenSSL 3.5.8 for Android
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pchat-android-openssl-${{ matrix.abi }}
+          key: openssl-3.5.8-android28-${{ matrix.abi }}-v1
+      - name: Build static OpenSSL 3.5.8 for Android (${{ matrix.abi }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          abi="${{ matrix.abi }}"
+          sysroot="$HOME/.cache/pchat-android-${abi}/sysroot"
+          prefix="$HOME/.cache/pchat-android-openssl-${abi}"
+          if [ ! -f "$prefix/lib/libssl.a" ] || [ ! -f "$prefix/lib/libcrypto.a" ]; then
+            rm -rf /tmp/openssl-android-src "$prefix"
+            mkdir -p /tmp/openssl-android-src
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o /tmp/openssl-3.5.8.tar.gz \
+              "https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz"
+            echo "a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2  /tmp/openssl-3.5.8.tar.gz" | sha256sum -c -
+            tar xzf /tmp/openssl-3.5.8.tar.gz -C /tmp/openssl-android-src --strip-components=1
+            if [ "$abi" = "arm64-v8a" ]; then
+              ssl_target="linux-aarch64"
+              clang_flags="--target=aarch64-linux-android28 --sysroot=$sysroot"
+            else
+              ssl_target="linux-armv4"
+              clang_flags="--target=armv7a-linux-androideabi28 -mthumb -mfpu=neon -mfloat-abi=softfp --sysroot=$sysroot"
+            fi
+            (
+              cd /tmp/openssl-android-src
+              CC="/usr/lib/llvm-23/bin/clang" \
+              AR="/usr/lib/llvm-23/bin/llvm-ar" \
+              RANLIB="/usr/lib/llvm-23/bin/llvm-ranlib" \
+              CFLAGS="$clang_flags -D__ANDROID_API__=28 -fPIC" \
+              ./Configure "$ssl_target" \
+                --cross-compile-prefix="" \
+                no-asm no-shared no-apps no-tests no-docs no-dso no-engine no-async no-legacy \
+                --prefix="$prefix" --libdir=lib --openssldir=/etc/ssl
+              make -j4 build_libs
+              make install_dev
+            )
+            rm -rf /tmp/openssl-android-src /tmp/openssl-3.5.8.tar.gz
+          fi
+          ls -lh "$prefix/lib/libssl.a" "$prefix/lib/libcrypto.a"
+          echo "PCHAT_OPENSSL_ANDROID=$prefix" >> "$GITHUB_ENV"
       - uses: actions/cache@v4
         with:
           path: build-android
@@ -57,6 +101,8 @@ jobs:
             -DANDROID_ABI=${{ matrix.abi }} \
             -DANDROID_PLATFORM=android-28 \
             -DPCHAT_ANDROID_SDL_DEX_DIR="$HOME/pchat-tools/sdl-dex/build-scripts/native-activity/dex" \
+            -DPCHAT_OPENSSL=ON \
+            -DPCHAT_PREBUILT_OPENSSL_ROOT="$PCHAT_OPENSSL_ANDROID" \
             -DPCHAT_REVISION="$(git rev-parse --short=12 HEAD)" \
             -DPCHAT_TESTS=OFF
       - name: Build native library

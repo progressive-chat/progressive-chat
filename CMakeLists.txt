@@ -79,6 +79,8 @@ endif()
 option(PCHAT_OPENSSL "Enable OpenSSL 3 TLS 1.2/1.3 transport in pchat_net" ${pchat_openssl_default})
 set(PCHAT_IOS_OPENSSL_ROOT "" CACHE PATH
   "Optional prebuilt static OpenSSL 3 root directory for iOS arm64 builds")
+set(PCHAT_PREBUILT_OPENSSL_ROOT "" CACHE PATH
+  "Optional prebuilt static OpenSSL 3 root directory for cross-compiled mobile builds (iOS/Android)")
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-modules-reduced-bmi>)
@@ -148,21 +150,25 @@ target_compile_features(pchat_net PUBLIC cxx_std_26)
 target_compile_options(pchat_net PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_net PUBLIC pchat_core pchat_crypto)
 if(WIN32)
-  target_link_libraries(pchat_net PRIVATE winhttp)
+  target_link_libraries(pchat_net PRIVATE winhttp ws2_32)
 endif()
 if(PCHAT_OPENSSL AND NOT PCHAT_BROWSER AND NOT WIN32)
-  if(IOS AND PCHAT_IOS_OPENSSL_ROOT)
-    add_library(pchat_ios_crypto STATIC IMPORTED)
-    set_target_properties(pchat_ios_crypto PROPERTIES
-      IMPORTED_LOCATION "${PCHAT_IOS_OPENSSL_ROOT}/lib/libcrypto.a"
-      INTERFACE_INCLUDE_DIRECTORIES "${PCHAT_IOS_OPENSSL_ROOT}/include")
-    add_library(pchat_ios_ssl STATIC IMPORTED)
-    set_target_properties(pchat_ios_ssl PROPERTIES
-      IMPORTED_LOCATION "${PCHAT_IOS_OPENSSL_ROOT}/lib/libssl.a"
-      INTERFACE_INCLUDE_DIRECTORIES "${PCHAT_IOS_OPENSSL_ROOT}/include"
-      INTERFACE_LINK_LIBRARIES pchat_ios_crypto)
+  set(pchat_prebuilt_ssl "${PCHAT_PREBUILT_OPENSSL_ROOT}")
+  if(NOT pchat_prebuilt_ssl AND IOS AND PCHAT_IOS_OPENSSL_ROOT)
+    set(pchat_prebuilt_ssl "${PCHAT_IOS_OPENSSL_ROOT}")
+  endif()
+  if(pchat_prebuilt_ssl)
+    add_library(pchat_prebuilt_crypto STATIC IMPORTED)
+    set_target_properties(pchat_prebuilt_crypto PROPERTIES
+      IMPORTED_LOCATION "${pchat_prebuilt_ssl}/lib/libcrypto.a"
+      INTERFACE_INCLUDE_DIRECTORIES "${pchat_prebuilt_ssl}/include")
+    add_library(pchat_prebuilt_ssl STATIC IMPORTED)
+    set_target_properties(pchat_prebuilt_ssl PROPERTIES
+      IMPORTED_LOCATION "${pchat_prebuilt_ssl}/lib/libssl.a"
+      INTERFACE_INCLUDE_DIRECTORIES "${pchat_prebuilt_ssl}/include"
+      INTERFACE_LINK_LIBRARIES pchat_prebuilt_crypto)
     target_compile_definitions(pchat_net PRIVATE PCHAT_HAS_OPENSSL=1)
-    target_link_libraries(pchat_net PRIVATE pchat_ios_ssl pchat_ios_crypto)
+    target_link_libraries(pchat_net PRIVATE pchat_prebuilt_ssl pchat_prebuilt_crypto)
   else()
     pchat_find_package(OpenSSL REQUIRED)
     target_compile_definitions(pchat_net PRIVATE PCHAT_HAS_OPENSSL=1)
@@ -181,6 +187,7 @@ add_library(pchat_proto STATIC)
 target_sources(pchat_proto PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/proto/matrix/matrix.cc
         src/proto/matrix/client.cc
+        src/proto/matrix/rtc.cc
         src/proto/irc/irc.cc
         src/proto/irc/client.cc
         src/proto/xmpp/xmpp.cc

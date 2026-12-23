@@ -27,6 +27,8 @@ import pchat.net.transport;
 import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.proto.matrix.client;
+import pchat.proto.matrix.rtc;
+import pchat.proto.irc.client;
 import pchat.store.vault;
 import pchat.runtime.worker;
 import pchat.wm.layout;
@@ -242,6 +244,39 @@ class program {
                 rt_.radio.merge_directory_results(rr.stations);
                 append_system_notice(rr.reply_room, "Radio directory loaded " + std::to_string(count) +
                                                         " station(s); tuned to " + first_name);
+              },
+              [this](const runtime::ev_irc_lines &il) {
+                if (!il.error.empty()) {
+                  append_system_notice(il.reply_room, "IRCv3 connect error: " + il.error);
+                  return;
+                }
+                for (const auto &line : il.lines)
+                  (void)rt_.irc_sess.on_line(line, store_);
+                append_system_notice(il.reply_room,
+                                     "IRCv3 " + il.server_host + ": processed " +
+                                         std::to_string(il.lines.size()) + " live wire line(s).");
+              },
+              [this](const runtime::ev_xmpp_stanzas &xs) {
+                if (!xs.error.empty()) {
+                  append_system_notice(xs.reply_room, "XMPP connect error: " + xs.error);
+                  return;
+                }
+                append_system_notice(xs.reply_room,
+                                     "XMPP " + xs.domain + ": received " +
+                                         std::to_string(xs.stanzas.size()) + " stream frame(s).");
+              },
+              [this](const runtime::ev_rtc_focus &rf) {
+                if (!rf.error.empty()) {
+                  append_system_notice(rf.room, "MatrixRTC focus discovery: " + rf.error);
+                  return;
+                }
+                if (!rf.foci.empty()) {
+                  rt_.rtc_call.set_discovered_focus(rf.foci.front());
+                  append_system_notice(rf.room, "MatrixRTC discovered LiveKit focus: " +
+                                                    rf.foci.front().livekit_service_url);
+                } else {
+                  append_system_notice(rf.room, "Homeserver advertised 0 MSC4143 rtc_foci.");
+                }
               },
           },
           ev);
