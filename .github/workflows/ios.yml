@@ -203,6 +203,7 @@ jobs:
             -framework UIKit \
             -framework Foundation \
             -framework AVFoundation \
+            -framework CoreMedia \
             -framework QuartzCore \
             -framework CoreGraphics \
             -framework Security \
