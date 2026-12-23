@@ -23,6 +23,10 @@ struct send_message {
 };
 
 struct toggle_drawer {};
+struct toggle_e2ee_panel {};
+struct e2ee_rotate_keys {};
+struct e2ee_run_self_test {};
+struct cycle_proxy_mode {};
 struct cycle_surface_mode {};
 struct cycle_accent {};
 struct cycle_harness {};
@@ -50,8 +54,10 @@ struct wm_apply_preset {
 };
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
-                             cycle_surface_mode, cycle_accent, cycle_harness, wm_split,
-                             wm_close_pane, wm_toggle_maximize, wm_focus_pane, wm_apply_preset>;
+                             toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
+                             cycle_proxy_mode, cycle_surface_mode, cycle_accent, cycle_harness,
+                             wm_split, wm_close_pane, wm_toggle_maximize, wm_focus_pane,
+                             wm_apply_preset>;
 
 class request_queue {
  public:

@@ -138,6 +138,8 @@ struct room_summary {
   bool favourite = false;
   bool low_priority = false;
   bool has_draft = false;
+  bool watching_read_only = false;  // Voyage /watch peeked room without joining
+  bool historical = false;          // Retained read-only room after kick/ban/leave
   encryption_state encryption = encryption_state::none;
   notification_level notifications = notification_level::all_messages;
   std::vector<space_id> parent_spaces;
