@@ -77,7 +77,7 @@ class program {
   float height_ = 760.0f;
   std::uint64_t next_event_seq_ = 100;
   request_queue requests_;
-  window_scene scene_{};
+  window_scene scene_{std::in_place};
   skiff::model::Model<empty_root, empty_reactions> bound_{};
   skiff::scene::detail::PlainPaint paint_{};
 
