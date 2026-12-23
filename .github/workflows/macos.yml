@@ -1,7 +1,24 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-name: macOS (arm64)
+name: macOS (arm64 Pure C++26)
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'l10n/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/macos.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'l10n/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/macos.yml'
   workflow_dispatch:
 
 concurrency:
@@ -12,23 +29,24 @@ permissions:
   contents: read
 
 jobs:
-  macos:
-    name: macos (arm64)
-    runs-on: macos-latest
-    timeout-minutes: 240
+  macos-arm64:
+    name: macOS arm64 (C++26 Modules + OpenSSL 3 + CTest)
+    runs-on: macos-15
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - name: Cached toolchain downloads
+      - name: Cached CMake 4.4.4
         uses: actions/cache@v4
         with:
           path: ~/.cache/pchat-macos-toolchain
-          key: toolchain-macos-cmake-4.4.4-gn-v1
-      - name: Install LLVM 23, CMake 4.4.4, Ninja, and gn
+          key: toolchain-macos-${{ runner.arch }}-cmake-4.4.4-v1
+      - name: Install LLVM 23, Ninja, OpenSSL 3, and CMake 4.4.4
         shell: bash
         run: |
           set -euo pipefail
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm ninja || true
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm ninja openssl@3 || true
           llvm="$(brew --prefix llvm)"
+          ssl="$(brew --prefix openssl@3)"
           mkdir -p "$HOME/.cache/pchat-macos-toolchain"
           cmake_dir="$HOME/.cache/pchat-macos-toolchain/cmake-4.4.4-macos-universal"
           if [ ! -x "$cmake_dir/CMake.app/Contents/bin/cmake" ]; then
@@ -38,48 +56,57 @@ jobs:
             tar xzf "$HOME/.cache/pchat-macos-toolchain/cmake.tar.gz" \
               -C "$HOME/.cache/pchat-macos-toolchain"
           fi
-          gn="$HOME/.cache/pchat-macos-toolchain/gn-mac-arm64"
-          if [ ! -x "$gn" ]; then
-            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
-              -o "$HOME/.cache/pchat-macos-toolchain/gn.zip" \
-              "https://chrome-infra-packages.appspot.com/dl/gn/gn/mac-arm64/+/latest"
-            python3 -c "import zipfile; zipfile.ZipFile('$HOME/.cache/pchat-macos-toolchain/gn.zip').extract('gn', '$HOME/.cache/pchat-macos-toolchain/gn-unpacked')"
-            install -m 755 "$HOME/.cache/pchat-macos-toolchain/gn-unpacked/gn" "$gn"
-          fi
-          sudo mkdir -p /usr/local/bin
-          sudo ln -sf "$gn" /usr/local/bin/gn
           echo "$llvm/bin" >> "$GITHUB_PATH"
           echo "$cmake_dir/CMake.app/Contents/bin" >> "$GITHUB_PATH"
           echo "PCHAT_LLVM_PREFIX=$llvm" >> "$GITHUB_ENV"
-      - name: Configure and build macOS arm64
+          echo "PCHAT_SSL_PREFIX=$ssl" >> "$GITHUB_ENV"
+          "$llvm/bin/clang++" --version
+      - name: Configure, build, and run all headless C++26 CTest suites
         shell: bash
         run: |
           set -euo pipefail
           llvm="$PCHAT_LLVM_PREFIX"
-          json="$(find -L "$llvm" -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
-          linker_flags="-arch arm64 -nostdlib++"
-          if [ -f "$llvm/lib/c++/libc++.a" ] && [ -f "$llvm/lib/c++/libc++abi.a" ]; then
-            linker_flags="$linker_flags $llvm/lib/c++/libc++.a $llvm/lib/c++/libc++abi.a"
-          else
-            linker_flags="$linker_flags -L$llvm/lib/c++ -L$llvm/lib/unwind -lc++ -lc++abi"
+          ssl="$PCHAT_SSL_PREFIX"
+          sdk="$(xcrun --show-sdk-path)"
+          json="$(find -L "$llvm" -name 'libc++.modules.json' -print -quit)"
+          ssl_args=(-DOPENSSL_ROOT_DIR="$ssl" -DCMAKE_PREFIX_PATH="$ssl")
+          if [ -f "$ssl/lib/libssl.a" ] && [ -f "$ssl/lib/libcrypto.a" ]; then
+            ssl_args=(-DCME_SYSTEM=NEVER -DPKG_CONFIG_EXECUTABLE=/usr/bin/false -DPCHAT_PREBUILT_OPENSSL_ROOT="$ssl")
           fi
-          cmake -S . -B build-macos-arm64 -G Ninja \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_FLAGS_DEBUG='-O3 -g0' \
-            -DCMAKE_C_FLAGS_DEBUG='-O3 -g0' \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+          cmake -S . -B build-macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_SYSROOT="$sdk" \
             -DCMAKE_C_COMPILER="$llvm/bin/clang" \
             -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
-            -DCMAKE_C_FLAGS="-arch arm64" \
-            -DCMAKE_CXX_FLAGS="-arch arm64 -stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY -nostdinc++ -isystem $llvm/include/c++/v1" \
-            -DCMAKE_EXE_LINKER_FLAGS="$linker_flags" \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY" \
+            -DCMAKE_EXE_LINKER_FLAGS="-L$llvm/lib/c++ -Wl,-rpath,$llvm/lib/c++" \
             -DCMAKE_CXX_STDLIB_MODULES_JSON="$json" \
-            -DCME_SYSTEM=NEVER \
-            -DPKG_CONFIG_EXECUTABLE=/usr/bin/false \
-            -DPCHAT_GL=OFF \
-            -DPCHAT_OPENSSL=OFF \
+            "${ssl_args[@]}" \
+            -DPCHAT_OPENSSL=ON \
+            -DPCHAT_UI=OFF \
             -DPCHAT_TESTS=ON \
             -DPCHAT_REVISION="$(git rev-parse --short=12 HEAD)"
-          cmake --build build-macos-arm64 --target pchat-tests progressive-chat --parallel 4
-          ctest --test-dir build-macos-arm64 --output-on-failure
+          cmake --build build-macos --target pchat-tests --parallel 4
+          ctest --test-dir build-macos --output-on-failure
+      - name: Package macOS arm64 core & C++26 test bundle
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-macos/CMakeCache.txt)"
+          commit="$(git rev-parse --short=12 HEAD)"
+          name="progressive-chat-${version}-${commit}-macos-arm64"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          staging="build-macos/${name}"
+          rm -rf "$staging"
+          mkdir -p "$staging/lib" "$staging/l10n"
+          cp build-macos/libpchat_*.a "$staging/lib/"
+          cp -r l10n/* "$staging/l10n/"
+          cp LICENSE "$staging/LICENSE"
+          tar -czf "${staging}.tar.gz" -C build-macos "${name}"
+      - name: Upload macOS arm64 bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: build-macos/progressive-chat-*-macos-arm64.tar.gz
+          if-no-files-found: error

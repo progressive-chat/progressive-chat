@@ -70,6 +70,17 @@ struct wm_add_browser_tab {
   std::uint32_t pane_id = 0;
 };
 
+struct wm_add_terminal_tab {
+  std::uint32_t pane_id = 0;
+};
+
+struct wm_add_diff_tab {
+  std::uint32_t pane_id = 0;
+};
+
+struct term_run_demo {};
+struct term_clear {};
+
 struct radio_toggle_play {};
 struct radio_next {};
 struct radio_prev {};
@@ -96,9 +107,10 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              cycle_proxy_mode, cycle_surface_mode, cycle_accent, cycle_harness,
                              wm_split, wm_close_pane, wm_toggle_maximize, wm_focus_pane,
                              wm_apply_preset, wm_equalize, wm_nudge_split, wm_toggle_radio_pip,
-                             wm_cycle_tab, wm_add_browser_tab, radio_toggle_play, radio_next,
-                             radio_prev, radio_toggle_fav, radio_toggle_mute, radio_vol_delta,
-                             browser_back, browser_forward, browser_reload, browser_toggle_bookmark,
+                             wm_cycle_tab, wm_add_browser_tab, wm_add_terminal_tab, wm_add_diff_tab,
+                             term_run_demo, term_clear, radio_toggle_play, radio_next, radio_prev,
+                             radio_toggle_fav, radio_toggle_mute, radio_vol_delta, browser_back,
+                             browser_forward, browser_reload, browser_toggle_bookmark,
                              browser_open_url, call_toggle_join, call_toggle_mute,
                              call_toggle_video>;
 
