@@ -84,19 +84,26 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $root = "$env:USERPROFILE\pchat-toolchain"
-          $mj = Get-ChildItem "$root\llvm-mingw" -Recurse -Filter "libc++.modules.json" | Select-Object -First 1
+          $mingw = "$root\llvm-mingw"
+          $env:PATH = "$mingw\x86_64-w64-mingw32\bin;$mingw\bin;$env:PATH"
+          $mj = Get-ChildItem "$mingw\x86_64-w64-mingw32" -Recurse -Filter "libc++.modules.json" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (!$mj) {
+            $mj = Get-ChildItem "$mingw" -Recurse -Filter "libc++.modules.json" | Select-Object -First 1
+          }
+          $mjPath = $mj.FullName.Replace('\', '/')
           $rev = (git rev-parse --short=12 HEAD).Trim()
           cmake -S . -B build-win -G Ninja `
             -DCMAKE_BUILD_TYPE=Debug `
             "-DCMAKE_CXX_FLAGS_DEBUG=-O3 -g0" `
             "-DCMAKE_C_FLAGS_DEBUG=-O3 -g0" `
-            -DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang.exe `
-            -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++.exe `
+            "-DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang.exe" `
+            "-DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++.exe" `
             "-DCMAKE_CXX_FLAGS=-stdlib=libc++ -pthread -DSK_ALWAYS_INLINE=inline" `
-            "-DCMAKE_CXX_STDLIB_MODULES_JSON=$($mj.FullName)" `
+            "-DCMAKE_CXX_STDLIB_MODULES_JSON=$mjPath" `
             -DPCHAT_TESTS=ON `
             -DPCHAT_UI=OFF `
             "-DPCHAT_REVISION=$rev"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-win --target pchat-tests --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build-win --output-on-failure
