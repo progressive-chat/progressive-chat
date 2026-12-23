@@ -101,7 +101,9 @@ target_sources(pchat_core PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
         src/core/json.cc
         src/core/xml.cc
         src/core/model.cc
-        src/core/markdown.cc)
+        src/core/markdown.cc
+        src/core/rich_text.cc
+        src/core/media.cc)
 target_sources(pchat_core PRIVATE src/core/version_impl.cc)
 set_source_files_properties(src/core/version_impl.cc PROPERTIES
   COMPILE_DEFINITIONS "PCHAT_VERSION_STRING=\"${PCHAT_VERSION_SAID}\"")
@@ -189,10 +191,12 @@ add_library(pchat_agent STATIC)
 target_sources(pchat_agent PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/agent/harness.cc
         src/agent/wire.cc
-        src/agent/client.cc)
+        src/agent/client.cc
+        src/agent/cordis.cc
+        src/agent/protocols.cc)
 target_compile_features(pchat_agent PUBLIC cxx_std_26)
 target_compile_options(pchat_agent PUBLIC ${pchat_std_flags})
-target_link_libraries(pchat_agent PUBLIC pchat_core pchat_net)
+target_link_libraries(pchat_agent PUBLIC pchat_core pchat_crypto pchat_net)
 
 add_library(pchat_wm STATIC)
 target_sources(pchat_wm PUBLIC FILE_SET CXX_MODULES BASE_DIRS src

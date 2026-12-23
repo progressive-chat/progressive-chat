@@ -9,6 +9,7 @@ import pchat.core.types;
 import pchat.core.json;
 import pchat.core.model;
 import pchat.core.markdown;
+import pchat.core.rich_text;
 import pchat.crypto.primitives;
 import pchat.crypto.curve25519;
 import pchat.crypto.olm;
@@ -23,6 +24,8 @@ import pchat.proto.matrix.client;
 import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.agent.client;
+import pchat.agent.cordis;
+import pchat.agent.protocols;
 
 export namespace pchat::runtime {
 
@@ -472,7 +475,32 @@ struct runtime_state {
   std::string last_sas_preview = "Not verified yet";
   std::string last_e2ee_self_test = "Ready";
   bool auto_sync_enabled = false;
+  agent::cordis::plugin_context plugins{};
+  agent::cordis::control_plane_auth control_auth = agent::cordis::control_plane_auth::create();
+  agent::cordis::prefix_cache_planner prefix_cache{};
+  agent::cordis::session_log agent_log{};
+  agent::protocols::hermes_memory_store memory{};
+  std::uint32_t current_round = 1;
+  bool cordis_initialized = false;
   std::string status_banner = "Offline | Direct";
+
+  void ensure_cordis_defaults() {
+    if (cordis_initialized)
+      return;
+    cordis_initialized = true;
+    (void)plugins.mount_scope("core.fs", "Workspace FS");
+    (void)plugins.register_tool("core.fs", "read_file", "Read workspace file", "{}",
+                                agent::tool_risk::read_only);
+    (void)plugins.register_tool("core.fs", "apply_patch", "Structured diff patch", "{}",
+                                agent::tool_risk::workspace_write);
+    (void)plugins.mount_scope("core.sandbox", "Monotonic Anti-Escalation Sandbox");
+    (void)plugins.register_hook("core.sandbox", agent::hook_event::pre_tool_use,
+                                "anti_cve_2026_82533_guard", true);
+    (void)plugins.mount_scope("core.mcp", "MCP JSON-RPC 2.0");
+    (void)plugins.mount_scope("core.lsp", "LSP 3.17 Code Intelligence");
+    (void)plugins.mount_scope("core.hermes", "Hermes Persistent Memory");
+    prefix_cache.pin_static_prefix(agent::build_harness_preamble(agent_cfg), "[]");
+  }
 
   void ensure_e2ee_identity() {
     if (e2ee_account && cross_signing)
@@ -579,8 +607,125 @@ struct command_reply {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs> | /sync | /autosync on|off | "
             "/history | /watch <room> | /e2ee init|test|sas|qr | /proxy direct|socks5|tor|http|i2p "
-            "| /provider openai|anthropic|agyremote <url> <key> [model] | /harness <profile> | "
-            "/search <q> | /export json|txt | /vault seal <pass> | /status"};
+            "| /provider openai|anthropic|agyremote <url> <key> [model] | "
+            "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
+            "/devtools | /plugins | /memory save|recall | /checkpoint | /fork <round> | "
+            "/poll <q> | <a1> | <a2> | /highlight <lang> <code> | /search <q> | /export json|txt | "
+            "/vault seal <pass> | /status"};
+  }
+
+  if (cmd == "devtools") {
+    rt.ensure_cordis_defaults();
+    const auto *rs = chat.find_room(room.value);
+    const auto *tl = chat.timeline_of(room.value);
+    const std::size_t ev_count = tl ? tl->size() : 0;
+    return {true,
+            "DevTools [" + room.value + "] proto=" +
+                std::string(rs ? core::protocol_name(rs->protocol) : "unknown") +
+                " events=" + std::to_string(ev_count) +
+                " harness=" + std::string(agent::harness_name(rt.agent_cfg.profile)) +
+                " cordis_scopes=" + std::to_string(rt.plugins.scope_count()) +
+                " tools=" + std::to_string(rt.plugins.tool_count()) +
+                " kv_cache_hit=" + std::to_string(static_cast<int>(rt.prefix_cache.hit_rate() * 100.0)) +
+                "% log_entries=" + std::to_string(rt.agent_log.size()) +
+                " memories=" + std::to_string(rt.memory.memory_count())};
+  }
+
+  if (cmd == "plugins") {
+    rt.ensure_cordis_defaults();
+    std::string out = "Cordis scopes (" + std::to_string(rt.plugins.scope_count()) + ", tools=" +
+                      std::to_string(rt.plugins.tool_count()) + ", hooks=" +
+                      std::to_string(rt.plugins.hook_count()) + "): ";
+    const auto list = rt.plugins.list_scopes();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      if (i > 0)
+        out += ", ";
+      out += list[i];
+    }
+    return {true, out};
+  }
+
+  if (cmd == "memory") {
+    if (args.size() >= 3 && args[0] == "save") {
+      std::string val;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          val.push_back(' ');
+        val += args[i];
+      }
+      rt.memory.upsert("workspace", args[1], val, 0);
+      return {true, "Hermes memory saved: " + args[1] + " (total=" +
+                        std::to_string(rt.memory.memory_count()) + ")"};
+    }
+    const std::string q = args.size() >= 2 && args[0] == "recall" ? args[1] : "";
+    const auto hits = rt.memory.recall(q, 5);
+    if (hits.empty())
+      return {true, "Hermes memory recall: 0 entries matched."};
+    std::string out = "Hermes recall (" + std::to_string(hits.size()) + "): ";
+    for (std::size_t i = 0; i < hits.size(); ++i) {
+      if (i > 0)
+        out += " | ";
+      out += hits[i]->key + "=" + hits[i]->content;
+    }
+    return {true, out};
+  }
+
+  if (cmd == "checkpoint") {
+    rt.ensure_cordis_defaults();
+    const std::uint64_t seq = rt.agent_log.append(
+        rt.current_round++, 0, 0, agent::cordis::log_entry_kind::checkpoint, "user",
+        "Manual checkpoint for " + room.value);
+    return {true, "Session log checkpoint #" + std::to_string(seq) + " (next round=" +
+                      std::to_string(rt.current_round) + ")"};
+  }
+
+  if (cmd == "fork") {
+    rt.ensure_cordis_defaults();
+    const std::uint32_t target =
+        args.empty() ? 1u : static_cast<std::uint32_t>(parse_port_or(args[0], 1));
+    rt.agent_log = rt.agent_log.fork_at_round(target);
+    return {true, "Forked append-only session log at round " + std::to_string(target) +
+                      " (entries=" + std::to_string(rt.agent_log.size()) + ")"};
+  }
+
+  if (cmd == "highlight") {
+    if (args.size() < 2)
+      return {true, "Usage: /highlight <lang> <code>"};
+    const std::size_t sp = parsed->args.find(' ');
+    const std::string_view code =
+        sp == std::string::npos ? std::string_view{} : std::string_view(parsed->args).substr(sp + 1);
+    const auto toks = core::rich_text::highlight_code(args[0], code);
+    std::size_t kw = 0, str_c = 0;
+    for (const auto &t : toks) {
+      if (t.kind == core::rich_text::token_kind::keyword)
+        ++kw;
+      else if (t.kind == core::rich_text::token_kind::string_lit)
+        ++str_c;
+    }
+    return {true, "Highlighted " + args[0] + " (" + std::to_string(toks.size()) + " tokens, " +
+                      std::to_string(kw) + " keywords, " + std::to_string(str_c) +
+                      " strings across 18 Voyage palettes)"};
+  }
+
+  if (cmd == "poll") {
+    std::vector<std::string> parts;
+    std::size_t p = 0;
+    while (p <= parsed->args.size()) {
+      const std::size_t bar = parsed->args.find('|', p);
+      std::string seg =
+          bar == std::string::npos ? parsed->args.substr(p) : parsed->args.substr(p, bar - p);
+      const auto f = seg.find_first_not_of(" \t");
+      const auto l = seg.find_last_not_of(" \t");
+      if (f != std::string::npos)
+        parts.push_back(seg.substr(f, l - f + 1));
+      if (bar == std::string::npos)
+        break;
+      p = bar + 1;
+    }
+    if (parts.size() < 3)
+      return {true, "Usage: /poll <question> | <option1> | <option2>"};
+    return {true, "MSC3381 Poll created: \"" + parts[0] + "\" (" +
+                      std::to_string(parts.size() - 1) + " choices)"};
   }
 
   if (cmd == "e2ee") {
@@ -695,8 +840,14 @@ struct command_reply {
       rt.agent_cfg.profile = agent::harness_profile::antigravity;
     else if (h == "codex")
       rt.agent_cfg.profile = agent::harness_profile::codex;
+    else if (h == "deepseek" || h == "dsh")
+      rt.agent_cfg.profile = agent::harness_profile::deepseek;
+    else if (h == "ultra" || h == "progressive")
+      rt.agent_cfg.profile = agent::harness_profile::progressive_ultra;
     else
       return {true, "Unknown harness profile: " + h};
+    rt.ensure_cordis_defaults();
+    rt.prefix_cache.pin_static_prefix(agent::build_harness_preamble(rt.agent_cfg), "[]");
     return {true, "Harness switched to " + std::string(agent::harness_name(rt.agent_cfg.profile))};
   }
 

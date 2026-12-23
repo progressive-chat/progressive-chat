@@ -133,6 +133,14 @@ struct stream_delta {
     out.done = true;
     return out;
   }
+  if (etype == "content_block_start") {
+    if (const auto *cb = parsed->find("content_block");
+        cb && cb->string_at("type", "") == "tool_use") {
+      out.tool_call_id = std::string(cb->string_at("id", ""));
+      out.tool_name = std::string(cb->string_at("name", ""));
+      return out;
+    }
+  }
   if (etype == "content_block_delta") {
     if (const auto *delta = parsed->find("delta")) {
       const std::string_view dtype = delta->string_at("type", "");
@@ -146,13 +154,22 @@ struct stream_delta {
     return out;
   }
 
-  // OpenAI Chat Completions SSE shape: {"choices":[{"delta":{"content":"...","reasoning_content":"..."}}]}
+  // OpenAI & DeepSeek V4/R1 SSE shape (strictly separates reasoning_content, content, and tool_calls).
   if (const auto *choices = parsed->find("choices");
       choices && choices->is_array() && !choices->as_array()->empty()) {
     const auto &first = (*choices->as_array())[0];
     if (const auto *delta = first.find("delta")) {
       out.text_delta = std::string(delta->string_at("content", ""));
       out.thinking_delta = std::string(delta->string_at("reasoning_content", ""));
+      if (const auto *tcs = delta->find("tool_calls");
+          tcs && tcs->is_array() && !tcs->as_array()->empty()) {
+        const auto &tc0 = (*tcs->as_array())[0];
+        out.tool_call_id = std::string(tc0.string_at("id", ""));
+        if (const auto *fn = tc0.find("function"); fn && fn->is_object()) {
+          out.tool_name = std::string(fn->string_at("name", ""));
+          out.tool_args_delta = std::string(fn->string_at("arguments", ""));
+        }
+      }
     }
     if (!first.string_at("finish_reason", "").empty())
       out.done = true;
