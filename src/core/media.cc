@@ -27,6 +27,17 @@ std::optional<std::uint32_t> decode_base83(std::string_view s) noexcept {
   return value;
 }
 
+std::string encode_base83(std::uint32_t value, std::size_t length) {
+  static constexpr std::string_view kAlphabet =
+      "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~";
+  std::string out(length, '0');
+  for (std::size_t i = 0; i < length; ++i) {
+    out[length - 1u - i] = kAlphabet[value % 83u];
+    value /= 83u;
+  }
+  return out;
+}
+
 float srgb_to_linear(std::uint8_t value) noexcept {
   const float v = static_cast<float>(value) / 255.0f;
   return v <= 0.04045f ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
@@ -118,6 +129,85 @@ struct rgba_image {
     }
   }
   return img;
+}
+
+// Pure C++26 Blurhash Base83 encoder producing a compact placeholder hash from RGBA8888 pixels.
+[[nodiscard]] inline std::optional<std::string> encode_blurhash(
+    std::span<const std::uint8_t> rgba, std::uint32_t width, std::uint32_t height,
+    std::uint32_t comp_x = 4, std::uint32_t comp_y = 3) {
+  if (width == 0 || height == 0 || comp_x < 1 || comp_x > 9 || comp_y < 1 || comp_y > 9)
+    return std::nullopt;
+  if (rgba.size() < static_cast<std::size_t>(width) * height * 4u)
+    return std::nullopt;
+
+  constexpr float kPi = 3.14159265358979323846f;
+  const std::size_t count = static_cast<std::size_t>(comp_x) * comp_y;
+  std::vector<std::array<float, 3>> factors(count);
+
+  // Precompute linear RGB pixels once for fast DCT projection.
+  std::vector<std::array<float, 3>> lin(static_cast<std::size_t>(width) * height);
+  for (std::size_t p = 0; p < lin.size(); ++p) {
+    lin[p] = {srgb_to_linear(rgba[p * 4u + 0u]), srgb_to_linear(rgba[p * 4u + 1u]),
+              srgb_to_linear(rgba[p * 4u + 2u])};
+  }
+
+  for (std::uint32_t j = 0; j < comp_y; ++j) {
+    for (std::uint32_t i = 0; i < comp_x; ++i) {
+      const float norm = (i == 0 && j == 0) ? 1.0f : 2.0f;
+      const float scale = norm / static_cast<float>(width * height);
+      float r = 0.0f, g = 0.0f, b = 0.0f;
+      for (std::uint32_t y = 0; y < height; ++y) {
+        const float cos_y = std::cos(kPi * static_cast<float>(j * y) / static_cast<float>(height));
+        for (std::uint32_t x = 0; x < width; ++x) {
+          const float basis =
+              std::cos(kPi * static_cast<float>(i * x) / static_cast<float>(width)) * cos_y;
+          const auto &px = lin[static_cast<std::size_t>(y) * width + x];
+          r += basis * px[0];
+          g += basis * px[1];
+          b += basis * px[2];
+        }
+      }
+      factors[static_cast<std::size_t>(j) * comp_x + i] = {r * scale, g * scale, b * scale};
+    }
+  }
+
+  std::string out;
+  out.reserve(4u + 2u * count);
+  out += encode_base83((comp_x - 1u) + (comp_y - 1u) * 9u, 1);
+
+  float actual_max = 0.0f;
+  for (std::size_t k = 1; k < count; ++k) {
+    actual_max = std::max(actual_max, std::fabs(factors[k][0]));
+    actual_max = std::max(actual_max, std::fabs(factors[k][1]));
+    actual_max = std::max(actual_max, std::fabs(factors[k][2]));
+  }
+
+  float max_ac = 1.0f;
+  if (count > 1u && actual_max > 0.0f) {
+    const int quant_max =
+        std::clamp(static_cast<int>(std::floor(actual_max * 166.0f - 0.5f)), 0, 82);
+    max_ac = static_cast<float>(quant_max + 1) / 166.0f;
+    out += encode_base83(static_cast<std::uint32_t>(quant_max), 1);
+  } else {
+    out += encode_base83(0u, 1);
+  }
+
+  const std::uint32_t dc =
+      (static_cast<std::uint32_t>(linear_to_srgb(factors[0][0])) << 16) |
+      (static_cast<std::uint32_t>(linear_to_srgb(factors[0][1])) << 8) |
+      static_cast<std::uint32_t>(linear_to_srgb(factors[0][2]));
+  out += encode_base83(dc, 4);
+
+  for (std::size_t k = 1; k < count; ++k) {
+    const auto q = [&](float c) -> std::uint32_t {
+      return static_cast<std::uint32_t>(
+          std::clamp(static_cast<int>(std::floor(sign_pow(c / max_ac, 0.5f) * 9.0f + 9.5f)), 0,
+                     18));
+    };
+    const std::uint32_t ac = q(factors[k][0]) * 19u * 19u + q(factors[k][1]) * 19u + q(factors[k][2]);
+    out += encode_base83(ac, 2);
+  }
+  return out;
 }
 
 // Losslessly strip EXIF, GPS, XMP, and COM metadata segments from a JPEG image.

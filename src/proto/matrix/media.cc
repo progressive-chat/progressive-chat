@@ -422,4 +422,91 @@ class media_cache {
   std::map<std::string, media_cache_entry, std::less<>> entries_;
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 36: Media MIME Detection & Matrix m.image / m.file Send Builders
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline std::string guess_mimetype_from_filename(std::string_view filename) {
+  const std::size_t dot = filename.rfind('.');
+  if (dot == std::string_view::npos)
+    return "application/octet-stream";
+  std::string ext(filename.substr(dot + 1));
+  for (char &c : ext) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u >= 'A' && u <= 'Z')
+      c = static_cast<char>(u - 'A' + 'a');
+  }
+  if (ext == "png")
+    return "image/png";
+  if (ext == "jpg" || ext == "jpeg")
+    return "image/jpeg";
+  if (ext == "gif")
+    return "image/gif";
+  if (ext == "webp")
+    return "image/webp";
+  if (ext == "mp4" || ext == "m4v")
+    return "video/mp4";
+  if (ext == "ogg" || ext == "opus")
+    return "audio/ogg";
+  if (ext == "mp3")
+    return "audio/mpeg";
+  if (ext == "pdf")
+    return "application/pdf";
+  if (ext == "json")
+    return "application/json";
+  if (ext == "txt" || ext == "md" || ext == "log")
+    return "text/plain";
+  return "application/octet-stream";
+}
+
+[[nodiscard]] inline json::object build_media_message_content(
+    std::string_view filename, std::string_view mimetype, std::string_view mxc_url,
+    std::size_t size_bytes, const encrypted_file_info *enc_info = nullptr,
+    std::uint32_t width = 0, std::uint32_t height = 0, std::string_view blurhash = {}) {
+  const bool is_img = mimetype.starts_with("image/");
+  const bool is_vid = mimetype.starts_with("video/");
+  const bool is_aud = mimetype.starts_with("audio/");
+  const char *msgtype = is_img ? "m.image" : (is_vid ? "m.video" : (is_aud ? "m.audio" : "m.file"));
+
+  json::object info;
+  info.insert_or_assign("mimetype", json::value(std::string(mimetype)));
+  info.insert_or_assign("size", json::value(static_cast<std::int64_t>(size_bytes)));
+  if (width > 0 && height > 0) {
+    info.insert_or_assign("w", json::value(static_cast<std::int64_t>(width)));
+    info.insert_or_assign("h", json::value(static_cast<std::int64_t>(height)));
+  }
+  if (!blurhash.empty())
+    info.insert_or_assign("xyz.amorgan.blurhash", json::value(std::string(blurhash)));
+
+  json::object content;
+  content.insert_or_assign("msgtype", json::value(msgtype));
+  content.insert_or_assign("body", json::value(std::string(filename)));
+  content.insert_or_assign("filename", json::value(std::string(filename)));
+  content.insert_or_assign("info", json::value(std::move(info)));
+  if (enc_info) {
+    encrypted_file_info copy = *enc_info;
+    copy.url = std::string(mxc_url);
+    content.insert_or_assign("file", serialize_encrypted_file_json(copy));
+  } else {
+    content.insert_or_assign("url", json::value(std::string(mxc_url)));
+  }
+  return content;
+}
+
+[[nodiscard]] inline net::http_request build_send_media_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, const json::object &content) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.message/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(content));
+  return req;
+}
+
 }  // namespace pchat::proto::matrix::media

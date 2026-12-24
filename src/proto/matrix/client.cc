@@ -51,9 +51,47 @@ struct sync_metrics {
   }
 };
 
+struct incoming_sas_event {
+  std::string type;
+  std::string sender;
+  std::string from_device;
+  std::string transaction_id;
+  std::string commitment;
+  std::string key;
+  std::string device_mac;
+  std::string keys_mac;
+  std::string raw_content_canonical;
+};
+
+[[nodiscard]] inline std::optional<incoming_sas_event> parse_sas_to_device_event(
+    const json::value &ev) {
+  const std::string_view etype = ev.string_at("type", "");
+  if (!etype.starts_with("m.key.verification."))
+    return std::nullopt;
+  const json::value *c = ev.find("content");
+  if (!c || !c->is_object())
+    return std::nullopt;
+  incoming_sas_event out;
+  out.type = std::string(etype);
+  out.sender = std::string(ev.string_at("sender", ""));
+  out.from_device = std::string(c->string_at("from_device", ""));
+  out.transaction_id = std::string(c->string_at("transaction_id", ""));
+  out.commitment = std::string(c->string_at("commitment", ""));
+  out.key = std::string(c->string_at("key", ""));
+  out.keys_mac = std::string(c->string_at("keys", ""));
+  if (const json::value *macs = c->find("mac"); macs && macs->is_object() && !macs->as_object()->empty()) {
+    out.device_mac = std::string(macs->as_object()->begin()->second.as_string());
+  }
+  out.raw_content_canonical = json::dump_canonical(*c);
+  if (out.transaction_id.empty())
+    return std::nullopt;
+  return out;
+}
+
 struct sync_outcome {
   std::string next_batch;
   std::vector<sync_gap_report> gaps;
+  std::vector<incoming_sas_event> sas_events;
   std::size_t rooms_updated = 0;
   std::size_t events_added = 0;
   std::size_t decrypted_events = 0;
@@ -233,6 +271,7 @@ struct sliding_sync_config {
 
 struct sliding_sync_outcome {
   std::string pos;
+  std::vector<incoming_sas_event> sas_events;
   std::size_t total_room_count = 0;
   std::size_t rooms_updated = 0;
   std::size_t events_added = 0;
@@ -442,27 +481,31 @@ class sliding_sync_session {
       }
     }
 
-    // 2. Extensions (pre-rooms): to_device Megolm m.room_key & Olm m.room.encrypted auto-import.
+    // 2. Extensions (pre-rooms): to_device Megolm m.room_key, Olm m.room.encrypted & SAS v1 events.
     if (const auto *exts = doc->find("extensions"); exts && exts->is_object()) {
-      if (keyring) {
-        if (const auto *td = exts->find("to_device"); td && td->is_object()) {
-          if (const auto *evs = td->find("events"); evs && evs->is_array()) {
-            for (const auto &ev : *evs->as_array()) {
-              if (!ev.is_object())
-                continue;
-              const std::string_view etype = ev.string_at("type", "");
-              const auto *c = ev.find("content");
-              if (!c || !c->is_object())
-                continue;
-              if (etype == "m.room_key") {
-                const std::string_view rid = c->string_at("room_id", "");
-                const std::string_view sk = c->string_at("session_key", "");
-                if (!rid.empty() && !sk.empty() && keyring->import_inbound_key(rid, sk))
-                  ++out.room_keys_imported;
-              } else if (etype == "m.room.encrypted" && self_olm && !self_user_id.empty()) {
-                if (receive_olm_room_key_to_device(*self_olm, self_user_id, *c, *keyring))
-                  ++out.room_keys_imported;
-              }
+      if (const auto *td = exts->find("to_device"); td && td->is_object()) {
+        if (const auto *evs = td->find("events"); evs && evs->is_array()) {
+          for (const auto &ev : *evs->as_array()) {
+            if (!ev.is_object())
+              continue;
+            if (auto sas_ev = parse_sas_to_device_event(ev)) {
+              out.sas_events.push_back(std::move(*sas_ev));
+              continue;
+            }
+            if (!keyring)
+              continue;
+            const std::string_view etype = ev.string_at("type", "");
+            const auto *c = ev.find("content");
+            if (!c || !c->is_object())
+              continue;
+            if (etype == "m.room_key") {
+              const std::string_view rid = c->string_at("room_id", "");
+              const std::string_view sk = c->string_at("session_key", "");
+              if (!rid.empty() && !sk.empty() && keyring->import_inbound_key(rid, sk))
+                ++out.room_keys_imported;
+            } else if (etype == "m.room.encrypted" && self_olm && !self_user_id.empty()) {
+              if (receive_olm_room_key_to_device(*self_olm, self_user_id, *c, *keyring))
+                ++out.room_keys_imported;
             }
           }
         }
@@ -611,26 +654,32 @@ class sliding_sync_session {
   }
   out.next_batch = std::string(doc->string_at("next_batch", ""));
 
-  // Import Megolm room keys from to_device events first (both plain m.room_key and Olm-encrypted).
-  if (keyring) {
-    if (const json::value *td = doc->find("to_device"); td && td->is_object()) {
-      if (const json::value *evs = td->find("events"); evs && evs->is_array()) {
-        for (const auto &ev : *evs->as_array()) {
-          const std::string_view etype = ev.string_at("type", "");
-          const json::value *content = ev.find("content");
-          if (!content || !content->is_object())
+  // Import Megolm room keys & collect remote SAS v1 verification events from to_device.
+  if (const json::value *td = doc->find("to_device"); td && td->is_object()) {
+    if (const json::value *evs = td->find("events"); evs && evs->is_array()) {
+      for (const auto &ev : *evs->as_array()) {
+        if (!ev.is_object())
+          continue;
+        if (auto sas_ev = parse_sas_to_device_event(ev)) {
+          out.sas_events.push_back(std::move(*sas_ev));
+          continue;
+        }
+        if (!keyring)
+          continue;
+        const std::string_view etype = ev.string_at("type", "");
+        const json::value *content = ev.find("content");
+        if (!content || !content->is_object())
+          continue;
+        if (etype == "m.room_key") {
+          if (content->string_at("algorithm", "") != "m.megolm.v1.aes-sha2")
             continue;
-          if (etype == "m.room_key") {
-            if (content->string_at("algorithm", "") != "m.megolm.v1.aes-sha2")
-              continue;
-            const std::string_view rid = content->string_at("room_id", "");
-            const std::string_view skey = content->string_at("session_key", "");
-            if (!rid.empty() && !skey.empty() && keyring->import_inbound_key(rid, skey))
-              ++out.room_keys_imported;
-          } else if (etype == "m.room.encrypted" && self_olm && !self_user_id.empty()) {
-            if (receive_olm_room_key_to_device(*self_olm, self_user_id, *content, *keyring))
-              ++out.room_keys_imported;
-          }
+          const std::string_view rid = content->string_at("room_id", "");
+          const std::string_view skey = content->string_at("session_key", "");
+          if (!rid.empty() && !skey.empty() && keyring->import_inbound_key(rid, skey))
+            ++out.room_keys_imported;
+        } else if (etype == "m.room.encrypted" && self_olm && !self_user_id.empty()) {
+          if (receive_olm_room_key_to_device(*self_olm, self_user_id, *content, *keyring))
+            ++out.room_keys_imported;
         }
       }
     }
@@ -2302,6 +2351,229 @@ struct backup_restore_result {
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = json::dump_canonical(json::value(std::move(body)));
   return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 36: Live Matrix SSSS Account-Data Sync & Remote SAS v1 Payloads
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_account_data_put_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view event_type, const json::object &content) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/account_data/" +
+            net::url_encode(event_type);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(content));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_account_data_get_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view event_type) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/account_data/" +
+            net::url_encode(event_type);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+// Matrix Spec §11.12.2.2: m.secret_storage.key.<id> with 32-zero-byte HMAC verification vector.
+[[nodiscard]] inline json::object build_ssss_key_metadata_content(
+    std::span<const std::uint8_t, 32> ssss_key, std::string_view key_name = "Progressive Chat SSSS") {
+  const std::string zeros(32, '\0');
+  const auto check = crypto::e2ee::ssss_encrypt(ssss_key, "", zeros);
+  json::object obj;
+  obj.insert_or_assign("algorithm", json::value("m.secret_storage.v1.aes-hmac-sha2"));
+  obj.insert_or_assign("iv", json::value(check.iv_b64));
+  obj.insert_or_assign("mac", json::value(check.mac_b64));
+  obj.insert_or_assign("name", json::value(std::string(key_name)));
+  return obj;
+}
+
+[[nodiscard]] inline bool verify_ssss_key_metadata(std::span<const std::uint8_t, 32> ssss_key,
+                                                   std::string_view raw_json) {
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return false;
+  if (doc->string_at("algorithm", "") != "m.secret_storage.v1.aes-hmac-sha2")
+    return false;
+  const auto iv = crypto::base64_decode(doc->string_at("iv", ""));
+  const auto mac = crypto::base64_decode(doc->string_at("mac", ""));
+  if (!iv || iv->size() != 16 || !mac || mac->size() != 32)
+    return false;
+  const crypto::byte_vec okm = crypto::hkdf_sha256({}, ssss_key, {}, 64);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::copy_n(okm.begin(), 32, aes_key.begin());
+  std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+  std::array<std::uint8_t, 32> zeros{};
+  const auto ct =
+      crypto::aes256_ctr_crypt(aes_key, std::span<const std::uint8_t, 16>(iv->data(), 16), zeros);
+  const auto expected_mac = crypto::hmac_sha256(mac_key, ct);
+  crypto::secure_zero(aes_key);
+  crypto::secure_zero(mac_key);
+  return crypto::constant_time_equal(expected_mac, *mac);
+}
+
+[[nodiscard]] inline json::object build_ssss_secret_content(
+    std::span<const std::uint8_t, 32> ssss_key, std::string_view key_id,
+    std::string_view secret_name, std::string_view plaintext_secret) {
+  const auto enc = crypto::e2ee::ssss_encrypt(ssss_key, secret_name, plaintext_secret);
+  json::object blob;
+  blob.insert_or_assign("ciphertext", json::value(enc.ciphertext_b64));
+  blob.insert_or_assign("iv", json::value(enc.iv_b64));
+  blob.insert_or_assign("mac", json::value(enc.mac_b64));
+  json::object encrypted;
+  encrypted.insert_or_assign(std::string(key_id), json::value(std::move(blob)));
+  json::object root;
+  root.insert_or_assign("encrypted", json::value(std::move(encrypted)));
+  return root;
+}
+
+[[nodiscard]] inline std::optional<std::string> decrypt_ssss_secret_content(
+    std::span<const std::uint8_t, 32> ssss_key, std::string_view key_id,
+    std::string_view secret_name, std::string_view raw_json) {
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const json::value *enc = doc->find("encrypted");
+  if (!enc || !enc->is_object())
+    return std::nullopt;
+  const json::value *entry = key_id.empty() ? nullptr : enc->find(key_id);
+  if (!entry && !enc->as_object()->empty())
+    entry = &enc->as_object()->begin()->second;
+  if (!entry || !entry->is_object())
+    return std::nullopt;
+  crypto::e2ee::ssss_encrypted_secret sec{
+      std::string(entry->string_at("iv", "")),
+      std::string(entry->string_at("ciphertext", "")),
+      std::string(entry->string_at("mac", "")),
+  };
+  return crypto::e2ee::ssss_decrypt(ssss_key, secret_name, sec);
+}
+
+// Remote Matrix SAS v1 to_device JSON payloads (start, accept, key, mac, done, cancel).
+[[nodiscard]] inline json::object build_sas_accept_payload(std::string_view txn_id,
+                                                           std::string_view commitment_b64) {
+  json::array sas_methods;
+  sas_methods.emplace_back("decimal");
+  sas_methods.emplace_back("emoji");
+  json::object obj;
+  obj.insert_or_assign("commitment", json::value(std::string(commitment_b64)));
+  obj.insert_or_assign("hash", json::value("sha256"));
+  obj.insert_or_assign("key_agreement_protocol", json::value("curve25519-hkdf-sha256"));
+  obj.insert_or_assign("message_authentication_code", json::value("hkdf-hmac-sha256.v2"));
+  obj.insert_or_assign("method", json::value("m.sas.v1"));
+  obj.insert_or_assign("short_authentication_string", json::value(std::move(sas_methods)));
+  obj.insert_or_assign("transaction_id", json::value(std::string(txn_id)));
+  return obj;
+}
+
+[[nodiscard]] inline json::object build_sas_key_payload(std::string_view txn_id,
+                                                        std::string_view ephemeral_pub_b64) {
+  json::object obj;
+  obj.insert_or_assign("key", json::value(std::string(ephemeral_pub_b64)));
+  obj.insert_or_assign("transaction_id", json::value(std::string(txn_id)));
+  return obj;
+}
+
+[[nodiscard]] inline json::object build_sas_mac_payload(
+    std::string_view txn_id, std::string_view local_device_id,
+    const crypto::e2ee::sas_mac_pair &mac) {
+  json::object macs;
+  macs.insert_or_assign("ed25519:" + std::string(local_device_id),
+                        json::value(mac.device_key_mac));
+  json::object obj;
+  obj.insert_or_assign("keys", json::value(mac.keys_mac));
+  obj.insert_or_assign("mac", json::value(std::move(macs)));
+  obj.insert_or_assign("transaction_id", json::value(std::string(txn_id)));
+  return obj;
+}
+
+[[nodiscard]] inline json::object build_sas_done_payload(std::string_view txn_id) {
+  json::object obj;
+  obj.insert_or_assign("transaction_id", json::value(std::string(txn_id)));
+  return obj;
+}
+
+[[nodiscard]] inline json::object build_sas_cancel_payload(std::string_view txn_id,
+                                                           std::string_view code = "m.user",
+                                                           std::string_view reason = "Cancelled") {
+  json::object obj;
+  obj.insert_or_assign("code", json::value(std::string(code)));
+  obj.insert_or_assign("reason", json::value(std::string(reason)));
+  obj.insert_or_assign("transaction_id", json::value(std::string(txn_id)));
+  return obj;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 37: Matrix Room Moderation & State APIs
+// (invite, kick, ban, unban, m.room.name, m.room.topic, m.room.power_levels)
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_room_membership_action_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view action, std::string_view target_user_id, std::string_view reason = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("user_id", json::value(std::string(target_user_id)));
+  if (!reason.empty())
+    body.insert_or_assign("reason", json::value(std::string(reason)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/" +
+            std::string(action);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_put_room_state_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view event_type, std::string_view state_key, const json::object &content) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/state/" +
+            net::url_encode(event_type);
+  if (!state_key.empty())
+    req.url += "/" + net::url_encode(state_key);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(content));
+  return req;
+}
+
+[[nodiscard]] inline json::object serialize_power_levels_content(const core::power_levels &pl) {
+  json::object users;
+  for (const auto &[uid, lvl] : pl.users)
+    users.insert_or_assign(uid, json::value(static_cast<std::int64_t>(lvl)));
+  json::object obj;
+  obj.insert_or_assign("ban", json::value(static_cast<std::int64_t>(pl.ban)));
+  obj.insert_or_assign("events_default", json::value(static_cast<std::int64_t>(pl.events_default)));
+  obj.insert_or_assign("invite", json::value(static_cast<std::int64_t>(pl.invite)));
+  obj.insert_or_assign("kick", json::value(static_cast<std::int64_t>(pl.kick)));
+  obj.insert_or_assign("redact", json::value(static_cast<std::int64_t>(pl.redact)));
+  obj.insert_or_assign("state_default", json::value(static_cast<std::int64_t>(pl.state_default)));
+  obj.insert_or_assign("users", json::value(std::move(users)));
+  obj.insert_or_assign("users_default", json::value(static_cast<std::int64_t>(pl.users_default)));
+  return obj;
 }
 
 }  // namespace pchat::proto::matrix

@@ -259,22 +259,53 @@ struct omemo_envelope {
   const auto iv = crypto::base64_decode(iv_el->text);
   const auto mac = crypto::base64_decode(mac_el->text);
   const auto ct = crypto::base64_decode(payload_el->text);
-  if (!eph_pub || eph_pub->size() != 32 || !iv || iv->size() != 16 || !mac || mac->size() != 32 ||
-      !ct) {
+  if (!eph_pub || !iv || iv->size() != 16 || !mac || mac->size() != 32 || !ct)
     return std::nullopt;
-  }
 
-  const auto shared =
-      crypto::x25519_ecdh(my_x25519_secret, std::span<const std::uint8_t, 32>(eph_pub->data(), 32));
-  if (!shared)
-    return std::nullopt;
-  static constexpr std::array<std::uint8_t, 12> kInfo = {'O', 'M', 'E', 'M', 'O', '_',
-                                                         'X', 'E', 'P', '3', '8', '4'};
-  const auto okm = crypto::hkdf_sha256({}, *shared, kInfo, 64);
   std::array<std::uint8_t, 32> aes_key{};
   std::array<std::uint8_t, 32> mac_key{};
-  std::copy_n(okm.begin(), 32, aes_key.begin());
-  std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+
+  if (eph_pub->size() == 80u) {
+    // Milestone 37: Multi-recipient OMEMO 2 wrapped key transport
+    // (32B ephemeral X25519 pub || 32B XOR-wrapped payload key || 16B HMAC-SHA256 wrap tag).
+    const auto shared = crypto::x25519_ecdh(
+        my_x25519_secret, std::span<const std::uint8_t, 32>(eph_pub->data(), 32));
+    if (!shared)
+      return std::nullopt;
+    static constexpr std::array<std::uint8_t, 13> kWrapInfo = {'O', 'M', 'E', 'M', 'O', '_', 'W',
+                                                               'R', 'A', 'P', '_', 'V', '2'};
+    const auto wokm = crypto::hkdf_sha256({}, *shared, kWrapInfo, 64);
+    const std::span<const std::uint8_t> wrapped(eph_pub->data() + 32, 32);
+    const std::span<const std::uint8_t> given_wmac(eph_pub->data() + 64, 16);
+    const auto exp_wmac = crypto::hmac_sha256(std::span<const std::uint8_t>(wokm.data() + 32, 32),
+                                              wrapped);
+    if (!crypto::constant_time_equal(std::span<const std::uint8_t>(exp_wmac.data(), 16),
+                                     given_wmac)) {
+      return std::nullopt;
+    }
+    std::array<std::uint8_t, 32> msg_key{};
+    for (std::size_t i = 0; i < 32; ++i)
+      msg_key[i] = static_cast<std::uint8_t>(wrapped[i] ^ wokm[i]);
+    static constexpr std::array<std::uint8_t, 12> kMsgInfo = {'O', 'M', 'E', 'M', 'O', '_',
+                                                              'M', 'S', 'G', '_', 'V', '2'};
+    const auto okm = crypto::hkdf_sha256({}, msg_key, kMsgInfo, 64);
+    crypto::secure_zero(msg_key);
+    std::copy_n(okm.begin(), 32, aes_key.begin());
+    std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+  } else if (eph_pub->size() == 32u) {
+    // Direct single-recipient OMEMO 2 envelope.
+    const auto shared = crypto::x25519_ecdh(
+        my_x25519_secret, std::span<const std::uint8_t, 32>(eph_pub->data(), 32));
+    if (!shared)
+      return std::nullopt;
+    static constexpr std::array<std::uint8_t, 12> kInfo = {'O', 'M', 'E', 'M', 'O', '_',
+                                                           'X', 'E', 'P', '3', '8', '4'};
+    const auto okm = crypto::hkdf_sha256({}, *shared, kInfo, 64);
+    std::copy_n(okm.begin(), 32, aes_key.begin());
+    std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+  } else {
+    return std::nullopt;
+  }
 
   const auto expected_mac = crypto::hmac_sha256(mac_key, *ct);
   if (!crypto::constant_time_equal(expected_mac, *mac)) {
@@ -290,6 +321,228 @@ struct omemo_envelope {
 }
 
 // ---------------------------------------------------------------------------
+// Milestone 37: XEP-0384 OMEMO 2 PEP Device-List & PreKey Bundles +
+// Multi-Recipient Authenticated Stanza Encryption
+// ---------------------------------------------------------------------------
+
+struct omemo_device_bundle {
+  std::string jid;
+  std::uint32_t device_id = 0;
+  std::string identity_key_b64;
+  std::string signed_prekey_b64;
+  std::uint32_t signed_prekey_id = 1;
+  std::string signed_prekey_sig_b64;
+  std::vector<std::pair<std::uint32_t, std::string>> prekeys;
+  bool valid = false;
+};
+
+struct omemo_recipient_device {
+  std::string jid;
+  std::uint32_t device_id = 0;
+  crypto::key32 pub_key{};
+};
+
+[[nodiscard]] inline std::string build_omemo_publish_devicelist_iq(
+    std::string_view iq_id, std::span<const std::uint32_t> device_ids) {
+  std::string out = "<iq type='set' id='" + xml::escape_text(iq_id) +
+                    "'><pubsub xmlns='http://jabber.org/protocol/pubsub'>"
+                    "<publish node='urn:xmpp:omemo:2:devices'><item id='current'>"
+                    "<devices xmlns='urn:xmpp:omemo:2'>";
+  for (std::uint32_t id : device_ids)
+    out += "<device id='" + std::to_string(id) + "'/>";
+  out += "</devices></item></publish></pubsub></iq>";
+  return out;
+}
+
+[[nodiscard]] inline std::string build_omemo_fetch_devicelist_iq(std::string_view iq_id,
+                                                                 std::string_view target_bare_jid) {
+  return "<iq type='get' to='" + xml::escape_text(target_bare_jid) + "' id='" +
+         xml::escape_text(iq_id) +
+         "'><pubsub xmlns='http://jabber.org/protocol/pubsub'>"
+         "<items node='urn:xmpp:omemo:2:devices'/></pubsub></iq>";
+}
+
+[[nodiscard]] inline std::vector<std::uint32_t> parse_omemo_devicelist_xml(
+    std::string_view xml_str) {
+  std::vector<std::uint32_t> out;
+  const auto el = xml::parse(xml_str);
+  if (!el)
+    return out;
+  const xml::element *devices_el = nullptr;
+  auto find_devices = [&](auto &self, const xml::element &node) -> void {
+    if (devices_el)
+      return;
+    if (node.name == "devices" && node.attr("xmlns") == "urn:xmpp:omemo:2") {
+      devices_el = &node;
+      return;
+    }
+    for (const auto &ch : node.children)
+      self(self, ch);
+  };
+  find_devices(find_devices, *el);
+  if (!devices_el)
+    return out;
+  for (const auto &ch : devices_el->children) {
+    if (ch.name == "device") {
+      const auto id_s = ch.attr("id");
+      std::uint32_t id = 0;
+      auto [ptr, ec] = std::from_chars(id_s.data(), id_s.data() + id_s.size(), id);
+      if (ec == std::errc{} && id > 0)
+        out.push_back(id);
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string build_omemo_publish_bundle_iq(
+    std::string_view iq_id, std::uint32_t device_id, std::string_view identity_key_b64,
+    std::uint32_t spk_id, std::string_view spk_pub_b64, std::string_view spk_sig_b64,
+    std::span<const std::pair<std::uint32_t, std::string>> prekeys) {
+  std::string out = "<iq type='set' id='" + xml::escape_text(iq_id) +
+                    "'><pubsub xmlns='http://jabber.org/protocol/pubsub'>"
+                    "<publish node='urn:xmpp:omemo:2:bundles'><item id='" +
+                    std::to_string(device_id) + "'><bundle xmlns='urn:xmpp:omemo:2'><spk id='" +
+                    std::to_string(spk_id) + "'>" + xml::escape_text(spk_pub_b64) +
+                    "</spk><spks>" + xml::escape_text(spk_sig_b64) + "</spks><ik>" +
+                    xml::escape_text(identity_key_b64) + "</ik><prekeys>";
+  for (const auto &[pk_id, pk_b64] : prekeys) {
+    out += "<pk id='" + std::to_string(pk_id) + "'>" + xml::escape_text(pk_b64) + "</pk>";
+  }
+  out += "</prekeys></bundle></item></publish></pubsub></iq>";
+  return out;
+}
+
+[[nodiscard]] inline std::string build_omemo_fetch_bundle_iq(std::string_view iq_id,
+                                                             std::string_view target_bare_jid,
+                                                             std::uint32_t device_id) {
+  return "<iq type='get' to='" + xml::escape_text(target_bare_jid) + "' id='" +
+         xml::escape_text(iq_id) +
+         "'><pubsub xmlns='http://jabber.org/protocol/pubsub'>"
+         "<items node='urn:xmpp:omemo:2:bundles'><item id='" +
+         std::to_string(device_id) + "'/></items></pubsub></iq>";
+}
+
+[[nodiscard]] inline omemo_device_bundle parse_omemo_bundle_xml(std::string_view xml_str,
+                                                                std::string_view owner_jid = {}) {
+  omemo_device_bundle out;
+  const auto el = xml::parse(xml_str);
+  if (!el)
+    return out;
+  out.jid = owner_jid.empty() ? std::string(el->attr("from")) : std::string(owner_jid);
+  const xml::element *item_el = nullptr;
+  const xml::element *bundle_el = nullptr;
+  auto walk = [&](auto &self, const xml::element &node) -> void {
+    if (bundle_el)
+      return;
+    if (node.name == "item")
+      item_el = &node;
+    if (node.name == "bundle" && node.attr("xmlns") == "urn:xmpp:omemo:2") {
+      bundle_el = &node;
+      return;
+    }
+    for (const auto &ch : node.children)
+      self(self, ch);
+  };
+  walk(walk, *el);
+  if (!bundle_el)
+    return out;
+  if (item_el) {
+    const auto id_s = item_el->attr("id");
+    (void)std::from_chars(id_s.data(), id_s.data() + id_s.size(), out.device_id);
+  }
+  if (const auto *ik = bundle_el->child("ik"))
+    out.identity_key_b64 = ik->text;
+  if (const auto *spk = bundle_el->child("spk")) {
+    out.signed_prekey_b64 = spk->text;
+    const auto sid_s = spk->attr("id");
+    (void)std::from_chars(sid_s.data(), sid_s.data() + sid_s.size(), out.signed_prekey_id);
+  }
+  if (const auto *spks = bundle_el->child("spks"))
+    out.signed_prekey_sig_b64 = spks->text;
+  if (const auto *pks = bundle_el->child("prekeys")) {
+    for (const auto &pk : pks->children) {
+      if (pk.name == "pk" && !pk.text.empty()) {
+        std::uint32_t pid = 0;
+        const auto pid_s = pk.attr("id");
+        (void)std::from_chars(pid_s.data(), pid_s.data() + pid_s.size(), pid);
+        out.prekeys.emplace_back(pid, pk.text);
+      }
+    }
+  }
+  out.valid = (out.device_id > 0 && !out.identity_key_b64.empty() && !out.signed_prekey_b64.empty());
+  return out;
+}
+
+// Encrypt once and wrap the 32-byte payload key for every recipient device across JIDs.
+[[nodiscard]] inline std::optional<std::string> build_omemo_multi_recipient_stanza(
+    std::string_view to_jid, std::string_view msg_id, std::uint32_t sender_device_id,
+    std::span<const omemo_recipient_device> recipients, std::string_view plaintext_body,
+    std::string_view msg_type = "chat") {
+  if (recipients.empty())
+    return std::nullopt;
+
+  std::array<std::uint8_t, 32> msg_key{};
+  std::array<std::uint8_t, 16> iv{};
+  crypto::random_bytes(msg_key);
+  crypto::random_bytes(iv);
+
+  static constexpr std::array<std::uint8_t, 12> kMsgInfo = {'O', 'M', 'E', 'M', 'O', '_',
+                                                            'M', 'S', 'G', '_', 'V', '2'};
+  const auto okm = crypto::hkdf_sha256({}, msg_key, kMsgInfo, 64);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::copy_n(okm.begin(), 32, aes_key.begin());
+  std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+
+  const std::span<const std::uint8_t> pt(
+      reinterpret_cast<const std::uint8_t *>(plaintext_body.data()), plaintext_body.size());
+  const auto ct = crypto::aes256_ctr_crypt(aes_key, iv, pt);
+  const auto mac = crypto::hmac_sha256(mac_key, ct);
+  crypto::secure_zero(aes_key);
+  crypto::secure_zero(mac_key);
+
+  std::map<std::string, std::vector<std::pair<std::uint32_t, std::string>>, std::less<>> by_jid;
+  static constexpr std::array<std::uint8_t, 13> kWrapInfo = {'O', 'M', 'E', 'M', 'O', '_', 'W',
+                                                             'R', 'A', 'P', '_', 'V', '2'};
+  for (const auto &r : recipients) {
+    const auto eph = crypto::generate_x25519_keypair();
+    const auto shared = crypto::x25519_ecdh(eph.secret, r.pub_key);
+    if (!shared)
+      continue;
+    const auto wokm = crypto::hkdf_sha256({}, *shared, kWrapInfo, 64);
+    std::array<std::uint8_t, 32> wrapped{};
+    for (std::size_t i = 0; i < 32; ++i)
+      wrapped[i] = static_cast<std::uint8_t>(msg_key[i] ^ wokm[i]);
+    const auto wmac =
+        crypto::hmac_sha256(std::span<const std::uint8_t>(wokm.data() + 32, 32), wrapped);
+    std::array<std::uint8_t, 80> blob{};
+    std::copy_n(eph.public_key.begin(), 32, blob.begin());
+    std::copy_n(wrapped.begin(), 32, blob.begin() + 32);
+    std::copy_n(wmac.begin(), 16, blob.begin() + 64);
+    by_jid[r.jid.empty() ? std::string(to_jid) : r.jid].emplace_back(
+        r.device_id, crypto::base64_encode(blob, false));
+  }
+  crypto::secure_zero(msg_key);
+  if (by_jid.empty())
+    return std::nullopt;
+
+  std::string out = "<message to='" + xml::escape_text(to_jid) + "' id='" +
+                    xml::escape_text(msg_id) + "' type='" + xml::escape_text(msg_type) +
+                    "'><encrypted xmlns='urn:xmpp:omemo:2'><header sid='" +
+                    std::to_string(sender_device_id) + "'>";
+  for (const auto &[rjid, devs] : by_jid) {
+    out += "<keys jid='" + xml::escape_text(rjid) + "'>";
+    for (const auto &[rid, kblob] : devs)
+      out += "<key rid='" + std::to_string(rid) + "'>" + kblob + "</key>";
+    out += "</keys>";
+  }
+  out += "<iv>" + crypto::base64_encode(iv, false) + "</iv><mac>" +
+         crypto::base64_encode(mac, false) + "</mac></header><payload>" +
+         crypto::base64_encode(ct, false) + "</payload></encrypted></message>";
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Unified XMPP Stanza Ingestion into core::chat_store (incl. MAM/Carbons/OMEMO)
 // ---------------------------------------------------------------------------
 
@@ -302,7 +555,45 @@ class xmpp_session {
   [[nodiscard]] const crypto::x25519_keypair &omemo_keypair() const noexcept {
     return omemo_keypair_;
   }
+  [[nodiscard]] std::uint32_t device_id() const noexcept { return cfg_.omemo_device_id; }
   [[nodiscard]] stream_management_state &sm() noexcept { return sm_; }
+
+  void register_peer_bundle(omemo_device_bundle bundle) {
+    if (!bundle.valid || bundle.jid.empty())
+      return;
+    const auto pj = jid::parse(bundle.jid);
+    const std::string bare = pj ? pj->bare() : bundle.jid;
+    bundle.jid = bare;
+    peer_bundles_[bare].insert_or_assign(bundle.device_id, std::move(bundle));
+  }
+
+  [[nodiscard]] std::vector<omemo_recipient_device> recipients_for_jid(
+      std::string_view target_jid) const {
+    std::vector<omemo_recipient_device> out;
+    const auto pj = jid::parse(target_jid);
+    const std::string bare = pj ? pj->bare() : std::string(target_jid);
+    auto it = peer_bundles_.find(bare);
+    if (it == peer_bundles_.end())
+      return out;
+    for (const auto &[did, b] : it->second) {
+      const auto pub = crypto::base64_decode(b.signed_prekey_b64);
+      if (!pub || pub->size() != 32u)
+        continue;
+      omemo_recipient_device rec;
+      rec.jid = bare;
+      rec.device_id = did;
+      std::copy_n(pub->data(), 32, rec.pub_key.begin());
+      out.push_back(std::move(rec));
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::size_t peer_bundle_count() const noexcept {
+    std::size_t total = 0;
+    for (const auto &[_, m] : peer_bundles_)
+      total += m.size();
+    return total;
+  }
 
   void track_outbound(std::string stanza_xml) {
     sm_.on_outbound_stanza();
@@ -329,6 +620,16 @@ class xmpp_session {
       if (ec == std::errc{})
         handle_sm_ack(h);
       return true;
+    }
+
+    // Ingest XEP-0384 OMEMO 2 PEP device bundles automatically from <iq type='result'>.
+    if (el->name == "iq" && el->attr("type") == "result") {
+      auto bundle = parse_omemo_bundle_xml(stanza_xml);
+      if (bundle.valid) {
+        register_peer_bundle(std::move(bundle));
+        return true;
+      }
+      return false;
     }
 
     // Unwrap XEP-0313 MAM <message><result xmlns='urn:xmpp:mam:2'><forwarded><message>...
@@ -454,6 +755,7 @@ class xmpp_session {
   crypto::x25519_keypair omemo_keypair_{};
   stream_management_state sm_{};
   std::vector<std::pair<std::uint32_t, std::string>> unacked_;
+  std::map<std::string, std::map<std::uint32_t, omemo_device_bundle>, std::less<>> peer_bundles_;
   std::uint64_t next_seq_ = 1;
 };
 

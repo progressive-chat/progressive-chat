@@ -162,6 +162,15 @@ struct add_quick_account_profile {
 struct e2ee_backup_upload {};
 struct e2ee_backup_restore {};
 struct e2ee_xsign_upload {};
+struct e2ee_ssss_upload {};
+struct e2ee_ssss_restore {};
+struct toggle_search_panel {};
+struct search_set_query {
+  std::string query;
+};
+struct export_active_room {
+  bool as_text = false;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -182,7 +191,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              term_run_toolchain_check, fetch_media_attachment,
                              toggle_accounts_panel, switch_account_profile,
                              add_quick_account_profile, e2ee_backup_upload, e2ee_backup_restore,
-                             e2ee_xsign_upload>;
+                             e2ee_xsign_upload, e2ee_ssss_upload, e2ee_ssss_restore,
+                             toggle_search_panel, search_set_query, export_active_room>;
 
 class request_queue {
  public:
