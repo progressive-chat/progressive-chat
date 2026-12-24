@@ -224,23 +224,33 @@ struct room_row_node : scene::Node {
 
 struct message_row_node : scene::Node {
   nodes::Box<> bubble{0u};
+  nodes::Box<> quote_bar{0u};
+  nodes::Box<> code_card{0u};
   nodes::Text sender_line{"", 12.0f, 0u, true};
   nodes::Text trace_line{"", 11.5f, 0u, false};
   nodes::Text body_line{"", 14.0f, 0u, false};
+  nodes::Text code_line{"", 11.5f, 0u, false};
   nodes::Text meta_footer{"", 11.0f, 0u, false};
+  label_button react_btn{};
 
   message_row_node() {
     sender_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 6.0f});
     trace_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 22.0f});
     body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 24.0f});
+    code_line.apply({.anchor = scene::anchor::kTopLeft, .x = 18.0f, .y = 48.0f});
     meta_footer.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 44.0f});
   }
 
-  void sync(const theme::palette &pal, const core::timeline_event &ev, float y, float width) {
+  void sync(const theme::palette &pal, const core::timeline_event &ev, float y, float width,
+            app::request_queue *q) {
     const bool is_agent = (ev.kind == core::message_kind::agent_response);
     const bool has_trace = ev.agent_meta.has_value();
     const bool has_footer = ev.reply_to.has_value() || !ev.reactions.empty();
-    const float row_h = (has_trace ? 76.0f : 56.0f) + (has_footer ? 16.0f : 0.0f);
+    const bool is_quote = ev.body.starts_with("> ");
+    const std::size_t fence = ev.body.find("```");
+    const bool has_code = (fence != std::string::npos);
+    const float row_h = (has_trace ? 76.0f : 56.0f) + (has_code ? 26.0f : 0.0f) +
+                        (has_footer ? 16.0f : 0.0f);
     const float margin = 12.0f;
     const float box_w = std::max(width - 2.0f * margin, 120.0f);
 
@@ -260,6 +270,16 @@ struct message_row_node : scene::Node {
                     .background = ev.outgoing ? pal.bubble_out : pal.bubble_in});
     }
 
+    quote_bar.apply({.anchor = scene::anchor::kTopLeft,
+                     .x = 6.0f,
+                     .y = 24.0f,
+                     .width = 3.0f,
+                     .height = std::max(row_h - 30.0f, 18.0f),
+                     .relativeSize = scene::axes::kNone,
+                     .cornerRadius = 1.5f,
+                     .background = pal.accent,
+                     .visible = is_quote});
+
     std::string header = theme::sanitize_bidi_overrides(ev.sender_display_name);
     if (ev.encrypted)
       header += " [E2EE]";
@@ -268,6 +288,20 @@ struct message_row_node : scene::Node {
     sender_line.setText(header);
     sender_line.setColour(ev.outgoing ? pal.accent : theme::mxid_color_for(ev.sender.value));
 
+    if (box_w >= 200.0f && !ev.id.empty()) {
+      react_btn.sync(q, app::toggle_reaction{ev.room, ev.id, "+1"},
+                     {.anchor = scene::anchor::kTopRight,
+                      .origin = scene::anchor::kTopRight,
+                      .x = -8.0f,
+                      .y = 4.0f,
+                      .width = 30.0f,
+                      .height = 18.0f},
+                     "+1", pal.surface_raised, pal.text_tertiary, 4.0f);
+    } else {
+      react_btn.setVisible(false);
+    }
+
+    const float body_x = is_quote ? 16.0f : 12.0f;
     if (has_trace) {
       const auto &meta = *ev.agent_meta;
       const double secs = static_cast<double>(meta.thinking_ms) / 1000.0;
@@ -278,19 +312,53 @@ struct message_row_node : scene::Node {
       trace_line.setText(summary);
       trace_line.setColour(pal.thought_green);
       trace_line.setVisible(true);
-      body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 40.0f});
+      body_line.apply({.anchor = scene::anchor::kTopLeft, .x = body_x, .y = 40.0f});
     } else {
       trace_line.setVisible(false);
-      body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 26.0f});
+      body_line.apply({.anchor = scene::anchor::kTopLeft, .x = body_x, .y = 26.0f});
     }
 
     std::string text =
         ev.kind == core::message_kind::redacted ? "Message redacted" : theme::sanitize_bidi_overrides(ev.body);
+    std::string code_snippet;
+    if (has_code && ev.kind != core::message_kind::redacted) {
+      const std::size_t nl = text.find('\n', fence);
+      const std::size_t end_f = nl == std::string::npos ? std::string::npos : text.find("```", nl + 1);
+      if (nl != std::string::npos) {
+        code_snippet = text.substr(nl + 1, end_f == std::string::npos ? 80u : (end_f - nl - 1));
+        for (char &ch : code_snippet)
+          if (ch == '\n' || ch == '\r')
+            ch = ' ';
+        if (code_snippet.size() > 74)
+          code_snippet = code_snippet.substr(0, 71) + "...";
+      }
+      text = fence > 0 ? text.substr(0, fence) : std::string("[Code Block]");
+    }
     if (text.size() > 110)
       text = text.substr(0, 109) + "...";
     body_line.setText(text);
     body_line.setColour(ev.kind == core::message_kind::redacted ? pal.text_tertiary
                                                                 : pal.text_primary);
+
+    const float code_y = has_trace ? 58.0f : 44.0f;
+    if (has_code && !code_snippet.empty()) {
+      code_card.apply({.anchor = scene::anchor::kTopLeft,
+                       .x = 12.0f,
+                       .y = code_y,
+                       .width = std::max(box_w - 24.0f, 80.0f),
+                       .height = 22.0f,
+                       .relativeSize = scene::axes::kNone,
+                       .cornerRadius = 4.0f,
+                       .background = pal.toolbar,
+                       .visible = true});
+      code_line.apply({.anchor = scene::anchor::kTopLeft, .x = 18.0f, .y = code_y + 4.0f});
+      code_line.setText(code_snippet);
+      code_line.setColour(pal.thought_green);
+      code_line.setVisible(true);
+    } else {
+      code_card.setVisible(false);
+      code_line.setVisible(false);
+    }
 
     if (has_footer) {
       std::string foot;
@@ -303,7 +371,7 @@ struct message_row_node : scene::Node {
       }
       meta_footer.apply({.anchor = scene::anchor::kTopLeft,
                          .x = 12.0f,
-                         .y = has_trace ? 60.0f : 46.0f});
+                         .y = (has_trace ? 60.0f : 46.0f) + (has_code ? 26.0f : 0.0f)});
       meta_footer.setText(foot);
       meta_footer.setColour(pal.accent);
       meta_footer.setVisible(true);
@@ -316,10 +384,14 @@ struct message_row_node : scene::Node {
 
   void forEachChild(auto &&f) {
     f(bubble);
+    f(quote_bar);
+    f(code_card);
     f(sender_line);
     f(trace_line);
     f(body_line);
+    f(code_line);
     f(meta_footer);
+    f(react_btn);
   }
 };
 
@@ -703,10 +775,12 @@ struct wm_pane_node : scene::Node {
           std::size_t slot = 0;
           for (std::size_t i = start; i < tl->size() && slot < kMaxMessages; ++i, ++slot) {
             const bool has_foot = (*tl)[i].reply_to.has_value() || !(*tl)[i].reactions.empty();
-            const float step = ((*tl)[i].agent_meta ? 82.0f : 62.0f) + (has_foot ? 16.0f : 0.0f);
+            const bool has_code = (*tl)[i].body.find("```") != std::string::npos;
+            const float step = ((*tl)[i].agent_meta ? 82.0f : 62.0f) + (has_code ? 26.0f : 0.0f) +
+                               (has_foot ? 16.0f : 0.0f);
             if (y + step > 42.0f + usable_h)
               break;
-            messages[slot].sync(pal, (*tl)[i], y, pane.bounds.w);
+            messages[slot].sync(pal, (*tl)[i], y, pane.bounds.w, q);
             y += step;
           }
         }

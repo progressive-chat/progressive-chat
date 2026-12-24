@@ -384,6 +384,18 @@ class program {
                                                   ap.request.tool_name + " (" + ap.preview_detail +
                                                   ")");
               },
+              [this](const runtime::ev_matrix_media_uploaded &mu) {
+                if (!mu.error.empty()) {
+                  append_system_notice(mu.reply_room,
+                                       "Matrix media upload failed (" + mu.filename + "): " +
+                                           mu.error);
+                  return;
+                }
+                append_system_notice(mu.reply_room,
+                                     "Uploaded " + mu.filename +
+                                         (mu.encrypted ? " [E2EE AES-256-CTR] -> " : " -> ") +
+                                         mu.mxc_uri);
+              },
           },
           ev);
     }
@@ -716,6 +728,35 @@ class program {
                                                  : (store_.active_room ? *store_.active_room
                                                                        : core::room_id{"!prog:matrix"});
                 append_system_notice(target, rt_.resolve_pending_approval(false, false));
+              },
+              [&](const toggle_reaction &r) {
+                auto it = store_.timelines.find(r.room.value);
+                if (it == store_.timelines.end())
+                  return;
+                const core::user_id me =
+                    rt_.matrix.connected ? rt_.matrix.user : core::user_id{"@anton:progressive.chat"};
+                for (auto &ev : it->second) {
+                  if (ev.id != r.event)
+                    continue;
+                  bool found_key = false;
+                  for (auto rit = ev.reactions.begin(); rit != ev.reactions.end(); ++rit) {
+                    if (rit->key == r.key) {
+                      found_key = true;
+                      auto sit = std::ranges::find(rit->senders, me);
+                      if (sit != rit->senders.end()) {
+                        rit->senders.erase(sit);
+                        if (rit->senders.empty())
+                          ev.reactions.erase(rit);
+                      } else {
+                        rit->senders.push_back(me);
+                      }
+                      break;
+                    }
+                  }
+                  if (!found_key)
+                    ev.reactions.push_back({r.key, {me}});
+                  break;
+                }
               },
           },
           req);

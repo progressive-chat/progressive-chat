@@ -189,6 +189,7 @@ target_sources(pchat_proto PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/proto/matrix/matrix.cc
         src/proto/matrix/client.cc
         src/proto/matrix/rtc.cc
+        src/proto/matrix/media.cc
         src/proto/irc/irc.cc
         src/proto/irc/client.cc
         src/proto/xmpp/xmpp.cc
@@ -205,7 +206,8 @@ target_sources(pchat_agent PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
         src/agent/cordis.cc
         src/agent/protocols.cc
         src/agent/executor.cc
-        src/agent/remote.cc)
+        src/agent/remote.cc
+        src/agent/swarm.cc)
 target_compile_features(pchat_agent PUBLIC cxx_std_26)
 target_compile_options(pchat_agent PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_agent PUBLIC pchat_core pchat_crypto pchat_net)

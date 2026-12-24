@@ -23,6 +23,7 @@ import pchat.store.vault;
 import pchat.proto.matrix;
 import pchat.proto.matrix.client;
 import pchat.proto.matrix.rtc;
+import pchat.proto.matrix.media;
 import pchat.proto.irc;
 import pchat.proto.irc.client;
 import pchat.proto.xmpp;
@@ -38,6 +39,7 @@ import pchat.agent.cordis;
 import pchat.agent.protocols;
 import pchat.agent.executor;
 import pchat.agent.remote;
+import pchat.agent.swarm;
 
 export namespace pchat::runtime {
 
@@ -191,12 +193,22 @@ struct cmd_matrix_sliding_sync {
   net::proxy_config proxy;
 };
 
+struct cmd_matrix_media_upload {
+  core::room_id reply_room;
+  matrix_session session;
+  std::string filename;
+  std::string content_type;
+  crypto::byte_vec payload;
+  bool encrypt_e2ee = true;
+  net::proxy_config proxy;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
                                     cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
                                     cmd_codeserver_probe, cmd_radio_stream_probe,
-                                    cmd_matrix_sliding_sync>;
+                                    cmd_matrix_sliding_sync, cmd_matrix_media_upload>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -327,12 +339,22 @@ struct ev_tool_approval_needed {
   std::string preview_detail;
 };
 
+struct ev_matrix_media_uploaded {
+  core::room_id reply_room;
+  std::string filename;
+  std::string mxc_uri;
+  bool encrypted = false;
+  std::string encrypted_file_json;
+  std::string error;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
                                   ev_agent_delta, ev_agent_done, ev_matrix_history,
                                   ev_radio_results, ev_irc_lines, ev_xmpp_stanzas, ev_rtc_focus,
                                   ev_browser_loaded, ev_ssh_probed, ev_codeserver_probed,
                                   ev_radio_stream_probed, ev_agent_tool_event,
-                                  ev_matrix_sliding_synced, ev_tool_approval_needed>;
+                                  ev_matrix_sliding_synced, ev_tool_approval_needed,
+                                  ev_matrix_media_uploaded>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -459,8 +481,39 @@ class live_worker {
             [this](const cmd_codeserver_probe &c) { do_codeserver_probe(c); },
             [this](const cmd_radio_stream_probe &c) { do_radio_stream_probe(c); },
             [this](const cmd_matrix_sliding_sync &c) { do_matrix_sliding_sync(c); },
+            [this](const cmd_matrix_media_upload &c) { do_matrix_media_upload(c); },
         },
         cmd);
+  }
+
+  void do_matrix_media_upload(const cmd_matrix_media_upload &c) {
+    crypto::byte_vec body_bytes = c.payload;
+    std::string ctype = c.content_type;
+    std::optional<proto::matrix::media::encrypted_file_info> enc_info;
+    if (c.encrypt_e2ee) {
+      auto enc = proto::matrix::media::encrypt_matrix_attachment(c.payload, c.content_type);
+      body_bytes = std::move(enc.ciphertext);
+      enc_info = std::move(enc.info);
+      ctype = "application/octet-stream";
+    }
+    const net::http_request req = proto::matrix::media::build_media_upload_request(
+        c.session.homeserver, c.session.access_token, c.filename, ctype, body_bytes);
+    const net::http_response resp = net::perform_http(req, c.proxy, c.session.account.value);
+    const auto mxc = proto::matrix::media::parse_media_upload_response(resp);
+    if (!mxc) {
+      push_event(ev_matrix_media_uploaded{
+          c.reply_room, c.filename, {}, c.encrypt_e2ee, {},
+          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+      return;
+    }
+    std::string enc_json;
+    if (enc_info) {
+      enc_info->url = *mxc;
+      enc_json = core::json::dump_canonical(
+          proto::matrix::media::serialize_encrypted_file_json(*enc_info));
+    }
+    push_event(ev_matrix_media_uploaded{c.reply_room, c.filename, *mxc, c.encrypt_e2ee,
+                                        std::move(enc_json), {}});
   }
 
   void do_matrix_sliding_sync(const cmd_matrix_sliding_sync &c) {
@@ -964,6 +1017,7 @@ struct runtime_state {
   agent::cordis::prefix_cache_planner prefix_cache{};
   agent::cordis::session_log agent_log{};
   agent::protocols::hermes_memory_store memory{};
+  agent::swarm::swarm_orchestrator swarm{};
   applets::radio::radio_controller radio{};
   applets::browser::browser_controller browser{};
   core::i18n::catalog i18n{};
@@ -1196,11 +1250,70 @@ struct command_reply {
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec | /approve [always] | /deny | "
+            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | "
             "/ssh probe <host> [port] | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
+  }
+
+  if (cmd == "swarm") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "spawn" && args.size() >= 4) {
+      std::string brief;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          brief.push_back(' ');
+        brief += args[i];
+      }
+      rt.swarm.set_parent_policy(rt.agent_cfg.approvals);
+      const bool ok = rt.swarm.spawn_worker(
+          args[1], agent::swarm::parse_role(args[2]), rt.agent_cfg.profile, rt.agent_cfg.approvals,
+          rt.agent_cfg.model_id, "share", 200'000, brief, 0);
+      return {true, ok ? ("Spawned swarm worker @" + args[1] + " (" + args[2] + ")")
+                       : ("Failed to spawn worker: " + args[1])};
+    }
+    if (sub == "post" && args.size() >= 3) {
+      std::string body;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          body.push_back(' ');
+        body += args[i];
+      }
+      const std::uint64_t seq = rt.swarm.post_message(args[1], body, 0);
+      return {true, "Swarm board #" + std::to_string(seq) + " posted by " + args[1]};
+    }
+    if (sub == "done" && args.size() >= 2) {
+      std::string summary = args.size() >= 3 ? args[2] : "completed";
+      const bool ok = rt.swarm.complete_worker(args[1], summary, 0);
+      return {true, ok ? ("Worker @" + args[1] + " marked done") : ("Unknown worker: " + args[1])};
+    }
+    if (sub == "kill" && args.size() >= 2) {
+      const bool ok = rt.swarm.kill_worker(args[1]);
+      return {true, ok ? ("Killed worker @" + args[1]) : ("Unknown worker: " + args[1])};
+    }
+    return {true, rt.swarm.status_summary()};
+  }
+
+  if (cmd == "upload") {
+    if (args.empty())
+      return {true, "Usage: /upload <workspace_rel_path> [plain]"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first to upload media."};
+    const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[0]);
+    if (!resolved)
+      return {true, "Upload path escapes workspace sandbox."};
+    std::ifstream ifs(*resolved, std::ios::binary);
+    if (!ifs)
+      return {true, "Cannot open file for upload: " + args[0]};
+    crypto::byte_vec bytes((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    const bool e2ee = !(args.size() >= 2 && args[1] == "plain");
+    worker.enqueue(cmd_matrix_media_upload{room, rt.matrix, resolved->filename().string(),
+                                           "application/octet-stream", std::move(bytes), e2ee,
+                                           rt.proxy});
+    return {true, "Uploading " + args[0] + (e2ee ? " (E2EE AES-256-CTR)..." : " (plain)...")};
   }
 
   if (cmd == "slidingsync") {
