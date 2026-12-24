@@ -77,7 +77,8 @@ struct recorded_http_req {
 
 class mock_matrix_m38_server {
  public:
-  bool start() {
+  bool start(std::size_t expected_requests = 5u) {
+    expected_requests_ = expected_requests;
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ == kInvalidSock)
       return false;
@@ -103,6 +104,22 @@ class mock_matrix_m38_server {
   void stop() {
     stop_.store(true, std::memory_order_relaxed);
     if (listen_fd_ != kInvalidSock) {
+#if defined(_WIN32)
+      ::shutdown(listen_fd_, SD_BOTH);
+#else
+      ::shutdown(listen_fd_, SHUT_RDWR);
+#endif
+      if (port_ != 0) {
+        native_sock wake = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (wake != kInvalidSock) {
+          sockaddr_in dst{};
+          dst.sin_family = AF_INET;
+          dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+          dst.sin_port = htons(port_);
+          (void)::connect(wake, reinterpret_cast<sockaddr *>(&dst), sizeof(dst));
+          close_native(wake);
+        }
+      }
       close_native(listen_fd_);
       listen_fd_ = kInvalidSock;
     }
@@ -124,16 +141,21 @@ class mock_matrix_m38_server {
  private:
   native_sock listen_fd_ = kInvalidSock;
   std::uint16_t port_ = 0;
+  std::size_t expected_requests_ = 5u;
   std::atomic<bool> stop_{false};
   std::thread thread_;
   mutable std::mutex mu_;
   std::vector<recorded_http_req> requests_;
 
   void serve() {
-    while (!stop_.load(std::memory_order_relaxed)) {
+    for (std::size_t handled = 0;
+         handled < expected_requests_ && !stop_.load(std::memory_order_relaxed); ++handled) {
       native_sock c = ::accept(listen_fd_, nullptr, nullptr);
-      if (c == kInvalidSock)
+      if (c == kInvalidSock || stop_.load(std::memory_order_relaxed)) {
+        if (c != kInvalidSock)
+          close_native(c);
         break;
+      }
       std::string raw;
       char buf[4096];
       std::size_t header_end = std::string::npos;
@@ -298,7 +320,7 @@ void test_m38_matrix_dm_members_typing_receipts_and_sync() {
 
   // 2. Live HTTP loopback verification of /dm, /members, /typing, /read private, and /nick.
   mock_matrix_m38_server srv;
-  PCHAT_EXPECT(srv.start());
+  PCHAT_EXPECT(srv.start(5u));
 
   runtime::runtime_state rt;
   rt.matrix.connected = true;
