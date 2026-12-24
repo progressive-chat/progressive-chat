@@ -434,6 +434,7 @@ enum class matrix_room_op_kind : std::uint8_t {
   create_space = 25,
   add_space_child = 26,
   fetch_link_preview = 27,
+  send_link_preview = 28,
 };
 
 struct cmd_matrix_room_op {
@@ -1042,6 +1043,17 @@ class live_worker {
                                (og.description.empty() ? std::string{} : (" - " + og.description)),
                            false});
       return;
+    } else if (c.op == matrix_room_op_kind::send_link_preview) {
+      core::link_preview lp;
+      lp.title = c.arg2;
+      lp.url = c.extra_args.size() > 0 ? c.extra_args[0] : std::string{};
+      lp.description = c.extra_args.size() > 1 ? c.extra_args[1] : std::string{};
+      lp.site_name = c.extra_args.size() > 2 ? c.extra_args[2] : std::string{};
+      lp.embedded_encrypted = true;
+      const std::string txn =
+          "bsh-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      req = proto::matrix::build_message_with_link_preview_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, txn, c.arg1, lp);
     }
 
     const net::http_response resp =
@@ -1132,6 +1144,12 @@ class live_worker {
                            false});
     } else if (c.op == matrix_room_op_kind::add_space_child) {
       push_event(ev_notice{c.reply_room, "Linked room " + c.arg2 + " under Space " + c.arg1,
+                           false});
+    } else if (c.op == matrix_room_op_kind::send_link_preview) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Shared MSC4095 preview [" + c.arg2 + "]" +
+                               (eid ? (" -> " + *eid) : std::string{}),
                            false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
@@ -2976,6 +2994,8 @@ struct runtime_state {
     }
     s.session_autosave = session_autosave;
     s.session_vault_path = session_vault_path;
+    s.outbox_json = outbox.serialize_json();
+    s.browser_tabs_json = browser.serialize_tabs_json();
     return s;
   }
 
@@ -3024,6 +3044,10 @@ struct runtime_state {
     session_autosave = s.session_autosave;
     if (!s.session_vault_path.empty())
       session_vault_path = s.session_vault_path;
+    if (!s.outbox_json.empty())
+      (void)outbox.restore_json(s.outbox_json);
+    if (!s.browser_tabs_json.empty())
+      (void)browser.restore_tabs_json(s.browser_tabs_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -3045,6 +3069,64 @@ struct runtime_state {
     const bool ok_t = store::save_encrypted_timeline_cache(session_vault_path + ".tl", chat,
                                                            session_passphrase);
     return ok_v && ok_t;
+  }
+
+  // Milestone 43: Multi-protocol offline outbox auto-flush with exponential backoff.
+  [[nodiscard]] std::size_t flush_due_outbox(core::chat_store &chat, live_worker &worker,
+                                             core::moment now_ms, bool force_all = false) {
+    if (outbox.size() == 0)
+      return 0;
+    std::vector<store::queued_outbound> batch;
+    for (const auto &it : outbox.items()) {
+      if (force_all || it.next_retry_ts <= now_ms)
+        batch.push_back(it);
+    }
+    std::size_t dispatched = 0;
+    for (const auto &q : batch) {
+      const auto *rs = chat.find_room(q.room.value);
+      if (q.protocol == core::protocol_kind::matrix) {
+        if (!matrix.connected)
+          continue;
+        if (q.thread_root && !q.thread_root->empty()) {
+          worker.enqueue(cmd_matrix_room_op{q.room, matrix_room_op_kind::send_thread_reply, matrix,
+                                            q.thread_root->value, q.body, false, proxy});
+          (void)outbox.acknowledge(q.txn_id);
+        } else {
+          cmd_matrix_send send_cmd{q.room, q.local_event_id.empty() ? q.txn_id : q.local_event_id,
+                                   q.txn_id, q.body, matrix, proxy, false, {}};
+          if (rs && rs->encryption != core::encryption_state::none && e2ee_account) {
+            auto &meg = megolm.ensure_outbound(q.room.value);
+            const auto enc_req = proto::matrix::build_encrypted_room_message_request(
+                matrix.homeserver, matrix.access_token, q.room.value, q.txn_id,
+                e2ee_account->curve25519_b64(), matrix.device_id, meg, q.body);
+            send_cmd.encrypt_megolm = true;
+            send_cmd.prebuilt_encrypted_body = enc_req.body;
+          }
+          worker.enqueue(std::move(send_cmd));
+          (void)outbox.mark_retry_exponential(q.txn_id, now_ms);
+        }
+        ++dispatched;
+      } else if (q.protocol == core::protocol_kind::irc) {
+        if (!worker.irc_live_connected())
+          continue;
+        const std::string target = (rs && !rs->name.empty()) ? rs->name : q.room.value;
+        worker.enqueue(cmd_irc_send{q.room, target, q.body});
+        (void)outbox.acknowledge(q.txn_id);
+        ++dispatched;
+      } else if (q.protocol == core::protocol_kind::xmpp) {
+        if (!worker.xmpp_live_connected())
+          continue;
+        const std::string to = (rs && !rs->name.empty()) ? rs->name : q.room.value;
+        const std::string mtype =
+            (rs && rs->kind == core::room_kind::xmpp_muc) ? "groupchat" : "chat";
+        worker.enqueue(cmd_xmpp_send{q.room, to, q.body, mtype});
+        (void)outbox.acknowledge(q.txn_id);
+        ++dispatched;
+      }
+    }
+    if (dispatched > 0)
+      refresh_banner();
+    return dispatched;
   }
 
   // Human-UI-only HITL approval execution (honors Cordis monotonic anti-escalation rule).
@@ -3368,6 +3450,8 @@ struct command_reply {
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /redact <ev_id> [reason] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
+            "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
+            "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
   }
@@ -3551,20 +3635,148 @@ struct command_reply {
     return {true, "Querying Matrix public rooms directory..."};
   }
 
+  if (cmd == "threads") {
+    const auto threads = chat.list_threads(room.value);
+    if (threads.empty())
+      return {true, "No MSC3440 threads in " + room.value};
+    std::string out = "Threads in " + room.value + " (" + std::to_string(threads.size()) + "):";
+    for (std::size_t i = 0; i < threads.size() && i < 10u; ++i) {
+      const auto &t = threads[i];
+      std::string pv = t.root_preview.empty() ? t.latest_reply_preview : t.root_preview;
+      if (pv.size() > 32u)
+        pv = pv.substr(0, 29u) + "...";
+      out += " " + t.root_event_id.value + "[" + std::to_string(t.reply_count) + "r/" +
+             std::to_string(t.participants.size()) + "p:" + pv + "]";
+    }
+    return {true, out};
+  }
+
   if (cmd == "thread") {
-    if (args.size() < 2)
-      return {true, "Usage: /thread <root_event_id> <message>"};
-    if (!rt.matrix.connected)
-      return {true, "Not logged in to Matrix. Run /login first."};
+    if (args.empty()) {
+      if (chat.active_thread)
+        return {true, "Active thread: " + chat.active_thread->value + " (run /thread close to exit)"};
+      return {true, "Usage: /thread <root_event_id> [message] | /thread close"};
+    }
+    if (args.size() == 1) {
+      if (args[0] == "close" || args[0] == "all" || args[0] == "clear") {
+        chat.active_thread.reset();
+        return {true, "Cleared active thread filter; showing full room timeline."};
+      }
+      chat.active_thread = core::thread_id{args[0]};
+      const auto evs = chat.thread_events(room.value, args[0]);
+      return {true, "Focused MSC3440 thread " + args[0] + " (" + std::to_string(evs.size()) +
+                        " event(s))."};
+    }
     std::string body;
     for (std::size_t i = 1; i < args.size(); ++i) {
       if (i > 1)
         body.push_back(' ');
       body += args[i];
     }
+    if (!rt.matrix.connected) {
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      const std::string txn = "thr-off-" + std::to_string(now_ms) + "-" +
+                              std::to_string(rt.outbox.size() + 1u);
+      const std::string local_id = "$" + txn;
+      core::timeline_event ev;
+      ev.id = core::event_id{local_id};
+      ev.room = room;
+      ev.sender = rt.matrix.user.empty() ? core::user_id{"@local:progressive.chat"} : rt.matrix.user;
+      ev.sender_display_name = "Me";
+      ev.body = body;
+      ev.origin_server_ts = now_ms;
+      ev.local_backdate_ts = now_ms;
+      ev.delivery = core::delivery_state::offline_queued;
+      ev.outgoing = true;
+      ev.thread_root = core::thread_id{args[0]};
+      chat.append_event(std::move(ev));
+      (void)rt.outbox.enqueue({txn, room, body, now_ms, 0, now_ms, core::protocol_kind::matrix,
+                               local_id, core::thread_id{args[0]}});
+      rt.refresh_banner();
+      return {true, "Queued offline MSC3440 thread reply to " + args[0] + " (" + txn + ")"};
+    }
     worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_thread_reply, rt.matrix,
                                       args[0], std::move(body), false, rt.proxy});
     return {true, "Sending MSC3440 thread reply to " + args[0] + "..."};
+  }
+
+  if (cmd == "outbox") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    if (sub == "flush") {
+      const std::size_t n = rt.flush_due_outbox(chat, worker, now_ms, true);
+      return {true, "Outbox flush dispatched " + std::to_string(n) + " item(s) (remaining=" +
+                        std::to_string(rt.outbox.size()) + ")."};
+    }
+    if (sub == "clear") {
+      const std::size_t n = rt.outbox.size();
+      rt.outbox.clear();
+      chat.offline_outbox.clear();
+      rt.refresh_banner();
+      return {true, "Cleared " + std::to_string(n) + " offline outbox item(s)."};
+    }
+    if (sub == "queue" && args.size() >= 2) {
+      std::string body;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          body.push_back(' ');
+        body += args[i];
+      }
+      const auto *rs = chat.find_room(room.value);
+      const core::protocol_kind proto = rs ? rs->protocol : core::protocol_kind::matrix;
+      const std::string txn =
+          "obx-" + std::to_string(now_ms) + "-" + std::to_string(rt.outbox.size() + 1u);
+      const std::string local_id = "$" + txn;
+      core::timeline_event ev;
+      ev.id = core::event_id{local_id};
+      ev.room = room;
+      ev.sender = rt.matrix.user.empty() ? core::user_id{"@local:progressive.chat"} : rt.matrix.user;
+      ev.sender_display_name = "Me";
+      ev.body = body;
+      ev.origin_server_ts = now_ms;
+      ev.local_backdate_ts = now_ms;
+      ev.delivery = core::delivery_state::offline_queued;
+      ev.outgoing = true;
+      chat.append_event(std::move(ev));
+      (void)rt.outbox.enqueue({txn, room, std::move(body), now_ms, 0, now_ms, proto, local_id,
+                               chat.active_thread});
+      rt.refresh_banner();
+      return {true, "Queued offline outbox item " + txn + " (total=" +
+                        std::to_string(rt.outbox.size()) + ")."};
+    }
+    if (rt.outbox.size() == 0)
+      return {true, "Offline outbox is empty."};
+    std::string out = "Offline outbox (" + std::to_string(rt.outbox.size()) + "):";
+    for (const auto &it : rt.outbox.items()) {
+      out += " " + it.txn_id + "[" + std::string(core::protocol_name(it.protocol)) +
+             ",tries=" + std::to_string(it.attempts) + "]";
+    }
+    return {true, out};
+  }
+
+  if (cmd == "draft") {
+    const std::string sub = args.empty() ? "show" : args[0];
+    if (sub == "clear") {
+      chat.set_draft(room.value, {});
+      return {true, "Cleared draft for " + room.value};
+    }
+    if (sub == "set" && args.size() >= 2) {
+      std::string txt;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          txt.push_back(' ');
+        txt += args[i];
+      }
+      chat.set_draft(room.value, txt);
+      return {true, "Saved draft (" + std::to_string(txt.size()) + " chars) for " + room.value};
+    }
+    const std::string_view cur = chat.draft_of(room.value);
+    return {true, cur.empty() ? ("No draft saved for " + room.value)
+                              : ("Draft [" + room.value + "]: " + std::string(cur))};
   }
 
   if (cmd == "invite" || cmd == "kick" || cmd == "ban" || cmd == "unban") {
@@ -3730,6 +3942,23 @@ struct command_reply {
                         std::to_string(wm::ecosystem::kExpectedAbiVersion) + ") to " +
                         std::to_string(rt.ecosystem.mounted_count()) + " applet(s)."};
     }
+    if (sub == "open" && args.size() >= 2) {
+      const bool new_tab = args.size() >= 3 && (args[2] == "new" || args[2] == "new_tab");
+      core::json::object p;
+      p.insert_or_assign("url", core::json::value(args[1]));
+      p.insert_or_assign("new_tab", core::json::value(new_tab));
+      rt.ecosystem.post_event({"progressive-chat", "progressive-browser", "chat.open_url_in_browser",
+                               core::json::dump_canonical(core::json::value(std::move(p)))});
+      if (new_tab)
+        rt.browser.add_tab("about:progressive");
+      const std::string fetch_url = rt.browser.begin_navigate(args[1]);
+      if (!fetch_url.empty())
+        worker.enqueue(cmd_browser_fetch{room, fetch_url, rt.proxy});
+      return {true, "Ecosystem IPC chat.open_url_in_browser -> " +
+                        (fetch_url.empty() ? args[1] : fetch_url)};
+    }
+    if (sub == "events")
+      return {true, rt.ecosystem.events_summary()};
     return {true, rt.ecosystem.list_summary()};
   }
 
@@ -4225,8 +4454,83 @@ struct command_reply {
       return {true, "Progressive Browser bookmarks=" + std::to_string(rt.browser.bookmarks().size())};
     }
     if (sub == "tab") {
-      rt.browser.add_tab(args.size() >= 2 ? args[1] : "about:progressive");
-      return {true, "Progressive Browser tabs=" + std::to_string(rt.browser.tabs().size())};
+      if (args.size() >= 2 && args[1] == "list")
+        return {true, rt.browser.tabs_summary()};
+      if (args.size() >= 3 && args[1] == "switch") {
+        std::size_t idx = 0;
+        auto [ptr, ec] = std::from_chars(args[2].data(), args[2].data() + args[2].size(), idx);
+        if (ec == std::errc{} && idx < rt.browser.tabs().size()) {
+          rt.browser.select_tab(idx);
+          return {true, "Switched to Progressive Browser tab #" + std::to_string(idx) + ": " +
+                            rt.browser.active_tab()->url};
+        }
+        return {true, "Invalid tab index: " + args[2]};
+      }
+      if (args.size() >= 2 && args[1] == "close") {
+        std::size_t idx = rt.browser.active_tab_index();
+        if (args.size() >= 3)
+          (void)std::from_chars(args[2].data(), args[2].data() + args[2].size(), idx);
+        const bool closed = rt.browser.close_tab(idx);
+        return {true, closed ? ("Closed tab #" + std::to_string(idx) + " (tabs=" +
+                                std::to_string(rt.browser.tabs().size()) + ")")
+                             : "Cannot close last remaining browser tab."};
+      }
+      const std::string target_url =
+          (args.size() >= 3 && args[1] == "new") ? args[2]
+                                                 : (args.size() >= 2 && args[1] != "new"
+                                                        ? args[1]
+                                                        : std::string("about:progressive"));
+      rt.browser.add_tab("about:progressive");
+      if (target_url != "about:progressive") {
+        const std::string fetch_url = rt.browser.begin_navigate(target_url);
+        if (!fetch_url.empty())
+          worker.enqueue(cmd_browser_fetch{room, fetch_url, rt.proxy});
+      }
+      return {true, "Progressive Browser tabs=" + std::to_string(rt.browser.tabs().size()) +
+                        " active=" + rt.browser.active_tab()->url};
+    }
+    if (sub == "reader") {
+      const std::string md = rt.browser.active_reader_markdown(1024);
+      return {true, md.empty() ? "Progressive Browser Reader: empty tab." : md};
+    }
+    if (sub == "history")
+      return {true, rt.browser.history_summary()};
+    if (sub == "share") {
+      const auto *bt = rt.browser.active_tab();
+      if (!bt)
+        return {true, "Progressive Browser has no active tab to share."};
+      const std::string desc = bt->page.paragraphs.empty() ? std::string{} : bt->page.paragraphs[0];
+      std::string comment;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          comment.push_back(' ');
+        comment += args[i];
+      }
+      core::json::object p;
+      p.insert_or_assign("url", core::json::value(bt->url));
+      p.insert_or_assign("title", core::json::value(bt->title));
+      p.insert_or_assign("description", core::json::value(desc));
+      p.insert_or_assign("room_id", core::json::value(room.value));
+      rt.ecosystem.post_event({"progressive-browser", "progressive-chat", "browser.share_to_room",
+                               core::json::dump_canonical(core::json::value(std::move(p)))});
+      const std::string body =
+          comment.empty() ? (bt->title + " - " + bt->url) : (comment + " " + bt->url);
+      if (rt.matrix.connected) {
+        std::vector<std::string> extras = {bt->url, desc, "Progressive Browser"};
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_link_preview, rt.matrix,
+                                          body, bt->title, false, rt.proxy, {}, std::move(extras)});
+        return {true, "Sharing browser tab '" + bt->title + "' via Ecosystem IPC & MSC4095..."};
+      }
+      core::timeline_event ev;
+      ev.id = core::event_id{"$bshare-" + std::to_string(rt.current_round++)};
+      ev.room = room;
+      ev.sender = core::user_id{"@local:progressive.chat"};
+      ev.sender_display_name = "Progressive Browser";
+      ev.body = body;
+      ev.outgoing = true;
+      ev.previews.push_back({bt->url, bt->title, desc, "Progressive Browser", {}, true});
+      chat.append_event(std::move(ev));
+      return {true, "Shared browser tab '" + bt->title + "' locally via Ecosystem IPC."};
     }
     const auto *bt = rt.browser.active_tab();
     return {true, "Progressive Browser [" + std::to_string(rt.browser.tabs().size()) + " tab(s)] " +
@@ -4275,6 +4579,36 @@ struct command_reply {
         return {true, "No station stream URL available."};
       worker.enqueue(cmd_radio_stream_probe{room, url, rt.proxy});
       return {true, "Streaming Icecast/ICY probe from " + url + "..."};
+    } else if (sub == "share") {
+      const auto *st = rt.radio.current_station();
+      const std::string sname = st ? st->name : "Progressive Radio";
+      const std::string surl = st ? st->stream_url : std::string{};
+      const std::string track = rt.radio.now_playing().raw_stream_title;
+      core::json::object p;
+      p.insert_or_assign("station", core::json::value(sname));
+      p.insert_or_assign("track", core::json::value(track));
+      p.insert_or_assign("stream_url", core::json::value(surl));
+      p.insert_or_assign("room_id", core::json::value(room.value));
+      rt.ecosystem.post_event({"progressive-radio", "progressive-chat", "radio.share_now_playing",
+                               core::json::dump_canonical(core::json::value(std::move(p)))});
+      const std::string body = "[Progressive Radio] " + sname +
+                               (track.empty() ? std::string{} : (" - " + track)) +
+                               (surl.empty() ? std::string{} : (" (" + surl + ")"));
+      if (rt.matrix.connected) {
+        const std::string txn =
+            "rsh-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        worker.enqueue(cmd_matrix_send{room, "$" + txn, txn, body, rt.matrix, rt.proxy, false, {}});
+        return {true, "Shared Progressive Radio now-playing via Ecosystem IPC & Matrix."};
+      }
+      core::timeline_event ev;
+      ev.id = core::event_id{"$rshare-" + std::to_string(rt.current_round++)};
+      ev.room = room;
+      ev.sender = core::user_id{"@local:progressive.chat"};
+      ev.sender_display_name = "Progressive Radio";
+      ev.body = body;
+      ev.outgoing = true;
+      chat.append_event(std::move(ev));
+      return {true, "Shared Progressive Radio now-playing locally via Ecosystem IPC."};
     }
     const auto *st = rt.radio.current_station();
     const std::string sname = st ? st->name : "None";

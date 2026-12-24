@@ -65,6 +65,9 @@ struct ios_engine {
   std::string export_cache;
   std::string typing_cache;
   std::string notif_cache;
+  std::string threads_json_cache;
+  std::string outbox_cache;
+  std::string browser_reader_cache;
 
   void init() {
     if (initialized)
@@ -865,6 +868,40 @@ int pchat_ios_restore_session(const char *path, const char *passphrase) {
   (void)store::load_encrypted_timeline_cache(std::string(path) + ".tl", e.store, passphrase);
   e.rt.apply_snapshot(*snap, &e.wm, &e.store);
   return 1;
+}
+
+const char *pchat_ios_threads_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::array arr;
+  if (e.store.active_room) {
+    for (const auto &t : e.store.list_threads(e.store.active_room->value)) {
+      core::json::object o;
+      o.insert_or_assign("root_event_id", core::json::value(t.root_event_id.value));
+      o.insert_or_assign("root_preview", core::json::value(t.root_preview));
+      o.insert_or_assign("latest_reply", core::json::value(t.latest_reply_preview));
+      o.insert_or_assign("reply_count", core::json::value(static_cast<std::int64_t>(t.reply_count)));
+      o.insert_or_assign("participants",
+                         core::json::value(static_cast<std::int64_t>(t.participants.size())));
+      arr.emplace_back(std::move(o));
+    }
+  }
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(arr.size())));
+  root.insert_or_assign("threads", core::json::value(std::move(arr)));
+  e.threads_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.threads_json_cache.c_str();
+}
+
+const char *pchat_ios_outbox_summary(void) {
+  auto &e = eng();
+  e.outbox_cache = "Outbox: " + std::to_string(e.rt.outbox.size()) + " queued";
+  return e.outbox_cache.c_str();
+}
+
+const char *pchat_ios_browser_reader_markdown(void) {
+  auto &e = eng();
+  e.browser_reader_cache = e.rt.browser.active_reader_markdown(2048);
+  return e.browser_reader_cache.c_str();
 }
 
 const char *pchat_ios_radio_station_name(void) {

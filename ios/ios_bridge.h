@@ -64,6 +64,9 @@ const char *pchat_ios_typing_summary(void);
 const char *pchat_ios_notifications_summary(void);
 int pchat_ios_save_session(const char *path, const char *passphrase);
 int pchat_ios_restore_session(const char *path, const char *passphrase);
+const char *pchat_ios_threads_json(void);
+const char *pchat_ios_outbox_summary(void);
+const char *pchat_ios_browser_reader_markdown(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
