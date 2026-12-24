@@ -7,6 +7,7 @@
 import std;
 import pchat.version;
 import pchat.core.types;
+import pchat.core.json;
 import pchat.core.model;
 import pchat.core.markdown;
 import pchat.crypto.primitives;
@@ -58,16 +59,23 @@ struct ios_engine {
   std::string sas_cache;
   std::string workspace_cache;
   std::string accounts_cache;
+  std::string accounts_json_cache;
+  std::string active_account_cache;
+  std::string search_json_cache;
+  std::string export_cache;
+  std::string typing_cache;
 
   void init() {
     if (initialized)
       return;
     initialized = true;
 
-    auto add_room = [&](std::string id, core::protocol_kind proto, core::room_kind kind,
-                        std::string name, std::string topic, std::string welcome) {
+    auto add_room = [&](std::string id, std::string acct, core::protocol_kind proto,
+                        core::room_kind kind, std::string name, std::string topic,
+                        std::string welcome) {
       core::room_summary r;
       r.id = core::room_id{id};
+      r.account = core::account_id{std::move(acct)};
       r.protocol = proto;
       r.kind = kind;
       r.name = std::move(name);
@@ -87,19 +95,27 @@ struct ios_engine {
       store.append_event(std::move(ev));
     };
 
-    add_room("!prog:matrix", core::protocol_kind::matrix, core::room_kind::group,
+    rt.accounts.upsert({"matrix-main", core::protocol_kind::matrix, "https://matrix.progressive.chat",
+                        "@anton:progressive.chat", {}, {}, false});
+    rt.accounts.upsert({"irc-libera", core::protocol_kind::irc, "irc.libera.chat:6697",
+                        "pchat_user", {}, {}, false});
+    rt.accounts.upsert({"xmpp-main", core::protocol_kind::xmpp, "progressive.chat:5222",
+                        "anton@progressive.chat", {}, {}, false});
+
+    add_room("!prog:matrix", "matrix-main", core::protocol_kind::matrix, core::room_kind::group,
              "Progressive HQ", "Matrix E2EE + MatrixRTC",
              "Welcome to Progressive Chat (Pure C++26, 0% Rust, Native TLS 1.3). "
              "Try /help, /login, /e2ee test, /call join, /ecosystem list, /irc demo, /xmpp omemo Hi.");
-    add_room("agent:pchat-core", core::protocol_kind::agent, core::room_kind::agent_session,
-             "Agent Workspace", "8 Harnesses (DeepSeek-Hardened + Ultra)",
+    add_room("agent:pchat-core", "matrix-main", core::protocol_kind::agent,
+             core::room_kind::agent_session, "Agent Workspace",
+             "8 Harnesses (DeepSeek-Hardened + Ultra)",
              "Configure a live AI backend with /provider openai|anthropic|agyremote <url> <key> "
              "[model] or switch harness via /harness deepseek|ultra|claude|freehand.");
-    add_room("irc:irc.libera.chat/#progressive", core::protocol_kind::irc,
+    add_room("irc:irc.libera.chat/#progressive", "irc-libera", core::protocol_kind::irc,
              core::room_kind::irc_channel, "#progressive", "IRCv3 CAP 302 + SASL + CHATHISTORY",
              "Run /irc demo or /irc connect irc.libera.chat 6697 yournick #progressive.");
-    add_room("xmpp:alice@progressive.chat", core::protocol_kind::xmpp, core::room_kind::direct,
-             "alice@progressive.chat", "XMPP SASL2 + XEP-0384 OMEMO 2",
+    add_room("xmpp:alice@progressive.chat", "xmpp-main", core::protocol_kind::xmpp,
+             core::room_kind::direct, "alice@progressive.chat", "XMPP SASL2 + XEP-0384 OMEMO 2",
              "Run /xmpp omemo <secret> or /xmpp connect <domain> <user> <pass>.");
 
     store.active_room = core::room_id{"!prog:matrix"};
@@ -127,7 +143,16 @@ struct ios_engine {
     for (const auto &ev : events) {
       std::visit(
           runtime::overloaded{
-              [this](const runtime::ev_notice &n) { append_notice(n.room, n.text); },
+              [this](const runtime::ev_notice &n) {
+                if (!n.room_members.empty()) {
+                  if (auto *rs = store.find_room(n.room.value)) {
+                    for (const auto &[uid, dname] : n.room_members)
+                      rs->members.insert_or_assign(uid, dname);
+                    rs->member_count = static_cast<std::uint32_t>(rs->members.size());
+                  }
+                }
+                append_notice(n.room, n.text);
+              },
               [this](const runtime::ev_matrix_logged_in &lg) {
                 if (lg.result.ok) {
                   rt.matrix.homeserver = lg.homeserver;
@@ -454,23 +479,27 @@ void pchat_ios_cycle_accent(void) {
                                                static_cast<std::uint8_t>(theme::voyage_accents.size()));
 }
 
-size_t pchat_ios_room_count(void) { return eng().store.rooms.size(); }
+size_t pchat_ios_room_count(void) { return eng().store.filtered_rooms().size(); }
 
 const char *pchat_ios_room_label(size_t idx) {
   auto &e = eng();
-  if (idx >= e.store.rooms.size())
+  const auto visible = e.store.filtered_rooms();
+  if (idx >= visible.size())
     return "";
-  const auto &r = e.store.rooms[idx];
+  const auto &r = *visible[idx];
   e.room_label_cache = "[" + std::string(core::protocol_badge(r.protocol)) + "] " + r.name;
+  if (r.unread_count > 0)
+    e.room_label_cache += " (" + std::to_string(r.unread_count) + ")";
   return e.room_label_cache.c_str();
 }
 
 size_t pchat_ios_active_room_index(void) {
   auto &e = eng();
+  const auto visible = e.store.filtered_rooms();
   if (!e.store.active_room)
     return 0;
-  for (std::size_t i = 0; i < e.store.rooms.size(); ++i) {
-    if (e.store.rooms[i].id == *e.store.active_room)
+  for (std::size_t i = 0; i < visible.size(); ++i) {
+    if (visible[i]->id == *e.store.active_room)
       return i;
   }
   return 0;
@@ -478,8 +507,27 @@ size_t pchat_ios_active_room_index(void) {
 
 void pchat_ios_select_room(size_t idx) {
   auto &e = eng();
-  if (idx < e.store.rooms.size())
-    e.store.active_room = e.store.rooms[idx].id;
+  const auto visible = e.store.filtered_rooms();
+  if (idx < visible.size()) {
+    const core::room_id rid = visible[idx]->id;
+    e.store.active_room = rid;
+    if (auto *room = e.store.find_room(rid.value)) {
+      const bool had_unread = (room->unread_count > 0 || room->highlight_count > 0);
+      room->unread_count = 0;
+      room->highlight_count = 0;
+      if (had_unread && e.rt.matrix.connected && room->protocol == core::protocol_kind::matrix) {
+        if (const auto *tl = e.store.timeline_of(rid.value); tl && !tl->empty()) {
+          const std::string &eid = tl->back().id.value;
+          if (eid.starts_with('$') && !eid.starts_with("$local-") && !eid.starts_with("$sys-") &&
+              !eid.starts_with("$init-") && !eid.starts_with("$ios-")) {
+            e.worker.enqueue(runtime::cmd_matrix_room_op{
+                rid, runtime::matrix_room_op_kind::send_read_receipt, e.rt.matrix, eid, "silent",
+                true, e.rt.proxy});
+          }
+        }
+      }
+    }
+  }
 }
 
 const char *pchat_ios_active_timeline_text(void) {
@@ -665,6 +713,122 @@ const char *pchat_ios_accounts_summary(void) {
   auto &e = eng();
   e.accounts_cache = e.rt.accounts.list_summary();
   return e.accounts_cache.c_str();
+}
+
+const char *pchat_ios_accounts_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("active", core::json::value(e.rt.accounts.active_alias()));
+  root.insert_or_assign(
+      "filter", core::json::value(e.store.active_account_filter ? e.store.active_account_filter->value
+                                                                : std::string{}));
+  core::json::array arr;
+  for (const auto &[alias, prof] : e.rt.accounts.entries()) {
+    core::json::object o;
+    o.insert_or_assign("alias", core::json::value(alias));
+    o.insert_or_assign("badge", core::json::value(std::string(core::protocol_badge(prof.protocol))));
+    o.insert_or_assign("username", core::json::value(prof.username));
+    o.insert_or_assign("rooms",
+                       core::json::value(static_cast<std::int64_t>(e.store.room_count_for_account(alias))));
+    o.insert_or_assign("unread",
+                       core::json::value(static_cast<std::int64_t>(e.store.unread_for_account(alias))));
+    o.insert_or_assign("active", core::json::value(alias == e.rt.accounts.active_alias()));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("accounts", core::json::value(std::move(arr)));
+  e.accounts_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.accounts_json_cache.c_str();
+}
+
+int pchat_ios_select_account(const char *alias) {
+  auto &e = eng();
+  if (!alias || !*alias || std::string_view(alias) == "all" || std::string_view(alias) == "*") {
+    e.store.active_account_filter.reset();
+    return 1;
+  }
+  const std::string key(alias);
+  if (!e.rt.accounts.switch_active(key))
+    return 0;
+  e.store.active_account_filter = core::account_id{key};
+  if (const auto *act = e.rt.accounts.active()) {
+    e.rt.proxy = act->proxy;
+    if (act->protocol == core::protocol_kind::matrix) {
+      e.rt.matrix.account = core::account_id{act->alias};
+      e.rt.matrix.homeserver = act->endpoint;
+      e.rt.matrix.user = core::user_id{act->username};
+    }
+    e.rt.refresh_banner();
+  }
+  const auto visible = e.store.filtered_rooms();
+  if (!visible.empty())
+    e.store.active_room = visible.front()->id;
+  return 1;
+}
+
+const char *pchat_ios_active_account_label(void) {
+  auto &e = eng();
+  if (!e.store.active_account_filter || e.store.active_account_filter->empty()) {
+    e.active_account_cache = "All";
+  } else {
+    e.active_account_cache = e.store.active_account_filter->value;
+  }
+  return e.active_account_cache.c_str();
+}
+
+const char *pchat_ios_search_timeline_json(const char *query) {
+  auto &e = eng();
+  const std::string rid = e.store.active_room ? e.store.active_room->value : "!prog:matrix";
+  const std::string_view qstr = query ? std::string_view(query) : std::string_view{};
+  core::json::object root;
+  root.insert_or_assign("room_id", core::json::value(rid));
+  root.insert_or_assign("query", core::json::value(std::string(qstr)));
+  core::json::array hits_arr;
+  if (const auto *tl = e.store.timeline_of(rid)) {
+    const auto parsed = store::parse_search_query(qstr);
+    const auto hits = store::search_timeline(*tl, parsed);
+    for (const auto *ev : hits) {
+      core::json::object h;
+      h.insert_or_assign("event_id", core::json::value(ev->id.value));
+      h.insert_or_assign("sender", core::json::value(ev->sender_display_name));
+      h.insert_or_assign("body", core::json::value(ev->body));
+      hits_arr.emplace_back(std::move(h));
+    }
+  }
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(hits_arr.size())));
+  root.insert_or_assign("hits", core::json::value(std::move(hits_arr)));
+  e.search_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.search_json_cache.c_str();
+}
+
+const char *pchat_ios_export_active_room(int as_text) {
+  auto &e = eng();
+  const std::string rid = e.store.active_room ? e.store.active_room->value : "!prog:matrix";
+  const auto *rs = e.store.find_room(rid);
+  if (!rs) {
+    e.export_cache.clear();
+    return "";
+  }
+  const auto *tl = e.store.timeline_of(rid);
+  const std::span<const core::timeline_event> evs =
+      tl ? std::span<const core::timeline_event>(*tl) : std::span<const core::timeline_event>{};
+  e.export_cache = as_text ? store::export_room_text(*rs, evs) : store::export_room_json(*rs, evs);
+  return e.export_cache.c_str();
+}
+
+const char *pchat_ios_typing_summary(void) {
+  auto &e = eng();
+  e.typing_cache.clear();
+  if (!e.store.active_room)
+    return "";
+  const auto *rs = e.store.find_room(e.store.active_room->value);
+  if (!rs || rs->typing_users.empty())
+    return "";
+  if (rs->typing_users.size() == 1)
+    e.typing_cache = rs->typing_users.front() + " is typing...";
+  else
+    e.typing_cache = rs->typing_users.front() + " +" +
+                     std::to_string(rs->typing_users.size() - 1) + " typing...";
+  return e.typing_cache.c_str();
 }
 
 const char *pchat_ios_radio_station_name(void) {

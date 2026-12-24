@@ -204,6 +204,13 @@ class program {
               [this](const runtime::ev_notice &n) {
                 if (!n.public_rooms.empty())
                   rt_.public_rooms_cache = n.public_rooms;
+                if (!n.room_members.empty()) {
+                  if (auto *rs = store_.find_room(n.room.value)) {
+                    for (const auto &[uid, dname] : n.room_members)
+                      rs->members.insert_or_assign(uid, dname);
+                    rs->member_count = static_cast<std::uint32_t>(rs->members.size());
+                  }
+                }
                 append_system_notice(n.room, n.text);
               },
               [this](const runtime::ev_matrix_logged_in &lg) {
@@ -786,8 +793,21 @@ class program {
               [&](const select_room &r) {
                 store_.active_room = r.room;
                 if (auto *room = store_.find_room(r.room.value)) {
+                  const bool had_unread = (room->unread_count > 0 || room->highlight_count > 0);
                   room->unread_count = 0;
                   room->highlight_count = 0;
+                  if (had_unread && rt_.matrix.connected &&
+                      room->protocol == core::protocol_kind::matrix) {
+                    if (const auto *tl = store_.timeline_of(r.room.value); tl && !tl->empty()) {
+                      const std::string &eid = tl->back().id.value;
+                      if (eid.starts_with('$') && !eid.starts_with("$local-") &&
+                          !eid.starts_with("$sys-") && !eid.starts_with("$init-")) {
+                        worker_.enqueue(runtime::cmd_matrix_room_op{
+                            r.room, runtime::matrix_room_op_kind::send_read_receipt, rt_.matrix,
+                            eid, "silent", true, rt_.proxy});
+                      }
+                    }
+                  }
                 }
                 drawer_open_ = false;
               },
@@ -869,6 +889,13 @@ class program {
               },
               [&](const dismiss_agents_md_hint &) { rt_.agents_md_hint_dismissed = true; },
               [&](const toggle_accounts_panel &) { accounts_panel_open_ = !accounts_panel_open_; },
+              [&](const toggle_account_room_filter &) {
+                if (store_.active_account_filter.has_value()) {
+                  store_.active_account_filter.reset();
+                } else if (!rt_.accounts.active_alias().empty()) {
+                  store_.active_account_filter = core::account_id{rt_.accounts.active_alias()};
+                }
+              },
               [&](const switch_account_profile &r) {
                 const core::room_id target =
                     store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
@@ -1457,10 +1484,11 @@ class program {
 
     ui::accounts_panel_view accts_view;
     accts_view.visible = accounts_panel_open_;
+    accts_view.filter_active = store_.active_account_filter.has_value();
     if (accts_view.visible) {
       accts_view.active_summary =
           "Active: " + (rt_.accounts.active_alias().empty() ? "none" : rt_.accounts.active_alias()) +
-          " | " + rt_.status_banner;
+          (accts_view.filter_active ? " [Filtered]" : " [All rooms]") + " | " + rt_.status_banner;
       for (const auto &[alias, prof] : rt_.accounts.entries()) {
         std::string plbl = "Direct";
         switch (prof.proxy.kind) {
@@ -1473,7 +1501,9 @@ class program {
         }
         accts_view.accounts.push_back({alias, std::string(core::protocol_badge(prof.protocol)),
                                        prof.username, std::move(plbl),
-                                       alias == rt_.accounts.active_alias()});
+                                       alias == rt_.accounts.active_alias(),
+                                       store_.room_count_for_account(alias),
+                                       store_.unread_for_account(alias)});
       }
     }
 

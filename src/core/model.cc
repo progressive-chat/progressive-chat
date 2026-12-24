@@ -158,6 +158,7 @@ struct room_summary {
   std::vector<space_id> parent_spaces;
   std::vector<event_id> pinned_events;
   std::vector<std::string> typing_users;
+  std::map<std::string, std::string, std::less<>> members;  // user_id -> display_name
   power_levels powers;
   // Agentic room metadata when protocol == protocol_kind::agent.
   std::string active_model;
@@ -199,7 +200,50 @@ struct chat_store {
   std::vector<timeline_event> offline_outbox;
   std::optional<room_id> active_room;
   std::optional<space_id> active_space;
+  std::optional<account_id> active_account_filter;
   moment last_list_refresh_ts = 0;
+
+  [[nodiscard]] bool room_visible_for_account(const room_summary &r) const noexcept {
+    if (!active_account_filter || active_account_filter->empty())
+      return true;
+    return r.account == *active_account_filter;
+  }
+
+  [[nodiscard]] std::vector<const room_summary *> filtered_rooms() const {
+    std::vector<const room_summary *> out;
+    for (const auto &r : rooms) {
+      if (!room_visible_for_account(r))
+        continue;
+      if (active_space) {
+        bool in_space = false;
+        for (const auto &ps : r.parent_spaces)
+          if (ps == *active_space)
+            in_space = true;
+        if (!in_space)
+          continue;
+      }
+      out.push_back(&r);
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::uint32_t unread_for_account(std::string_view acct_id) const noexcept {
+    std::uint32_t sum = 0;
+    for (const auto &r : rooms) {
+      if (acct_id.empty() || r.account.value == acct_id)
+        sum += r.unread_count;
+    }
+    return sum;
+  }
+
+  [[nodiscard]] std::size_t room_count_for_account(std::string_view acct_id) const noexcept {
+    std::size_t count = 0;
+    for (const auto &r : rooms) {
+      if (acct_id.empty() || r.account.value == acct_id)
+        ++count;
+    }
+    return count;
+  }
 
   [[nodiscard]] const room_summary *find_room(std::string_view rid) const noexcept {
     for (const auto &r : rooms)

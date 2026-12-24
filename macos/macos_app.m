@@ -5,6 +5,7 @@
 // hardware-decoded AVPlayer Progressive Radio with live ICY StreamTitle).
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#include <string.h>
 #include "ios_bridge.h"
 
 static NSColor *pchat_mac_color(uint32_t argb) {
@@ -130,9 +131,24 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
   self.radioTitleLabel = [NSTextField labelWithString:@"Progressive Radio"];
   self.radioTitleLabel.font = [NSFont systemFontOfSize:12.5];
-  self.radioTitleLabel.frame = NSMakeRect(216, 11, 908, 20);
+  self.radioTitleLabel.frame = NSMakeRect(216, 11, 704, 20);
   self.radioTitleLabel.autoresizingMask = NSViewWidthSizable;
   [self.radioBar addSubview:self.radioTitleLabel];
+
+  NSButton *acctsBtn = [NSButton buttonWithTitle:@"Accts" target:self action:@selector(onAccounts:)];
+  acctsBtn.frame = NSMakeRect(928, 7, 62, 28);
+  acctsBtn.autoresizingMask = NSViewMinXMargin;
+  [self.radioBar addSubview:acctsBtn];
+
+  NSButton *findBtn = [NSButton buttonWithTitle:@"Find" target:self action:@selector(onSearchTimeline:)];
+  findBtn.frame = NSMakeRect(996, 7, 56, 28);
+  findBtn.autoresizingMask = NSViewMinXMargin;
+  [self.radioBar addSubview:findBtn];
+
+  NSButton *exportBtn = [NSButton buttonWithTitle:@"Export" target:self action:@selector(onExportRoom:)];
+  exportBtn.frame = NSMakeRect(1058, 7, 68, 28);
+  exportBtn.autoresizingMask = NSViewMinXMargin;
+  [self.radioBar addSubview:exportBtn];
 
   // Sidebar room list (left)
   NSScrollView *sideScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 52, 260, 598)];
@@ -190,7 +206,15 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   self.radioBar.layer.backgroundColor = pchat_mac_color(pal.surface_raised).CGColor;
 
   self.brandLabel.textColor = pchat_mac_color(pal.text_primary);
-  self.statusLabel.stringValue = [NSString stringWithUTF8String:pchat_ios_status_banner()];
+  const char *acct = pchat_ios_active_account_label();
+  const char *typing = pchat_ios_typing_summary();
+  const char *banner = pchat_ios_status_banner();
+  if (typing && typing[0] != '\0') {
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All", typing];
+  } else {
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All",
+                                                              banner ? banner : ""];
+  }
   self.statusLabel.textColor = pchat_mac_color(pal.text_secondary);
 
   self.timelineView.backgroundColor = pchat_mac_color(pal.canvas);
@@ -317,6 +341,75 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   (void)sender;
   pchat_ios_init_agents_workspace();
   [self refreshUI];
+}
+
+- (void)onAccounts:(id)sender {
+  (void)sender;
+  const char *raw = pchat_ios_accounts_json();
+  NSData *data = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  NSArray *accts = [doc isKindOfClass:[NSDictionary class]] ? doc[@"accounts"] : @[];
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Multi-Account Workspace Filter";
+  alert.informativeText = [NSString stringWithUTF8String:pchat_ios_accounts_summary()];
+  [alert addButtonWithTitle:@"All Accounts"];
+  NSMutableArray<NSString *> *aliases = [NSMutableArray array];
+  for (NSDictionary *item in accts) {
+    NSString *alias = item[@"alias"];
+    if (![alias isKindOfClass:[NSString class]] || aliases.count >= 3)
+      continue;
+    [aliases addObject:alias];
+    [alert addButtonWithTitle:alias];
+  }
+  NSModalResponse resp = [alert runModal];
+  if (resp == NSAlertFirstButtonReturn) {
+    pchat_ios_select_account("all");
+  } else if (resp >= NSAlertSecondButtonReturn) {
+    NSUInteger idx = (NSUInteger)(resp - NSAlertSecondButtonReturn);
+    if (idx < aliases.count)
+      pchat_ios_select_account(aliases[idx].UTF8String);
+  }
+  [self refreshUI];
+}
+
+- (void)onSearchTimeline:(id)sender {
+  (void)sender;
+  NSAlert *prompt = [[NSAlert alloc] init];
+  prompt.messageText = @"Search Active Timeline";
+  prompt.informativeText = @"Enter text or filter (has:link, has:code, from:System):";
+  NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
+  prompt.accessoryView = input;
+  [prompt addButtonWithTitle:@"Search"];
+  [prompt addButtonWithTitle:@"Cancel"];
+  if ([prompt runModal] != NSAlertFirstButtonReturn)
+    return;
+  const char *raw = pchat_ios_search_timeline_json(input.stringValue.UTF8String);
+  NSData *data = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  NSArray *hits = [doc isKindOfClass:[NSDictionary class]] ? doc[@"hits"] : @[];
+  NSMutableString *out = [NSMutableString stringWithFormat:@"Matches: %lu\n\n", (unsigned long)hits.count];
+  NSUInteger shown = 0;
+  for (NSDictionary *h in hits) {
+    if (shown++ >= 8)
+      break;
+    [out appendFormat:@"%@: %@\n", h[@"sender"] ?: @"", h[@"body"] ?: @""];
+  }
+  NSAlert *res = [[NSAlert alloc] init];
+  res.messageText = @"Timeline Search Results";
+  res.informativeText = out;
+  [res runModal];
+}
+
+- (void)onExportRoom:(id)sender {
+  (void)sender;
+  const char *txt = pchat_ios_export_active_room(1);
+  NSString *body = txt ? [NSString stringWithUTF8String:txt] : @"";
+  if (body.length > 900)
+    body = [[body substringToIndex:897] stringByAppendingString:@"..."];
+  NSAlert *res = [[NSAlert alloc] init];
+  res.messageText = @"Active Room Export (TXT)";
+  res.informativeText = body;
+  [res runModal];
 }
 
 - (void)onSSHHelp:(id)sender {

@@ -135,10 +135,39 @@ class ircv3_session {
     return out;
   }
 
-  // Build CHATHISTORY LATEST request (Soju / Ergo / Oragono / modern IRCv3).
+  // Build CHATHISTORY LATEST / BEFORE requests (Soju / Ergo / Oragono / modern IRCv3).
   [[nodiscard]] static std::string build_chathistory_latest(std::string_view target,
                                                             std::uint32_t limit = 50) {
     return "CHATHISTORY LATEST " + std::string(target) + " * " + std::to_string(limit) + "\r\n";
+  }
+
+  [[nodiscard]] static std::string build_chathistory_before(std::string_view target,
+                                                            std::string_view ref_or_ts,
+                                                            std::uint32_t limit = 50) {
+    return "CHATHISTORY BEFORE " + std::string(target) + " " + std::string(ref_or_ts) + " " +
+           std::to_string(limit) + "\r\n";
+  }
+
+  // Build IRCv3 typing TAGMSG (+draft/typing=active|done), MARKREAD, JOIN, and NICK.
+  [[nodiscard]] static std::string build_typing_tagmsg(std::string_view target, bool active) {
+    message m;
+    m.tags.insert_or_assign("+draft/typing", active ? "active" : "done");
+    m.command = "TAGMSG";
+    m.params = {std::string(target)};
+    return serialize_line(m);
+  }
+
+  [[nodiscard]] static std::string build_markread(std::string_view target,
+                                                  std::string_view iso_timestamp) {
+    return "MARKREAD " + std::string(target) + " timestamp=" + std::string(iso_timestamp) + "\r\n";
+  }
+
+  [[nodiscard]] static std::string build_nick(std::string_view new_nick) {
+    return "NICK " + std::string(new_nick) + "\r\n";
+  }
+
+  [[nodiscard]] static std::string build_join(std::string_view channel) {
+    return "JOIN " + std::string(channel) + "\r\n";
   }
 
   // Build PRIVMSG with optional draft/reply tag.

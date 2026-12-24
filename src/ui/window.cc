@@ -719,10 +719,13 @@ struct account_item_view {
   std::string username;
   std::string proxy_label;
   bool active = false;
+  std::size_t room_count = 0;
+  std::uint32_t unread_count = 0;
 };
 
 struct accounts_panel_view {
   bool visible = false;
+  bool filter_active = false;
   std::string active_summary;
   std::vector<account_item_view> accounts;
 };
@@ -1929,6 +1932,7 @@ struct accounts_switcher_overlay : scene::Node {
   std::array<label_button, 4> switch_btns{};
   label_button btn_add_tor{};
   label_button btn_add_irc{};
+  label_button btn_filter_rooms{};
   label_button btn_close{};
 
   accounts_switcher_overlay() {
@@ -1966,10 +1970,13 @@ struct accounts_switcher_overlay : scene::Node {
     for (std::size_t i = 0; i < acct_labels.size(); ++i) {
       if (i < info.accounts.size()) {
         const auto &a = info.accounts[i];
-        std::string lbl =
-            "[" + a.badge + "] " + a.alias + " (" + a.username + ") | " + a.proxy_label;
-        if (lbl.size() > 50)
-          lbl = lbl.substr(0, 47) + "...";
+        std::string lbl = "[" + a.badge + "] " + a.alias + " (" + a.username + ") | " +
+                          a.proxy_label + " [" + std::to_string(a.room_count) + "r";
+        if (a.unread_count > 0)
+          lbl += "," + std::to_string(a.unread_count) + "u";
+        lbl += "]";
+        if (lbl.size() > 54)
+          lbl = lbl.substr(0, 51) + "...";
         acct_labels[i].setText(lbl);
         acct_labels[i].setColour(a.active ? pal.accent : pal.text_primary);
         acct_labels[i].setVisible(true);
@@ -1994,17 +2001,27 @@ struct accounts_switcher_overlay : scene::Node {
                       .origin = scene::anchor::kBottomLeft,
                       .x = 16.0f,
                       .y = -14.0f,
-                      .width = 122.0f,
+                      .width = 112.0f,
                       .height = 30.0f},
                      "+ Tor Matrix", pal.toolbar, pal.accent);
     btn_add_irc.sync(q, app::add_quick_account_profile{core::protocol_kind::irc, false},
                      {.anchor = scene::anchor::kBottomLeft,
                       .origin = scene::anchor::kBottomLeft,
-                      .x = 146.0f,
+                      .x = 136.0f,
                       .y = -14.0f,
-                      .width = 96.0f,
+                      .width = 86.0f,
                       .height = 30.0f},
                      "+ IRCv3", pal.toolbar, pal.text_primary);
+    btn_filter_rooms.sync(q, app::toggle_account_room_filter{},
+                          {.anchor = scene::anchor::kBottomLeft,
+                           .origin = scene::anchor::kBottomLeft,
+                           .x = 230.0f,
+                           .y = -14.0f,
+                           .width = 116.0f,
+                           .height = 30.0f},
+                          info.filter_active ? "Filter: Active" : "Filter: All",
+                          info.filter_active ? pal.accent_fill : pal.toolbar,
+                          info.filter_active ? pal.on_accent : pal.text_primary);
     btn_close.sync(q, app::toggle_accounts_panel{},
                    {.anchor = scene::anchor::kBottomRight,
                     .origin = scene::anchor::kBottomRight,
@@ -2026,6 +2043,7 @@ struct accounts_switcher_overlay : scene::Node {
       f(sb);
     f(btn_add_tor);
     f(btn_add_irc);
+    f(btn_filter_rooms);
     f(btn_close);
   }
 };
@@ -2430,6 +2448,8 @@ struct voyage_window : scene::Node {
       for (const auto &room : store.rooms) {
         if (slot >= kMaxRooms)
           break;
+        if (!store.room_visible_for_account(room))
+          continue;
         if (store.active_space) {
           bool in_space = false;
           for (const auto &ps : room.parent_spaces)

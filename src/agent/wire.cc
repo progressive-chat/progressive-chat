@@ -33,11 +33,44 @@ struct tool_definition {
        R"({"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]})"},
       {"search_files", "Search text across files inside the workspace sandbox.",
        R"({"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]})"},
+      {"write_file", "Create or overwrite a workspace-relative file and emit a unified diff.",
+       R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"create_dirs":{"type":"boolean"}},"required":["path","content"]})"},
+      {"edit_file", "Atomically replace target text inside a workspace file and emit a unified diff.",
+       R"({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_text","new_text"]})"},
       {"apply_patch", "Replace an exact substring in a workspace file and emit a unified diff.",
        R"({"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"}},"required":["path","target","replacement"]})"},
+      {"git_status", "Inspect git branch and working tree status inside the workspace sandbox.",
+       R"({"type":"object","properties":{"path":{"type":"string"}}})"},
+      {"git_diff", "Inspect git diff (working tree or staged) inside the workspace sandbox.",
+       R"({"type":"object","properties":{"path":{"type":"string"},"staged":{"type":"boolean"}}})"},
       {"run_command", "Execute a sandboxed shell command and capture VT100 terminal output.",
        R"({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]})"},
   };
+}
+
+// Merge and deduplicate an MCP server tool schema into an OpenAI/Anthropic tool schema list.
+inline bool append_mcp_tool_definition(std::vector<tool_definition> &tools,
+                                       std::string_view server_name, std::string_view tool_name,
+                                       std::string_view description,
+                                       std::string_view input_schema_json) {
+  if (server_name.empty() || tool_name.empty())
+    return false;
+  const std::string full_name =
+      "mcp__" + std::string(server_name) + "__" + std::string(tool_name);
+  for (const auto &existing : tools) {
+    if (existing.name == full_name)
+      return false;
+  }
+  std::string schema = R"({"type":"object"})";
+  if (!input_schema_json.empty()) {
+    if (auto parsed = json::parse(input_schema_json); parsed && parsed->is_object())
+      schema = json::dump_canonical(*parsed);
+  }
+  tools.push_back({full_name,
+                   description.empty() ? ("MCP tool " + std::string(tool_name))
+                                       : std::string(description),
+                   std::move(schema)});
+  return true;
 }
 
 struct stream_delta {

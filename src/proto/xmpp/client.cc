@@ -92,9 +92,11 @@ struct xmpp_config {
          "' type='result'/>";
 }
 
-// XEP-0313 Message Archive Management (MAM v2) query IQ.
-[[nodiscard]] inline std::string build_mam_query(std::string_view iq_id, std::string_view with_jid,
-                                                 std::uint32_t max_items = 50) {
+// XEP-0313 Message Archive Management (MAM v2) query IQ (latest or paginated before RSM id).
+[[nodiscard]] inline std::string build_mam_query_before(std::string_view iq_id,
+                                                        std::string_view with_jid,
+                                                        std::string_view before_id,
+                                                        std::uint32_t max_items = 50) {
   std::string out = "<iq type='set' id='" + xml::escape_text(iq_id) +
                     "'><query xmlns='urn:xmpp:mam:2'><x xmlns='jabber:x:data' type='submit'>"
                     "<field var='FORM_TYPE' type='hidden'><value>urn:xmpp:mam:2</value></field>";
@@ -102,8 +104,38 @@ struct xmpp_config {
     out += "<field var='with'><value>" + xml::escape_text(with_jid) + "</value></field>";
   }
   out += "</x><set xmlns='http://jabber.org/protocol/rsm'><max>" + std::to_string(max_items) +
-         "</max><before/></set></query></iq>";
+         "</max>";
+  if (before_id.empty())
+    out += "<before/>";
+  else
+    out += "<before>" + xml::escape_text(before_id) + "</before>";
+  out += "</set></query></iq>";
   return out;
+}
+
+[[nodiscard]] inline std::string build_mam_query(std::string_view iq_id, std::string_view with_jid,
+                                                 std::uint32_t max_items = 50) {
+  return build_mam_query_before(iq_id, with_jid, {}, max_items);
+}
+
+// XEP-0280 Message Carbons explicit enable IQ (for servers without Bind2 inline Carbons).
+[[nodiscard]] inline std::string build_carbons_enable_iq(std::string_view iq_id) {
+  return "<iq type='set' id='" + xml::escape_text(iq_id) +
+         "'><enable xmlns='urn:xmpp:carbons:2'/></iq>";
+}
+
+// XEP-0085 Chat State Notifications (composing, paused, active, inactive, gone).
+[[nodiscard]] inline std::string build_chatstate_stanza(std::string_view to_jid,
+                                                        std::string_view state,
+                                                        std::string_view msg_type = "chat") {
+  const std::string_view safe_state =
+      (state == "composing" || state == "paused" || state == "active" || state == "inactive" ||
+       state == "gone")
+          ? state
+          : std::string_view("active");
+  return "<message to='" + xml::escape_text(to_jid) + "' type='" + xml::escape_text(msg_type) +
+         "'><" + std::string(safe_state) +
+         " xmlns='http://jabber.org/protocol/chatstates'/></message>";
 }
 
 // XEP-0045 Multi-User Chat (MUC) join presence.
@@ -606,6 +638,11 @@ class xmpp_session {
   }
 
   [[nodiscard]] std::size_t pending_replay_count() const noexcept { return unacked_.size(); }
+  [[nodiscard]] const std::string &last_mam_first_id() const noexcept { return last_mam_first_; }
+  [[nodiscard]] const std::string &last_mam_last_id() const noexcept { return last_mam_last_; }
+  [[nodiscard]] bool mam_complete() const noexcept { return mam_complete_; }
+  [[nodiscard]] bool carbons_enabled() const noexcept { return carbons_enabled_; }
+  void set_carbons_enabled(bool enabled) noexcept { carbons_enabled_ = enabled; }
 
   // Parse one XML stanza (message, MAM result, carbon, SM ack) and apply to chat_store.
   bool ingest_xml(std::string_view stanza_xml, core::chat_store &store, core::moment now_ms = 0) {
@@ -622,8 +659,18 @@ class xmpp_session {
       return true;
     }
 
-    // Ingest XEP-0384 OMEMO 2 PEP device bundles automatically from <iq type='result'>.
+    // Ingest XEP-0384 OMEMO 2 PEP device bundles & XEP-0313 MAM <fin> RSM cursors from <iq type='result'>.
     if (el->name == "iq" && el->attr("type") == "result") {
+      if (const auto *fin = el->child("fin"); fin && fin->attr("xmlns") == "urn:xmpp:mam:2") {
+        mam_complete_ = (fin->attr("complete") == "true");
+        if (const auto *rsm = fin->child("set")) {
+          if (const auto *f = rsm->child("first"))
+            last_mam_first_ = f->text;
+          if (const auto *l = rsm->child("last"))
+            last_mam_last_ = l->text;
+        }
+        return true;
+      }
       auto bundle = parse_omemo_bundle_xml(stanza_xml);
       if (bundle.valid) {
         register_peer_bundle(std::move(bundle));
@@ -652,6 +699,44 @@ class xmpp_session {
               }
             }
           }
+        }
+      }
+    }
+
+    // XEP-0085 Chat State Notifications (composing / paused / active / inactive / gone)
+    if (target_msg->name == "message") {
+      std::string_view chatstate;
+      for (const auto &ch : target_msg->children) {
+        if (ch.attr("xmlns") == "http://jabber.org/protocol/chatstates") {
+          chatstate = ch.name;
+          break;
+        }
+      }
+      if (!chatstate.empty()) {
+        const auto fj = jid::parse(target_msg->attr("from"));
+        const std::string fbare = fj ? fj->bare() : std::string(target_msg->attr("from"));
+        if (!fbare.empty() && fbare != cfg_.bare_jid) {
+          const std::string rid = "xmpp:" + fbare;
+          if (!store.find_room(rid)) {
+            core::room_summary rs;
+            rs.id = core::room_id{rid};
+            rs.account = cfg_.account;
+            rs.protocol = core::protocol_kind::xmpp;
+            rs.kind = target_msg->attr("type") == "groupchat" ? core::room_kind::xmpp_muc
+                                                              : core::room_kind::direct;
+            rs.name = fbare;
+            store.rooms.push_back(std::move(rs));
+          }
+          if (auto *rs = store.find_room(rid)) {
+            if (chatstate == "composing") {
+              if (std::ranges::find(rs->typing_users, fbare) == rs->typing_users.end())
+                rs->typing_users.push_back(fbare);
+            } else {
+              std::erase(rs->typing_users, fbare);
+            }
+          }
+          if (!target_msg->child("body") && !target_msg->child("encrypted"))
+            return true;
         }
       }
     }
@@ -756,6 +841,10 @@ class xmpp_session {
   stream_management_state sm_{};
   std::vector<std::pair<std::uint32_t, std::string>> unacked_;
   std::map<std::string, std::map<std::uint32_t, omemo_device_bundle>, std::less<>> peer_bundles_;
+  std::string last_mam_first_;
+  std::string last_mam_last_;
+  bool mam_complete_ = false;
+  bool carbons_enabled_ = false;
   std::uint64_t next_seq_ = 1;
 };
 

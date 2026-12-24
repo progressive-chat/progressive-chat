@@ -2,6 +2,7 @@
 // Native iOS/iPadOS 15+ Voyage multi-protocol chat, agentic workspace &
 // Progressive Radio host (pure Objective-C UIKit calling pure C++26 engine).
 #import <UIKit/UIKit.h>
+#include <string.h>
 #include "ios_bridge.h"
 
 static UIColor *PChatColorFromARGB(uint32_t argb) {
@@ -33,6 +34,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 @property(strong, nonatomic) NSArray<UIButton *> *radioSecondaryBtns;
 
 @property(strong, nonatomic) UIView *composerBar;
+@property(strong, nonatomic) UIButton *findBtn;
 @property(strong, nonatomic) UITextField *composerField;
 @property(strong, nonatomic) UIButton *sendBtn;
 
@@ -142,9 +144,10 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.composerBar.translatesAutoresizingMaskIntoConstraints = NO;
   [self.view addSubview:self.composerBar];
 
+  self.findBtn = [self makeChip:@"Find" action:@selector(onSearchTimeline)];
   self.composerField = [[UITextField alloc] init];
   self.composerField.translatesAutoresizingMaskIntoConstraints = NO;
-  self.composerField.placeholder = @"Message or /help, /login, /e2ee backup, /compact, /workspace init...";
+  self.composerField.placeholder = @"Message or /help, /login, /dm, /e2ee, /tool, /agent tools...";
   self.composerField.font = [UIFont systemFontOfSize:15.0];
   self.composerField.returnKeyType = UIReturnKeySend;
   self.composerField.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -152,6 +155,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.composerField.delegate = self;
 
   self.sendBtn = [self makeChip:@"Send" action:@selector(onSendTapped)];
+  [self.composerBar addSubview:self.findBtn];
   [self.composerBar addSubview:self.composerField];
   [self.composerBar addSubview:self.sendBtn];
 
@@ -216,7 +220,9 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     [self.composerBar.heightAnchor constraintEqualToConstant:50.0],
     self.composerBottomConstraint,
 
-    [self.composerField.leadingAnchor constraintEqualToAnchor:self.composerBar.leadingAnchor constant:12.0],
+    [self.findBtn.leadingAnchor constraintEqualToAnchor:self.composerBar.leadingAnchor constant:10.0],
+    [self.findBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
+    [self.composerField.leadingAnchor constraintEqualToAnchor:self.findBtn.trailingAnchor constant:8.0],
     [self.composerField.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
     [self.composerField.trailingAnchor constraintEqualToAnchor:self.sendBtn.leadingAnchor constant:-8.0],
     [self.sendBtn.trailingAnchor constraintEqualToAnchor:self.composerBar.trailingAnchor constant:-10.0],
@@ -272,9 +278,16 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.titleLabel.textColor = cText;
   self.statusLabel.textColor = cSub;
   const char *banner = pchat_ios_status_banner();
-  self.statusLabel.text = banner ? [NSString stringWithUTF8String:banner] : @"";
+  const char *acct = pchat_ios_active_account_label();
+  const char *typing = pchat_ios_typing_summary();
+  if (typing && typing[0] != '\0') {
+    self.statusLabel.text = [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All", typing];
+  } else {
+    self.statusLabel.text = [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All",
+                                                       banner ? banner : ""];
+  }
 
-  for (UIButton *b in @[ self.roomsBtn, self.radioToggleBtn, self.themeBtn ]) {
+  for (UIButton *b in @[ self.roomsBtn, self.radioToggleBtn, self.themeBtn, self.findBtn ]) {
     b.backgroundColor = cRaised;
     [b setTitleColor:cText forState:UIControlStateNormal];
   }
@@ -368,6 +381,18 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
       [UIAlertController alertControllerWithTitle:@"Pure C++26 E2EE + Transport"
                                           message:msg
                                    preferredStyle:UIAlertControllerStyleAlert];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Switch Account Filter"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onSwitchAccounts];
+                                          }]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Search & Export Room"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onSearchTimeline];
+                                          }]];
   [alert addAction:[UIAlertAction actionWithTitle:@"Verify SAS v1"
                                             style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
@@ -421,6 +446,103 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                                style:UIAlertActionStyleCancel
                                              handler:nil]];
   [self presentViewController:sasAlert animated:YES completion:nil];
+}
+
+- (void)onSwitchAccounts {
+  const char *raw = pchat_ios_accounts_json();
+  NSData *data = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  NSArray *accts = [doc isKindOfClass:[NSDictionary class]] ? doc[@"accounts"] : @[];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Multi-Account Workspace Filter"
+                                          message:[NSString stringWithFormat:@"Active filter: %s",
+                                                                             pchat_ios_active_account_label()]
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"All Accounts"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            pchat_ios_select_account("all");
+                                            [self refreshUI];
+                                          }]];
+  for (NSDictionary *item in accts) {
+    NSString *alias = item[@"alias"];
+    NSString *badge = item[@"badge"];
+    NSNumber *rooms = item[@"rooms"];
+    if (![alias isKindOfClass:[NSString class]])
+      continue;
+    NSString *title = [NSString stringWithFormat:@"[%@] %@ (%@ rooms)", badge ? badge : @"", alias,
+                                                 rooms ? rooms : @0];
+    [sheet addAction:[UIAlertAction actionWithTitle:title
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              pchat_ios_select_account(alias.UTF8String);
+                                              [self refreshUI];
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Close"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)onSearchTimeline {
+  pchat_ios_haptic_light();
+  UIAlertController *prompt =
+      [UIAlertController alertControllerWithTitle:@"Search Timeline & Export"
+                                          message:@"Enter query (e.g. has:link, has:code, from:System) or export active room."
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [prompt addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.placeholder = @"Search query (blank = all)";
+  }];
+  __weak UIAlertController *weakPrompt = prompt;
+  [prompt addAction:[UIAlertAction actionWithTitle:@"Search"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+                                             (void)action;
+                                             NSString *q = weakPrompt.textFields.firstObject.text ?: @"";
+                                             const char *json = pchat_ios_search_timeline_json(q.UTF8String);
+                                             NSData *d = json ? [NSData dataWithBytes:json length:strlen(json)] : nil;
+                                             NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+                                             NSArray *hits = [doc isKindOfClass:[NSDictionary class]] ? doc[@"hits"] : @[];
+                                             NSMutableString *body = [NSMutableString stringWithFormat:@"Matches: %lu\n\n", (unsigned long)hits.count];
+                                             NSUInteger shown = 0;
+                                             for (NSDictionary *h in hits) {
+                                               if (shown++ >= 6)
+                                                 break;
+                                               [body appendFormat:@"%@: %@\n", h[@"sender"] ?: @"", h[@"body"] ?: @""];
+                                             }
+                                             UIAlertController *res =
+                                                 [UIAlertController alertControllerWithTitle:@"Search Results"
+                                                                                     message:body
+                                                                              preferredStyle:UIAlertControllerStyleAlert];
+                                             [res addAction:[UIAlertAction actionWithTitle:@"Close"
+                                                                                     style:UIAlertActionStyleCancel
+                                                                                   handler:nil]];
+                                             [self presentViewController:res animated:YES completion:nil];
+                                           }]];
+  [prompt addAction:[UIAlertAction actionWithTitle:@"Export TXT"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+                                             (void)action;
+                                             const char *txt = pchat_ios_export_active_room(1);
+                                             NSString *preview = txt ? [NSString stringWithUTF8String:txt] : @"";
+                                             if (preview.length > 600)
+                                               preview = [[preview substringToIndex:597] stringByAppendingString:@"..."];
+                                             UIAlertController *res =
+                                                 [UIAlertController alertControllerWithTitle:@"Room Export (TXT)"
+                                                                                     message:preview
+                                                                              preferredStyle:UIAlertControllerStyleAlert];
+                                             [res addAction:[UIAlertAction actionWithTitle:@"Close"
+                                                                                     style:UIAlertActionStyleCancel
+                                                                                   handler:nil]];
+                                             [self presentViewController:res animated:YES completion:nil];
+                                           }]];
+  [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                             style:UIAlertActionStyleCancel
+                                           handler:nil]];
+  [self presentViewController:prompt animated:YES completion:nil];
 }
 
 - (void)onRadioPlayToggle {
