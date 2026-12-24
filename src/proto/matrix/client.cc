@@ -690,6 +690,29 @@ class sliding_sync_session {
               continue;
             }
             const std::string_view etype = ev.string_at("type", "");
+            if (etype == "m.room.tombstone") {
+              if (const json::value *content = ev.find("content"); content && content->is_object()) {
+                rs->historical = true;
+                rs->tombstone_reason =
+                    std::string(content->string_at("body", "This room has been replaced"));
+                if (const std::string_view repl = content->string_at("replacement_room", "");
+                    !repl.empty()) {
+                  rs->replacement_room = core::room_id{std::string(repl)};
+                }
+              }
+              continue;
+            }
+            if (etype == "m.room.pinned_events") {
+              if (const json::value *content = ev.find("content"); content && content->is_object()) {
+                rs->pinned_events.clear();
+                if (const json::value *pins = content->find("pinned"); pins && pins->is_array()) {
+                  for (const auto &p : *pins->as_array())
+                    if (p.is_string() && !p.as_string().empty())
+                      rs->pinned_events.push_back(core::event_id{std::string(p.as_string())});
+                }
+              }
+              continue;
+            }
             if (etype == "m.room.encrypted" && keyring) {
               if (const auto *c = ev.find("content"); c && c->is_object()) {
                 const std::string_view sid = c->string_at("session_id", "");
@@ -862,6 +885,21 @@ class sliding_sync_session {
             } else if (etype == "m.room.encryption") {
               if (room->encryption == core::encryption_state::none)
                 room->encryption = core::encryption_state::unverified;
+            } else if (etype == "m.room.tombstone") {
+              room->historical = true;
+              room->tombstone_reason =
+                  std::string(content->string_at("body", "This room has been replaced"));
+              if (const std::string_view repl = content->string_at("replacement_room", "");
+                  !repl.empty()) {
+                room->replacement_room = core::room_id{std::string(repl)};
+              }
+            } else if (etype == "m.room.pinned_events") {
+              room->pinned_events.clear();
+              if (const json::value *pins = content->find("pinned"); pins && pins->is_array()) {
+                for (const auto &p : *pins->as_array())
+                  if (p.is_string() && !p.as_string().empty())
+                    room->pinned_events.push_back(core::event_id{std::string(p.as_string())});
+              }
             } else if (etype == "m.room.member") {
               const std::string_view uid = ev.string_at("state_key", "");
               const std::string_view mem = content->string_at("membership", "");
@@ -934,6 +972,29 @@ class sliding_sync_session {
               continue;
             }
             const std::string_view etype = ev.string_at("type", "");
+            if (etype == "m.room.tombstone") {
+              if (const json::value *content = ev.find("content"); content && content->is_object()) {
+                room->historical = true;
+                room->tombstone_reason =
+                    std::string(content->string_at("body", "This room has been replaced"));
+                if (const std::string_view repl = content->string_at("replacement_room", "");
+                    !repl.empty()) {
+                  room->replacement_room = core::room_id{std::string(repl)};
+                }
+              }
+              continue;
+            }
+            if (etype == "m.room.pinned_events") {
+              if (const json::value *content = ev.find("content"); content && content->is_object()) {
+                room->pinned_events.clear();
+                if (const json::value *pins = content->find("pinned"); pins && pins->is_array()) {
+                  for (const auto &p : *pins->as_array())
+                    if (p.is_string() && !p.as_string().empty())
+                      room->pinned_events.push_back(core::event_id{std::string(p.as_string())});
+                }
+              }
+              continue;
+            }
             if (etype == "m.room.encrypted" && keyring) {
               if (const json::value *content = ev.find("content"); content && content->is_object()) {
                 const std::string_view sid = content->string_at("session_id", "");
@@ -3148,6 +3209,53 @@ struct room_member_info {
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = json::dump_canonical(json::value(std::move(content)));
   return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 46: Matrix Room Upgrades (m.room.tombstone) & Message Pinning
+// (m.room.pinned_events)
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_set_pinned_events_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    const std::vector<core::event_id> &pinned_events) {
+  json::array arr;
+  for (const auto &eid : pinned_events)
+    if (!eid.empty())
+      arr.emplace_back(eid.value);
+  json::object content;
+  content.insert_or_assign("pinned", json::value(std::move(arr)));
+  return build_put_room_state_request(homeserver_base, access_token, room_id,
+                                      "m.room.pinned_events", "", content);
+}
+
+[[nodiscard]] inline net::http_request build_upgrade_room_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view new_version = "11") {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("new_version",
+                        json::value(new_version.empty() ? std::string("11") : std::string(new_version)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/upgrade";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::optional<std::string> parse_replacement_room_id(
+    const net::http_response &resp) {
+  if (!resp.ok())
+    return std::nullopt;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const std::string_view rr = doc->string_at("replacement_room", "");
+  return rr.empty() ? std::nullopt : std::optional<std::string>(std::string(rr));
 }
 
 }  // namespace pchat::proto::matrix

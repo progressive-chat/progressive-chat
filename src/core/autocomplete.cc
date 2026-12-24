@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// pchat.core.autocomplete -- Pure C++26 zero-dependency composer autocomplete
+// engine for @mentions (room members + @room), #room aliases, /slash commands,
+// and :emoji: / MSC2545 custom shortcodes.
+export module pchat.core.autocomplete;
+
+import std;
+import pchat.core.types;
+import pchat.core.json;
+import pchat.core.model;
+
+export namespace pchat::core::autocomplete {
+
+struct completion_item {
+  char trigger = 0;
+  std::string insert_text;
+  std::string label;
+  std::string detail;
+};
+
+struct completion_result {
+  std::size_t replace_start = 0;
+  std::size_t replace_len = 0;
+  char trigger = 0;
+  std::vector<completion_item> items;
+};
+
+namespace detail {
+
+[[nodiscard]] inline std::string lower_ascii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    out.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u - 'A' + 'a') : c);
+  }
+  return out;
+}
+
+struct slash_entry {
+  std::string_view name;
+  std::string_view usage;
+};
+
+inline constexpr slash_entry kSlashCommands[] = {
+    {"/help", "List available commands"},
+    {"/login", "/login <homeserver> <user> <pass>"},
+    {"/sync", "Trigger immediate Matrix /sync"},
+    {"/join", "/join <room_id_or_alias>"},
+    {"/leave", "Leave active Matrix room"},
+    {"/dm", "/dm <@user:server> [plain]"},
+    {"/members", "List joined room members"},
+    {"/typing", "/typing on|off"},
+    {"/read", "/read [private]"},
+    {"/nick", "/nick <display_name>"},
+    {"/react", "/react <event_id> <emoji>"},
+    {"/edit", "/edit <event_id> <new_text>"},
+    {"/redact", "/redact <event_id> [reason]"},
+    {"/poll", "/poll <question> | <opt1> | <opt2>"},
+    {"/vote", "/vote <poll_id> <answer_id>"},
+    {"/avatar", "/avatar <mxc_url> [room]"},
+    {"/notify", "/notify status|dnd|keyword|room|mute-sender|vip"},
+    {"/session", "/session status|autosave|save|restore"},
+    {"/invites", "List pending room invitations"},
+    {"/accept", "/accept <room_id>"},
+    {"/reject", "/reject <room_id>"},
+    {"/knock", "/knock <room_or_alias> [reason]"},
+    {"/space", "/space create|add|list"},
+    {"/preview", "/preview <url> [message]"},
+    {"/voice", "/voice <workspace_rel_path> [plain]"},
+    {"/threads", "List MSC3440 threads in active room"},
+    {"/thread", "/thread <root_id> [msg] | close"},
+    {"/outbox", "/outbox list|flush|clear|queue"},
+    {"/draft", "/draft show|set|clear"},
+    {"/pins", "List pinned events in active room"},
+    {"/pin", "/pin <event_id>"},
+    {"/unpin", "/unpin <event_id>"},
+    {"/upgrade", "/upgrade [room_version]"},
+    {"/emoji", "/emoji add <shortcode> <mxc> | list"},
+    {"/complete", "/complete <partial_input>"},
+    {"/browser", "/browser tab|back|forward|reader|history|share"},
+    {"/browse", "/browse <url>"},
+    {"/radio", "/radio play|stop|next|prev|vol|search|share"},
+    {"/ecosystem", "/ecosystem list|open|events|theme"},
+    {"/search", "/search <query> (from:, has:link, has:code)"},
+    {"/export", "/export json|txt"},
+    {"/vault", "/vault save|load|save-history|load-history"},
+    {"/agent", "/agent <prompt> | tools | diff"},
+    {"/provider", "/provider openai|anthropic|agyremote|offline"},
+    {"/harness", "/harness antigravity|claude|codex|deepseek|hermes"},
+    {"/proxy", "/proxy direct|tor|socks5|i2p|http"},
+    {"/e2ee", "Inspect E2EE Olm/Megolm status"},
+    {"/sas", "Start Matrix SAS v1 device verification"},
+    {"/irc", "/irc connect|say|history|disconnect"},
+    {"/xmpp", "/xmpp connect|say|carbons|mam|disconnect"},
+    {"/lang", "/lang en|ru"},
+    {"/status", "Show engine and transport status"},
+};
+
+struct emoji_entry {
+  std::string_view code;
+  std::string_view desc;
+};
+
+inline constexpr emoji_entry kBuiltinEmojis[] = {
+    {":thumbsup:", "Thumbs Up (+1)"},
+    {":heart:", "Heart"},
+    {":fire:", "Fire"},
+    {":rocket:", "Rocket"},
+    {":eyes:", "Eyes"},
+    {":check:", "Check Mark"},
+    {":warning:", "Warning"},
+    {":tada:", "Party Popper"},
+    {":wave:", "Waving Hand"},
+    {":thinking:", "Thinking Face"},
+    {":sparkles:", "Sparkles"},
+    {":bug:", "Bug"},
+    {":lock:", "Locked (E2EE)"},
+    {":shield:", "Shield (Verified)"},
+    {":radio:", "Progressive Radio"},
+    {":globe:", "Progressive Browser"},
+};
+
+}  // namespace detail
+
+[[nodiscard]] inline completion_result complete_composer_input(
+    std::string_view input, const core::chat_store &store, const core::room_id *active_room,
+    const std::map<std::string, std::string, std::less<>> &custom_emoji = {},
+    std::size_t limit = 8) {
+  completion_result res;
+  if (input.empty() || limit == 0)
+    return res;
+
+  // Locate start of the final whitespace-delimited token.
+  std::size_t start = input.size();
+  while (start > 0 && input[start - 1] != ' ' && input[start - 1] != '\t' &&
+         input[start - 1] != '\n') {
+    --start;
+  }
+  const std::string_view token = input.substr(start);
+  if (token.empty())
+    return res;
+
+  const char trig = token.front();
+  if (trig != '@' && trig != '#' && trig != '/' && trig != ':')
+    return res;
+  if (trig == '/' && start != 0)
+    return res;  // Slash commands only complete at column 0.
+
+  res.replace_start = start;
+  res.replace_len = token.size();
+  res.trigger = trig;
+
+  const std::string needle = detail::lower_ascii(token.substr(1));
+  std::vector<completion_item> prefix_hits;
+  std::vector<completion_item> substr_hits;
+
+  auto consider = [&](std::string insert_text, std::string label, std::string detail_str,
+                      std::string_view match_key_a, std::string_view match_key_b = {}) {
+    const std::string a = detail::lower_ascii(match_key_a);
+    const std::string b = detail::lower_ascii(match_key_b);
+    if (needle.empty() || a.starts_with(needle) || (!b.empty() && b.starts_with(needle))) {
+      prefix_hits.push_back(
+          {trig, std::move(insert_text), std::move(label), std::move(detail_str)});
+    } else if (a.find(needle) != std::string::npos ||
+               (!b.empty() && b.find(needle) != std::string::npos)) {
+      substr_hits.push_back(
+          {trig, std::move(insert_text), std::move(label), std::move(detail_str)});
+    }
+  };
+
+  if (trig == '/') {
+    for (const auto &sc : detail::kSlashCommands) {
+      consider(std::string(sc.name), std::string(sc.name), std::string(sc.usage),
+               sc.name.substr(1));
+    }
+  } else if (trig == '@') {
+    consider("@room", "@room", "Notify all room members (MSC3952)", "room");
+    if (active_room) {
+      if (const auto *rs = store.find_room(active_room->value)) {
+        for (const auto &[uid, dname] : rs->members) {
+          std::string_view key = uid;
+          if (!key.empty() && key.front() == '@')
+            key.remove_prefix(1);
+          consider(uid, dname.empty() ? uid : dname, uid, key, dname);
+        }
+      }
+    }
+  } else if (trig == '#') {
+    for (const auto &r : store.rooms) {
+      const std::string ins = !r.canonical_alias.empty() ? r.canonical_alias : r.id.value;
+      std::string_view key = ins;
+      if (!key.empty() && (key.front() == '#' || key.front() == '!'))
+        key.remove_prefix(1);
+      consider(ins, r.name.empty() ? ins : r.name, ins, key, r.name);
+    }
+  } else if (trig == ':') {
+    for (const auto &[raw_code, mxc] : custom_emoji) {
+      std::string norm = raw_code;
+      if (norm.empty())
+        continue;
+      if (norm.front() != ':')
+        norm.insert(norm.begin(), ':');
+      if (norm.back() != ':')
+        norm.push_back(':');
+      const std::string_view key =
+          norm.size() > 2 ? std::string_view(norm).substr(1, norm.size() - 2) : std::string_view(norm);
+      consider(norm, norm, "MSC2545 " + mxc, key);
+    }
+    for (const auto &em : detail::kBuiltinEmojis) {
+      const std::string_view key = em.code.substr(1, em.code.size() - 2);
+      consider(std::string(em.code), std::string(em.code), std::string(em.desc), key, em.desc);
+    }
+  }
+
+  for (auto &it : prefix_hits) {
+    if (res.items.size() >= limit)
+      break;
+    res.items.push_back(std::move(it));
+  }
+  for (auto &it : substr_hits) {
+    if (res.items.size() >= limit)
+      break;
+    res.items.push_back(std::move(it));
+  }
+  return res;
+}
+
+[[nodiscard]] inline std::string apply_completion(std::string_view input,
+                                                  const completion_result &res,
+                                                  std::size_t choice_idx = 0) {
+  if (choice_idx >= res.items.size() || res.replace_start + res.replace_len > input.size())
+    return std::string(input);
+  std::string out(input.substr(0, res.replace_start));
+  out += res.items[choice_idx].insert_text;
+  const std::string_view tail = input.substr(res.replace_start + res.replace_len);
+  if (tail.empty() || tail.front() != ' ')
+    out.push_back(' ');
+  out += tail;
+  return out;
+}
+
+[[nodiscard]] inline std::string serialize_completion_json(const completion_result &res) {
+  core::json::object root;
+  root.insert_or_assign("replace_start",
+                        core::json::value(static_cast<std::int64_t>(res.replace_start)));
+  root.insert_or_assign("replace_len",
+                        core::json::value(static_cast<std::int64_t>(res.replace_len)));
+  root.insert_or_assign("trigger",
+                        core::json::value(res.trigger ? std::string(1, res.trigger) : std::string{}));
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(res.items.size())));
+  core::json::array arr;
+  for (const auto &it : res.items) {
+    core::json::object o;
+    o.insert_or_assign("insert", core::json::value(it.insert_text));
+    o.insert_or_assign("label", core::json::value(it.label));
+    o.insert_or_assign("detail", core::json::value(it.detail));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("items", core::json::value(std::move(arr)));
+  return core::json::dump_canonical(core::json::value(std::move(root)));
+}
+
+}  // namespace pchat::core::autocomplete

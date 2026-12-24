@@ -5,6 +5,14 @@
 #include <string.h>
 #include "ios_bridge.h"
 
+static NSString *PChatSessionVaultPath(void) {
+  NSString *docs =
+      NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+  return [docs stringByAppendingPathComponent:@"pchat_session.pcv1"];
+}
+
+static const char *const kPChatLocalVaultKey = "pchat-device-session-v4";
+
 static UIColor *PChatColorFromARGB(uint32_t argb) {
   CGFloat a = ((argb >> 24) & 0xFF) / 255.0;
   CGFloat r = ((argb >> 16) & 0xFF) / 255.0;
@@ -62,6 +70,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 - (void)viewDidLoad {
   [super viewDidLoad];
   pchat_ios_engine_init();
+  (void)pchat_ios_restore_session(PChatSessionVaultPath().UTF8String, kPChatLocalVaultKey);
   self.radioVisible = YES;
   self.drawerOpen = NO;
 
@@ -280,12 +289,18 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   const char *banner = pchat_ios_status_banner();
   const char *acct = pchat_ios_active_account_label();
   const char *typing = pchat_ios_typing_summary();
-  if (typing && typing[0] != '\0') {
-    self.statusLabel.text = [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All", typing];
-  } else {
-    self.statusLabel.text = [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All",
-                                                       banner ? banner : ""];
-  }
+  const char *notif = pchat_ios_notifications_summary();
+  const char *outbox = pchat_ios_outbox_summary();
+  BOOL isDnd = (notif && strstr(notif, "[DND]") != NULL);
+  NSString *baseStatus =
+      (typing && typing[0] != '\0')
+          ? [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All", typing]
+          : [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All", banner ? banner : ""];
+  if (isDnd)
+    baseStatus = [baseStatus stringByAppendingString:@" | DND"];
+  if (outbox && strstr(outbox, "Outbox: 0") == NULL)
+    baseStatus = [baseStatus stringByAppendingFormat:@" | %s", outbox];
+  self.statusLabel.text = baseStatus;
 
   for (UIButton *b in @[ self.roomsBtn, self.radioToggleBtn, self.themeBtn, self.findBtn ]) {
     b.backgroundColor = cRaised;
@@ -405,6 +420,18 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                             (void)action;
                                             pchat_ios_cycle_proxy();
                                             [self refreshUI];
+                                          }]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Threads, Pins & Invites Hub"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onShowWorkspaceHub];
+                                          }]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Progressive Browser Reader"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onShowBrowserReader];
                                           }]];
   [alert addAction:[UIAlertAction actionWithTitle:@"Setup AGENTS.md Workspace"
                                             style:UIAlertActionStyleDefault
@@ -545,6 +572,87 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [self presentViewController:prompt animated:YES completion:nil];
 }
 
+- (void)onShowWorkspaceHub {
+  const char *notif = pchat_ios_notifications_summary();
+  const char *outbox = pchat_ios_outbox_summary();
+  const char *threads = pchat_ios_threads_json();
+  const char *pins = pchat_ios_pinned_events_json();
+  const char *invites = pchat_ios_invites_json();
+  NSData *invData = invites ? [NSData dataWithBytes:invites length:strlen(invites)] : nil;
+  NSDictionary *invDoc =
+      invData ? [NSJSONSerialization JSONObjectWithData:invData options:0 error:nil] : nil;
+  NSArray *invList = [invDoc isKindOfClass:[NSDictionary class]] ? invDoc[@"invites"] : @[];
+  NSString *summary = [NSString
+      stringWithFormat:@"%s\n%s\n\nThreads: %s\nPins: %s\nInvites: %lu", notif ? notif : "",
+                       outbox ? outbox : "", threads ? threads : "{}", pins ? pins : "{}",
+                       (unsigned long)invList.count];
+  if (summary.length > 750)
+    summary = [[summary substringToIndex:747] stringByAppendingString:@"..."];
+  UIAlertController *hub =
+      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M46)"
+                                          message:summary
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  if (invList.count > 0 && [invList.firstObject isKindOfClass:[NSDictionary class]]) {
+    NSString *firstRid = invList.firstObject[@"room_id"];
+    if ([firstRid isKindOfClass:[NSString class]] && firstRid.length > 0) {
+      [hub addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Accept %@", firstRid]
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              pchat_ios_accept_invite(firstRid.UTF8String);
+                                              [self refreshUI];
+                                            }]];
+      [hub addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Reject %@", firstRid]
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              pchat_ios_reject_invite(firstRid.UTF8String);
+                                              [self refreshUI];
+                                            }]];
+    }
+  }
+  [hub addAction:[UIAlertAction actionWithTitle:@"Toggle DND"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *action) {
+                                          (void)action;
+                                          pchat_ios_submit_input("/notify dnd");
+                                          [self refreshUI];
+                                        }]];
+  [hub addAction:[UIAlertAction actionWithTitle:@"Flush Outbox"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *action) {
+                                          (void)action;
+                                          pchat_ios_submit_input("/outbox flush");
+                                          [self refreshUI];
+                                        }]];
+  [hub addAction:[UIAlertAction actionWithTitle:@"Close"
+                                          style:UIAlertActionStyleCancel
+                                        handler:nil]];
+  [self presentViewController:hub animated:YES completion:nil];
+}
+
+- (void)onShowBrowserReader {
+  const char *md = pchat_ios_browser_reader_markdown();
+  NSString *txt = md ? [NSString stringWithUTF8String:md] : @"Empty tab";
+  if (txt.length > 900)
+    txt = [[txt substringToIndex:897] stringByAppendingString:@"..."];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Progressive Browser Reader"
+                                          message:txt
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Share to Active Room"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            pchat_ios_submit_input("/browser share");
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Close"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)onRadioPlayToggle {
   pchat_ios_haptic_light();
   pchat_ios_radio_toggle_play();
@@ -644,6 +752,16 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.window.rootViewController = [[PChatViewController alloc] init];
   [self.window makeKeyAndVisible];
   return YES;
+}
+
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+  (void)application;
+  (void)pchat_ios_save_session(PChatSessionVaultPath().UTF8String, kPChatLocalVaultKey);
+}
+
+- (void)applicationWillTerminate:(UIApplication *)application {
+  (void)application;
+  (void)pchat_ios_save_session(PChatSessionVaultPath().UTF8String, kPChatLocalVaultKey);
 }
 @end
 

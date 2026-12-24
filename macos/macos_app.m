@@ -8,6 +8,20 @@
 #include <string.h>
 #include "ios_bridge.h"
 
+static NSString *pchat_mac_session_path(void) {
+  NSString *base =
+      NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES)
+          .firstObject;
+  NSString *dir = [base stringByAppendingPathComponent:@"ProgressiveChat"];
+  [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:nil];
+  return [dir stringByAppendingPathComponent:@"session.pcv1"];
+}
+
+static const char *const kPChatMacVaultKey = "pchat-mac-session-v4";
+
 static NSColor *pchat_mac_color(uint32_t argb) {
   CGFloat a = ((argb >> 24) & 0xFFu) / 255.0;
   CGFloat r = ((argb >> 16) & 0xFFu) / 255.0;
@@ -40,6 +54,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
   pchat_ios_engine_init();
+  (void)pchat_ios_restore_session(pchat_mac_session_path().UTF8String, kPChatMacVaultKey);
 
   NSRect frame = NSMakeRect(120, 120, 1140, 740);
   self.window = [[NSWindow alloc]
@@ -131,9 +146,14 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
   self.radioTitleLabel = [NSTextField labelWithString:@"Progressive Radio"];
   self.radioTitleLabel.font = [NSFont systemFontOfSize:12.5];
-  self.radioTitleLabel.frame = NSMakeRect(216, 11, 704, 20);
+  self.radioTitleLabel.frame = NSMakeRect(216, 11, 646, 20);
   self.radioTitleLabel.autoresizingMask = NSViewWidthSizable;
   [self.radioBar addSubview:self.radioTitleLabel];
+
+  NSButton *hubBtn = [NSButton buttonWithTitle:@"Hub" target:self action:@selector(onWorkspaceHub:)];
+  hubBtn.frame = NSMakeRect(870, 7, 52, 28);
+  hubBtn.autoresizingMask = NSViewMinXMargin;
+  [self.radioBar addSubview:hubBtn];
 
   NSButton *acctsBtn = [NSButton buttonWithTitle:@"Accts" target:self action:@selector(onAccounts:)];
   acctsBtn.frame = NSMakeRect(928, 7, 62, 28);
@@ -209,12 +229,17 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *acct = pchat_ios_active_account_label();
   const char *typing = pchat_ios_typing_summary();
   const char *banner = pchat_ios_status_banner();
-  if (typing && typing[0] != '\0') {
-    self.statusLabel.stringValue = [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All", typing];
-  } else {
-    self.statusLabel.stringValue = [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All",
-                                                              banner ? banner : ""];
-  }
+  const char *notif = pchat_ios_notifications_summary();
+  const char *outbox = pchat_ios_outbox_summary();
+  NSString *st = (typing && typing[0] != '\0')
+                     ? [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All", typing]
+                     : [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All",
+                                                  banner ? banner : ""];
+  if (notif && strstr(notif, "[DND]") != NULL)
+    st = [st stringByAppendingString:@" | DND"];
+  if (outbox && strstr(outbox, "Outbox: 0") == NULL)
+    st = [st stringByAppendingFormat:@" | %s", outbox];
+  self.statusLabel.stringValue = st;
   self.statusLabel.textColor = pchat_mac_color(pal.text_secondary);
 
   self.timelineView.backgroundColor = pchat_mac_color(pal.canvas);
@@ -299,6 +324,24 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   if (sel == @selector(insertNewline:)) {
     [self onSend:nil];
     return YES;
+  }
+  if (sel == @selector(insertTab:)) {
+    NSString *cur = self.composerField.stringValue ?: @"";
+    const char *raw = pchat_ios_autocomplete_json(cur.UTF8String);
+    NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+    NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    NSArray *items = [doc isKindOfClass:[NSDictionary class]] ? doc[@"items"] : nil;
+    if (items.count > 0 && [items.firstObject isKindOfClass:[NSDictionary class]]) {
+      NSString *ins = items.firstObject[@"insert"];
+      if ([ins isKindOfClass:[NSString class]]) {
+        NSRange ws = [cur rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]
+                                          options:NSBackwardsSearch];
+        NSUInteger tokenStart = (ws.location == NSNotFound) ? 0 : (ws.location + ws.length);
+        NSString *prefix = [cur substringToIndex:tokenStart];
+        self.composerField.stringValue = [NSString stringWithFormat:@"%@%@ ", prefix, ins];
+        return YES;
+      }
+    }
   }
   return NO;
 }
@@ -412,6 +455,37 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   [res runModal];
 }
 
+- (void)onWorkspaceHub:(id)sender {
+  (void)sender;
+  const char *notif = pchat_ios_notifications_summary();
+  const char *outbox = pchat_ios_outbox_summary();
+  const char *threads = pchat_ios_threads_json();
+  const char *pins = pchat_ios_pinned_events_json();
+  const char *invites = pchat_ios_invites_json();
+  const char *reader = pchat_ios_browser_reader_markdown();
+  NSString *info = [NSString
+      stringWithFormat:@"%s\n%s\n\nThreads: %s\nPins: %s\nInvites: %s\n\nBrowser Reader:\n%s",
+                       notif ? notif : "", outbox ? outbox : "", threads ? threads : "{}",
+                       pins ? pins : "{}", invites ? invites : "{}", reader ? reader : ""];
+  if (info.length > 950)
+    info = [[info substringToIndex:947] stringByAppendingString:@"..."];
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Workspace Hub (Threads, Pins, Invites & Reader)";
+  alert.informativeText = info;
+  [alert addButtonWithTitle:@"Close"];
+  [alert addButtonWithTitle:@"Toggle DND"];
+  [alert addButtonWithTitle:@"Flush Outbox"];
+  [alert addButtonWithTitle:@"Share Browser Tab"];
+  NSModalResponse resp = [alert runModal];
+  if (resp == NSAlertSecondButtonReturn)
+    pchat_ios_submit_input("/notify dnd");
+  else if (resp == NSAlertThirdButtonReturn)
+    pchat_ios_submit_input("/outbox flush");
+  else if (resp == NSAlertThirdButtonReturn + 1)
+    pchat_ios_submit_input("/browser share");
+  [self refreshUI];
+}
+
 - (void)onSSHHelp:(id)sender {
   (void)sender;
   pchat_ios_submit_input("/backend ssh");
@@ -479,6 +553,11 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     pchat_ios_select_room((size_t)row);
     [self refreshUI];
   }
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+  (void)notification;
+  (void)pchat_ios_save_session(pchat_mac_session_path().UTF8String, kPChatMacVaultKey);
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {

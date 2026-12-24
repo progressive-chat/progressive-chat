@@ -36,6 +36,8 @@ constexpr int kIdSasBtn = 1014;
 constexpr int kIdAgentsBtn = 1015;
 constexpr int kIdAcctsBtn = 1016;
 constexpr int kIdFindBtn = 1017;
+constexpr int kIdHubBtn = 1018;
+constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
 
 HWND g_rooms = nullptr;
 HWND g_timeline = nullptr;
@@ -92,6 +94,44 @@ std::wstring normalize_crlf(const std::wstring &in) {
   return out;
 }
 
+std::string session_vault_path() {
+  wchar_t base[MAX_PATH]{};
+  const DWORD n = ::GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+  std::wstring dir = (n > 0 && n < MAX_PATH) ? std::wstring(base, n) : std::wstring(L".");
+  dir += L"\\ProgressiveChat";
+  ::CreateDirectoryW(dir.c_str(), nullptr);
+  return wide_to_utf8(dir + L"\\session.pcv1");
+}
+
+void apply_composer_autocomplete() {
+  const int len = ::GetWindowTextLengthW(g_composer);
+  if (len <= 0)
+    return;
+  std::wstring buf(static_cast<std::size_t>(len) + 1u, L'\0');
+  ::GetWindowTextW(g_composer, buf.data(), len + 1);
+  buf.resize(static_cast<std::size_t>(len));
+  const std::string utf8 = wide_to_utf8(buf);
+  const char *raw = pchat_ios_autocomplete_json(utf8.c_str());
+  if (!raw || !*raw)
+    return;
+  const std::string json_s(raw);
+  const std::size_t ins_k = json_s.find("\"insert\":\"");
+  if (ins_k == std::string::npos)
+    return;
+  const std::size_t ins_v = ins_k + 10;
+  const std::size_t ins_e = json_s.find('"', ins_v);
+  if (ins_e == std::string::npos)
+    return;
+  const std::string ins = json_s.substr(ins_v, ins_e - ins_v);
+  std::size_t start = utf8.size();
+  while (start > 0 && utf8[start - 1] != ' ' && utf8[start - 1] != '\t')
+    --start;
+  const std::string next = utf8.substr(0, start) + ins + " ";
+  const std::wstring wnext = utf8_to_wide(next.c_str());
+  ::SetWindowTextW(g_composer, wnext.c_str());
+  ::SendMessageW(g_composer, EM_SETSEL, wnext.size(), wnext.size());
+}
+
 void refresh_ui(HWND hwnd) {
   const pchat_ios_palette pal = pchat_ios_current_palette();
   g_bg_col = argb_to_colorref(pal.canvas);
@@ -106,9 +146,15 @@ void refresh_ui(HWND hwnd) {
 
   const char *acct = pchat_ios_active_account_label();
   const char *typing = pchat_ios_typing_summary();
-  const std::string status_line =
+  const char *notif = pchat_ios_notifications_summary();
+  const char *outbox = pchat_ios_outbox_summary();
+  std::string status_line =
       std::string("[") + (acct ? acct : "All") + "] " +
       ((typing && typing[0] != '\0') ? std::string(typing) : std::string(pchat_ios_status_banner()));
+  if (notif && std::strstr(notif, "[DND]") != nullptr)
+    status_line += " | DND";
+  if (outbox && std::strstr(outbox, "Outbox: 0") == nullptr)
+    status_line += std::string(" | ") + outbox;
   ::SetWindowTextW(g_status, utf8_to_wide(status_line.c_str()).c_str());
 
   const std::string radio_line = std::string(pchat_ios_radio_station_name()) + " | " +
@@ -154,7 +200,8 @@ void layout_controls(HWND hwnd) {
   const int body_h = (h - top_h - bottom_h > 100) ? (h - top_h - bottom_h) : 100;
 
   ::MoveWindow(g_status, 12, 8, (w > 460 ? w - 450 : 120), 24, TRUE);
-  ::MoveWindow(g_radio_lbl, 160, 42, (w > 576 ? w - 564 : 100), 24, TRUE);
+  ::MoveWindow(g_radio_lbl, 160, 42, (w > 636 ? w - 624 : 100), 24, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdHubBtn), w - 452, 38, 54, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdAcctsBtn), w - 392, 38, 62, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdFindBtn), w - 324, 38, 62, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdProxyBtn), w - 256, 38, 64, 26, TRUE);
@@ -175,6 +222,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
       pchat_ios_engine_init();
+      (void)pchat_ios_restore_session(session_vault_path().c_str(), kWinVaultKey);
       g_ui_font = ::CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                 DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
@@ -200,8 +248,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
       g_radio_play = mk(L"BUTTON", L"Play", BS_PUSHBUTTON, 12, 38, 64, 26, kIdRadioPlayBtn, g_ui_font);
       mk(L"BUTTON", L"Next", BS_PUSHBUTTON, 82, 38, 64, 26, kIdRadioNextBtn, g_ui_font);
-      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 160, 42, 540, 24, kIdRadioLbl,
+      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 160, 42, 480, 24, kIdRadioLbl,
                        g_ui_font);
+      mk(L"BUTTON", L"Hub", BS_PUSHBUTTON, 668, 38, 54, 26, kIdHubBtn, g_ui_font);
       mk(L"BUTTON", L"Accts", BS_PUSHBUTTON, 728, 38, 62, 26, kIdAcctsBtn, g_ui_font);
       mk(L"BUTTON", L"Find", BS_PUSHBUTTON, 796, 38, 62, 26, kIdFindBtn, g_ui_font);
       mk(L"BUTTON", L"Proxy", BS_PUSHBUTTON, 864, 38, 64, 26, kIdProxyBtn, g_ui_font);
@@ -314,10 +363,21 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               "\n\nExport TXT preview:\n" + exp_txt.substr(0, 360);
         const std::wstring wmsg = utf8_to_wide(preview.c_str());
         ::MessageBoxW(hwnd, wmsg.c_str(), L"Timeline Search & Room Export", MB_OK);
+      } else if (id == kIdHubBtn) {
+        std::string info = std::string(pchat_ios_notifications_summary()) + "\n" +
+                           pchat_ios_outbox_summary() + "\n\nThreads: " +
+                           pchat_ios_threads_json() + "\nPins: " + pchat_ios_pinned_events_json() +
+                           "\nInvites: " + pchat_ios_invites_json() + "\n\nBrowser Reader:\n" +
+                           std::string(pchat_ios_browser_reader_markdown()).substr(0, 420);
+        const std::wstring wmsg = utf8_to_wide(info.c_str());
+        ::MessageBoxW(hwnd, wmsg.c_str(), L"Workspace Hub (Threads, Pins, Invites & Reader)",
+                      MB_OK);
+        refresh_ui(hwnd);
       }
       return 0;
     }
     case WM_DESTROY:
+      (void)pchat_ios_save_session(session_vault_path().c_str(), kWinVaultKey);
       ::KillTimer(hwnd, kPollTimerId);
       if (g_bg_brush) ::DeleteObject(g_bg_brush);
       if (g_panel_brush) ::DeleteObject(g_panel_brush);
@@ -353,6 +413,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
   while (::GetMessageW(&msg, nullptr, 0, 0)) {
     if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && ::GetFocus() == g_composer) {
       submit_composer(hwnd);
+      continue;
+    }
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && ::GetFocus() == g_composer) {
+      apply_composer_autocomplete();
       continue;
     }
     ::TranslateMessage(&msg);

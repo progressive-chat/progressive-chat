@@ -184,7 +184,9 @@ struct room_summary {
   bool low_priority = false;
   bool has_draft = false;
   bool watching_read_only = false;  // Voyage /watch peeked room without joining
-  bool historical = false;          // Retained read-only room after kick/ban/leave
+  bool historical = false;          // Retained read-only room after kick/ban/leave/tombstone
+  std::string tombstone_reason;     // Matrix m.room.tombstone body
+  std::optional<room_id> replacement_room;  // Matrix m.room.tombstone replacement_room
   encryption_state encryption = encryption_state::none;
   notification_level notifications = notification_level::all_messages;
   std::vector<space_id> parent_spaces;

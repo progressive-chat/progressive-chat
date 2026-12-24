@@ -13,6 +13,7 @@ import pchat.core.media;
 import pchat.core.rich_text;
 import pchat.core.i18n;
 import pchat.core.notifications;
+import pchat.core.autocomplete;
 import pchat.crypto.primitives;
 import pchat.crypto.curve25519;
 import pchat.crypto.olm;
@@ -435,6 +436,8 @@ enum class matrix_room_op_kind : std::uint8_t {
   add_space_child = 26,
   fetch_link_preview = 27,
   send_link_preview = 28,
+  set_pinned_events = 29,
+  upgrade_room = 30,
 };
 
 struct cmd_matrix_room_op {
@@ -1054,6 +1057,17 @@ class live_worker {
           "bsh-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
       req = proto::matrix::build_message_with_link_preview_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, txn, c.arg1, lp);
+    } else if (c.op == matrix_room_op_kind::set_pinned_events) {
+      std::vector<core::event_id> pins;
+      pins.reserve(c.extra_args.size());
+      for (const auto &s : c.extra_args)
+        pins.push_back(core::event_id{s});
+      req = proto::matrix::build_set_pinned_events_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, pins);
+    } else if (c.op == matrix_room_op_kind::upgrade_room) {
+      req = proto::matrix::build_upgrade_room_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value,
+          c.arg1.empty() ? std::string_view("11") : std::string_view(c.arg1));
     }
 
     const net::http_response resp =
@@ -1150,6 +1164,17 @@ class live_worker {
       push_event(ev_notice{c.reply_room,
                            "Shared MSC4095 preview [" + c.arg2 + "]" +
                                (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::set_pinned_events) {
+      push_event(ev_notice{c.reply_room,
+                           "Updated m.room.pinned_events (" +
+                               std::to_string(c.extra_args.size()) + " pinned)",
+                           false});
+    } else if (c.op == matrix_room_op_kind::upgrade_room) {
+      const auto rr = proto::matrix::parse_replacement_room_id(resp);
+      const std::string ver = c.arg1.empty() ? std::string("11") : c.arg1;
+      push_event(ev_notice{c.reply_room,
+                           "Upgraded room to v" + ver + (rr ? (" -> " + *rr) : std::string{}),
                            false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
@@ -2922,6 +2947,7 @@ struct runtime_state {
   applets::browser::browser_controller browser{};
   core::i18n::catalog i18n{};
   core::notifications::push_rules_engine notifications{};
+  std::map<std::string, std::string, std::less<>> custom_emoji_shortcodes{};
   agent::exec::tool_executor executor{[] {
     std::error_code ec;
     auto p = std::filesystem::current_path(ec);
@@ -3451,6 +3477,7 @@ struct command_reply {
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
+            "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -3777,6 +3804,96 @@ struct command_reply {
     const std::string_view cur = chat.draft_of(room.value);
     return {true, cur.empty() ? ("No draft saved for " + room.value)
                               : ("Draft [" + room.value + "]: " + std::string(cur))};
+  }
+
+  if (cmd == "pins") {
+    const auto *rs = chat.find_room(room.value);
+    if (!rs || rs->pinned_events.empty())
+      return {true, "No pinned events in " + room.value};
+    std::string out = "Pinned events (" + std::to_string(rs->pinned_events.size()) + "):";
+    const auto *tl = chat.timeline_of(room.value);
+    for (const auto &eid : rs->pinned_events) {
+      std::string pv;
+      if (tl) {
+        for (const auto &ev : *tl) {
+          if (ev.id == eid) {
+            pv = ev.body.size() > 36u ? (ev.body.substr(0, 33u) + "...") : ev.body;
+            break;
+          }
+        }
+      }
+      out += " " + eid.value + (pv.empty() ? std::string{} : ("(" + pv + ")"));
+    }
+    return {true, out};
+  }
+
+  if (cmd == "pin" || cmd == "unpin") {
+    if (args.empty())
+      return {true, "Usage: /" + cmd + " <event_id>"};
+    auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "Active room not found."};
+    if (cmd == "pin") {
+      const core::event_id target{args[0]};
+      if (std::ranges::find(rs->pinned_events, target) == rs->pinned_events.end())
+        rs->pinned_events.push_back(target);
+    } else {
+      std::erase_if(rs->pinned_events, [&](const core::event_id &e) { return e.value == args[0]; });
+    }
+    if (!rt.matrix.connected) {
+      return {true, std::string(cmd == "pin" ? "Pinned " : "Unpinned ") + args[0] +
+                        " locally (total=" + std::to_string(rs->pinned_events.size()) + ")."};
+    }
+    std::vector<std::string> ids;
+    ids.reserve(rs->pinned_events.size());
+    for (const auto &e : rs->pinned_events)
+      ids.push_back(e.value);
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_pinned_events, rt.matrix, {},
+                                      {}, false, rt.proxy, {}, std::move(ids)});
+    return {true, std::string(cmd == "pin" ? "Pinning " : "Unpinning ") + args[0] +
+                      " via m.room.pinned_events..."};
+  }
+
+  if (cmd == "upgrade") {
+    const auto *rs = chat.find_room(room.value);
+    if (rs && rs->historical && rs->replacement_room) {
+      return {true, "Room tombstoned (" + rs->tombstone_reason + ") -> replacement " +
+                        rs->replacement_room->value};
+    }
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    const std::string ver = args.empty() ? std::string("11") : args[0];
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::upgrade_room, rt.matrix, ver, {},
+                                      false, rt.proxy});
+    return {true, "Upgrading Matrix room " + room.value + " to version " + ver + "..."};
+  }
+
+  if (cmd == "emoji") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "add" && args.size() >= 3) {
+      rt.custom_emoji_shortcodes.insert_or_assign(args[1], args[2]);
+      return {true, "Registered MSC2545 custom shortcode '" + args[1] + "' -> " + args[2]};
+    }
+    if (rt.custom_emoji_shortcodes.empty())
+      return {true, "No MSC2545 custom shortcodes registered (built-in :emoji: always active)."};
+    std::string out =
+        "MSC2545 custom shortcodes (" + std::to_string(rt.custom_emoji_shortcodes.size()) + "):";
+    for (const auto &[k, v] : rt.custom_emoji_shortcodes)
+      out += " :" + k + ":(" + v + ")";
+    return {true, out};
+  }
+
+  if (cmd == "complete") {
+    if (args.empty())
+      return {true, "Usage: /complete <partial_input> (@user, #room, /cmd, :emoji)"};
+    const auto res = core::autocomplete::complete_composer_input(
+        parsed->args, chat, &room, rt.custom_emoji_shortcodes, 8);
+    if (res.items.empty())
+      return {true, "No completions for '" + parsed->args + "'"};
+    std::string out = "Completions (" + std::to_string(res.items.size()) + "):";
+    for (const auto &it : res.items)
+      out += " " + it.insert_text;
+    return {true, out};
   }
 
   if (cmd == "invite" || cmd == "kick" || cmd == "ban" || cmd == "unban") {
