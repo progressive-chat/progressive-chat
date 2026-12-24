@@ -33,6 +33,7 @@ import pchat.core.model;
 import pchat.crypto.primitives;
 import pchat.crypto.olm;
 import pchat.store.vault;
+import pchat.net.proxy;
 import pchat.net.http;
 import pchat.proto.matrix.client;
 import pchat.agent.harness;
