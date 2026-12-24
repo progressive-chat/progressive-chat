@@ -82,8 +82,8 @@ struct ios_engine {
 
     add_room("!prog:matrix", core::protocol_kind::matrix, core::room_kind::group,
              "Progressive HQ", "Matrix E2EE + MatrixRTC",
-             "Welcome to Progressive Chat on iOS/iPadOS 15+ (Pure C++26, 0% Rust, OpenSSL 3.5.8 "
-             "TLS 1.3). Try /help, /login, /e2ee test, /call join, /irc demo, /xmpp omemo Hi.");
+             "Welcome to Progressive Chat (Pure C++26, 0% Rust, Native TLS 1.3). "
+             "Try /help, /login, /e2ee test, /call join, /ecosystem list, /irc demo, /xmpp omemo Hi.");
     add_room("agent:pchat-core", core::protocol_kind::agent, core::room_kind::agent_session,
              "Agent Workspace", "8 Harnesses (DeepSeek-Hardened + Ultra)",
              "Configure a live AI backend with /provider openai|anthropic|agyremote <url> <key> "
@@ -318,7 +318,7 @@ const char *pchat_ios_run_e2ee_diagnostics(void) {
                  "...\nEd25519: " + e.rt.e2ee_account->ed25519_b64().substr(0, 16) +
                  "...\nSSSS: " + e.rt.ssss_recovery_key.substr(0, 24) +
                  "...\nSAS: " + e.rt.last_sas_preview +
-                 "\nTLS: " + (net::tls_supported() ? "OpenSSL 3.5.8 TLS 1.2/1.3" : "Off");
+                 "\nTLS: " + (net::tls_supported() ? "Native TLS 1.2/1.3 (Active)" : "Off");
   return e.diag_cache.c_str();
 }
 
