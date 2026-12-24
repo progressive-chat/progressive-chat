@@ -36,6 +36,8 @@ struct media_attachment {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   std::uint64_t size_bytes = 0;
+  std::uint32_t duration_ms = 0;         // MSC1767 / MSC3246 audio/video duration
+  std::vector<std::uint16_t> waveform;   // MSC3246 normalized amplitudes [0..1024]
   bool encrypted = false;
   std::string encrypted_file_json;  // Raw Matrix Spec v2 EncryptedFile JSON
 };
@@ -221,10 +223,21 @@ struct space_node {
   std::uint32_t highlight_count = 0;
 };
 
+struct pending_invite {
+  room_id id;
+  account_id account;
+  std::string room_name;
+  std::string inviter;
+  std::string topic;
+  std::string avatar_mxc;
+  bool is_direct = false;
+};
+
 struct chat_store {
   std::vector<account_profile> accounts;
   std::vector<space_node> spaces;
   std::vector<room_summary> rooms;
+  std::vector<pending_invite> pending_invites;
   std::map<std::string, std::vector<timeline_event>, std::less<>> timelines;
   std::map<std::string, std::string, std::less<>> drafts;
   std::vector<timeline_event> offline_outbox;
@@ -273,6 +286,21 @@ struct chat_store {
         ++count;
     }
     return count;
+  }
+
+  void upsert_invite(pending_invite inv) {
+    for (auto &existing : pending_invites) {
+      if (existing.id == inv.id) {
+        existing = std::move(inv);
+        return;
+      }
+    }
+    pending_invites.push_back(std::move(inv));
+  }
+
+  bool remove_invite(std::string_view rid) {
+    return std::erase_if(pending_invites,
+                         [&](const pending_invite &i) { return i.id.value == rid; }) > 0;
   }
 
   [[nodiscard]] const room_summary *find_room(std::string_view rid) const noexcept {

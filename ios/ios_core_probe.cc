@@ -844,6 +844,29 @@ const char *pchat_ios_notifications_summary(void) {
   return e.notif_cache.c_str();
 }
 
+int pchat_ios_save_session(const char *path, const char *passphrase) {
+  if (!path || !*path || !passphrase || !*passphrase)
+    return 0;
+  auto &e = eng();
+  const auto snap = e.rt.capture_snapshot(&e.wm, &e.store);
+  const bool ok_v = store::save_encrypted_vault_file(path, snap, passphrase);
+  const bool ok_t = store::save_encrypted_timeline_cache(std::string(path) + ".tl", e.store,
+                                                         passphrase);
+  return (ok_v && ok_t) ? 1 : 0;
+}
+
+int pchat_ios_restore_session(const char *path, const char *passphrase) {
+  if (!path || !*path || !passphrase || !*passphrase)
+    return 0;
+  auto &e = eng();
+  const auto snap = store::load_encrypted_vault_file(path, passphrase);
+  if (!snap)
+    return 0;
+  (void)store::load_encrypted_timeline_cache(std::string(path) + ".tl", e.store, passphrase);
+  e.rt.apply_snapshot(*snap, &e.wm, &e.store);
+  return 1;
+}
+
 const char *pchat_ios_radio_station_name(void) {
   const auto *st = eng().rt.radio.current_station();
   return st ? st->name.c_str() : "Progressive Radio";

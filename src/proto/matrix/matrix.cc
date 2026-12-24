@@ -164,7 +164,23 @@ inline void apply_rich_topic(core::room_summary &room, const json::value &conten
       att.width = static_cast<std::uint32_t>(std::max<std::int64_t>(0, info->int_at("w", 0)));
       att.height = static_cast<std::uint32_t>(std::max<std::int64_t>(0, info->int_at("h", 0)));
       att.size_bytes = static_cast<std::uint64_t>(std::max<std::int64_t>(0, info->int_at("size", 0)));
+      att.duration_ms =
+          static_cast<std::uint32_t>(std::max<std::int64_t>(0, info->int_at("duration", 0)));
       att.blurhash = std::string(info->string_at("xyz.amorgan.blurhash", ""));
+    }
+    const json::value *audio_ext = effective->find("org.matrix.msc1767.audio");
+    if (!audio_ext)
+      audio_ext = effective->find("m.audio");
+    if (audio_ext && audio_ext->is_object()) {
+      const std::int64_t dur = audio_ext->int_at("duration", 0);
+      if (dur > 0)
+        att.duration_ms = static_cast<std::uint32_t>(dur);
+      if (const json::value *wf = audio_ext->find("waveform"); wf && wf->is_array()) {
+        for (const auto &pt : *wf->as_array()) {
+          att.waveform.push_back(static_cast<std::uint16_t>(
+              std::clamp<std::int64_t>(pt.as_int(0), 0, 1024)));
+        }
+      }
     }
     if (!att.mxc_url.empty())
       out.attachment = std::move(att);

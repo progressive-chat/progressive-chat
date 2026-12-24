@@ -332,6 +332,9 @@ struct cmd_matrix_attach_send {
   bool encrypt_e2ee = true;
   std::string blurhash;
   net::proxy_config proxy;
+  bool is_voice = false;
+  std::uint32_t duration_ms = 0;
+  std::vector<std::uint16_t> waveform{};
 };
 
 struct cmd_matrix_rtc_join {
@@ -427,6 +430,10 @@ enum class matrix_room_op_kind : std::uint8_t {
   send_poll_response = 21,
   set_avatar_url = 22,
   set_room_avatar = 23,
+  knock_room = 24,
+  create_space = 25,
+  add_space_child = 26,
+  fetch_link_preview = 27,
 };
 
 struct cmd_matrix_room_op {
@@ -979,6 +986,62 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::set_room_avatar) {
       req = proto::matrix::build_set_room_avatar_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1);
+    } else if (c.op == matrix_room_op_kind::knock_room) {
+      req = proto::matrix::build_knock_room_request(
+          c.session.homeserver, c.session.access_token, c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::create_space) {
+      req = proto::matrix::build_create_space_request(
+          c.session.homeserver, c.session.access_token, c.arg1, c.arg2, c.flag);
+    } else if (c.op == matrix_room_op_kind::add_space_child) {
+      const std::string via = c.extra_args.empty() ? std::string{} : c.extra_args.front();
+      req = proto::matrix::build_add_space_child_request(
+          c.session.homeserver, c.session.access_token, c.arg1, c.arg2, via, true);
+    } else if (c.op == matrix_room_op_kind::fetch_link_preview) {
+      net::http_request get_req;
+      get_req.method = "GET";
+      get_req.url = c.arg1;
+      get_req.timeout_ms = 10'000;
+      get_req.headers.push_back({"Accept", "text/html,application/xhtml+xml;q=0.9"});
+      const net::http_response page = net::perform_http(get_req, c.proxy, "msc4095-preview");
+      if (!page.ok()) {
+        push_event(ev_notice{
+            c.reply_room,
+            "MSC4095 preview fetch failed: " +
+                (page.error.empty() ? ("HTTP " + std::to_string(page.status)) : page.error),
+            true});
+        return;
+      }
+      const auto og = core::media::extract_opengraph_preview(c.arg1, page.body);
+      if (!og.valid) {
+        push_event(ev_notice{c.reply_room, "No OpenGraph metadata found at " + c.arg1, false});
+        return;
+      }
+      if (c.flag && c.session.connected) {
+        core::link_preview lp{og.url, og.title, og.description, og.site_name, og.image_url, true};
+        const std::string body_txt = c.arg2.empty() ? c.arg1 : c.arg2;
+        const std::string txn =
+            "lp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto mreq = proto::matrix::build_message_with_link_preview_request(
+            c.session.homeserver, c.session.access_token, c.reply_room.value, txn, body_txt, lp);
+        const auto mresp = net::perform_http(mreq, c.proxy, c.session.account.value);
+        const auto eid = proto::matrix::parse_send_event_id(mresp);
+        if (!eid) {
+          push_event(ev_notice{
+              c.reply_room,
+              "MSC4095 preview send failed: " +
+                  (mresp.error.empty() ? ("HTTP " + std::to_string(mresp.status)) : mresp.error),
+              true});
+          return;
+        }
+        push_event(ev_notice{c.reply_room,
+                             "Sent MSC4095 preview [" + og.title + "] -> " + *eid, false});
+        return;
+      }
+      push_event(ev_notice{c.reply_room,
+                           "MSC4095 Preview: " + og.title +
+                               (og.description.empty() ? std::string{} : (" - " + og.description)),
+                           false});
+      return;
     }
 
     const net::http_response resp =
@@ -1058,6 +1121,18 @@ class live_worker {
       push_event(ev_notice{c.reply_room, "Updated Matrix profile avatar: " + c.arg1, false});
     } else if (c.op == matrix_room_op_kind::set_room_avatar) {
       push_event(ev_notice{c.reply_room, "Updated Matrix room avatar: " + c.arg1, false});
+    } else if (c.op == matrix_room_op_kind::knock_room) {
+      const auto rid = proto::matrix::parse_room_id_response(resp);
+      push_event(ev_notice{c.reply_room, "Knocked on room: " + (rid ? *rid : c.arg1), false});
+    } else if (c.op == matrix_room_op_kind::create_space) {
+      const auto sid = proto::matrix::parse_room_id_response(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Created Matrix Space '" + c.arg1 + "'" +
+                               (sid ? (" -> " + *sid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::add_space_child) {
+      push_event(ev_notice{c.reply_room, "Linked room " + c.arg2 + " under Space " + c.arg1,
+                           false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -1809,13 +1884,21 @@ class live_worker {
           proto::matrix::media::serialize_encrypted_file_json(*enc_info));
     }
 
-    const auto msg_content = proto::matrix::media::build_media_message_content(
-        c.filename, mime, *mxc, clean_bytes.size(), enc_info ? &(*enc_info) : nullptr, dims.width,
-        dims.height, c.blurhash);
     const std::string txn =
-        "att-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    const auto send_req = proto::matrix::media::build_send_media_message_request(
-        c.session.homeserver, c.session.access_token, c.room.value, txn, msg_content);
+        (c.is_voice ? "vox-" : "att-") +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    net::http_request send_req;
+    if (c.is_voice) {
+      send_req = proto::matrix::build_voice_message_request(
+          c.session.homeserver, c.session.access_token, c.room.value, txn, *mxc, c.filename,
+          clean_bytes.size(), c.duration_ms, c.waveform, mime, enc_json);
+    } else {
+      const auto msg_content = proto::matrix::media::build_media_message_content(
+          c.filename, mime, *mxc, clean_bytes.size(), enc_info ? &(*enc_info) : nullptr, dims.width,
+          dims.height, c.blurhash);
+      send_req = proto::matrix::media::build_send_media_message_request(
+          c.session.homeserver, c.session.access_token, c.room.value, txn, msg_content);
+    }
     const auto send_resp = net::perform_http(send_req, c.proxy, c.session.account.value);
     const auto eid = proto::matrix::parse_send_event_id(send_resp);
     if (!eid) {
@@ -2831,6 +2914,9 @@ struct runtime_state {
   proto::matrix::rtc::rtc_call_session rtc_call{};
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
+  bool session_autosave = false;
+  std::string session_vault_path;
+  std::string session_passphrase;
   std::string status_banner = "Offline | Direct";
 
   [[nodiscard]] bool should_poll_autosync(core::moment now_ms,
@@ -2840,7 +2926,8 @@ struct runtime_state {
   }
 
   [[nodiscard]] store::workspace_snapshot capture_snapshot(
-      const wm::workspace_manager *wm_mgr = nullptr) const {
+      const wm::workspace_manager *wm_mgr = nullptr,
+      const core::chat_store *chat = nullptr) const {
     store::workspace_snapshot s;
     s.matrix_homeserver = matrix.homeserver;
     s.matrix_user = matrix.user.value;
@@ -2880,10 +2967,20 @@ struct runtime_state {
     s.hermes_memory_json = memory.serialize_json();
     s.agent_log_jsonl = agent_log.to_jsonl();
     s.matrix_key_backup_version = key_backup_version;
+    s.push_rules_json = notifications.serialize_json();
+    if (chat) {
+      if (chat->active_account_filter)
+        s.active_account_filter = chat->active_account_filter->value;
+      if (chat->active_room)
+        s.active_room_id = chat->active_room->value;
+    }
+    s.session_autosave = session_autosave;
+    s.session_vault_path = session_vault_path;
     return s;
   }
 
-  void apply_snapshot(const store::workspace_snapshot &s, wm::workspace_manager *wm_mgr = nullptr) {
+  void apply_snapshot(const store::workspace_snapshot &s, wm::workspace_manager *wm_mgr = nullptr,
+                      core::chat_store *chat = nullptr) {
     if (!s.matrix_homeserver.empty() && !s.matrix_access_token.empty()) {
       matrix.homeserver = s.matrix_homeserver;
       matrix.user = core::user_id{s.matrix_user};
@@ -2922,7 +3019,32 @@ struct runtime_state {
     }
     if (!s.matrix_key_backup_version.empty())
       key_backup_version = s.matrix_key_backup_version;
+    if (!s.push_rules_json.empty())
+      (void)notifications.restore_json(s.push_rules_json);
+    session_autosave = s.session_autosave;
+    if (!s.session_vault_path.empty())
+      session_vault_path = s.session_vault_path;
+    if (chat) {
+      if (s.active_account_filter.empty())
+        chat->active_account_filter.reset();
+      else
+        chat->active_account_filter = core::account_id{s.active_account_filter};
+      if (!s.active_room_id.empty() && chat->find_room(s.active_room_id))
+        chat->active_room = core::room_id{s.active_room_id};
+    }
     refresh_banner();
+  }
+
+  [[nodiscard]] bool auto_persist_session(const core::chat_store &chat,
+                                          const wm::workspace_manager *wm_mgr = nullptr) const {
+    if (!session_autosave || session_vault_path.empty() || session_passphrase.empty())
+      return false;
+    const auto snap = capture_snapshot(wm_mgr, &chat);
+    const bool ok_v =
+        store::save_encrypted_vault_file(session_vault_path, snap, session_passphrase);
+    const bool ok_t = store::save_encrypted_timeline_cache(session_vault_path + ".tl", chat,
+                                                           session_passphrase);
+    return ok_v && ok_t;
   }
 
   // Human-UI-only HITL approval execution (honors Cordis monotonic anti-escalation rule).
@@ -3244,7 +3366,8 @@ struct command_reply {
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /redact <ev_id> [reason] | /avatar <mxc> [room] | "
-            "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | "
+            "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
   }
@@ -5194,6 +5317,181 @@ struct command_reply {
                       (as_txt ? "TXT" : "JSON") + ") for " + room.value};
   }
 
+  if (cmd == "session") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "autosave") {
+      const bool on = args.size() < 2 ? !rt.session_autosave : (args[1] == "on" || args[1] == "1");
+      rt.session_autosave = on;
+      if (args.size() >= 3)
+        rt.session_vault_path = args[2];
+      if (args.size() >= 4)
+        rt.session_passphrase = args[3];
+      return {true, std::string("PCV1 Vault v4 session autosave: ") + (on ? "ON" : "OFF") +
+                        (rt.session_vault_path.empty() ? "" : (" (" + rt.session_vault_path + ")"))};
+    }
+    if (sub == "save") {
+      const std::string path = args.size() >= 2 ? args[1] : rt.session_vault_path;
+      const std::string pass = args.size() >= 3 ? args[2] : rt.session_passphrase;
+      if (path.empty() || pass.empty())
+        return {true, "Usage: /session save <vault_path> <passphrase>"};
+      rt.session_vault_path = path;
+      rt.session_passphrase = pass;
+      const auto snap = rt.capture_snapshot(wm_mgr, &chat);
+      const bool ok_v = store::save_encrypted_vault_file(path, snap, pass);
+      const bool ok_t = store::save_encrypted_timeline_cache(path + ".tl", chat, pass);
+      return {true, std::string("PCV1 Vault v4 session save ") +
+                        ((ok_v && ok_t) ? "OK: " : "FAILED: ") + path};
+    }
+    if (sub == "restore") {
+      const std::string path = args.size() >= 2 ? args[1] : rt.session_vault_path;
+      const std::string pass = args.size() >= 3 ? args[2] : rt.session_passphrase;
+      if (path.empty() || pass.empty())
+        return {true, "Usage: /session restore <vault_path> <passphrase>"};
+      const auto snap = store::load_encrypted_vault_file(path, pass);
+      if (!snap)
+        return {true, "PCV1 Vault v4 session restore FAILED: " + path};
+      const std::size_t evs = store::load_encrypted_timeline_cache(path + ".tl", chat, pass);
+      rt.apply_snapshot(*snap, wm_mgr, &chat);
+      rt.session_vault_path = path;
+      rt.session_passphrase = pass;
+      return {true, "PCV1 Vault v4 session restored (" + std::to_string(evs) + " events, alerts=" +
+                        std::to_string(rt.notifications.unread_alerts()) + ", dnd=" +
+                        (rt.notifications.dnd() ? "ON" : "OFF") + ")"};
+    }
+    return {true, std::string("Session [autosave=") + (rt.session_autosave ? "ON" : "OFF") +
+                      ", path=" + (rt.session_vault_path.empty() ? "unset" : rt.session_vault_path) +
+                      "]"};
+  }
+
+  if (cmd == "invites") {
+    if (chat.pending_invites.empty())
+      return {true, "No pending Matrix room invitations."};
+    std::string out = "Pending invites (" + std::to_string(chat.pending_invites.size()) + "):";
+    for (const auto &inv : chat.pending_invites) {
+      out += " " + inv.id.value + "(" + inv.room_name +
+             (inv.inviter.empty() ? "" : (" from " + inv.inviter)) +
+             (inv.is_direct ? " [DM]" : "") + ")";
+    }
+    return {true, out};
+  }
+
+  if (cmd == "accept") {
+    if (args.empty())
+      return {true, "Usage: /accept <room_id>"};
+    (void)chat.remove_invite(args[0]);
+    if (!rt.matrix.connected)
+      return {true, "Accepted invite " + args[0] + " locally (connect via /login to join live)."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::join_room, rt.matrix, args[0], {},
+                                      false, rt.proxy});
+    return {true, "Accepting Matrix invitation to " + args[0] + "..."};
+  }
+
+  if (cmd == "reject") {
+    if (args.empty())
+      return {true, "Usage: /reject <room_id>"};
+    (void)chat.remove_invite(args[0]);
+    if (!rt.matrix.connected)
+      return {true, "Rejected invite " + args[0] + " locally."};
+    worker.enqueue(cmd_matrix_room_op{core::room_id{args[0]}, matrix_room_op_kind::leave_room,
+                                      rt.matrix, {}, {}, false, rt.proxy});
+    return {true, "Rejecting Matrix invitation to " + args[0] + "..."};
+  }
+
+  if (cmd == "knock") {
+    if (args.empty())
+      return {true, "Usage: /knock <room_id_or_alias> [reason]"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    std::string reason;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        reason.push_back(' ');
+      reason += args[i];
+    }
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::knock_room, rt.matrix, args[0],
+                                      std::move(reason), false, rt.proxy});
+    return {true, "Sending MSC2403 knock to " + args[0] + "..."};
+  }
+
+  if (cmd == "space") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "create" && args.size() >= 2) {
+      const bool pub = args.size() >= 3 && args[2] == "public";
+      if (!rt.matrix.connected) {
+        const std::string sid = "!space-" + std::to_string(rt.current_round++) + ":local";
+        chat.spaces.push_back({core::space_id{sid}, args[1], args[1].substr(0, 2), std::nullopt,
+                               {}, 0, 0});
+        return {true, "Created local Space '" + args[1] + "' (" + sid + ")"};
+      }
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::create_space, rt.matrix, args[1],
+                                        {}, pub, rt.proxy});
+      return {true, "Creating Matrix Space '" + args[1] + "'..."};
+    }
+    if (sub == "add" && args.size() >= 3) {
+      const std::string via = args.size() >= 4 ? args[3] : std::string("progressive.chat");
+      if (auto *r = chat.find_room(args[2])) {
+        const core::space_id sid{args[1]};
+        if (std::ranges::find(r->parent_spaces, sid) == r->parent_spaces.end())
+          r->parent_spaces.push_back(sid);
+      }
+      if (!rt.matrix.connected)
+        return {true, "Linked room " + args[2] + " under Space " + args[1] + " locally."};
+      std::vector<std::string> extras = {via};
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::add_space_child, rt.matrix,
+                                        args[1], args[2], false, rt.proxy, {}, std::move(extras)});
+      return {true, "Linking room " + args[2] + " under Space " + args[1] + "..."};
+    }
+    std::string out = "Spaces (" + std::to_string(chat.spaces.size()) + "):";
+    for (const auto &sp : chat.spaces)
+      out += " " + sp.name + "(" + sp.id.value + ")";
+    return {true, out};
+  }
+
+  if (cmd == "preview") {
+    if (args.empty())
+      return {true, "Usage: /preview <https_or_http_url> [message_text...]"};
+    std::string msg_text;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        msg_text.push_back(' ');
+      msg_text += args[i];
+    }
+    const bool send_live = rt.matrix.connected && !msg_text.empty();
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_link_preview, rt.matrix,
+                                      args[0], std::move(msg_text), send_live, rt.proxy});
+    return {true, "Fetching MSC4095 OpenGraph preview for " + args[0] + "..."};
+  }
+
+  if (cmd == "voice") {
+    if (args.empty())
+      return {true, "Usage: /voice <workspace_rel_wav_or_ogg> [plain]"};
+    const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[0]);
+    if (!resolved)
+      return {true, "Voice path escapes workspace sandbox."};
+    std::ifstream ifs(*resolved, std::ios::binary);
+    if (!ifs)
+      return {true, "Cannot open voice file: " + args[0]};
+    crypto::byte_vec bytes((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    const auto wav = core::media::analyze_wav_voice_message(bytes, 48);
+    const std::uint32_t dur_ms = wav.valid ? wav.duration_ms : 1000u;
+    std::vector<std::uint16_t> wf =
+        wav.valid ? wav.samples : std::vector<std::uint16_t>(32u, 256u);
+    const std::string ascii = core::media::render_waveform_ascii(wf, 20);
+    const bool e2ee = !(args.size() >= 2 && args[1] == "plain");
+    const std::string fname = resolved->filename().string();
+    const std::string mime = wav.valid ? std::string("audio/wav")
+                                       : proto::matrix::media::guess_mimetype_from_filename(fname);
+    if (!rt.matrix.connected) {
+      return {true, "MSC3246 Voice ready: " + fname + " (" + std::to_string(dur_ms) + "ms, " +
+                        std::to_string(wf.size()) + " pts) [" + ascii + "]"};
+    }
+    worker.enqueue(cmd_matrix_attach_send{room, room, rt.matrix, fname, mime, std::move(bytes),
+                                          e2ee, {}, rt.proxy, true, dur_ms, std::move(wf)});
+    return {true, "Uploading MSC3245/MSC3246 voice " + fname + " (" + std::to_string(dur_ms) +
+                      "ms) [" + ascii + "]..."};
+  }
+
   if (cmd == "vault") {
     if (args.size() >= 3 && args[0] == "save-history") {
       const bool ok = store::save_encrypted_timeline_cache(args[1], chat, args[2]);
@@ -5206,7 +5504,7 @@ struct command_reply {
                         " event(s) from " + args[1]};
     }
     if (args.size() >= 3 && args[0] == "save") {
-      const auto snap = rt.capture_snapshot(wm_mgr);
+      const auto snap = rt.capture_snapshot(wm_mgr, &chat);
       const bool ok = store::save_encrypted_vault_file(args[1], snap, args[2]);
       return {true, std::string("PCV1 disk vault save ") + (ok ? "OK: " : "FAILED: ") + args[1] +
                         " (megolm_keys=" + std::to_string(snap.megolm_inbound_keys.size()) + ")"};
@@ -5215,7 +5513,7 @@ struct command_reply {
       const auto snap = store::load_encrypted_vault_file(args[1], args[2]);
       if (!snap)
         return {true, "PCV1 disk vault load FAILED (wrong passphrase or missing file): " + args[1]};
-      rt.apply_snapshot(*snap, wm_mgr);
+      rt.apply_snapshot(*snap, wm_mgr, &chat);
       return {true, "PCV1 disk vault restored from " + args[1] +
                         " (megolm_keys=" + std::to_string(rt.megolm.inbound_count()) +
                         ", bookmarks=" + std::to_string(rt.browser.bookmarks().size()) +
