@@ -282,6 +282,9 @@ struct workspace_snapshot {
   std::string matrix_user;
   std::string matrix_device_id;
   std::string matrix_access_token;
+  std::string matrix_refresh_token;
+  std::string matrix_oidc_client_id;
+  std::string matrix_oidc_token_endpoint;
   std::string matrix_since_token;
   std::string wm_layout_json;
   std::string active_harness = "antigravity";
@@ -308,6 +311,9 @@ struct workspace_snapshot {
   root.insert_or_assign("matrix_user", core::json::value(s.matrix_user));
   root.insert_or_assign("matrix_device_id", core::json::value(s.matrix_device_id));
   root.insert_or_assign("matrix_access_token", core::json::value(s.matrix_access_token));
+  root.insert_or_assign("matrix_refresh_token", core::json::value(s.matrix_refresh_token));
+  root.insert_or_assign("matrix_oidc_client_id", core::json::value(s.matrix_oidc_client_id));
+  root.insert_or_assign("matrix_oidc_token_endpoint", core::json::value(s.matrix_oidc_token_endpoint));
   root.insert_or_assign("matrix_since_token", core::json::value(s.matrix_since_token));
   root.insert_or_assign("wm_layout_json", core::json::value(s.wm_layout_json));
   root.insert_or_assign("active_harness", core::json::value(s.active_harness));
@@ -351,6 +357,9 @@ struct workspace_snapshot {
   s.matrix_user = std::string(doc->string_at("matrix_user", ""));
   s.matrix_device_id = std::string(doc->string_at("matrix_device_id", ""));
   s.matrix_access_token = std::string(doc->string_at("matrix_access_token", ""));
+  s.matrix_refresh_token = std::string(doc->string_at("matrix_refresh_token", ""));
+  s.matrix_oidc_client_id = std::string(doc->string_at("matrix_oidc_client_id", ""));
+  s.matrix_oidc_token_endpoint = std::string(doc->string_at("matrix_oidc_token_endpoint", ""));
   s.matrix_since_token = std::string(doc->string_at("matrix_since_token", ""));
   s.wm_layout_json = std::string(doc->string_at("wm_layout_json", ""));
   s.active_harness = std::string(doc->string_at("active_harness", "antigravity"));

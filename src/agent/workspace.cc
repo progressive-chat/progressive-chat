@@ -14,6 +14,10 @@ module;
 #include <TargetConditionals.h>
 #endif
 #if !defined(__EMSCRIPTEN__) && !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <stdlib.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -234,13 +238,37 @@ struct process_output {
   std::string output;
 };
 
-// Direct argv subprocess runner (zero shell interpolation / zero command injection).
-[[nodiscard]] inline process_output run_argv_capture(const std::vector<std::string> &argv) {
+// Build a PATH string with `<project>/toolchain/bin` prepended (deduplicated, OS-native separator).
+[[nodiscard]] inline std::string build_toolchain_path_env(
+    const std::filesystem::path &project_root, std::string_view existing_path) {
+  const auto tc_bin = (project_envelope::from_root(project_root).toolchain_dir / "bin").string();
+#if defined(_WIN32)
+  constexpr char kSep = ';';
+#else
+  constexpr char kSep = ':';
+#endif
+  if (existing_path.empty())
+    return tc_bin;
+  if (existing_path == tc_bin ||
+      (existing_path.starts_with(tc_bin) && existing_path.size() > tc_bin.size() &&
+       existing_path[tc_bin.size()] == kSep)) {
+    return std::string(existing_path);
+  }
+  return tc_bin + kSep + std::string(existing_path);
+}
+
+// Direct argv subprocess runner with optional working directory & prepended PATH entry
+// (zero shell interpolation / zero command injection; thread-safe child env mutation).
+[[nodiscard]] inline process_output run_argv_in_env(
+    const std::vector<std::string> &argv, const std::filesystem::path &cwd = {},
+    const std::filesystem::path &extra_path_prefix = {}) {
   process_output res;
   if (argv.empty())
     return res;
 #if defined(__EMSCRIPTEN__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
-  res.output = "git subprocess disabled on iOS/WebAssembly";
+  (void)cwd;
+  (void)extra_path_prefix;
+  res.output = "subprocess disabled on iOS/WebAssembly";
   return res;
 #elif defined(_WIN32)
   SECURITY_ATTRIBUTES sa{};
@@ -251,11 +279,25 @@ struct process_output {
     return res;
   ::SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
 
+  // Resolve argv[0] inside extra_path_prefix first if present (CreateProcessA searches parent PATH).
+  std::vector<std::string> eff_argv = argv;
+  if (!extra_path_prefix.empty() && !eff_argv[0].empty()) {
+    std::error_code ec;
+    const std::filesystem::path cand = extra_path_prefix / eff_argv[0];
+    if (std::filesystem::is_regular_file(cand, ec)) {
+      eff_argv[0] = cand.string();
+    } else if (std::filesystem::is_regular_file(cand.string() + ".exe", ec)) {
+      eff_argv[0] = cand.string() + ".exe";
+    } else if (std::filesystem::is_regular_file(cand.string() + ".cmd", ec)) {
+      eff_argv[0] = cand.string() + ".cmd";
+    }
+  }
+
   std::string cmdline;
-  for (std::size_t i = 0; i < argv.size(); ++i) {
+  for (std::size_t i = 0; i < eff_argv.size(); ++i) {
     if (i > 0)
       cmdline.push_back(' ');
-    const auto &a = argv[i];
+    const auto &a = eff_argv[i];
     const bool need_q = a.empty() || a.find_first_of(" \t\"") != std::string::npos;
     if (!need_q) {
       cmdline += a;
@@ -271,6 +313,47 @@ struct process_output {
     cmdline.push_back('"');
   }
 
+  std::vector<char> env_block;
+  void *env_ptr = nullptr;
+  if (!extra_path_prefix.empty()) {
+    const std::string pref = extra_path_prefix.string();
+    if (LPCH raw_env = ::GetEnvironmentStringsA()) {
+      bool replaced_path = false;
+      const char *p = raw_env;
+      while (*p != '\0') {
+        const std::string entry(p);
+        p += entry.size() + 1;
+        const std::size_t eq = entry.find('=');
+        bool is_path = false;
+        if (eq == 4) {
+          auto low = [](char c) {
+            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+          };
+          is_path = (low(entry[0]) == 'p' && low(entry[1]) == 'a' && low(entry[2]) == 't' &&
+                     low(entry[3]) == 'h');
+        }
+        if (is_path && !replaced_path) {
+          const std::string updated = "PATH=" + pref + ";" + entry.substr(eq + 1);
+          env_block.insert(env_block.end(), updated.begin(), updated.end());
+          env_block.push_back('\0');
+          replaced_path = true;
+        } else {
+          env_block.insert(env_block.end(), entry.begin(), entry.end());
+          env_block.push_back('\0');
+        }
+      }
+      ::FreeEnvironmentStringsA(raw_env);
+      if (!replaced_path) {
+        const std::string added = "PATH=" + pref;
+        env_block.insert(env_block.end(), added.begin(), added.end());
+        env_block.push_back('\0');
+      }
+      env_block.push_back('\0');
+      env_ptr = env_block.data();
+    }
+  }
+
+  const std::string cwd_str = cwd.empty() ? std::string{} : cwd.string();
   STARTUPINFOA si{};
   si.cb = sizeof(si);
   si.dwFlags = STARTF_USESTDHANDLES;
@@ -281,11 +364,11 @@ struct process_output {
   std::vector<char> mut(cmdline.begin(), cmdline.end());
   mut.push_back('\0');
   const BOOL ok = ::CreateProcessA(nullptr, mut.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                                   nullptr, nullptr, &si, &pi);
+                                   env_ptr, cwd_str.empty() ? nullptr : cwd_str.c_str(), &si, &pi);
   ::CloseHandle(wr);
   if (!ok) {
     ::CloseHandle(rd);
-    res.output = "CreateProcessA failed for " + argv[0];
+    res.output = "CreateProcessA failed for " + eff_argv[0];
     return res;
   }
   char buf[2048];
@@ -304,6 +387,8 @@ struct process_output {
   int fds[2]{-1, -1};
   if (::pipe(fds) != 0)
     return res;
+  const std::string cwd_str = cwd.empty() ? std::string{} : cwd.string();
+  const std::string pref_str = extra_path_prefix.empty() ? std::string{} : extra_path_prefix.string();
   const pid_t pid = ::fork();
   if (pid < 0) {
     ::close(fds[0]);
@@ -315,6 +400,14 @@ struct process_output {
     ::dup2(fds[1], STDERR_FILENO);
     ::close(fds[0]);
     ::close(fds[1]);
+    if (!cwd_str.empty() && ::chdir(cwd_str.c_str()) != 0)
+      ::_exit(126);
+    if (!pref_str.empty()) {
+      const char *old_p = ::getenv("PATH");
+      const std::string next_p =
+          (old_p && *old_p) ? (pref_str + ":" + std::string(old_p)) : pref_str;
+      (void)::setenv("PATH", next_p.c_str(), 1);
+    }
     std::vector<char *> c_args;
     c_args.reserve(argv.size() + 1);
     for (const auto &a : argv)
@@ -337,6 +430,25 @@ struct process_output {
   res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   return res;
 #endif
+}
+
+// Direct argv subprocess runner (zero shell interpolation / zero command injection).
+[[nodiscard]] inline process_output run_argv_capture(const std::vector<std::string> &argv) {
+  return run_argv_in_env(argv);
+}
+
+// Execute a command inside `<project>/repo/` with `<project>/toolchain/bin` prepended to PATH
+// (Issue #51: isolated per-project toolchains without polluting the host OS).
+[[nodiscard]] inline process_output run_in_project_toolchain(
+    const std::filesystem::path &project_root, const std::vector<std::string> &argv) {
+  const auto env = project_envelope::from_root(project_root);
+  std::error_code ec;
+  const std::filesystem::path cwd =
+      std::filesystem::is_directory(env.repo_dir, ec) ? env.repo_dir : project_root;
+  const std::filesystem::path tc_bin = env.toolchain_dir / "bin";
+  const std::filesystem::path prefix =
+      std::filesystem::is_directory(tc_bin, ec) ? tc_bin : std::filesystem::path{};
+  return run_argv_in_env(argv, cwd, prefix);
 }
 
 struct worktree_handle {
@@ -386,6 +498,74 @@ struct worktree_handle {
         {"git", "-C", repo_root.string(), "branch", "-D", wt.branch_name});
   }
   return r1.exit_code == 0;
+}
+
+struct worktree_apply_result {
+  bool ok = false;
+  std::string patch_applied;
+  std::string error;
+};
+
+// Atomically validate and apply uncommitted changes (including newly created files)
+// from an isolated Swarm git worktree back onto `repo_root` without polluting git history.
+[[nodiscard]] inline worktree_apply_result apply_swarm_worktree(
+    const std::filesystem::path &repo_root, const worktree_handle &wt,
+    const std::filesystem::path &scratch_dir = {}) {
+  worktree_apply_result out;
+  if (!wt.ok || wt.path.empty()) {
+    out.error = "invalid worktree handle";
+    return out;
+  }
+  // Register intent-to-add for untracked files so `git diff HEAD` includes them cleanly.
+  (void)run_argv_capture({"git", "-C", wt.path.string(), "add", "-N", "."});
+  const auto diff = run_argv_capture({"git", "-C", wt.path.string(), "diff", "--binary", "HEAD"});
+  if (diff.exit_code != 0) {
+    out.error = diff.output.empty() ? "git diff failed in worktree" : diff.output;
+    return out;
+  }
+  if (diff.output.empty()) {
+    out.ok = true;
+    return out;
+  }
+
+  std::error_code ec;
+  const std::filesystem::path base_tmp =
+      scratch_dir.empty() ? std::filesystem::temp_directory_path(ec) : scratch_dir;
+  std::filesystem::create_directories(base_tmp, ec);
+  const std::filesystem::path patch_file =
+      base_tmp / ("pchat_wt_" + (wt.worker_name.empty() ? "worker" : wt.worker_name) + ".patch");
+  {
+    std::ofstream ofs(patch_file, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      out.error = "failed to write temporary patch file";
+      return out;
+    }
+    ofs.write(diff.output.data(), static_cast<std::streamsize>(diff.output.size()));
+    if (!ofs.good()) {
+      out.error = "failed writing patch payload";
+      return out;
+    }
+  }
+
+  const auto chk = run_argv_capture(
+      {"git", "-C", repo_root.string(), "apply", "--check", "--whitespace=nowarn",
+       patch_file.string()});
+  if (chk.exit_code != 0) {
+    std::filesystem::remove(patch_file, ec);
+    out.error = "patch conflict check failed: " + chk.output;
+    return out;
+  }
+
+  const auto app = run_argv_capture(
+      {"git", "-C", repo_root.string(), "apply", "--whitespace=nowarn", patch_file.string()});
+  std::filesystem::remove(patch_file, ec);
+  if (app.exit_code != 0) {
+    out.error = "git apply failed: " + app.output;
+    return out;
+  }
+  out.ok = true;
+  out.patch_applied = diff.output;
+  return out;
 }
 
 }  // namespace pchat::agent::workspace

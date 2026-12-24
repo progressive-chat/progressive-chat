@@ -28,6 +28,18 @@ struct link_preview {
   bool embedded_encrypted = false;  // MSC4095 client-side preview.
 };
 
+struct media_attachment {
+  std::string mxc_url;
+  std::string filename;
+  std::string mimetype;
+  std::string blurhash;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint64_t size_bytes = 0;
+  bool encrypted = false;
+  std::string encrypted_file_json;  // Raw Matrix Spec v2 EncryptedFile JSON
+};
+
 struct agent_tool_trace {
   std::string call_id;
   std::string tool_name;
@@ -84,6 +96,7 @@ struct timeline_event {
   std::vector<reaction_group> reactions;
   std::vector<edit_revision> edit_history;  // AyuGram / mux style edit history
   std::vector<link_preview> previews;
+  std::optional<media_attachment> attachment;
   std::optional<agent_turn_meta> agent_meta;
 };
 

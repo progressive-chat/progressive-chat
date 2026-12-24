@@ -126,6 +126,31 @@ struct e2ee_confirm_sas {
 struct init_noninvasive_workspace {};
 struct dismiss_agents_md_hint {};
 
+struct toggle_rooms_panel {};
+struct directory_refresh {};
+struct directory_join_room {
+  std::string room_id_or_alias;
+  std::string display_name;
+};
+struct directory_create_e2ee_room {
+  std::string name;
+};
+struct worktree_apply {
+  std::string worker_name;
+};
+struct worktree_discard {
+  std::string worker_name;
+};
+struct term_run_toolchain_check {};
+struct fetch_media_attachment {
+  core::room_id room;
+  std::string event_id;
+  std::string mxc_url;
+  std::string filename;
+  std::string mimetype;
+  std::string encrypted_file_json;
+};
+
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
                              cycle_proxy_mode, cycle_surface_mode, cycle_accent, cycle_harness,
@@ -139,7 +164,10 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              call_toggle_video, approve_pending_tool, deny_pending_tool,
                              toggle_reaction, toggle_swarm_panel, swarm_spawn_demo,
                              ecosystem_ping_applet, e2ee_start_sas, e2ee_confirm_sas,
-                             init_noninvasive_workspace, dismiss_agents_md_hint>;
+                             init_noninvasive_workspace, dismiss_agents_md_hint,
+                             toggle_rooms_panel, directory_refresh, directory_join_room,
+                             directory_create_e2ee_room, worktree_apply, worktree_discard,
+                             term_run_toolchain_check, fetch_media_attachment>;
 
 class request_queue {
  public:

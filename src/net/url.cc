@@ -64,6 +64,36 @@ struct parsed_url {
   return out;
 }
 
+[[nodiscard]] inline std::string url_decode(std::string_view input, bool plus_as_space = false) {
+  auto hex_val = [](char c) noexcept -> int {
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    if (c >= 'a' && c <= 'f')
+      return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F')
+      return 10 + (c - 'A');
+    return -1;
+  };
+  std::string out;
+  out.reserve(input.size());
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    if (input[i] == '%' && i + 2 < input.size()) {
+      const int hi = hex_val(input[i + 1]);
+      const int lo = hex_val(input[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    } else if (plus_as_space && input[i] == '+') {
+      out.push_back(' ');
+      continue;
+    }
+    out.push_back(input[i]);
+  }
+  return out;
+}
+
 [[nodiscard]] inline parsed_url parse_url(std::string_view raw) {
   parsed_url out;
   const std::size_t scheme_end = raw.find("://");

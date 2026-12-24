@@ -188,6 +188,7 @@ add_library(pchat_proto STATIC)
 target_sources(pchat_proto PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/proto/matrix/matrix.cc
         src/proto/matrix/client.cc
+        src/proto/matrix/oidc.cc
         src/proto/matrix/rtc.cc
         src/proto/matrix/media.cc
         src/proto/irc/irc.cc
@@ -197,6 +198,9 @@ target_sources(pchat_proto PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
 target_compile_features(pchat_proto PUBLIC cxx_std_26)
 target_compile_options(pchat_proto PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_proto PUBLIC pchat_core pchat_crypto pchat_net)
+if(WIN32)
+  target_link_libraries(pchat_proto PRIVATE ws2_32)
+endif()
 
 add_library(pchat_agent STATIC)
 target_sources(pchat_agent PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
