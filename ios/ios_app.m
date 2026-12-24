@@ -144,7 +144,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 
   self.composerField = [[UITextField alloc] init];
   self.composerField.translatesAutoresizingMaskIntoConstraints = NO;
-  self.composerField.placeholder = @"Message or /help, /login, /e2ee, /call, /irc, /xmpp, /radio...";
+  self.composerField.placeholder = @"Message or /help, /login, /e2ee backup, /compact, /workspace init...";
   self.composerField.font = [UIFont systemFontOfSize:15.0];
   self.composerField.returnKeyType = UIReturnKeySend;
   self.composerField.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -361,15 +361,66 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   pchat_ios_haptic_light();
   const char *ver = pchat_ios_core_version();
   const char *diag = pchat_ios_run_e2ee_diagnostics();
-  NSString *msg = [NSString stringWithFormat:@"%s\n\n%s", ver ? ver : "", diag ? diag : ""];
+  const char *accts = pchat_ios_accounts_summary();
+  NSString *msg = [NSString stringWithFormat:@"%s\n\n%s\n%s", ver ? ver : "", diag ? diag : "",
+                                             accts ? accts : ""];
   UIAlertController *alert =
-      [UIAlertController alertControllerWithTitle:@"Pure C++26 E2EE + OpenSSL 3.5.8"
+      [UIAlertController alertControllerWithTitle:@"Pure C++26 E2EE + Transport"
                                           message:msg
                                    preferredStyle:UIAlertControllerStyleAlert];
-  [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+  [alert addAction:[UIAlertAction actionWithTitle:@"Verify SAS v1"
                                             style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onStartSAS];
+                                          }]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Cycle Proxy (Direct/Tor/SOCKS5/I2P)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            pchat_ios_cycle_proxy();
+                                            [self refreshUI];
+                                          }]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Setup AGENTS.md Workspace"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            pchat_ios_init_agents_workspace();
+                                            [self refreshUI];
+                                          }]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Close"
+                                            style:UIAlertActionStyleCancel
                                           handler:nil]];
   [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)onStartSAS {
+  const char *preview = pchat_ios_run_sas_step(-1);
+  NSString *msg = [NSString
+      stringWithFormat:@"Compare these 7 emojis & decimals with peer:\n\n%s",
+                       preview ? preview : ""];
+  UIAlertController *sasAlert =
+      [UIAlertController alertControllerWithTitle:@"Matrix SAS v1 Verification"
+                                          message:msg
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [sasAlert addAction:[UIAlertAction actionWithTitle:@"They Match! (Cross-Sign)"
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *action) {
+                                               (void)action;
+                                               pchat_ios_run_sas_step(1);
+                                               [self refreshUI];
+                                             }]];
+  [sasAlert addAction:[UIAlertAction actionWithTitle:@"Mismatch (Blacklist)"
+                                               style:UIAlertActionStyleDestructive
+                                             handler:^(UIAlertAction *action) {
+                                               (void)action;
+                                               pchat_ios_run_sas_step(0);
+                                               [self refreshUI];
+                                             }]];
+  [sasAlert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                               style:UIAlertActionStyleCancel
+                                             handler:nil]];
+  [self presentViewController:sasAlert animated:YES completion:nil];
 }
 
 - (void)onRadioPlayToggle {

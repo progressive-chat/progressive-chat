@@ -462,4 +462,101 @@ struct encrypted_attachment {
                           std::span<const std::uint8_t, 16>(iv->data(), 16), ciphertext);
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 34: Matrix Server-Side Key Backup
+// (m.megolm_backup.v1.curve25519-aes-sha2: ephemeral X25519 + HKDF-SHA256 +
+// AES-256-CBC + 8-byte truncated HMAC-SHA256)
+// ---------------------------------------------------------------------------
+
+struct megolm_backup_ciphertext {
+  std::string ephemeral_b64;
+  std::string ciphertext_b64;
+  std::string mac_b64;
+};
+
+// Deterministically derive a Curve25519 backup keypair from a 32-byte SSSS recovery key.
+[[nodiscard]] inline x25519_keypair megolm_backup_keypair_from_secret(
+    std::span<const std::uint8_t, 32> raw_secret) noexcept {
+  x25519_keypair kp{};
+  std::copy(raw_secret.begin(), raw_secret.end(), kp.secret.begin());
+  kp.secret[0] &= 248u;
+  kp.secret[31] = static_cast<std::uint8_t>((kp.secret[31] & 127u) | 64u);
+  kp.public_key = x25519_public_from_secret(kp.secret);
+  return kp;
+}
+
+[[nodiscard]] inline std::optional<megolm_backup_ciphertext> encrypt_megolm_backup_session(
+    std::span<const std::uint8_t, 32> backup_public_key, std::string_view session_data_json) {
+  const x25519_keypair eph = generate_x25519_keypair();
+  const auto shared = x25519_ecdh(eph.secret, backup_public_key);
+  if (!shared)
+    return std::nullopt;
+
+  // Matrix Spec: HKDF-SHA256 with empty salt and empty info -> 80 bytes (32B AES, 32B MAC, 16B IV).
+  const byte_vec okm = hkdf_sha256({}, *shared, {}, 80);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::array<std::uint8_t, 16> iv{};
+  std::copy_n(okm.begin(), 32, aes_key.begin());
+  std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+  std::copy_n(okm.begin() + 64, 16, iv.begin());
+
+  const std::span<const std::uint8_t> pt(
+      reinterpret_cast<const std::uint8_t *>(session_data_json.data()), session_data_json.size());
+  const byte_vec ct = aes256_cbc_encrypt(aes_key, iv, pt);
+  const sha256_digest full_mac = hmac_sha256(mac_key, ct);
+  const std::span<const std::uint8_t> mac8(full_mac.data(), 8);
+
+  secure_zero(aes_key);
+  secure_zero(mac_key);
+  return megolm_backup_ciphertext{
+      base64_encode(eph.public_key, false),
+      base64_encode(ct, false),
+      base64_encode(mac8, false),
+  };
+}
+
+[[nodiscard]] inline std::optional<std::string> decrypt_megolm_backup_session(
+    std::span<const std::uint8_t, 32> backup_secret_key, const megolm_backup_ciphertext &enc) {
+  const auto eph = base64_decode(enc.ephemeral_b64);
+  const auto ct = base64_decode(enc.ciphertext_b64);
+  const auto mac = base64_decode(enc.mac_b64);
+  if (!eph || eph->size() != 32 || !ct || ct->empty() || !mac || mac->size() != 8)
+    return std::nullopt;
+
+  key32 sec{};
+  std::copy(backup_secret_key.begin(), backup_secret_key.end(), sec.begin());
+  sec[0] &= 248u;
+  sec[31] = static_cast<std::uint8_t>((sec[31] & 127u) | 64u);
+
+  const auto shared =
+      x25519_ecdh(sec, std::span<const std::uint8_t, 32>(eph->data(), 32));
+  secure_zero(sec);
+  if (!shared)
+    return std::nullopt;
+
+  const byte_vec okm = hkdf_sha256({}, *shared, {}, 80);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::array<std::uint8_t, 16> iv{};
+  std::copy_n(okm.begin(), 32, aes_key.begin());
+  std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+  std::copy_n(okm.begin() + 64, 16, iv.begin());
+
+  const sha256_digest full_mac = hmac_sha256(mac_key, *ct);
+  const std::span<const std::uint8_t> expected8(full_mac.data(), 8);
+  if (!constant_time_equal(expected8, *mac)) {
+    secure_zero(aes_key);
+    secure_zero(mac_key);
+    return std::nullopt;
+  }
+
+  const auto pt = aes256_cbc_decrypt(aes_key, iv, *ct);
+  secure_zero(aes_key);
+  secure_zero(mac_key);
+  if (!pt)
+    return std::nullopt;
+  return std::string(reinterpret_cast<const char *>(pt->data()), pt->size());
+}
+
 }  // namespace pchat::crypto::e2ee

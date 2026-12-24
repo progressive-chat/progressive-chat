@@ -71,6 +71,16 @@ class program {
     wm_.apply_chat_agent_radio_preset("!prog:matrix", "agent:pchat-core");
     rt_.ensure_e2ee_identity();
     rt_.ensure_cordis_defaults();
+    if (rt_.accounts.count() == 0) {
+      rt_.accounts.upsert({"primary", core::protocol_kind::matrix, "https://matrix.org",
+                           "@anton:progressive.chat", {}, {}, false});
+      net::proxy_config tor_p{};
+      tor_p.kind = core::transport_proxy_kind::tor;
+      tor_p.proxy_host = "127.0.0.1";
+      tor_p.proxy_port = 9050;
+      rt_.accounts.upsert({"onion", core::protocol_kind::matrix, "http://matrix.onion",
+                           "@anon:onion", {}, tor_p, false});
+    }
     broadcast_ecosystem_theme();
     rt_.refresh_banner();
     sync_scene();
@@ -133,7 +143,9 @@ class program {
   bool e2ee_panel_open_ = false;
   bool swarm_panel_open_ = false;
   bool rooms_panel_open_ = false;
+  bool accounts_panel_open_ = false;
   std::uint32_t demo_worker_seq_ = 1;
+  std::uint32_t quick_acct_seq_ = 1;
   float width_ = 1200.0f;
   float height_ = 760.0f;
   std::uint64_t next_event_seq_ = 100;
@@ -576,6 +588,29 @@ class program {
                         " device(s) (blocked=" + std::to_string(ks.blocked_devices) +
                         ", mitm_blocked=" + std::to_string(ks.mitm_blocked) + ").");
               },
+              [this](const runtime::ev_matrix_key_backup_done &kb) {
+                if (!kb.version.empty())
+                  rt_.key_backup_version = kb.version;
+                if (!kb.restored_keys.empty())
+                  rt_.megolm.restore_inbound_keys(kb.restored_keys);
+                if (!kb.error.empty()) {
+                  append_system_notice(kb.reply_room, "Matrix Key Backup error: " + kb.error);
+                  return;
+                }
+                if (kb.op == runtime::key_backup_op::create_version) {
+                  append_system_notice(kb.reply_room,
+                                       "Created Matrix Key Backup version " + kb.version + ".");
+                } else if (kb.op == runtime::key_backup_op::upload_all) {
+                  append_system_notice(kb.reply_room,
+                                       "Backed up " + std::to_string(kb.keys_uploaded) +
+                                           " Megolm room key(s) to version " + kb.version + ".");
+                } else {
+                  append_system_notice(kb.reply_room,
+                                       "Restored " + std::to_string(kb.keys_restored) +
+                                           " Megolm room key(s) from backup v" + kb.version +
+                                           " (failed=" + std::to_string(kb.keys_failed) + ").");
+                }
+              },
           },
           ev);
     }
@@ -806,6 +841,57 @@ class program {
                            : ("Workspace init error: " + res.error));
               },
               [&](const dismiss_agents_md_hint &) { rt_.agents_md_hint_dismissed = true; },
+              [&](const toggle_accounts_panel &) { accounts_panel_open_ = !accounts_panel_open_; },
+              [&](const switch_account_profile &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto reply = runtime::handle_slash_command(
+                    "/account switch " + r.alias, target, store_, rt_, worker_, &wm_);
+                if (reply.handled)
+                  append_system_notice(target, reply.message);
+              },
+              [&](const add_quick_account_profile &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const std::string alias =
+                    (r.protocol == core::protocol_kind::irc ? "irc-" : "tor-") +
+                    std::to_string(quick_acct_seq_++);
+                const std::string cmd =
+                    (r.protocol == core::protocol_kind::irc)
+                        ? ("/account add " + alias + " irc irc.libera.chat pchat_" +
+                           std::to_string(quick_acct_seq_))
+                        : ("/account add " + alias + " matrix http://matrix.onion @user" +
+                           std::to_string(quick_acct_seq_) + ":onion" +
+                           (r.use_tor ? " tor" : ""));
+                const auto reply =
+                    runtime::handle_slash_command(cmd, target, store_, rt_, worker_, &wm_);
+                if (reply.handled)
+                  append_system_notice(target, reply.message);
+              },
+              [&](const e2ee_backup_upload &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto reply = runtime::handle_slash_command("/e2ee backup upload", target,
+                                                                 store_, rt_, worker_, &wm_);
+                if (reply.handled)
+                  append_system_notice(target, reply.message);
+              },
+              [&](const e2ee_backup_restore &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto reply = runtime::handle_slash_command("/e2ee backup restore", target,
+                                                                 store_, rt_, worker_, &wm_);
+                if (reply.handled)
+                  append_system_notice(target, reply.message);
+              },
+              [&](const e2ee_xsign_upload &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto reply = runtime::handle_slash_command("/e2ee xsign upload", target,
+                                                                 store_, rt_, worker_, &wm_);
+                if (reply.handled)
+                  append_system_notice(target, reply.message);
+              },
               [&](const toggle_rooms_panel &) { rooms_panel_open_ = !rooms_panel_open_; },
               [&](const directory_refresh &) {
                 const core::room_id target =
@@ -1314,9 +1400,32 @@ class program {
       }
     }
 
+    ui::accounts_panel_view accts_view;
+    accts_view.visible = accounts_panel_open_;
+    if (accts_view.visible) {
+      accts_view.active_summary =
+          "Active: " + (rt_.accounts.active_alias().empty() ? "none" : rt_.accounts.active_alias()) +
+          " | " + rt_.status_banner;
+      for (const auto &[alias, prof] : rt_.accounts.entries()) {
+        std::string plbl = "Direct";
+        switch (prof.proxy.kind) {
+          case core::transport_proxy_kind::direct: plbl = "Direct"; break;
+          case core::transport_proxy_kind::http: plbl = "HTTP"; break;
+          case core::transport_proxy_kind::socks5: plbl = "SOCKS5"; break;
+          case core::transport_proxy_kind::tor: plbl = "Tor"; break;
+          case core::transport_proxy_kind::i2p: plbl = "I2P"; break;
+          case core::transport_proxy_kind::yggdrasil: plbl = "Ygg"; break;
+        }
+        accts_view.accounts.push_back({alias, std::string(core::protocol_badge(prof.protocol)),
+                                       prof.username, std::move(plbl),
+                                       alias == rt_.accounts.active_alias()});
+      }
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
-                       tview, dview, aview, sview, rdir, media_badges, decoded_media_images_,
-                       agents_hint_text, rt_.i18n, drawer_open_, width_, height_, &requests_);
+                       tview, dview, aview, sview, rdir, accts_view, media_badges,
+                       decoded_media_images_, agents_hint_text, rt_.i18n, drawer_open_, width_,
+                       height_, &requests_);
   }
 };
 

@@ -302,11 +302,14 @@ struct workspace_snapshot {
   std::string accounts_json;
   std::string swarm_json;
   std::string agent_workspace_root;
+  std::string hermes_memory_json;
+  std::string agent_log_jsonl;
+  std::string matrix_key_backup_version;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
   core::json::object root;
-  root.insert_or_assign("schema", core::json::value(2));
+  root.insert_or_assign("schema", core::json::value(3));
   root.insert_or_assign("matrix_homeserver", core::json::value(s.matrix_homeserver));
   root.insert_or_assign("matrix_user", core::json::value(s.matrix_user));
   root.insert_or_assign("matrix_device_id", core::json::value(s.matrix_device_id));
@@ -343,6 +346,10 @@ struct workspace_snapshot {
   root.insert_or_assign("accounts_json", core::json::value(s.accounts_json));
   root.insert_or_assign("swarm_json", core::json::value(s.swarm_json));
   root.insert_or_assign("agent_workspace_root", core::json::value(s.agent_workspace_root));
+  root.insert_or_assign("hermes_memory_json", core::json::value(s.hermes_memory_json));
+  root.insert_or_assign("agent_log_jsonl", core::json::value(s.agent_log_jsonl));
+  root.insert_or_assign("matrix_key_backup_version",
+                        core::json::value(s.matrix_key_backup_version));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -391,6 +398,9 @@ struct workspace_snapshot {
   s.accounts_json = std::string(doc->string_at("accounts_json", ""));
   s.swarm_json = std::string(doc->string_at("swarm_json", ""));
   s.agent_workspace_root = std::string(doc->string_at("agent_workspace_root", ""));
+  s.hermes_memory_json = std::string(doc->string_at("hermes_memory_json", ""));
+  s.agent_log_jsonl = std::string(doc->string_at("agent_log_jsonl", ""));
+  s.matrix_key_backup_version = std::string(doc->string_at("matrix_key_backup_version", ""));
   return s;
 }
 
