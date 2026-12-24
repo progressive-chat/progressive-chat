@@ -160,8 +160,9 @@ class ecosystem_host {
         ipc_applets_.contains(info.applet_id)) {
       return false;
     }
+    const std::string key = info.applet_id;
     info.is_ipc_external = true;
-    ipc_applets_.insert_or_assign(info.applet_id, ipc_slot{std::move(info), std::move(endpoint)});
+    ipc_applets_.insert_or_assign(key, ipc_slot{std::move(info), std::move(endpoint)});
     return true;
   }
 
