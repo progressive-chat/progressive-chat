@@ -1329,6 +1329,36 @@ class program {
                                                  ? ("Ecosystem " + r.applet_id + " OK: " + resp.result_json)
                                                  : ("Ecosystem error: " + resp.error));
               },
+              [&](const accept_invite_req &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto rep = runtime::handle_slash_command(
+                    "/accept " + r.room_id, target, store_, rt_, worker_, &wm_);
+                if (rep.handled && !rep.message.empty())
+                  append_system_notice(target, rep.message);
+              },
+              [&](const reject_invite_req &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto rep = runtime::handle_slash_command(
+                    "/reject " + r.room_id, target, store_, rt_, worker_, &wm_);
+                if (rep.handled && !rep.message.empty())
+                  append_system_notice(target, rep.message);
+              },
+              [&](const clear_thread_filter &) { store_.active_thread.reset(); },
+              [&](const select_folder_req &r) { store_.active_folder = r.folder; },
+              [&](const jump_to_room_req &r) {
+                if (store_.find_room(r.room.value)) {
+                  store_.active_room = r.room;
+                } else {
+                  const core::room_id target =
+                      store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                  const auto rep = runtime::handle_slash_command(
+                      "/join " + r.room.value, target, store_, rt_, worker_, &wm_);
+                  if (rep.handled && !rep.message.empty())
+                    append_system_notice(target, rep.message);
+                }
+              },
           },
           req);
     }
@@ -1563,8 +1593,8 @@ class program {
 
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
                        tview, dview, aview, sview, rdir, accts_view, sbox_view, media_badges,
-                       decoded_media_images_, agents_hint_text, rt_.i18n, drawer_open_, width_,
-                       height_, &requests_);
+                       decoded_media_images_, rt_.custom_emoji_shortcodes, agents_hint_text,
+                       rt_.i18n, drawer_open_, width_, height_, &requests_);
   }
 };
 

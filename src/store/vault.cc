@@ -383,6 +383,9 @@ struct workspace_snapshot {
   // Milestone 43 & 44 (Vault v4 extensions): persistent offline outbox & browser multi-tab history.
   std::string outbox_json;
   std::string browser_tabs_json;
+  // Milestone 47 (Vault v4 extensions): Matrix ignored users & Voyage custom room folders/tags.
+  std::string ignored_users_json;
+  std::string folders_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -435,6 +438,8 @@ struct workspace_snapshot {
   root.insert_or_assign("session_vault_path", core::json::value(s.session_vault_path));
   root.insert_or_assign("outbox_json", core::json::value(s.outbox_json));
   root.insert_or_assign("browser_tabs_json", core::json::value(s.browser_tabs_json));
+  root.insert_or_assign("ignored_users_json", core::json::value(s.ignored_users_json));
+  root.insert_or_assign("folders_json", core::json::value(s.folders_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -493,6 +498,8 @@ struct workspace_snapshot {
   s.session_vault_path = std::string(doc->string_at("session_vault_path", ""));
   s.outbox_json = std::string(doc->string_at("outbox_json", ""));
   s.browser_tabs_json = std::string(doc->string_at("browser_tabs_json", ""));
+  s.ignored_users_json = std::string(doc->string_at("ignored_users_json", ""));
+  s.folders_json = std::string(doc->string_at("folders_json", ""));
   return s;
 }
 

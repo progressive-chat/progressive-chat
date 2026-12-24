@@ -172,6 +172,19 @@ struct search_set_query {
 struct export_active_room {
   bool as_text = false;
 };
+struct accept_invite_req {
+  std::string room_id;
+};
+struct reject_invite_req {
+  std::string room_id;
+};
+struct clear_thread_filter {};
+struct select_folder_req {
+  std::optional<std::string> folder;
+};
+struct jump_to_room_req {
+  core::room_id room;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -194,7 +207,9 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              switch_account_profile,
                              add_quick_account_profile, e2ee_backup_upload, e2ee_backup_restore,
                              e2ee_xsign_upload, e2ee_ssss_upload, e2ee_ssss_restore,
-                             toggle_search_panel, search_set_query, export_active_room>;
+                             toggle_search_panel, search_set_query, export_active_room,
+                             accept_invite_req, reject_invite_req, clear_thread_filter,
+                             select_folder_req, jump_to_room_req>;
 
 class request_queue {
  public:

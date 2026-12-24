@@ -190,6 +190,7 @@ struct room_summary {
   encryption_state encryption = encryption_state::none;
   notification_level notifications = notification_level::all_messages;
   std::vector<space_id> parent_spaces;
+  std::vector<std::string> tags;  // Matrix m.tag keys (m.favourite, m.lowpriority, u.<folder>)
   std::vector<event_id> pinned_events;
   std::vector<std::string> typing_users;
   std::map<std::string, std::string, std::less<>> members;  // user_id -> display_name
@@ -199,6 +200,10 @@ struct room_summary {
   std::string harness_profile;
   std::uint32_t context_used_tokens = 0;
   std::uint32_t context_limit_tokens = 200'000;
+
+  [[nodiscard]] bool has_tag(std::string_view tag) const noexcept {
+    return std::ranges::find(tags, tag) != tags.end();
+  }
 };
 
 struct account_profile {
@@ -251,12 +256,15 @@ struct chat_store {
   std::vector<space_node> spaces;
   std::vector<room_summary> rooms;
   std::vector<pending_invite> pending_invites;
+  std::set<std::string, std::less<>> ignored_users;   // Matrix m.ignored_user_list
+  std::set<std::string, std::less<>> custom_folders;  // Voyage custom folders (u.<name>)
   std::map<std::string, std::vector<timeline_event>, std::less<>> timelines;
   std::map<std::string, std::string, std::less<>> drafts;
   std::vector<timeline_event> offline_outbox;
   std::optional<room_id> active_room;
   std::optional<thread_id> active_thread;
   std::optional<space_id> active_space;
+  std::optional<std::string> active_folder;
   std::optional<account_id> active_account_filter;
   moment last_list_refresh_ts = 0;
 
@@ -266,22 +274,76 @@ struct chat_store {
     return r.account == *active_account_filter;
   }
 
+  [[nodiscard]] bool room_visible_for_folder(const room_summary &r) const noexcept {
+    if (!active_folder || active_folder->empty())
+      return true;
+    if (*active_folder == "favourite" || *active_folder == "fav")
+      return r.favourite || r.has_tag("m.favourite");
+    if (*active_folder == "direct" || *active_folder == "dm")
+      return r.kind == room_kind::direct;
+    if (*active_folder == "lowpriority")
+      return r.low_priority || r.has_tag("m.lowpriority");
+    const std::string utag =
+        active_folder->starts_with("u.") ? *active_folder : ("u." + *active_folder);
+    return r.has_tag(utag);
+  }
+
+  [[nodiscard]] bool room_visible_for_filter(const room_summary &r) const noexcept {
+    if (!room_visible_for_account(r))
+      return false;
+    if (!room_visible_for_folder(r))
+      return false;
+    if (active_space) {
+      bool in_space = false;
+      for (const auto &ps : r.parent_spaces)
+        if (ps == *active_space)
+          in_space = true;
+      if (!in_space)
+        return false;
+    }
+    return true;
+  }
+
   [[nodiscard]] std::vector<const room_summary *> filtered_rooms() const {
     std::vector<const room_summary *> out;
     for (const auto &r : rooms) {
-      if (!room_visible_for_account(r))
-        continue;
-      if (active_space) {
-        bool in_space = false;
-        for (const auto &ps : r.parent_spaces)
-          if (ps == *active_space)
-            in_space = true;
-        if (!in_space)
-          continue;
-      }
-      out.push_back(&r);
+      if (room_visible_for_filter(r))
+        out.push_back(&r);
     }
     return out;
+  }
+
+  void set_room_tag(std::string_view rid, std::string_view tag, bool present) {
+    auto *r = find_room(rid);
+    if (!r || tag.empty())
+      return;
+    if (present) {
+      if (!r->has_tag(tag))
+        r->tags.emplace_back(tag);
+      if (tag == "m.favourite")
+        r->favourite = true;
+      else if (tag == "m.lowpriority")
+        r->low_priority = true;
+      else if (tag.starts_with("u.") && tag.size() > 2)
+        custom_folders.emplace(tag.substr(2));
+    } else {
+      std::erase_if(r->tags, [&](const std::string &t) { return t == tag; });
+      if (tag == "m.favourite")
+        r->favourite = false;
+      else if (tag == "m.lowpriority")
+        r->low_priority = false;
+    }
+  }
+
+  void ignore_user(std::string uid) {
+    if (!uid.empty())
+      ignored_users.insert(std::move(uid));
+  }
+
+  bool unignore_user(std::string_view uid) { return ignored_users.erase(std::string(uid)) > 0; }
+
+  [[nodiscard]] bool is_ignored(std::string_view uid) const noexcept {
+    return ignored_users.contains(uid);
   }
 
   [[nodiscard]] std::uint32_t unread_for_account(std::string_view acct_id) const noexcept {
@@ -421,6 +483,8 @@ struct chat_store {
   }
 
   void append_event(timeline_event ev) {
+    if (!ev.outgoing && !ev.sender.empty() && ignored_users.contains(ev.sender.value))
+      return;  // Suppress messages from users in Matrix m.ignored_user_list.
     const std::string key = ev.room.value;
     auto &tl = timelines[key];
     if (!ev.id.empty()) {
