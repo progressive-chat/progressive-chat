@@ -220,4 +220,206 @@ struct encrypted_attachment {
   return req;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 31: Pure C++26 Image Header Inspector & In-Memory E2EE Media Cache
+// ---------------------------------------------------------------------------
+
+struct image_dimensions {
+  std::string format_label = "BIN";  // PNG, JPEG, GIF, or BIN
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  bool is_image = false;
+};
+
+// Inspect PNG (IHDR), JPEG (SOF0..SOF3), or GIF (GIF87a/89a) dimensions without external codecs.
+[[nodiscard]] inline image_dimensions inspect_image_dimensions(
+    std::span<const std::uint8_t> bytes) {
+  image_dimensions out;
+  // PNG: 8-byte signature + IHDR chunk (width @ 16..19, height @ 20..23 big-endian)
+  if (bytes.size() >= 24 && bytes[0] == 0x89u && bytes[1] == 'P' && bytes[2] == 'N' &&
+      bytes[3] == 'G' && bytes[12] == 'I' && bytes[13] == 'H' && bytes[14] == 'D' &&
+      bytes[15] == 'R') {
+    out.format_label = "PNG";
+    out.width = (static_cast<std::uint32_t>(bytes[16]) << 24) |
+                (static_cast<std::uint32_t>(bytes[17]) << 16) |
+                (static_cast<std::uint32_t>(bytes[18]) << 8) |
+                static_cast<std::uint32_t>(bytes[19]);
+    out.height = (static_cast<std::uint32_t>(bytes[20]) << 24) |
+                 (static_cast<std::uint32_t>(bytes[21]) << 16) |
+                 (static_cast<std::uint32_t>(bytes[22]) << 8) |
+                 static_cast<std::uint32_t>(bytes[23]);
+    out.is_image = (out.width > 0 && out.height > 0);
+    return out;
+  }
+  // GIF: "GIF87a" or "GIF89a", little-endian width @ 6..7, height @ 8..9
+  if (bytes.size() >= 10 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' &&
+      bytes[3] == '8' && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a') {
+    out.format_label = "GIF";
+    out.width = static_cast<std::uint32_t>(bytes[6]) |
+                (static_cast<std::uint32_t>(bytes[7]) << 8);
+    out.height = static_cast<std::uint32_t>(bytes[8]) |
+                 (static_cast<std::uint32_t>(bytes[9]) << 8);
+    out.is_image = (out.width > 0 && out.height > 0);
+    return out;
+  }
+  // JPEG: 0xFF 0xD8 ... SOF0..SOF3 (0xC0..0xC3)
+  if (bytes.size() >= 4 && bytes[0] == 0xFFu && bytes[1] == 0xD8u) {
+    out.format_label = "JPEG";
+    std::size_t pos = 2;
+    while (pos + 4 <= bytes.size()) {
+      if (bytes[pos] != 0xFFu)
+        break;
+      while (pos < bytes.size() && bytes[pos] == 0xFFu)
+        ++pos;
+      if (pos >= bytes.size())
+        break;
+      const std::uint8_t marker = bytes[pos++];
+      if (marker == 0xD9u || marker == 0xDAu)
+        break;
+      if ((marker >= 0xD0u && marker <= 0xD7u) || marker == 0x01u)
+        continue;
+      if (pos + 2 > bytes.size())
+        break;
+      const std::size_t seg_len =
+          (static_cast<std::size_t>(bytes[pos]) << 8) | static_cast<std::size_t>(bytes[pos + 1]);
+      if (seg_len < 2 || pos + seg_len > bytes.size())
+        break;
+      if ((marker == 0xC0u || marker == 0xC1u || marker == 0xC2u || marker == 0xC3u) &&
+          seg_len >= 7) {
+        out.height = (static_cast<std::uint32_t>(bytes[pos + 3]) << 8) |
+                     static_cast<std::uint32_t>(bytes[pos + 4]);
+        out.width = (static_cast<std::uint32_t>(bytes[pos + 5]) << 8) |
+                    static_cast<std::uint32_t>(bytes[pos + 6]);
+        out.is_image = (out.width > 0 && out.height > 0);
+        return out;
+      }
+      pos += seg_len;
+    }
+  }
+  return out;
+}
+
+enum class media_cache_status : std::uint8_t {
+  pending = 0,
+  ready = 1,
+  failed = 2,
+};
+
+struct media_cache_entry {
+  std::string mxc_url;
+  std::string filename;
+  std::string mimetype;
+  std::string format_label = "BIN";
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  bool encrypted = false;
+  bool sha256_verified = false;
+  media_cache_status status = media_cache_status::pending;
+  std::string error;
+  crypto::byte_vec bytes;
+};
+
+// Bounded in-memory cache of fetched & decrypted Matrix media payloads.
+class media_cache {
+ public:
+  explicit media_cache(std::size_t max_entries = 64,
+                       std::size_t max_total_bytes = 32u * 1024u * 1024u)
+      : max_entries_(max_entries), max_total_bytes_(max_total_bytes) {}
+
+  void mark_pending(std::string_view mxc_url, std::string_view filename = {},
+                    std::string_view mimetype = {}, bool encrypted = false) {
+    const std::string key(mxc_url);
+    if (key.empty() || entries_.contains(key))
+      return;
+    media_cache_entry e;
+    e.mxc_url = key;
+    e.filename = std::string(filename);
+    e.mimetype = std::string(mimetype);
+    e.encrypted = encrypted;
+    e.status = media_cache_status::pending;
+    order_.push_back(key);
+    entries_.insert_or_assign(key, std::move(e));
+    evict_if_needed();
+  }
+
+  void put_ready(std::string_view mxc_url, std::string_view filename, std::string_view mimetype,
+                 crypto::byte_vec decrypted_bytes, bool encrypted, bool sha256_verified) {
+    const std::string key(mxc_url);
+    if (key.empty())
+      return;
+    if (auto it = entries_.find(key); it != entries_.end())
+      total_bytes_ -= it->second.bytes.size();
+    else
+      order_.push_back(key);
+
+    const auto dims = inspect_image_dimensions(decrypted_bytes);
+    media_cache_entry e;
+    e.mxc_url = key;
+    e.filename = std::string(filename);
+    e.mimetype = std::string(mimetype);
+    e.format_label = dims.format_label;
+    e.width = dims.width;
+    e.height = dims.height;
+    e.encrypted = encrypted;
+    e.sha256_verified = sha256_verified;
+    e.status = media_cache_status::ready;
+    total_bytes_ += decrypted_bytes.size();
+    e.bytes = std::move(decrypted_bytes);
+    entries_.insert_or_assign(key, std::move(e));
+    evict_if_needed();
+  }
+
+  void mark_failed(std::string_view mxc_url, std::string_view error) {
+    const std::string key(mxc_url);
+    if (key.empty())
+      return;
+    auto &e = entries_[key];
+    if (e.mxc_url.empty()) {
+      e.mxc_url = key;
+      order_.push_back(key);
+    }
+    total_bytes_ -= e.bytes.size();
+    e.bytes.clear();
+    e.status = media_cache_status::failed;
+    e.error = std::string(error);
+    evict_if_needed();
+  }
+
+  [[nodiscard]] const media_cache_entry *find(std::string_view mxc_url) const noexcept {
+    auto it = entries_.find(mxc_url);
+    return it == entries_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+  [[nodiscard]] std::size_t total_bytes() const noexcept { return total_bytes_; }
+
+  [[nodiscard]] std::string summary() const {
+    std::size_t ready = 0;
+    for (const auto &[_, e] : entries_)
+      if (e.status == media_cache_status::ready)
+        ++ready;
+    return "Media cache: " + std::to_string(ready) + "/" + std::to_string(entries_.size()) +
+           " ready (" + std::to_string(total_bytes_ / 1024u) + " KiB)";
+  }
+
+ private:
+  void evict_if_needed() {
+    while ((entries_.size() > max_entries_ || total_bytes_ > max_total_bytes_) &&
+           !order_.empty()) {
+      const std::string victim = order_.front();
+      order_.pop_front();
+      if (auto it = entries_.find(victim); it != entries_.end()) {
+        total_bytes_ -= it->second.bytes.size();
+        entries_.erase(it);
+      }
+    }
+  }
+
+  std::size_t max_entries_ = 64;
+  std::size_t max_total_bytes_ = 32u * 1024u * 1024u;
+  std::size_t total_bytes_ = 0;
+  std::deque<std::string> order_;
+  std::map<std::string, media_cache_entry, std::less<>> entries_;
+};
+
 }  // namespace pchat::proto::matrix::media

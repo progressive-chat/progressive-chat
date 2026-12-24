@@ -519,20 +519,10 @@ class sliding_sync_session {
               }
             }
             if (etype == "m.room.message") {
-              const auto *c = ev.find("content");
-              if (!c || !c->is_object())
-                continue;
-              core::timeline_event te;
-              te.id = core::event_id{std::string(ev.string_at("event_id", ""))};
-              te.room = core::room_id{rid};
-              te.sender = core::user_id{std::string(ev.string_at("sender", ""))};
-              te.sender_display_name = te.sender.value;
-              te.body = std::string(c->string_at("body", ""));
-              te.origin_server_ts = ev.int_at("origin_server_ts", 0);
-              te.outgoing = (te.sender.value == self_user_id);
-              te.delivery = core::delivery_state::synced;
-              store.append_event(std::move(te));
-              ++out.events_added;
+              if (auto parsed = parse_message_event(core::room_id{rid}, ev, self_user_id)) {
+                store.append_event(std::move(*parsed));
+                ++out.events_added;
+              }
             }
           }
         }
@@ -540,7 +530,7 @@ class sliding_sync_session {
       }
     }
 
-    // 4. Extensions (post-rooms): apply live typing indicators now that newly synced rooms exist.
+    // 4. Extensions (post-rooms): apply live typing indicators & read receipts now that newly synced rooms exist.
     if (const auto *exts = doc->find("extensions"); exts && exts->is_object()) {
       if (const auto *typ = exts->find("typing"); typ && typ->is_object()) {
         if (const auto *trooms = typ->find("rooms"); trooms && trooms->is_object()) {
@@ -552,6 +542,31 @@ class sliding_sync_session {
                   for (const auto &u : *uids->as_array())
                     if (u.is_string() && u.as_string() != self_user_id)
                       rs->typing_users.emplace_back(u.as_string());
+                }
+              }
+            }
+          }
+        }
+      }
+      if (!self_user_id.empty()) {
+        if (const auto *rcp = exts->find("receipts"); rcp && rcp->is_object()) {
+          if (const auto *rrooms = rcp->find("rooms"); rrooms && rrooms->is_object()) {
+            for (const auto &[rid, rev] : *rrooms->as_object()) {
+              auto *rs = store.find_room(rid);
+              const auto *c = rev.find("content");
+              if (!rs || !c || !c->is_object())
+                continue;
+              for (const auto &[ev_id, types_obj] : *c->as_object()) {
+                (void)ev_id;
+                if (!types_obj.is_object())
+                  continue;
+                for (const char *rk : {"m.read", "m.read.private"}) {
+                  if (const auto *users = types_obj.find(rk); users && users->is_object()) {
+                    if (users->find(self_user_id) != nullptr) {
+                      rs->unread_count = 0;
+                      rs->highlight_count = 0;
+                    }
+                  }
                 }
               }
             }
@@ -906,6 +921,183 @@ struct pkce_challenge {
              "&redirect_uri=" + net::url_encode(redirect_uri) + "&code=" + net::url_encode(code) +
              "&code_verifier=" + net::url_encode(code_verifier);
   return req;
+}
+
+// Milestone 30: MSC2966 OIDC Dynamic Client Registration, Token Refresh, Callback Parser & Whoami.
+struct oidc_token_result {
+  std::string access_token;
+  std::string refresh_token;
+  std::string token_type;
+  std::string id_token;
+  std::string scope;
+  std::int64_t expires_in_sec = 0;
+  bool ok = false;
+  std::string error;
+};
+
+struct oidc_callback_params {
+  std::string code;
+  std::string state;
+  std::string error;
+  std::string error_description;
+  bool ok = false;
+};
+
+struct whoami_result {
+  core::user_id user;
+  std::string device_id;
+  bool ok = false;
+  std::string error;
+};
+
+[[nodiscard]] inline net::http_request build_oidc_dynamic_register_request(
+    const oidc_metadata &meta, std::string_view redirect_uri,
+    std::string_view client_name = "Progressive Chat C++26",
+    std::string_view client_uri = "https://progressive.chat") {
+  json::array redirects;
+  redirects.emplace_back(std::string(redirect_uri));
+  json::array grants;
+  grants.emplace_back("authorization_code");
+  grants.emplace_back("refresh_token");
+  json::array resp_types;
+  resp_types.emplace_back("code");
+
+  json::object body;
+  body.insert_or_assign("client_name", json::value(std::string(client_name)));
+  body.insert_or_assign("client_uri", json::value(std::string(client_uri)));
+  body.insert_or_assign("application_type", json::value("native"));
+  body.insert_or_assign("token_endpoint_auth_method", json::value("none"));
+  body.insert_or_assign("redirect_uris", json::value(std::move(redirects)));
+  body.insert_or_assign("grant_types", json::value(std::move(grants)));
+  body.insert_or_assign("response_types", json::value(std::move(resp_types)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = meta.registration_endpoint;
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::optional<std::string> parse_oidc_client_id(
+    const net::http_response &resp) {
+  if (!resp.ok())
+    return std::nullopt;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const std::string_view cid = doc->string_at("client_id", "");
+  return cid.empty() ? std::nullopt : std::optional<std::string>(cid);
+}
+
+[[nodiscard]] inline net::http_request build_oidc_refresh_request(
+    std::string_view token_endpoint, std::string_view client_id, std::string_view refresh_token) {
+  net::http_request req;
+  req.method = "POST";
+  req.url = std::string(token_endpoint);
+  req.headers.push_back({"Content-Type", "application/x-www-form-urlencoded"});
+  req.body = "grant_type=refresh_token&client_id=" + net::url_encode(client_id) +
+             "&refresh_token=" + net::url_encode(refresh_token);
+  return req;
+}
+
+[[nodiscard]] inline oidc_token_result parse_oidc_token_response(const net::http_response &resp) {
+  oidc_token_result out;
+  if (!resp.ok()) {
+    out.error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
+    return out;
+  }
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object()) {
+    out.error = "invalid JSON in OIDC token response";
+    return out;
+  }
+  if (const std::string_view err = doc->string_at("error", ""); !err.empty()) {
+    out.error = std::string(err);
+    if (const std::string_view desc = doc->string_at("error_description", ""); !desc.empty())
+      out.error += ": " + std::string(desc);
+    return out;
+  }
+  out.access_token = std::string(doc->string_at("access_token", ""));
+  out.refresh_token = std::string(doc->string_at("refresh_token", ""));
+  out.token_type = std::string(doc->string_at("token_type", "Bearer"));
+  out.id_token = std::string(doc->string_at("id_token", ""));
+  out.scope = std::string(doc->string_at("scope", ""));
+  out.expires_in_sec = doc->int_at("expires_in", 0);
+  out.ok = !out.access_token.empty();
+  if (!out.ok)
+    out.error = "missing access_token in OIDC token response";
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_whoami_request(std::string_view homeserver_base,
+                                                            std::string_view access_token) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/account/whoami";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline whoami_result parse_whoami_response(const net::http_response &resp) {
+  whoami_result out;
+  if (!resp.ok()) {
+    out.error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
+    return out;
+  }
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object()) {
+    out.error = "invalid /account/whoami JSON";
+    return out;
+  }
+  out.user = core::user_id{std::string(doc->string_at("user_id", ""))};
+  out.device_id = std::string(doc->string_at("device_id", ""));
+  out.ok = !out.user.empty();
+  if (!out.ok)
+    out.error = "missing user_id in /account/whoami";
+  return out;
+}
+
+// Parse query parameters from an OIDC redirect target (e.g. "/callback?code=abc&state=xyz").
+[[nodiscard]] inline oidc_callback_params parse_oidc_callback_target(std::string_view target) {
+  oidc_callback_params out;
+  const std::size_t qpos = target.find('?');
+  if (qpos == std::string_view::npos) {
+    out.error = "missing query string in OIDC callback";
+    return out;
+  }
+  std::string_view query = target.substr(qpos + 1);
+  if (const std::size_t h = query.find('#'); h != std::string_view::npos)
+    query = query.substr(0, h);
+
+  std::size_t pos = 0;
+  while (pos <= query.size()) {
+    const std::size_t amp = query.find('&', pos);
+    const std::string_view pair =
+        amp == std::string_view::npos ? query.substr(pos) : query.substr(pos, amp - pos);
+    if (const std::size_t eq = pair.find('='); eq != std::string_view::npos) {
+      const std::string k = net::url_decode(pair.substr(0, eq), true);
+      const std::string v = net::url_decode(pair.substr(eq + 1), true);
+      if (k == "code")
+        out.code = v;
+      else if (k == "state")
+        out.state = v;
+      else if (k == "error")
+        out.error = v;
+      else if (k == "error_description")
+        out.error_description = v;
+    }
+    if (amp == std::string_view::npos)
+      break;
+    pos = amp + 1;
+  }
+  out.ok = out.error.empty() && !out.code.empty();
+  if (!out.ok && out.error.empty())
+    out.error = "missing authorization code in OIDC callback";
+  return out;
 }
 
 // MSC4108 QR Code Login binary payload ("MATRIX" + version=0x02 + mode + 32B X25519 pub + rendezvous).

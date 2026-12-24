@@ -226,11 +226,16 @@ struct message_row_node : scene::Node {
   nodes::Box<> bubble{0u};
   nodes::Box<> quote_bar{0u};
   nodes::Box<> code_card{0u};
+  nodes::Box<> media_card{0u};
+  nodes::Box<> media_swatch{0u};
   nodes::Text sender_line{"", 12.0f, 0u, true};
   nodes::Text trace_line{"", 11.5f, 0u, false};
   nodes::Text body_line{"", 14.0f, 0u, false};
   nodes::Text code_line{"", 11.5f, 0u, false};
+  nodes::Text media_title{"", 12.0f, 0u, true};
+  nodes::Text media_meta{"", 11.0f, 0u, false};
   nodes::Text meta_footer{"", 11.0f, 0u, false};
+  label_button media_btn{};
   label_button react_btn{};
 
   message_row_node() {
@@ -238,19 +243,23 @@ struct message_row_node : scene::Node {
     trace_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 22.0f});
     body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 24.0f});
     code_line.apply({.anchor = scene::anchor::kTopLeft, .x = 18.0f, .y = 48.0f});
+    media_title.apply({.anchor = scene::anchor::kTopLeft, .x = 58.0f, .y = 50.0f});
+    media_meta.apply({.anchor = scene::anchor::kTopLeft, .x = 58.0f, .y = 67.0f});
     meta_footer.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 44.0f});
   }
 
-  void sync(const theme::palette &pal, const core::timeline_event &ev, float y, float width,
-            app::request_queue *q) {
+  void sync(const theme::palette &pal, const core::timeline_event &ev,
+            const std::map<std::string, std::string, std::less<>> &media_badges, float y,
+            float width, app::request_queue *q) {
     const bool is_agent = (ev.kind == core::message_kind::agent_response);
     const bool has_trace = ev.agent_meta.has_value();
     const bool has_footer = ev.reply_to.has_value() || !ev.reactions.empty();
     const bool is_quote = ev.body.starts_with("> ");
     const std::size_t fence = ev.body.find("```");
     const bool has_code = (fence != std::string::npos);
+    const bool has_media = ev.attachment.has_value();
     const float row_h = (has_trace ? 76.0f : 56.0f) + (has_code ? 26.0f : 0.0f) +
-                        (has_footer ? 16.0f : 0.0f);
+                        (has_media ? 48.0f : 0.0f) + (has_footer ? 16.0f : 0.0f);
     const float margin = 12.0f;
     const float box_w = std::max(width - 2.0f * margin, 120.0f);
 
@@ -360,6 +369,72 @@ struct message_row_node : scene::Node {
       code_line.setVisible(false);
     }
 
+    const float media_y = code_y + (has_code ? 26.0f : 0.0f);
+    if (has_media) {
+      const auto &att = *ev.attachment;
+      const auto bit = media_badges.find(att.mxc_url);
+      const bool is_cached = (bit != media_badges.end());
+      media_card.apply({.anchor = scene::anchor::kTopLeft,
+                        .x = 12.0f,
+                        .y = media_y,
+                        .width = std::max(box_w - 24.0f, 110.0f),
+                        .height = 42.0f,
+                        .relativeSize = scene::axes::kNone,
+                        .cornerRadius = 6.0f,
+                        .background = pal.toolbar,
+                        .visible = true});
+      media_swatch.apply({.anchor = scene::anchor::kTopLeft,
+                          .x = 18.0f,
+                          .y = media_y + 6.0f,
+                          .width = 30.0f,
+                          .height = 30.0f,
+                          .relativeSize = scene::axes::kNone,
+                          .cornerRadius = 5.0f,
+                          .background = att.encrypted ? pal.thought_green : pal.accent,
+                          .visible = true});
+      std::string fname = att.filename.empty() ? att.mxc_url : att.filename;
+      if (fname.size() > 38)
+        fname = fname.substr(0, 35) + "...";
+      media_title.apply({.anchor = scene::anchor::kTopLeft, .x = 56.0f, .y = media_y + 6.0f});
+      media_title.setText(fname + (att.encrypted ? " [E2EE]" : ""));
+      media_title.setColour(pal.text_primary);
+      media_title.setVisible(true);
+
+      std::string meta = is_cached ? bit->second
+                                   : (att.mimetype.empty() ? std::string("Matrix media") : att.mimetype);
+      if (!is_cached && att.width > 0 && att.height > 0)
+        meta += " " + std::to_string(att.width) + "x" + std::to_string(att.height);
+      if (meta.size() > 46)
+        meta = meta.substr(0, 43) + "...";
+      media_meta.apply({.anchor = scene::anchor::kTopLeft, .x = 56.0f, .y = media_y + 23.0f});
+      media_meta.setText(meta);
+      media_meta.setColour(is_cached ? pal.thought_green : pal.text_secondary);
+      media_meta.setVisible(true);
+
+      if (box_w >= 220.0f) {
+        media_btn.sync(q,
+                       app::fetch_media_attachment{ev.room, ev.id.value, att.mxc_url, att.filename,
+                                                   att.mimetype, att.encrypted_file_json},
+                       {.anchor = scene::anchor::kTopRight,
+                        .origin = scene::anchor::kTopRight,
+                        .x = -18.0f,
+                        .y = media_y + 9.0f,
+                        .width = 62.0f,
+                        .height = 24.0f},
+                       is_cached ? "Cached" : (att.encrypted ? "Decrypt" : "Fetch"),
+                       is_cached ? pal.surface_raised : pal.accent_fill,
+                       is_cached ? pal.thought_green : pal.on_accent, 4.0f);
+      } else {
+        media_btn.setVisible(false);
+      }
+    } else {
+      media_card.setVisible(false);
+      media_swatch.setVisible(false);
+      media_title.setVisible(false);
+      media_meta.setVisible(false);
+      media_btn.setVisible(false);
+    }
+
     if (has_footer) {
       std::string foot;
       if (ev.reply_to)
@@ -371,7 +446,8 @@ struct message_row_node : scene::Node {
       }
       meta_footer.apply({.anchor = scene::anchor::kTopLeft,
                          .x = 12.0f,
-                         .y = (has_trace ? 60.0f : 46.0f) + (has_code ? 26.0f : 0.0f)});
+                         .y = (has_trace ? 60.0f : 46.0f) + (has_code ? 26.0f : 0.0f) +
+                              (has_media ? 48.0f : 0.0f)});
       meta_footer.setText(foot);
       meta_footer.setColour(pal.accent);
       meta_footer.setVisible(true);
@@ -386,11 +462,16 @@ struct message_row_node : scene::Node {
     f(bubble);
     f(quote_bar);
     f(code_card);
+    f(media_card);
+    f(media_swatch);
     f(sender_line);
     f(trace_line);
     f(body_line);
     f(code_line);
+    f(media_title);
+    f(media_meta);
     f(meta_footer);
+    f(media_btn);
     f(react_btn);
   }
 };
@@ -578,7 +659,22 @@ struct terminal_view {
 
 struct diff_view {
   std::string path;
+  std::string worktree_name;
   std::vector<std::string> lines;
+};
+
+struct directory_room_item {
+  std::string room_id;
+  std::string name;
+  std::string topic;
+  std::int64_t members = 0;
+};
+
+struct rooms_panel_view {
+  bool visible = false;
+  bool online = false;
+  std::string status_line;
+  std::vector<directory_room_item> rooms;
 };
 
 inline constexpr std::size_t kMaxCodeLines = 6;
@@ -590,6 +686,8 @@ struct wm_pane_node : scene::Node {
   nodes::Box<> focus_bar{0u};
   nodes::Text header_title{"", 12.5f, 0u, true};
   label_button btn_tab_cycle{};
+  label_button btn_add_term{};
+  label_button btn_add_diff{};
   label_button btn_add_web{};
   icon_button btn_split_h{icons::split_h()};
   icon_button btn_split_v{icons::split_v()};
@@ -606,7 +704,10 @@ struct wm_pane_node : scene::Node {
       nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
   };
   label_button term_demo_btn{};
+  label_button term_env_btn{};
   label_button term_clear_btn{};
+  label_button diff_apply_btn{};
+  label_button diff_discard_btn{};
   label_button radio_prev_btn{};
   label_button radio_play_btn{};
   label_button radio_next_btn{};
@@ -643,7 +744,10 @@ struct wm_pane_node : scene::Node {
     for (auto &cl : code_lines)
       cl.setVisible(false);
     term_demo_btn.setVisible(false);
+    term_env_btn.setVisible(false);
     term_clear_btn.setVisible(false);
+    diff_apply_btn.setVisible(false);
+    diff_discard_btn.setVisible(false);
     radio_prev_btn.setVisible(false);
     radio_play_btn.setVisible(false);
     radio_next_btn.setVisible(false);
@@ -660,6 +764,7 @@ struct wm_pane_node : scene::Node {
 
   void sync(const theme::palette &pal, const wm::computed_pane_rect &pane,
             const core::chat_store &store, const core::room_summary *active_room,
+            const std::map<std::string, std::string, std::less<>> &media_badges,
             const radio_view &radio, const browser_view &browser, const terminal_view &term,
             const diff_view &diff, const core::i18n::catalog &i18n, bool show_composer_reserve,
             app::request_queue *q) {
@@ -700,6 +805,28 @@ struct wm_pane_node : scene::Node {
                          tab_lbl, pal.surface_raised, pal.accent);
     } else {
       btn_tab_cycle.setVisible(false);
+    }
+
+    if (pane.bounds.w >= 390.0f) {
+      btn_add_term.sync(q, app::wm_add_terminal_tab{pane.pane_id},
+                        {.anchor = scene::anchor::kTopRight,
+                         .origin = scene::anchor::kTopRight,
+                         .x = -252.0f,
+                         .y = 6.0f,
+                         .width = 40.0f,
+                         .height = 22.0f},
+                        "Term", pal.surface_raised, pal.thought_green);
+      btn_add_diff.sync(q, app::wm_add_diff_tab{pane.pane_id},
+                        {.anchor = scene::anchor::kTopRight,
+                         .origin = scene::anchor::kTopRight,
+                         .x = -208.0f,
+                         .y = 6.0f,
+                         .width = 36.0f,
+                         .height = 22.0f},
+                        "Diff", pal.surface_raised, pal.accent);
+    } else {
+      btn_add_term.setVisible(false);
+      btn_add_diff.setVisible(false);
     }
 
     if (pane.bounds.w >= 260.0f) {
@@ -776,11 +903,12 @@ struct wm_pane_node : scene::Node {
           for (std::size_t i = start; i < tl->size() && slot < kMaxMessages; ++i, ++slot) {
             const bool has_foot = (*tl)[i].reply_to.has_value() || !(*tl)[i].reactions.empty();
             const bool has_code = (*tl)[i].body.find("```") != std::string::npos;
+            const bool has_media = (*tl)[i].attachment.has_value();
             const float step = ((*tl)[i].agent_meta ? 82.0f : 62.0f) + (has_code ? 26.0f : 0.0f) +
-                               (has_foot ? 16.0f : 0.0f);
+                               (has_media ? 48.0f : 0.0f) + (has_foot ? 16.0f : 0.0f);
             if (y + step > 42.0f + usable_h)
               break;
-            messages[slot].sync(pal, (*tl)[i], y, pane.bounds.w, q);
+            messages[slot].sync(pal, (*tl)[i], media_badges, y, pane.bounds.w, q);
             y += step;
           }
         }
@@ -895,16 +1023,22 @@ struct wm_pane_node : scene::Node {
         term_demo_btn.sync(q, app::term_run_demo{},
                            {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 184.0f, .width = 64.0f, .height = 24.0f},
                            "Demo", pal.surface_raised, pal.accent);
+        term_env_btn.sync(q, app::term_run_toolchain_check{},
+                          {.anchor = scene::anchor::kTopLeft, .x = 86.0f, .y = 184.0f, .width = 76.0f, .height = 24.0f},
+                          "Toolchain", pal.surface_raised, pal.thought_green);
         term_clear_btn.sync(q, app::term_clear{},
-                            {.anchor = scene::anchor::kTopLeft, .x = 86.0f, .y = 184.0f, .width = 56.0f, .height = 24.0f},
+                            {.anchor = scene::anchor::kTopLeft, .x = 168.0f, .y = 184.0f, .width = 56.0f, .height = 24.0f},
                             "Clear", pal.toolbar, pal.text_secondary);
       }
     } else if (kind == wm::applet_kind::code_diff) {
-      applet_subtitle.setText(diff.path.empty() ? "Code Diff Viewer (apply_patch)"
-                                                : ("Diff: " + diff.path));
+      std::string heading = diff.worktree_name.empty()
+                                ? (diff.path.empty() ? "Code Diff Viewer (apply_patch / worktree)"
+                                                     : ("Diff: " + diff.path))
+                                : ("Worktree Diff Review: " + diff.worktree_name);
+      applet_subtitle.setText(heading);
       applet_detail.setVisible(diff.lines.empty());
       if (diff.lines.empty()) {
-        applet_detail.setText("Run apply_patch or /tool patch to inspect unified diffs.");
+        applet_detail.setText("Run /worktree review <worker> or apply_patch to inspect unified diffs.");
       } else {
         for (std::size_t i = 0; i < kMaxCodeLines && i < diff.lines.size(); ++i) {
           std::string ln = diff.lines[i];
@@ -922,6 +1056,14 @@ struct wm_pane_node : scene::Node {
           code_lines[i].setVisible(true);
         }
       }
+      if (!diff.worktree_name.empty() && pane.bounds.h >= 210.0f) {
+        diff_apply_btn.sync(q, app::worktree_apply{diff.worktree_name},
+                            {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 184.0f, .width = 112.0f, .height = 24.0f},
+                            "Apply to repo/", pal.thought_green, 0xFF000000u);
+        diff_discard_btn.sync(q, app::worktree_discard{diff.worktree_name},
+                              {.anchor = scene::anchor::kTopLeft, .x = 136.0f, .y = 184.0f, .width = 72.0f, .height = 24.0f},
+                              "Discard", pal.highlight_bg, 0xFFFFFFFFu);
+      }
     } else {
       applet_subtitle.setText(std::string(wm::applet_kind_name(kind)));
       applet_detail.setText("Use the pane header buttons to split, maximize, or close.");
@@ -936,6 +1078,8 @@ struct wm_pane_node : scene::Node {
     f(focus_bar);
     f(header_title);
     f(btn_tab_cycle);
+    f(btn_add_term);
+    f(btn_add_diff);
     f(btn_add_web);
     f(btn_split_h);
     f(btn_split_v);
@@ -949,7 +1093,10 @@ struct wm_pane_node : scene::Node {
     for (auto &cl : code_lines)
       f(cl);
     f(term_demo_btn);
+    f(term_env_btn);
     f(term_clear_btn);
+    f(diff_apply_btn);
+    f(diff_discard_btn);
     f(radio_prev_btn);
     f(radio_play_btn);
     f(radio_next_btn);
@@ -1556,6 +1703,119 @@ struct agents_hint_bar : scene::Node {
   }
 };
 
+// Milestone 30: Interactive Matrix Public Room Directory & Create/Join overlay.
+struct room_directory_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"Matrix Room Directory & Create", 13.5f, 0u, true};
+  nodes::Text status_line{"", 11.5f, 0u, false};
+  std::array<nodes::Text, 4> room_labels = {
+      nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false},
+  };
+  std::array<label_button, 4> join_btns{};
+  label_button btn_refresh{};
+  label_button btn_create{};
+  label_button btn_close{};
+
+  room_directory_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    status_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 38.0f});
+    for (std::size_t i = 0; i < room_labels.size(); ++i) {
+      room_labels[i].apply(
+          {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 66.0f + static_cast<float>(i) * 28.0f});
+    }
+  }
+
+  void sync(const theme::palette &pal, const rooms_panel_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float panel_w = std::min(500.0f, std::max(320.0f, win_w - 32.0f));
+    this->apply({.anchor = scene::anchor::kTopRight,
+                 .origin = scene::anchor::kTopRight,
+                 .x = -16.0f,
+                 .y = 54.0f,
+                 .width = panel_w,
+                 .height = 232.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.badge_matrix);
+    heading.setColour(pal.text_primary);
+    status_line.setText(info.status_line);
+    status_line.setColour(info.online ? pal.thought_green : pal.text_secondary);
+
+    for (std::size_t i = 0; i < room_labels.size(); ++i) {
+      if (i < info.rooms.size()) {
+        const auto &r = info.rooms[i];
+        std::string lbl = r.name + " (" + std::to_string(r.members) + ")";
+        if (lbl.size() > 48)
+          lbl = lbl.substr(0, 45) + "...";
+        room_labels[i].setText(lbl);
+        room_labels[i].setColour(pal.text_primary);
+        room_labels[i].setVisible(true);
+        join_btns[i].sync(q, app::directory_join_room{r.room_id, r.name},
+                          {.anchor = scene::anchor::kTopRight,
+                           .origin = scene::anchor::kTopRight,
+                           .x = -14.0f,
+                           .y = 62.0f + static_cast<float>(i) * 28.0f,
+                           .width = 56.0f,
+                           .height = 22.0f},
+                          "Join", pal.accent_fill, pal.on_accent, 4.0f);
+      } else {
+        room_labels[i].setVisible(false);
+        join_btns[i].setVisible(false);
+      }
+    }
+
+    btn_refresh.sync(q, app::directory_refresh{},
+                     {.anchor = scene::anchor::kBottomLeft,
+                      .origin = scene::anchor::kBottomLeft,
+                      .x = 16.0f,
+                      .y = -14.0f,
+                      .width = 114.0f,
+                      .height = 30.0f},
+                     "Refresh List", pal.toolbar, pal.text_primary);
+    btn_create.sync(q, app::directory_create_e2ee_room{"New E2EE Room"},
+                    {.anchor = scene::anchor::kBottomLeft,
+                     .origin = scene::anchor::kBottomLeft,
+                     .x = 138.0f,
+                     .y = -14.0f,
+                     .width = 128.0f,
+                     .height = 30.0f},
+                    "+ New E2EE Room", pal.thought_green, 0xFF000000u);
+    btn_close.sync(q, app::toggle_rooms_panel{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -14.0f,
+                    .y = -14.0f,
+                    .width = 64.0f,
+                    .height = 30.0f},
+                   "Close", pal.toolbar, pal.text_secondary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(status_line);
+    for (auto &rl : room_labels)
+      f(rl);
+    for (auto &jb : join_btns)
+      f(jb);
+    f(btn_refresh);
+    f(btn_create);
+    f(btn_close);
+  }
+};
+
 // Complete Voyage + Quasi-WM application window.
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
@@ -1563,6 +1823,7 @@ struct voyage_window : scene::Node {
   icon_button menu_btn{icons::menu()};
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
   nodes::Text status_pill{"", 11.5f, 0u, false};
+  label_button rooms_btn{};
   label_button swarm_btn{};
   label_button e2ee_btn{};
   label_button call_btn{};
@@ -1588,6 +1849,7 @@ struct voyage_window : scene::Node {
   agents_hint_bar agents_hint{};
   floating_pip_card pip_card{};
   tool_approval_overlay approval_overlay{};
+  room_directory_overlay rooms_overlay{};
   swarm_ecosystem_overlay swarm_overlay{};
   e2ee_inspector_overlay e2ee_overlay{};
 
@@ -1606,6 +1868,8 @@ struct voyage_window : scene::Node {
             const browser_view &browser_info, const call_view &call_info,
             const terminal_view &term_info, const diff_view &diff_info,
             const tool_approval_view &approval_info, const swarm_panel_view &swarm_info,
+            const rooms_panel_view &rooms_info,
+            const std::map<std::string, std::string, std::less<>> &media_badges,
             std::string_view agents_hint_text, const core::i18n::catalog &i18n, bool drawer_open,
             float width, float height, app::request_queue *q) {
     const float w = std::max(width, 320.0f);
@@ -1634,6 +1898,21 @@ struct voyage_window : scene::Node {
     menu_btn.sync(q, app::toggle_drawer{},
                   {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
                   0u, pal.accent);
+
+    if (w >= 760.0f) {
+      rooms_btn.sync(q, app::toggle_rooms_panel{},
+                     {.anchor = scene::anchor::kTopRight,
+                      .origin = scene::anchor::kTopRight,
+                      .x = -550.0f,
+                      .y = 8.0f,
+                      .width = 52.0f,
+                      .height = 28.0f},
+                     "Rooms",
+                     rooms_info.visible ? pal.badge_matrix : pal.surface_raised,
+                     rooms_info.visible ? 0xFF000000u : pal.text_primary);
+    } else {
+      rooms_btn.setVisible(false);
+    }
 
     swarm_btn.sync(q, app::toggle_swarm_panel{},
                    {.anchor = scene::anchor::kTopRight,
@@ -1803,8 +2082,8 @@ struct voyage_window : scene::Node {
     for (std::size_t i = 0; i < layout.panes.size() && i < kMaxPanes; ++i) {
       const auto &p = layout.panes[i];
       const bool is_focused_chat = p.focused || (!has_composer_pane && i == 0);
-      panes[i].sync(pal, p, store, active_room, radio_info, browser_info, term_info, diff_info,
-                    i18n, is_focused_chat, q);
+      panes[i].sync(pal, p, store, active_room, media_badges, radio_info, browser_info, term_info,
+                    diff_info, i18n, is_focused_chat, q);
       if (is_focused_chat) {
         composer_rect = {p.bounds.x, p.bounds.y + p.bounds.h - 50.0f, p.bounds.w, 50.0f};
         has_composer_pane = true;
@@ -1825,6 +2104,7 @@ struct voyage_window : scene::Node {
     composer.sync(pal, active_room, composer_rect.x, composer_rect.y, composer_rect.w, q);
     pip_card.sync(pal, wm_mgr, radio_info, q);
     approval_overlay.sync(pal, approval_info, w, q);
+    rooms_overlay.sync(pal, rooms_info, w, q);
     swarm_overlay.sync(pal, swarm_info, w, q);
     e2ee_overlay.sync(pal, e2ee_info, w, q);
   }
@@ -1850,6 +2130,7 @@ struct voyage_window : scene::Node {
     f(menu_btn);
     f(brand_title);
     f(status_pill);
+    f(rooms_btn);
     f(swarm_btn);
     f(e2ee_btn);
     f(call_btn);
@@ -1861,6 +2142,7 @@ struct voyage_window : scene::Node {
     f(theme_btn);
     f(pip_card);
     f(approval_overlay);
+    f(rooms_overlay);
     f(swarm_overlay);
     f(e2ee_overlay);
   }

@@ -35,6 +35,7 @@ import pchat.agent.swarm;
 import pchat.agent.scheduler;
 import pchat.agent.workspace;
 import pchat.proto.matrix.client;
+import pchat.proto.matrix.media;
 import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
 import pchat.store.vault;
@@ -106,7 +107,13 @@ class program {
       rt_.last_autosync_ms = now;
       const core::room_id target =
           store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
-      worker_.enqueue(runtime::cmd_matrix_sync{target, rt_.matrix, rt_.proxy, 15'000});
+      if (rt_.prefer_sliding_sync) {
+        rt_.sliding_sync.subscribe_room(target.value);
+        worker_.enqueue(runtime::cmd_matrix_sliding_sync{
+            target, rt_.matrix, rt_.sliding_sync.config(), rt_.proxy});
+      } else {
+        worker_.enqueue(runtime::cmd_matrix_sync{target, rt_.matrix, rt_.proxy, 15'000});
+      }
     }
     sync_scene();
   }
@@ -124,6 +131,7 @@ class program {
   bool drawer_open_ = false;
   bool e2ee_panel_open_ = false;
   bool swarm_panel_open_ = false;
+  bool rooms_panel_open_ = false;
   std::uint32_t demo_worker_seq_ = 1;
   float width_ = 1200.0f;
   float height_ = 760.0f;
@@ -151,24 +159,61 @@ class program {
     store_.append_event(std::move(ev));
   }
 
+  void auto_enqueue_room_media(const core::room_id &rid) {
+    if (!rt_.matrix.connected)
+      return;
+    const auto *tl = store_.timeline_of(rid.value);
+    if (!tl)
+      return;
+    std::size_t queued = 0;
+    for (auto it = tl->rbegin(); it != tl->rend() && queued < 4; ++it) {
+      if (!it->attachment)
+        continue;
+      const auto &att = *it->attachment;
+      if (att.mxc_url.empty() || rt_.media_cache.find(att.mxc_url) != nullptr)
+        continue;
+      rt_.media_cache.mark_pending(att.mxc_url, att.filename, att.mimetype, att.encrypted);
+      worker_.enqueue(runtime::cmd_matrix_media_download{
+          rid, it->id.value, rt_.matrix, att.mxc_url, att.filename, att.mimetype,
+          att.encrypted_file_json, rt_.proxy});
+      ++queued;
+    }
+  }
+
   void drain_worker_events() {
     for (auto &ev : worker_.drain_events()) {
       std::visit(
           runtime::overloaded{
-              [this](const runtime::ev_notice &n) { append_system_notice(n.room, n.text); },
+              [this](const runtime::ev_notice &n) {
+                if (!n.public_rooms.empty())
+                  rt_.public_rooms_cache = n.public_rooms;
+                append_system_notice(n.room, n.text);
+              },
               [this](const runtime::ev_matrix_logged_in &lg) {
                 if (lg.result.ok) {
                   rt_.matrix.homeserver = lg.homeserver;
                   rt_.matrix.user = lg.result.user;
                   rt_.matrix.access_token = lg.result.access_token;
+                  rt_.matrix.refresh_token = lg.refresh_token;
+                  rt_.matrix.oidc_client_id = lg.oidc_client_id;
+                  rt_.matrix.oidc_token_endpoint = lg.oidc_token_endpoint;
                   rt_.matrix.device_id = lg.result.device_id;
                   rt_.matrix.connected = true;
+                  rt_.auto_sync_enabled = true;
                   rt_.refresh_banner();
                   append_system_notice(lg.reply_room,
                                        "Logged in to Matrix as " + lg.result.user.value +
-                                           " (device " + lg.result.device_id + "). Syncing...");
-                  worker_.enqueue(
-                      runtime::cmd_matrix_sync{lg.reply_room, rt_.matrix, rt_.proxy, 0});
+                                           " (device " + lg.result.device_id +
+                                           "). Starting live sync...");
+                  if (rt_.prefer_sliding_sync) {
+                    rt_.autosync_in_flight = true;
+                    worker_.enqueue(runtime::cmd_matrix_sliding_sync{
+                        lg.reply_room, rt_.matrix, rt_.sliding_sync.config(), rt_.proxy});
+                  } else {
+                    rt_.autosync_in_flight = true;
+                    worker_.enqueue(
+                        runtime::cmd_matrix_sync{lg.reply_room, rt_.matrix, rt_.proxy, 0});
+                  }
                 } else {
                   append_system_notice(lg.reply_room, "Matrix login failed: " + lg.result.error);
                 }
@@ -194,6 +239,8 @@ class program {
                     msg += " (" + std::to_string(outcome.decrypted_events) + " E2EE decrypted)";
                   msg += " in " + std::to_string(sy.latency_ms) + "ms.";
                   append_system_notice(sy.reply_room, std::move(msg));
+                  if (store_.active_room)
+                    auto_enqueue_room_media(*store_.active_room);
                 } else {
                   append_system_notice(sy.reply_room, "Sync parse failed: " + outcome.error);
                 }
@@ -377,7 +424,15 @@ class program {
                                                   (te.ok ? " OK" : " BLOCKED/ERR"));
               },
               [this](const runtime::ev_matrix_sliding_synced &ss) {
+                rt_.autosync_in_flight = false;
                 if (!ss.error.empty()) {
+                  if (ss.http_status == 404 && rt_.prefer_sliding_sync) {
+                    rt_.prefer_sliding_sync = false;
+                    append_system_notice(
+                        ss.reply_room,
+                        "Homeserver does not support MSC4186 Sliding Sync (404); falling back to /v3/sync.");
+                    return;
+                  }
                   append_system_notice(ss.reply_room, "MSC4186 Sliding Sync error: " + ss.error);
                   return;
                 }
@@ -385,12 +440,16 @@ class program {
                 const auto res = rt_.sliding_sync.ingest(store_, ss.account, ss.self_user_id,
                                                          ss.raw_json, &rt_.sync_stats, &rt_.megolm);
                 if (res.ok) {
-                  append_system_notice(ss.reply_room,
-                                       "MSC4186 Sliding Sync pos=" + res.pos + " | rooms=" +
-                                           std::to_string(res.rooms_updated) + "/" +
-                                           std::to_string(res.total_room_count) + " | events=" +
-                                           std::to_string(res.events_added) + " in " +
-                                           std::to_string(ss.latency_ms) + "ms.");
+                  if (store_.active_room)
+                    auto_enqueue_room_media(*store_.active_room);
+                  if (res.events_added > 0 || res.rooms_updated > 0) {
+                    append_system_notice(ss.reply_room,
+                                         "MSC4186 Sliding Sync pos=" + res.pos + " | rooms=" +
+                                             std::to_string(res.rooms_updated) + "/" +
+                                             std::to_string(res.total_room_count) + " | events=" +
+                                             std::to_string(res.events_added) + " in " +
+                                             std::to_string(ss.latency_ms) + "ms.");
+                  }
                 } else {
                   append_system_notice(ss.reply_room, "MSC4186 parse failed: " + res.error);
                 }
@@ -412,6 +471,60 @@ class program {
                                      "Uploaded " + mu.filename +
                                          (mu.encrypted ? " [E2EE AES-256-CTR] -> " : " -> ") +
                                          mu.mxc_uri);
+              },
+              [this](const runtime::ev_matrix_oidc_ready &oi) {
+                if (!oi.error.empty()) {
+                  append_system_notice(oi.reply_room, "OIDC discovery error: " + oi.error);
+                  return;
+                }
+                rt_.pending_oidc_homeserver = oi.homeserver;
+                rt_.pending_oidc_meta = oi.meta;
+                rt_.pending_oidc_client_id = oi.client_id;
+                rt_.pending_oidc_redirect_uri = oi.redirect_uri;
+                rt_.pending_oidc_pkce = oi.pkce;
+                append_system_notice(oi.reply_room,
+                                     "OIDC ready (issuer=" + oi.meta.issuer +
+                                         ", client_id=" + oi.client_id +
+                                         "). Open Auth URL then run /oidc exchange <code>: " +
+                                         oi.authorize_url);
+              },
+              [this](const runtime::ev_matrix_token_refreshed &tr) {
+                if (!tr.error.empty()) {
+                  append_system_notice(tr.reply_room, "OIDC token refresh failed: " + tr.error);
+                  return;
+                }
+                rt_.matrix.access_token = tr.access_token;
+                if (!tr.refresh_token.empty())
+                  rt_.matrix.refresh_token = tr.refresh_token;
+                append_system_notice(tr.reply_room,
+                                     "Matrix OIDC access token refreshed (expires_in=" +
+                                         std::to_string(tr.expires_in_sec) + "s).");
+              },
+              [this](const runtime::ev_matrix_media_downloaded &md) {
+                if (!md.error.empty()) {
+                  rt_.media_cache.mark_failed(md.mxc_uri, md.error);
+                  append_system_notice(md.reply_room,
+                                       "Media fetch error (" + md.filename + "): " + md.error);
+                  return;
+                }
+                const std::size_t nbytes = md.bytes.size();
+                rt_.media_cache.put_ready(md.mxc_uri, md.filename, md.mimetype, md.bytes,
+                                          md.encrypted, md.sha256_verified);
+                if (md.event_id.empty()) {
+                  append_system_notice(
+                      md.reply_room,
+                      "Fetched media " + md.filename + " (" + md.format_label + " " +
+                          std::to_string(md.width) + "x" + std::to_string(md.height) + ", " +
+                          std::to_string(nbytes) + "B" +
+                          (md.sha256_verified ? ", E2EE SHA-256 OK" : "") + ")");
+                }
+              },
+              [this](const runtime::ev_workspace_run_done &wr) {
+                rt_.executor.terminal().feed("$ " + wr.command_line + "\n" + wr.output +
+                                             "\n[exit=" + std::to_string(wr.exit_code) + "]\n");
+                append_system_notice(wr.reply_room,
+                                     "Toolchain run '" + wr.command_line + "' exited with code " +
+                                         std::to_string(wr.exit_code));
               },
           },
           ev);
@@ -632,6 +745,98 @@ class program {
                            : ("Workspace init error: " + res.error));
               },
               [&](const dismiss_agents_md_hint &) { rt_.agents_md_hint_dismissed = true; },
+              [&](const toggle_rooms_panel &) { rooms_panel_open_ = !rooms_panel_open_; },
+              [&](const directory_refresh &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                if (rt_.matrix.connected) {
+                  worker_.enqueue(runtime::cmd_matrix_room_op{
+                      target, runtime::matrix_room_op_kind::list_public_rooms, rt_.matrix, {}, {},
+                      false, rt_.proxy});
+                } else {
+                  append_system_notice(target,
+                                       "Directory offline preview ready. Connect with /login or /oidc to query live homeserver rooms.");
+                }
+              },
+              [&](const directory_join_room &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                if (rt_.matrix.connected) {
+                  worker_.enqueue(runtime::cmd_matrix_room_op{
+                      target, runtime::matrix_room_op_kind::join_room, rt_.matrix,
+                      r.room_id_or_alias, {}, false, rt_.proxy});
+                } else {
+                  if (!store_.find_room(r.room_id_or_alias)) {
+                    core::room_summary rs;
+                    rs.id = core::room_id{r.room_id_or_alias};
+                    rs.protocol = core::protocol_kind::matrix;
+                    rs.name = r.display_name.empty() ? r.room_id_or_alias : r.display_name;
+                    rs.encryption = core::encryption_state::unverified;
+                    store_.rooms.push_back(std::move(rs));
+                  }
+                  store_.active_room = core::room_id{r.room_id_or_alias};
+                  rooms_panel_open_ = false;
+                }
+              },
+              [&](const directory_create_e2ee_room &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const std::string rname = r.name.empty() ? "New E2EE Room" : r.name;
+                if (rt_.matrix.connected) {
+                  worker_.enqueue(runtime::cmd_matrix_room_op{
+                      target, runtime::matrix_room_op_kind::create_room, rt_.matrix, rname,
+                      "Created from Progressive Chat", false, rt_.proxy});
+                } else {
+                  const std::string rid = "!e2ee-" + std::to_string(next_event_seq_++) + ":local";
+                  core::room_summary rs;
+                  rs.id = core::room_id{rid};
+                  rs.protocol = core::protocol_kind::matrix;
+                  rs.name = rname;
+                  rs.encryption = core::encryption_state::verified;
+                  store_.rooms.push_back(std::move(rs));
+                  store_.active_room = core::room_id{rid};
+                  rooms_panel_open_ = false;
+                }
+              },
+              [&](const worktree_apply &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"agent:pchat-core"};
+                const auto reply = runtime::handle_slash_command(
+                    "/worktree apply " + r.worker_name, target, store_, rt_, worker_, &wm_);
+                if (reply.handled)
+                  append_system_notice(target, reply.message);
+              },
+              [&](const worktree_discard &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"agent:pchat-core"};
+                const auto reply = runtime::handle_slash_command(
+                    "/worktree remove " + r.worker_name, target, store_, rt_, worker_, &wm_);
+                if (reply.handled)
+                  append_system_notice(target, reply.message);
+              },
+              [&](const term_run_toolchain_check &) {
+                const auto env =
+                    agent::workspace::project_envelope::from_root(rt_.executor.workspace());
+                const auto insp = agent::workspace::inspect_workspace(rt_.executor.workspace());
+                rt_.executor.terminal().feed("$ pchat --toolchain-env\r\n");
+                rt_.executor.terminal().feed("root=" + env.project_root.string() + "\r\n");
+                rt_.executor.terminal().feed(
+                    "repo=" + env.repo_dir.string() +
+                    (insp.has_toolchain_dir ? " | toolchain/bin=ACTIVE\r\n"
+                                            : " | toolchain/bin=not created\r\n"));
+              },
+              [&](const fetch_media_attachment &r) {
+                if (!rt_.matrix.connected) {
+                  append_system_notice(r.room,
+                                       "Connect to Matrix (/login or /oidc) to fetch " + r.mxc_url);
+                  return;
+                }
+                rt_.media_cache.mark_pending(r.mxc_url, r.filename, r.mimetype,
+                                             !r.encrypted_file_json.empty());
+                worker_.enqueue(runtime::cmd_matrix_media_download{
+                    r.room, r.event_id, rt_.matrix, r.mxc_url, r.filename, r.mimetype,
+                    r.encrypted_file_json, rt_.proxy});
+              },
               [&](const cycle_proxy_mode &) {
                 if (rt_.proxy.kind == core::transport_proxy_kind::direct) {
                   rt_.proxy.kind = core::transport_proxy_kind::tor;
@@ -943,9 +1148,12 @@ class program {
     tview.lines = rt_.executor.terminal().lines();
 
     ui::diff_view dview;
-    dview.path = rt_.executor.last_diff_path();
+    const bool has_wt_diff = !rt_.active_diff_worktree.empty();
+    dview.worktree_name = rt_.active_diff_worktree;
+    dview.path = has_wt_diff ? ("worktree/" + rt_.active_diff_worktree) : rt_.executor.last_diff_path();
     {
-      const std::string &raw_diff = rt_.executor.last_diff();
+      const std::string &raw_diff =
+          has_wt_diff ? rt_.active_diff_text : rt_.executor.last_diff();
       std::size_t pos = 0;
       while (pos < raw_diff.size() && dview.lines.size() < ui::kMaxCodeLines) {
         const std::size_t nl = raw_diff.find('\n', pos);
@@ -984,6 +1192,50 @@ class program {
                                     ": " + board[i].body);
     }
 
+    ui::rooms_panel_view rdir;
+    rdir.visible = rooms_panel_open_;
+    rdir.online = rt_.matrix.connected;
+    if (rdir.visible) {
+      if (!rt_.public_rooms_cache.empty()) {
+        rdir.status_line = "Homeserver directory (" +
+                           std::to_string(rt_.public_rooms_cache.size()) + " room(s))";
+        for (const auto &pr : rt_.public_rooms_cache)
+          rdir.rooms.push_back({pr.room_id, pr.name, pr.topic, pr.num_joined_members});
+      } else {
+        rdir.status_line = rt_.matrix.connected
+                               ? "Click Refresh List to query /_matrix/client/v3/publicRooms"
+                               : "Curated Matrix rooms (connect via /login or /oidc for live search)";
+        rdir.rooms.push_back({"#progressive-chat:matrix.org", "Progressive Chat HQ", "C++26", 42});
+        rdir.rooms.push_back({"#matrix:matrix.org", "Matrix HQ", "Open federation", 12800});
+        rdir.rooms.push_back({"#cpp:matrix.org", "Modern C++26", "Modules & compilers", 1420});
+      }
+    }
+
+    std::map<std::string, std::string, std::less<>> media_badges;
+    if (store_.active_room) {
+      if (const auto *tl = store_.timeline_of(store_.active_room->value)) {
+        for (const auto &ev : *tl) {
+          if (!ev.attachment)
+            continue;
+          if (const auto *mc = rt_.media_cache.find(ev.attachment->mxc_url)) {
+            if (mc->status == proto::matrix::media::media_cache_status::ready) {
+              std::string badge = mc->format_label;
+              if (mc->width > 0 && mc->height > 0)
+                badge += " " + std::to_string(mc->width) + "x" + std::to_string(mc->height);
+              badge += " | " + std::to_string((mc->bytes.size() + 1023u) / 1024u) + " KiB";
+              if (mc->sha256_verified)
+                badge += " | E2EE OK";
+              media_badges.insert_or_assign(mc->mxc_url, std::move(badge));
+            } else if (mc->status == proto::matrix::media::media_cache_status::pending) {
+              media_badges.insert_or_assign(mc->mxc_url, "Downloading...");
+            } else {
+              media_badges.insert_or_assign(mc->mxc_url, "Error: " + mc->error);
+            }
+          }
+        }
+      }
+    }
+
     std::string agents_hint_text;
     if (!rt_.agents_md_hint_dismissed) {
       const auto *ar = store_.active_room ? store_.find_room(store_.active_room->value) : nullptr;
@@ -994,8 +1246,8 @@ class program {
     }
 
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
-                       tview, dview, aview, sview, agents_hint_text, rt_.i18n, drawer_open_,
-                       width_, height_, &requests_);
+                       tview, dview, aview, sview, rdir, media_badges, agents_hint_text, rt_.i18n,
+                       drawer_open_, width_, height_, &requests_);
   }
 };
 

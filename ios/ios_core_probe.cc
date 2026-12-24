@@ -19,6 +19,7 @@ import pchat.net.transport;
 import pchat.store.vault;
 import pchat.proto.matrix;
 import pchat.proto.matrix.client;
+import pchat.proto.matrix.media;
 import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
 import pchat.proto.xmpp.client;
@@ -126,6 +127,9 @@ struct ios_engine {
                   rt.matrix.homeserver = lg.homeserver;
                   rt.matrix.user = lg.result.user;
                   rt.matrix.access_token = lg.result.access_token;
+                  rt.matrix.refresh_token = lg.refresh_token;
+                  rt.matrix.oidc_client_id = lg.oidc_client_id;
+                  rt.matrix.oidc_token_endpoint = lg.oidc_token_endpoint;
                   rt.matrix.device_id = lg.result.device_id;
                   rt.matrix.connected = true;
                   rt.refresh_banner();
@@ -276,6 +280,46 @@ struct ios_engine {
                   append_notice(mu.reply_room, "Upload error: " + mu.error);
                 else
                   append_notice(mu.reply_room, "Uploaded " + mu.filename + " -> " + mu.mxc_uri);
+              },
+              [this](const runtime::ev_matrix_oidc_ready &oi) {
+                if (!oi.error.empty()) {
+                  append_notice(oi.reply_room, "OIDC error: " + oi.error);
+                  return;
+                }
+                rt.pending_oidc_homeserver = oi.homeserver;
+                rt.pending_oidc_meta = oi.meta;
+                rt.pending_oidc_client_id = oi.client_id;
+                rt.pending_oidc_redirect_uri = oi.redirect_uri;
+                rt.pending_oidc_pkce = oi.pkce;
+                append_notice(oi.reply_room,
+                              "OIDC ready (" + oi.meta.issuer + "): " + oi.authorize_url);
+              },
+              [this](const runtime::ev_matrix_token_refreshed &tr) {
+                if (!tr.error.empty()) {
+                  append_notice(tr.reply_room, "OIDC refresh error: " + tr.error);
+                  return;
+                }
+                rt.matrix.access_token = tr.access_token;
+                if (!tr.refresh_token.empty())
+                  rt.matrix.refresh_token = tr.refresh_token;
+                append_notice(tr.reply_room, "OIDC token refreshed.");
+              },
+              [this](const runtime::ev_matrix_media_downloaded &md) {
+                if (!md.error.empty()) {
+                  rt.media_cache.mark_failed(md.mxc_uri, md.error);
+                  append_notice(md.reply_room, "Media error: " + md.error);
+                  return;
+                }
+                rt.media_cache.put_ready(md.mxc_uri, md.filename, md.mimetype, md.bytes,
+                                         md.encrypted, md.sha256_verified);
+                append_notice(md.reply_room,
+                              "Media ready: " + md.filename + " (" + md.format_label + " " +
+                                  std::to_string(md.width) + "x" + std::to_string(md.height) +
+                                  ")");
+              },
+              [this](const runtime::ev_workspace_run_done &wr) {
+                append_notice(wr.reply_room,
+                              "Run '" + wr.command_line + "' exit=" + std::to_string(wr.exit_code));
               },
           },
           ev);

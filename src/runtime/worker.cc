@@ -22,6 +22,7 @@ import pchat.net.transport;
 import pchat.store.vault;
 import pchat.proto.matrix;
 import pchat.proto.matrix.client;
+import pchat.proto.matrix.oidc;
 import pchat.proto.matrix.rtc;
 import pchat.proto.matrix.media;
 import pchat.proto.irc;
@@ -74,6 +75,9 @@ struct matrix_session {
   std::string homeserver;
   core::user_id user;
   std::string access_token;
+  std::string refresh_token;
+  std::string oidc_client_id;
+  std::string oidc_token_endpoint;
   std::string device_id;
   std::string since_token;
   bool connected = false;
@@ -143,6 +147,42 @@ struct cmd_matrix_oidc {
   core::room_id reply_room;
   std::string homeserver;
   net::proxy_config proxy;
+  std::string redirect_uri = "http://127.0.0.1:0/callback";
+  bool dynamic_register = true;
+};
+
+struct cmd_matrix_oidc_exchange {
+  core::room_id reply_room;
+  std::string homeserver;
+  proto::matrix::oidc_metadata meta;
+  std::string client_id;
+  std::string redirect_uri;
+  std::string code;
+  std::string code_verifier;
+  net::proxy_config proxy;
+};
+
+struct cmd_matrix_oidc_refresh {
+  core::room_id reply_room;
+  matrix_session session;
+  net::proxy_config proxy;
+};
+
+struct cmd_matrix_media_download {
+  core::room_id reply_room;
+  std::string event_id;
+  matrix_session session;
+  std::string mxc_uri;
+  std::string filename;
+  std::string mimetype;
+  std::string encrypted_file_json;
+  net::proxy_config proxy;
+};
+
+struct cmd_workspace_run {
+  core::room_id reply_room;
+  std::filesystem::path project_root;
+  std::vector<std::string> argv;
 };
 
 struct cmd_matrix_history {
@@ -261,25 +301,31 @@ struct cmd_matrix_room_op {
 };
 
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
-                                    cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
+                                    cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_oidc_exchange,
+                                    cmd_matrix_oidc_refresh, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
                                     cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
                                     cmd_codeserver_probe, cmd_radio_stream_probe,
                                     cmd_matrix_sliding_sync, cmd_matrix_media_upload,
-                                    cmd_stdio_probe, cmd_ssh_exec, cmd_discover_local_models,
-                                    cmd_matrix_room_op>;
+                                    cmd_matrix_media_download, cmd_stdio_probe, cmd_ssh_exec,
+                                    cmd_discover_local_models, cmd_matrix_room_op,
+                                    cmd_workspace_run>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
   core::room_id room;
   std::string text;
   bool is_error = false;
+  std::vector<proto::matrix::public_room_entry> public_rooms{};
 };
 
 struct ev_matrix_logged_in {
   core::room_id reply_room;
   std::string homeserver;
   proto::matrix::login_result result;
+  std::string refresh_token{};
+  std::string oidc_client_id{};
+  std::string oidc_token_endpoint{};
 };
 
 struct ev_matrix_synced {
@@ -390,6 +436,7 @@ struct ev_matrix_sliding_synced {
   std::string raw_json;
   std::int64_t latency_ms = 0;
   std::string error;
+  int http_status = 200;
 };
 
 struct ev_tool_approval_needed {
@@ -407,13 +454,56 @@ struct ev_matrix_media_uploaded {
   std::string error;
 };
 
+struct ev_matrix_oidc_ready {
+  core::room_id reply_room;
+  std::string homeserver;
+  proto::matrix::oidc_metadata meta;
+  std::string client_id;
+  std::string redirect_uri;
+  proto::matrix::pkce_challenge pkce;
+  std::string authorize_url;
+  std::string error;
+};
+
+struct ev_matrix_token_refreshed {
+  core::room_id reply_room;
+  std::string access_token;
+  std::string refresh_token;
+  std::int64_t expires_in_sec = 0;
+  std::string error;
+};
+
+struct ev_matrix_media_downloaded {
+  core::room_id reply_room;
+  std::string event_id;
+  std::string mxc_uri;
+  std::string filename;
+  std::string mimetype;
+  crypto::byte_vec bytes;
+  bool encrypted = false;
+  bool sha256_verified = false;
+  std::string format_label;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::string error;
+};
+
+struct ev_workspace_run_done {
+  core::room_id reply_room;
+  std::string command_line;
+  int exit_code = -1;
+  std::string output;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
                                   ev_agent_delta, ev_agent_done, ev_matrix_history,
                                   ev_radio_results, ev_irc_lines, ev_xmpp_stanzas, ev_rtc_focus,
                                   ev_browser_loaded, ev_ssh_probed, ev_codeserver_probed,
                                   ev_radio_stream_probed, ev_agent_tool_event,
                                   ev_matrix_sliding_synced, ev_tool_approval_needed,
-                                  ev_matrix_media_uploaded>;
+                                  ev_matrix_media_uploaded, ev_matrix_oidc_ready,
+                                  ev_matrix_token_refreshed, ev_matrix_media_downloaded,
+                                  ev_workspace_run_done>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -530,6 +620,8 @@ class live_worker {
             [this](const cmd_matrix_send &c) { do_matrix_send(c); },
             [this](const cmd_agent_prompt &c) { do_agent_prompt(c); },
             [this](const cmd_matrix_oidc &c) { do_matrix_oidc(c); },
+            [this](const cmd_matrix_oidc_exchange &c) { do_matrix_oidc_exchange(c); },
+            [this](const cmd_matrix_oidc_refresh &c) { do_matrix_oidc_refresh(c); },
             [this](const cmd_matrix_history &c) { do_matrix_history(c); },
             [this](const cmd_radio_search &c) { do_radio_search(c); },
             [this](const cmd_irc_connect &c) { do_irc_connect(c); },
@@ -541,10 +633,12 @@ class live_worker {
             [this](const cmd_radio_stream_probe &c) { do_radio_stream_probe(c); },
             [this](const cmd_matrix_sliding_sync &c) { do_matrix_sliding_sync(c); },
             [this](const cmd_matrix_media_upload &c) { do_matrix_media_upload(c); },
+            [this](const cmd_matrix_media_download &c) { do_matrix_media_download(c); },
             [this](const cmd_stdio_probe &c) { do_stdio_probe(c); },
             [this](const cmd_ssh_exec &c) { do_ssh_exec(c); },
             [this](const cmd_discover_local_models &c) { do_discover_local_models(c); },
             [this](const cmd_matrix_room_op &c) { do_matrix_room_op(c); },
+            [this](const cmd_workspace_run &c) { do_workspace_run(c); },
         },
         cmd);
   }
@@ -590,12 +684,12 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
-      const auto rooms = proto::matrix::parse_public_rooms_response(resp.body);
+      auto rooms = proto::matrix::parse_public_rooms_response(resp.body);
       std::string out = "Public rooms (" + std::to_string(rooms.size()) + "):";
       for (std::size_t i = 0; i < rooms.size() && i < 6; ++i) {
         out += " " + rooms[i].name + "(" + std::to_string(rooms[i].num_joined_members) + ")";
       }
-      push_event(ev_notice{c.reply_room, std::move(out), false});
+      push_event(ev_notice{c.reply_room, std::move(out), false, std::move(rooms)});
     } else if (c.op == matrix_room_op_kind::send_thread_reply) {
       const auto eid = proto::matrix::parse_send_event_id(resp);
       push_event(ev_notice{c.reply_room,
@@ -729,11 +823,70 @@ class live_worker {
     if (!resp.ok()) {
       push_event(ev_matrix_sliding_synced{
           c.reply_room, c.session.account, c.session.user.value, {}, dt,
-          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error,
+          resp.status});
       return;
     }
     push_event(ev_matrix_sliding_synced{c.reply_room, c.session.account, c.session.user.value,
-                                        resp.body, dt, {}});
+                                        resp.body, dt, {}, resp.status});
+  }
+
+  void do_matrix_media_download(const cmd_matrix_media_download &c) {
+    const auto req = proto::matrix::media::build_authenticated_media_download_request(
+        c.session.homeserver, c.session.access_token, c.mxc_uri);
+    if (!req) {
+      push_event(ev_matrix_media_downloaded{c.reply_room, c.event_id, c.mxc_uri, c.filename,
+                                            c.mimetype, {}, !c.encrypted_file_json.empty(), false,
+                                            "BIN", 0, 0, "invalid mxc:// URI"});
+      return;
+    }
+    const net::http_response resp = net::perform_http(*req, c.proxy, c.session.account.value);
+    if (!resp.ok()) {
+      push_event(ev_matrix_media_downloaded{
+          c.reply_room, c.event_id, c.mxc_uri, c.filename, c.mimetype, {},
+          !c.encrypted_file_json.empty(), false, "BIN", 0, 0,
+          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+      return;
+    }
+
+    crypto::byte_vec raw(resp.body.begin(), resp.body.end());
+    const bool is_enc = !c.encrypted_file_json.empty();
+    bool verified = false;
+    if (is_enc) {
+      const auto j = core::json::parse(c.encrypted_file_json);
+      const auto info = j ? proto::matrix::media::parse_encrypted_file_json(*j) : std::nullopt;
+      if (!info) {
+        push_event(ev_matrix_media_downloaded{c.reply_room, c.event_id, c.mxc_uri, c.filename,
+                                              c.mimetype, {}, true, false, "BIN", 0, 0,
+                                              "invalid Matrix EncryptedFile v2 metadata"});
+        return;
+      }
+      auto plain = proto::matrix::media::decrypt_matrix_attachment(raw, *info);
+      if (!plain) {
+        push_event(ev_matrix_media_downloaded{c.reply_room, c.event_id, c.mxc_uri, c.filename,
+                                              c.mimetype, {}, true, false, "BIN", 0, 0,
+                                              "E2EE media SHA-256 verification or decrypt failed"});
+        return;
+      }
+      raw = std::move(*plain);
+      verified = true;
+    }
+
+    const auto dims = proto::matrix::media::inspect_image_dimensions(raw);
+    push_event(ev_matrix_media_downloaded{c.reply_room, c.event_id, c.mxc_uri, c.filename,
+                                          c.mimetype, std::move(raw), is_enc, verified,
+                                          dims.format_label, dims.width, dims.height, {}});
+  }
+
+  void do_workspace_run(const cmd_workspace_run &c) {
+    std::string cmdline;
+    for (std::size_t i = 0; i < c.argv.size(); ++i) {
+      if (i > 0)
+        cmdline.push_back(' ');
+      cmdline += c.argv[i];
+    }
+    const auto out = agent::workspace::run_in_project_toolchain(c.project_root, c.argv);
+    push_event(ev_workspace_run_done{c.reply_room, std::move(cmdline), out.exit_code, out.output});
   }
 
   void do_ssh_probe(const cmd_ssh_probe &c) {
@@ -943,23 +1096,67 @@ class live_worker {
     const net::http_response resp =
         net::perform_http(proto::matrix::build_auth_metadata_request(hs), c.proxy, "oidc");
     if (!resp.ok()) {
-      push_event(ev_notice{
-          c.reply_room,
+      push_event(ev_matrix_oidc_ready{
+          c.reply_room, hs, {}, {}, c.redirect_uri, {}, {},
           "OIDC metadata fetch failed: " +
-              (resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error),
-          true});
+              (resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error)});
       return;
     }
     const auto meta = proto::matrix::parse_oidc_metadata(resp.body);
     if (!meta.valid) {
-      push_event(ev_notice{c.reply_room, "Homeserver returned invalid MSC3861 auth_metadata.", true});
+      push_event(ev_matrix_oidc_ready{c.reply_room, hs, {}, {}, c.redirect_uri, {}, {},
+                                      "Homeserver returned invalid MSC3861 auth_metadata."});
       return;
     }
+
+    std::string client_id = "https://progressive.chat/client.json";
+    if (c.dynamic_register && !meta.registration_endpoint.empty()) {
+      const auto reg_req =
+          proto::matrix::build_oidc_dynamic_register_request(meta, c.redirect_uri);
+      const auto reg_resp = net::perform_http(reg_req, c.proxy, "oidc-reg");
+      if (const auto cid = proto::matrix::parse_oidc_client_id(reg_resp))
+        client_id = *cid;
+    }
+
     const auto pkce = proto::matrix::generate_pkce_s256();
-    const std::string auth_url = proto::matrix::build_oidc_authorize_url(
-        meta, "https://progressive.chat/client.json", "chat.progressive.app://oidc/callback", pkce);
-    push_event(ev_notice{c.reply_room, "OIDC issuer=" + meta.issuer + " | Auth URL: " + auth_url,
-                         false});
+    const std::string auth_url =
+        proto::matrix::build_oidc_authorize_url(meta, client_id, c.redirect_uri, pkce);
+    push_event(ev_matrix_oidc_ready{c.reply_room, hs, meta, client_id, c.redirect_uri, pkce,
+                                    auth_url, {}});
+  }
+
+  void do_matrix_oidc_exchange(const cmd_matrix_oidc_exchange &c) {
+    const auto ex = proto::matrix::oidc::exchange_oidc_code_for_session(
+        c.homeserver, c.meta, c.client_id, c.redirect_uri, c.code, c.code_verifier, c.proxy);
+    proto::matrix::login_result lr;
+    lr.user = ex.user;
+    lr.access_token = ex.access_token;
+    lr.device_id = ex.device_id;
+    lr.home_server = ex.homeserver;
+    lr.ok = ex.ok;
+    lr.error = ex.error;
+    push_event(ev_matrix_logged_in{c.reply_room, ex.homeserver, std::move(lr), ex.refresh_token,
+                                   ex.client_id, ex.token_endpoint});
+  }
+
+  void do_matrix_oidc_refresh(const cmd_matrix_oidc_refresh &c) {
+    if (c.session.oidc_token_endpoint.empty() || c.session.refresh_token.empty()) {
+      push_event(ev_matrix_token_refreshed{c.reply_room, {}, {}, 0,
+                                           "no OIDC refresh_token or token_endpoint configured"});
+      return;
+    }
+    const auto req = proto::matrix::build_oidc_refresh_request(
+        c.session.oidc_token_endpoint, c.session.oidc_client_id, c.session.refresh_token);
+    const auto resp = net::perform_http(req, c.proxy, "oidc-refresh");
+    const auto tok = proto::matrix::parse_oidc_token_response(resp);
+    if (!tok.ok) {
+      push_event(ev_matrix_token_refreshed{c.reply_room, {}, {}, 0, tok.error});
+      return;
+    }
+    push_event(ev_matrix_token_refreshed{c.reply_room, tok.access_token,
+                                         tok.refresh_token.empty() ? c.session.refresh_token
+                                                                   : tok.refresh_token,
+                                         tok.expires_in_sec, {}});
   }
 
   void do_matrix_history(const cmd_matrix_history &c) {
@@ -1424,9 +1621,19 @@ struct runtime_state {
   std::string last_e2ee_self_test = "Ready";
   bool agents_md_hint_dismissed = false;
   std::map<std::string, agent::workspace::worktree_handle, std::less<>> active_worktrees{};
+  std::string active_diff_worktree;
+  std::string active_diff_text;
   bool auto_sync_enabled = false;
+  bool prefer_sliding_sync = true;
   bool autosync_in_flight = false;
   core::moment last_autosync_ms = 0;
+  std::optional<proto::matrix::oidc_metadata> pending_oidc_meta{};
+  std::string pending_oidc_homeserver;
+  std::string pending_oidc_client_id;
+  std::string pending_oidc_redirect_uri;
+  proto::matrix::pkce_challenge pending_oidc_pkce{};
+  std::vector<proto::matrix::public_room_entry> public_rooms_cache{};
+  proto::matrix::media::media_cache media_cache{};
   proto::matrix::megolm_keyring megolm{};
   agent::cordis::plugin_context plugins{};
   agent::cordis::control_plane_auth control_auth = agent::cordis::control_plane_auth::create();
@@ -1469,6 +1676,9 @@ struct runtime_state {
     s.matrix_user = matrix.user.value;
     s.matrix_device_id = matrix.device_id;
     s.matrix_access_token = matrix.access_token;
+    s.matrix_refresh_token = matrix.refresh_token;
+    s.matrix_oidc_client_id = matrix.oidc_client_id;
+    s.matrix_oidc_token_endpoint = matrix.oidc_token_endpoint;
     s.matrix_since_token = matrix.since_token;
     if (wm_mgr)
       s.wm_layout_json = wm_mgr->save_layout_json();
@@ -1506,6 +1716,9 @@ struct runtime_state {
       matrix.user = core::user_id{s.matrix_user};
       matrix.device_id = s.matrix_device_id;
       matrix.access_token = s.matrix_access_token;
+      matrix.refresh_token = s.matrix_refresh_token;
+      matrix.oidc_client_id = s.matrix_oidc_client_id;
+      matrix.oidc_token_endpoint = s.matrix_oidc_token_endpoint;
       matrix.since_token = s.matrix_since_token;
       matrix.connected = true;
     }
@@ -1684,16 +1897,16 @@ struct command_reply {
 
   if (cmd == "help") {
     return {true,
-            "Commands: /login <hs> <user> <pass> | /oidc <hs> | /sync | /slidingsync [lo hi] | /autosync on|off | "
+            "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
             "/history | /watch <room> | /e2ee init|test|sas|qr | /trust list|observe|verify|blacklist | "
             "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|agyremote <url> <key> [model] | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec | /approve [always] | /deny | "
-            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | "
+            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /media download <mxc>|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|list | /lsp ping|attach|list | "
-            "/account add|switch|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|remove | "
+            "/account add|switch|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /run <exe> [args] | "
             "/join <room> | /leave | /create <name> [public] | /rooms [q] | /thread <root_id> <msg> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
@@ -1749,8 +1962,35 @@ struct command_reply {
       if (it == rt.active_worktrees.end())
         return {true, "No active worktree named: " + args[1]};
       const std::string d = agent::workspace::diff_swarm_worktree(it->second.path);
+      rt.active_diff_worktree = args[1];
+      rt.active_diff_text = d;
       return {true, d.empty() ? ("Worktree '" + args[1] + "' has no uncommitted changes.")
                               : ("Worktree '" + args[1] + "' diff:\n" + d.substr(0, 300))};
+    }
+    if (sub == "review" && args.size() >= 2) {
+      auto it = rt.active_worktrees.find(args[1]);
+      if (it == rt.active_worktrees.end())
+        return {true, "No active worktree named: " + args[1]};
+      rt.active_diff_worktree = args[1];
+      rt.active_diff_text = agent::workspace::diff_swarm_worktree(it->second.path);
+      return {true, "Loaded worktree '" + args[1] + "' diff into Diff Review pane (" +
+                        std::to_string(rt.active_diff_text.size()) + " bytes)."};
+    }
+    if (sub == "apply" && args.size() >= 2) {
+      auto it = rt.active_worktrees.find(args[1]);
+      if (it == rt.active_worktrees.end())
+        return {true, "No active worktree named: " + args[1]};
+      const auto app = agent::workspace::apply_swarm_worktree(repo, it->second, env.junk_dir);
+      if (!app.ok)
+        return {true, "Worktree apply failed (" + args[1] + "): " + app.error};
+      (void)agent::workspace::remove_swarm_worktree(repo, it->second);
+      rt.active_worktrees.erase(it);
+      if (rt.active_diff_worktree == args[1]) {
+        rt.active_diff_worktree.clear();
+        rt.active_diff_text.clear();
+      }
+      return {true, "Applied worktree '" + args[1] + "' changes into " + repo.string() +
+                        " (" + std::to_string(app.patch_applied.size()) + " bytes) and cleaned up."};
     }
     if (sub == "remove" && args.size() >= 2) {
       auto it = rt.active_worktrees.find(args[1]);
@@ -1758,10 +1998,57 @@ struct command_reply {
         return {true, "No active worktree named: " + args[1]};
       const bool ok = agent::workspace::remove_swarm_worktree(repo, it->second);
       rt.active_worktrees.erase(it);
+      if (rt.active_diff_worktree == args[1]) {
+        rt.active_diff_worktree.clear();
+        rt.active_diff_text.clear();
+      }
       return {true, ok ? ("Removed git worktree '" + args[1] + "'")
                        : ("Failed to clean up worktree '" + args[1] + "'")};
     }
     return {true, "Active Swarm git worktrees: " + std::to_string(rt.active_worktrees.size())};
+  }
+
+  if (cmd == "run") {
+    if (args.empty())
+      return {true, "Usage: /run <executable> [args...] (runs in repo/ with toolchain/bin PATH)"};
+    agent::tool_request tr;
+    tr.call_id = "run-" + std::to_string(rt.current_round++);
+    tr.tool_name = "run_command";
+    tr.risk = agent::tool_risk::shell_exec;
+    tr.arguments_json = parsed->args;
+    const auto verdict = agent::evaluate_permission(rt.agent_cfg, tr);
+    if (verdict == agent::permission_verdict::deny)
+      return {true, "Toolchain runner denied by Cordis approval policy."};
+    if (verdict == agent::permission_verdict::require_user_confirmation) {
+      rt.pending_approval = {true, room, tr, parsed->args};
+      return {true, "Toolchain command requires approval (click Approve or run /approve)."};
+    }
+    worker.enqueue(cmd_workspace_run{room, rt.executor.workspace(), args});
+    return {true, "Running '" + args[0] + "' in isolated project toolchain..."};
+  }
+
+  if (cmd == "media") {
+    const std::string sub = args.empty() ? "cache" : args[0];
+    if (sub == "download" && args.size() >= 2) {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login or /oidc first."};
+      std::string enc_json;
+      if (args.size() >= 3) {
+        const std::size_t p1 = parsed->args.find(args[1]);
+        if (p1 != std::string::npos) {
+          const std::size_t rest = parsed->args.find(' ', p1 + args[1].size());
+          if (rest != std::string::npos)
+            enc_json = parsed->args.substr(rest + 1);
+        }
+      }
+      rt.media_cache.mark_pending(args[1], "attachment", "application/octet-stream",
+                                  !enc_json.empty());
+      worker.enqueue(cmd_matrix_media_download{room, {}, rt.matrix, args[1], "attachment",
+                                               "application/octet-stream", std::move(enc_json),
+                                               rt.proxy});
+      return {true, "Downloading MSC3916 media " + args[1] + "..."};
+    }
+    return {true, rt.media_cache.summary()};
   }
 
   if (cmd == "join") {
@@ -2593,15 +2880,37 @@ struct command_reply {
 
   if (cmd == "oidc") {
     if (args.empty())
-      return {true, "Usage: /oidc <homeserver_url>"};
+      return {true, "Usage: /oidc <homeserver_url> | /oidc exchange <code> | /oidc refresh"};
+    if (args[0] == "exchange" && args.size() >= 2) {
+      if (!rt.pending_oidc_meta)
+        return {true, "No pending OIDC session. Run /oidc <homeserver_url> first."};
+      worker.enqueue(cmd_matrix_oidc_exchange{room, rt.pending_oidc_homeserver,
+                                              *rt.pending_oidc_meta, rt.pending_oidc_client_id,
+                                              rt.pending_oidc_redirect_uri, args[1],
+                                              rt.pending_oidc_pkce.verifier, rt.proxy});
+      return {true, "Exchanging OIDC authorization code with PKCE S256 verifier..."};
+    }
+    if (args[0] == "refresh") {
+      if (rt.matrix.refresh_token.empty())
+        return {true, "No OIDC refresh_token stored in current Matrix session."};
+      worker.enqueue(cmd_matrix_oidc_refresh{room, rt.matrix, rt.proxy});
+      return {true, "Refreshing Matrix OIDC access token..."};
+    }
     worker.enqueue(cmd_matrix_oidc{room, args[0], rt.proxy});
-    return {true, "Discovering MSC3861 OIDC metadata on " + args[0] + "..."};
+    return {true, "Discovering MSC3861 OIDC metadata & MSC2966 registration on " + args[0] + "..."};
   }
 
   if (cmd == "autosync") {
-    rt.auto_sync_enabled = args.empty() ? !rt.auto_sync_enabled : (args[0] == "on");
+    if (!args.empty()) {
+      rt.auto_sync_enabled = (args[0] == "on");
+      if (args.size() >= 2)
+        rt.prefer_sliding_sync = (args[1] != "v3");
+    } else {
+      rt.auto_sync_enabled = !rt.auto_sync_enabled;
+    }
     return {true, std::string("Background Matrix auto-sync ") +
-                      (rt.auto_sync_enabled ? "enabled" : "disabled")};
+                      (rt.auto_sync_enabled ? "enabled" : "disabled") + " (mode=" +
+                      (rt.prefer_sliding_sync ? "MSC4186 Sliding Sync" : "v3 /sync") + ")"};
   }
 
   if (cmd == "history") {

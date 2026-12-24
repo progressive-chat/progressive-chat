@@ -131,6 +131,28 @@ inline void apply_rich_topic(core::room_summary &room, const json::value &conten
   if (effective->string_at("format", "") == "org.matrix.custom.html")
     out.formatted_html = std::string(effective->string_at("formatted_body", ""));
 
+  // Media attachments (plain mxc:// url or E2EE Matrix Spec v2 EncryptedFile `file` object).
+  if (out.kind == core::message_kind::media) {
+    core::media_attachment att;
+    att.filename = std::string(effective->string_at("filename", out.body));
+    if (const json::value *file_obj = effective->find("file"); file_obj && file_obj->is_object()) {
+      att.encrypted = true;
+      att.mxc_url = std::string(file_obj->string_at("url", ""));
+      att.encrypted_file_json = json::dump_canonical(*file_obj);
+    } else {
+      att.mxc_url = std::string(effective->string_at("url", ""));
+    }
+    if (const json::value *info = effective->find("info"); info && info->is_object()) {
+      att.mimetype = std::string(info->string_at("mimetype", ""));
+      att.width = static_cast<std::uint32_t>(std::max<std::int64_t>(0, info->int_at("w", 0)));
+      att.height = static_cast<std::uint32_t>(std::max<std::int64_t>(0, info->int_at("h", 0)));
+      att.size_bytes = static_cast<std::uint64_t>(std::max<std::int64_t>(0, info->int_at("size", 0)));
+      att.blurhash = std::string(info->string_at("xyz.amorgan.blurhash", ""));
+    }
+    if (!att.mxc_url.empty())
+      out.attachment = std::move(att);
+  }
+
   // Relations: replies, threads (m.thread), and edits (m.replace).
   if (const json::value *rel = content->find("m.relates_to"); rel && rel->is_object()) {
     const std::string_view rel_type = rel->string_at("rel_type", "");
