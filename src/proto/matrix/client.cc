@@ -427,7 +427,7 @@ class sliding_sync_session {
       }
     }
 
-    // 2. Extensions: to_device Megolm m.room_key auto-import & live typing indicators.
+    // 2. Extensions (pre-rooms): to_device Megolm m.room_key auto-import so encrypted timelines decrypt immediately.
     if (const auto *exts = doc->find("extensions"); exts && exts->is_object()) {
       if (keyring) {
         if (const auto *td = exts->find("to_device"); td && td->is_object()) {
@@ -440,22 +440,6 @@ class sliding_sync_session {
                 const std::string_view sk = c->string_at("session_key", "");
                 if (!rid.empty() && !sk.empty() && keyring->import_inbound_key(rid, sk))
                   ++out.room_keys_imported;
-              }
-            }
-          }
-        }
-      }
-      if (const auto *typ = exts->find("typing"); typ && typ->is_object()) {
-        if (const auto *trooms = typ->find("rooms"); trooms && trooms->is_object()) {
-          for (const auto &[rid, tev] : *trooms->as_object()) {
-            if (auto *rs = store.find_room(rid)) {
-              rs->typing_users.clear();
-              if (const auto *c = tev.find("content"); c && c->is_object()) {
-                if (const auto *uids = c->find("user_ids"); uids && uids->is_array()) {
-                  for (const auto &u : *uids->as_array())
-                    if (u.is_string() && u.as_string() != self_user_id)
-                      rs->typing_users.emplace_back(u.as_string());
-                }
               }
             }
           }
@@ -543,6 +527,26 @@ class sliding_sync_session {
           }
         }
         ++out.rooms_updated;
+      }
+    }
+
+    // 4. Extensions (post-rooms): apply live typing indicators now that newly synced rooms exist.
+    if (const auto *exts = doc->find("extensions"); exts && exts->is_object()) {
+      if (const auto *typ = exts->find("typing"); typ && typ->is_object()) {
+        if (const auto *trooms = typ->find("rooms"); trooms && trooms->is_object()) {
+          for (const auto &[rid, tev] : *trooms->as_object()) {
+            if (auto *rs = store.find_room(rid)) {
+              rs->typing_users.clear();
+              if (const auto *c = tev.find("content"); c && c->is_object()) {
+                if (const auto *uids = c->find("user_ids"); uids && uids->is_array()) {
+                  for (const auto &u : *uids->as_array())
+                    if (u.is_string() && u.as_string() != self_user_id)
+                      rs->typing_users.emplace_back(u.as_string());
+                }
+              }
+            }
+          }
+        }
       }
     }
 
