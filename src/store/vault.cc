@@ -342,6 +342,38 @@ struct search_query {
   return out;
 }
 
+[[nodiscard]] inline std::string export_agent_transcript_markdown(
+    const core::room_summary &room, std::span<const core::timeline_event> events,
+    std::string_view usage_summary = {}) {
+  std::string out = "# Agent Transcript: " + theme::sanitize_bidi_overrides(room.name) + " (" +
+                    room.id.value + ")\n\n";
+  if (!usage_summary.empty())
+    out += "> " + std::string(usage_summary) + "\n\n";
+  for (const auto &ev : events) {
+    out += "### " + theme::sanitize_bidi_overrides(ev.sender_display_name);
+    if (ev.agent_meta && !ev.agent_meta->model_id.empty())
+      out += " (`" + ev.agent_meta->model_id + "`)";
+    out += "\n\n";
+    if (ev.agent_meta && !ev.agent_meta->thinking_text.empty()) {
+      out += "<details><summary>Thinking (" + std::to_string(ev.agent_meta->thinking_ms) +
+             " ms)</summary>\n\n" + theme::sanitize_bidi_overrides(ev.agent_meta->thinking_text) +
+             "\n\n</details>\n\n";
+    }
+    if (ev.agent_meta && !ev.agent_meta->tool_calls.empty()) {
+      out += "**Tool Calls:**\n";
+      for (const auto &tc : ev.agent_meta->tool_calls) {
+        out += "- `" + tc.tool_name + "` (" + (tc.succeeded ? "OK" : "ERR") + "): " +
+               theme::sanitize_bidi_overrides(tc.result_summary) + "\n";
+      }
+      out += "\n";
+    }
+    out += (ev.kind == core::message_kind::redacted ? "_Message redacted_"
+                                                    : theme::sanitize_bidi_overrides(ev.body)) +
+           "\n\n";
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Milestone 12: Encrypted PCV1 Workspace State Snapshot & Atomic Disk Store
 // ---------------------------------------------------------------------------

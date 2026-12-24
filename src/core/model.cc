@@ -164,6 +164,11 @@ struct power_levels {
   }
 };
 
+struct bot_command_info {
+  std::string command;
+  std::string description;
+};
+
 struct room_summary {
   room_id id;
   account_id account;
@@ -199,6 +204,8 @@ struct room_summary {
   std::vector<std::string> typing_users;
   std::map<std::string, std::string, std::less<>> members;         // user_id -> display_name
   std::map<std::string, std::string, std::less<>> pending_knocks;  // MSC2403 user_id -> reason
+  std::map<std::string, std::string, std::less<>> banned_users;    // user_id -> ban reason
+  std::vector<bot_command_info> bot_commands;                      // MSC4391 room bot commands
   power_levels powers;
   // Agentic room metadata when protocol == protocol_kind::agent.
   std::string active_model;

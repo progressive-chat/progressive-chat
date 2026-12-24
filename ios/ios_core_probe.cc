@@ -83,6 +83,7 @@ struct ios_engine {
   std::string budget_cache;
   std::string room_info_json_cache;
   std::string templates_json_cache;
+  std::string workspace_plan_json_cache;
 
   void init() {
     if (initialized)
@@ -638,6 +639,7 @@ void pchat_ios_submit_input(const char *text) {
         e.append_notice(room, std::move(budget_err));
         return;
       }
+      e.rt.last_agent_prompt = input;
       reply.body = "Streaming response...";
       e.store.append_event(std::move(reply));
       std::vector<agent::wire::chat_turn> turns = {{"user", input, {}, {}}};
@@ -1184,6 +1186,31 @@ const char *pchat_ios_templates_json(void) {
   auto &e = eng();
   e.templates_json_cache = e.rt.templates.serialize_json();
   return e.templates_json_cache.c_str();
+}
+
+const char *pchat_ios_workspace_plan_json(void) {
+  auto &e = eng();
+  const auto ws = e.rt.executor.workspace();
+  const auto actions = agent::workspace::list_project_actions(ws);
+  const auto nuances = agent::workspace::list_project_nuances(ws);
+  const auto plan = agent::workspace::read_scope_plan(ws);
+  std::size_t done = 0;
+  for (const auto &it : plan)
+    if (it.done)
+      ++done;
+  std::size_t bot_cmds = 0;
+  if (e.store.active_room) {
+    if (const auto *rs = e.store.find_room(e.store.active_room->value))
+      bot_cmds = rs->bot_commands.size();
+  }
+  core::json::object root;
+  root.insert_or_assign("actions", core::json::value(static_cast<std::int64_t>(actions.size())));
+  root.insert_or_assign("nuances", core::json::value(static_cast<std::int64_t>(nuances.size())));
+  root.insert_or_assign("plan_done", core::json::value(static_cast<std::int64_t>(done)));
+  root.insert_or_assign("plan_total", core::json::value(static_cast<std::int64_t>(plan.size())));
+  root.insert_or_assign("bot_commands", core::json::value(static_cast<std::int64_t>(bot_cmds)));
+  e.workspace_plan_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.workspace_plan_json_cache.c_str();
 }
 
 }  // extern "C"

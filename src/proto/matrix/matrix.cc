@@ -457,6 +457,50 @@ struct formatted_spoiler_message {
   return core::event_id{std::string(target)};
 }
 
+// Milestone 59 (MSC3952): Extract deduplicated @user:domain mentions and @room from text.
+struct extracted_mentions {
+  std::vector<std::string> user_ids;
+  bool room = false;
+};
+
+[[nodiscard]] inline extracted_mentions extract_intentional_mentions(std::string_view text) {
+  extracted_mentions out;
+  std::set<std::string, std::less<>> seen;
+  auto is_boundary = [](char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == '[' ||
+           c == '<' || c == '"' || c == '\'';
+  };
+  auto is_id_char = [](char c) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    return std::isalnum(u) != 0 || c == '.' || c == '_' || c == '=' || c == '-' || c == '/' ||
+           c == ':' || c == '+';
+  };
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] != '@')
+      continue;
+    if (i > 0 && !is_boundary(text[i - 1]))
+      continue;
+    std::size_t j = i + 1;
+    while (j < text.size() && is_id_char(text[j]))
+      ++j;
+    while (j > i + 1 && (text[j - 1] == '.' || text[j - 1] == ':' || text[j - 1] == '-'))
+      --j;
+    const std::string_view tok = text.substr(i, j - i);
+    if (tok == "@room") {
+      out.room = true;
+    } else {
+      const std::size_t colon = tok.find(':');
+      if (colon != std::string_view::npos && colon > 1 && colon + 1 < tok.size()) {
+        const std::string uid(tok);
+        if (seen.insert(uid).second)
+          out.user_ids.push_back(uid);
+      }
+    }
+    i = j;
+  }
+  return out;
+}
+
 // Construct a valid MSC4140 delayed/scheduled send payload wrapper.
 [[nodiscard]] inline json::object build_message_content(
     std::string_view body, std::string_view formatted_html = {},

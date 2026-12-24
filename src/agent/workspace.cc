@@ -303,6 +303,147 @@ struct project_action {
   return std::nullopt;
 }
 
+// Milestone 60 (Issue #51): Live Nuances Registry & Scope-Plan Checklist helpers.
+[[nodiscard]] inline bool append_project_nuance(const std::filesystem::path &root,
+                                                std::string_view nuance_text) {
+  if (nuance_text.empty())
+    return false;
+  const auto env = project_envelope::from_root(root);
+  std::error_code ec;
+  std::filesystem::create_directories(env.agent_base_dir, ec);
+  if (ec)
+    return false;
+  const bool existed = std::filesystem::exists(env.nuances_file, ec);
+  std::ofstream ofs(env.nuances_file, std::ios::binary | std::ios::app);
+  if (!ofs)
+    return false;
+  if (!existed)
+    ofs << "# Nuances Registry\n\n";
+  ofs << "- " << nuance_text << "\n";
+  return ofs.good();
+}
+
+[[nodiscard]] inline std::vector<std::string> list_project_nuances(
+    const std::filesystem::path &root) {
+  std::vector<std::string> out;
+  const auto env = project_envelope::from_root(root);
+  std::ifstream ifs(env.nuances_file, std::ios::binary);
+  if (!ifs)
+    return out;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    const auto first = line.find_first_not_of(" \t");
+    if (first == std::string::npos)
+      continue;
+    std::string_view sv(line.data() + first, line.size() - first);
+    if (sv.starts_with("- ") || sv.starts_with("* ")) {
+      sv.remove_prefix(2);
+      while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t'))
+        sv.remove_prefix(1);
+      if (!sv.empty())
+        out.emplace_back(sv);
+    }
+  }
+  return out;
+}
+
+struct scope_plan_item {
+  std::size_t index = 0;  // 1-based checklist index
+  bool done = false;
+  std::string text;
+};
+
+[[nodiscard]] inline std::vector<scope_plan_item> read_scope_plan(
+    const std::filesystem::path &root) {
+  std::vector<scope_plan_item> out;
+  const auto env = project_envelope::from_root(root);
+  std::ifstream ifs(env.scope_plan_file, std::ios::binary);
+  if (!ifs)
+    return out;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    const auto first = line.find_first_not_of(" \t");
+    if (first == std::string::npos)
+      continue;
+    const std::string_view sv(line.data() + first, line.size() - first);
+    if (sv.starts_with("- [ ] ") || sv.starts_with("- [x] ") || sv.starts_with("- [X] ")) {
+      const bool done = (sv[3] == 'x' || sv[3] == 'X');
+      out.push_back({out.size() + 1u, done, std::string(sv.substr(6))});
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::size_t add_scope_plan_item(const std::filesystem::path &root,
+                                                     std::string_view text) {
+  if (text.empty())
+    return 0;
+  const auto env = project_envelope::from_root(root);
+  std::error_code ec;
+  std::filesystem::create_directories(env.agent_base_dir, ec);
+  if (ec)
+    return 0;
+  const bool existed = std::filesystem::exists(env.scope_plan_file, ec);
+  {
+    std::ofstream ofs(env.scope_plan_file, std::ios::binary | std::ios::app);
+    if (!ofs)
+      return 0;
+    if (!existed)
+      ofs << "# Current Scope Plan\n\n";
+    ofs << "- [ ] " << text << "\n";
+    if (!ofs.good())
+      return 0;
+  }
+  return read_scope_plan(root).size();
+}
+
+[[nodiscard]] inline bool complete_scope_plan_item(const std::filesystem::path &root,
+                                                   std::size_t one_based_index) {
+  if (one_based_index == 0)
+    return false;
+  const auto env = project_envelope::from_root(root);
+  std::vector<std::string> lines;
+  {
+    std::ifstream ifs(env.scope_plan_file, std::ios::binary);
+    if (!ifs)
+      return false;
+    std::string line;
+    while (std::getline(ifs, line)) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      lines.push_back(std::move(line));
+    }
+  }
+  std::size_t seen = 0;
+  bool updated = false;
+  for (auto &line : lines) {
+    const auto first = line.find_first_not_of(" \t");
+    if (first == std::string::npos)
+      continue;
+    const std::string_view sv(line.data() + first, line.size() - first);
+    if (sv.starts_with("- [ ] ") || sv.starts_with("- [x] ") || sv.starts_with("- [X] ")) {
+      ++seen;
+      if (seen == one_based_index) {
+        line[first + 3] = 'x';
+        updated = true;
+        break;
+      }
+    }
+  }
+  if (!updated)
+    return false;
+  std::ofstream ofs(env.scope_plan_file, std::ios::binary | std::ios::trunc);
+  if (!ofs)
+    return false;
+  for (const auto &l : lines)
+    ofs << l << "\n";
+  return ofs.good();
+}
+
 // ---------------------------------------------------------------------------
 // 2. Isolated Git Worktree Sandbox for Swarm Workers (Milestone 29)
 // ---------------------------------------------------------------------------
