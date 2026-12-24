@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unified single-slot Apple CI building both native macOS 14+ ProgressiveChat.app
 # (with all headless C++26 CTest suites) and iOS/iPadOS 15+ arm64 IPA sequentially
-# on one macos-15 runner to avoid parallel macOS runner queue contention.
+# on one macos-26 runner to avoid macos-15 runner queue starvation.
 name: Apple (macOS 14+ App & iOS/iPadOS 15+ IPA)
 
 on:
@@ -40,7 +40,7 @@ permissions:
 jobs:
   apple-arm64:
     name: macOS 14+ App (CTest) & iOS/iPadOS 15+ arm64 IPA
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
