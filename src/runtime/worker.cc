@@ -3358,7 +3358,7 @@ struct runtime_state {
       ev.local_backdate_ts = now_ms;
       ev.outgoing = true;
       if (matrix.connected) {
-        ev.delivery = core::delivery_state::sending;
+        ev.delivery = core::delivery_state::local_echo;
         chat.append_event(std::move(ev));
         cmd_matrix_send send_cmd{target, local_id, txn, job.prompt, matrix, proxy, false, {}};
         const auto *rs = chat.find_room(target.value);
