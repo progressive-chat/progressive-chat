@@ -478,6 +478,7 @@ enum class matrix_room_op_kind : std::uint8_t {
   send_sticker = 52,
   send_location = 53,
   fetch_bans = 54,
+  fetch_server_info = 55,
 };
 
 struct cmd_matrix_room_op {
@@ -1228,6 +1229,45 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::fetch_bans) {
       req = proto::matrix::build_banned_members_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value);
+    } else if (c.op == matrix_room_op_kind::fetch_server_info) {
+      const auto vreq = proto::matrix::build_server_versions_request(c.session.homeserver);
+      const auto vresp = net::perform_http(vreq, c.proxy, c.session.account.value);
+      const auto vinfo = proto::matrix::parse_server_versions_response(vresp);
+      if (!vinfo.ok) {
+        push_event(ev_notice{
+            c.reply_room,
+            "Matrix /versions query failed: " +
+                (vresp.error.empty() ? ("HTTP " + std::to_string(vresp.status)) : vresp.error),
+            true});
+        return;
+      }
+      const auto creq = proto::matrix::build_server_capabilities_request(c.session.homeserver,
+                                                                         c.session.access_token);
+      const auto cresp = net::perform_http(creq, c.proxy, c.session.account.value);
+      const auto cinfo = proto::matrix::parse_server_capabilities_response(cresp);
+      auto has_flag = [&](std::string_view key_substr) {
+        for (const auto &[k, val] : vinfo.unstable_features)
+          if (val && k.find(key_substr) != std::string::npos)
+            return true;
+        return false;
+      };
+      const std::string latest =
+          vinfo.versions.empty() ? std::string("unknown") : vinfo.versions.back();
+      std::string out = "ServerInfo [latest=" + latest + " (" +
+                        std::to_string(vinfo.versions.size()) + " spec ver(s))";
+      if (cinfo.ok) {
+        if (!cinfo.default_room_version.empty())
+          out += ", room_v=" + cinfo.default_room_version;
+        if (cinfo.max_upload_size > 0)
+          out += ", max_upload=" + std::to_string(cinfo.max_upload_size);
+        out += std::string(", change_pw=") + (cinfo.change_password ? "yes" : "no");
+      }
+      out += std::string(", msc4186=") + (has_flag("msc4186") || has_flag("sliding") ? "on" : "off");
+      out += std::string(", msc3916=") + (has_flag("msc3916") ? "on" : "off");
+      out += std::string(", msc4140=") + (has_flag("msc4140") ? "on" : "off");
+      out += "]";
+      push_event(ev_notice{c.reply_room, std::move(out), false});
+      return;
     }
 
     const net::http_response resp =
@@ -3241,6 +3281,8 @@ struct runtime_state {
   agent::client::token_usage_ledger usage{};
   agent::client::provider_preset_registry presets{};
   agent::client::prompt_template_registry templates{};
+  agent::client::workflow_registry workflows{};
+  std::uint32_t workflow_depth = 0;
   std::string custom_system_prompt{};
   std::string last_agent_prompt{};
   std::vector<proto::matrix::matrix_device_info> matrix_devices{};
@@ -3427,6 +3469,7 @@ struct runtime_state {
     s.usage_ledger_json = usage.serialize_json();
     s.custom_system_prompt = custom_system_prompt;
     s.prompt_templates_json = templates.serialize_json();
+    s.workflows_json = workflows.serialize_json();
     return s;
   }
 
@@ -3498,6 +3541,8 @@ struct runtime_state {
     custom_system_prompt = s.custom_system_prompt;
     if (!s.prompt_templates_json.empty())
       (void)templates.restore_json(s.prompt_templates_json);
+    if (!s.workflows_json.empty())
+      (void)workflows.restore_json(s.workflows_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -3725,6 +3770,10 @@ struct runtime_state {
                           core::json::value(usage.budget_exceeded(provider.model_id)));
     root.insert_or_assign("prompt_templates",
                           core::json::value(static_cast<std::int64_t>(templates.size())));
+    root.insert_or_assign("workflows",
+                          core::json::value(static_cast<std::int64_t>(workflows.size())));
+    root.insert_or_assign("policy_rules",
+                          core::json::value(static_cast<std::int64_t>(chat.policy_rules.size())));
     std::size_t active_bot_cmds = 0;
     if (chat.active_room) {
       if (const auto *ars = chat.find_room(chat.active_room->value))
@@ -4040,7 +4089,7 @@ struct command_reply {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
             "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss | /trust list|observe|verify|blacklist | "
-            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | /nuance list|add | /plan show|add|done | /transcript [export <path>] | /retry | "
+            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | /nuance list|add | /plan show|add|done | /transcript [export <path>] | /retry | /workflow list|save|run|delete | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
@@ -4058,7 +4107,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -5475,6 +5524,139 @@ struct command_reply {
                       ")..."};
   }
 
+  if (cmd == "server-info") {
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first to inspect server capabilities."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_server_info, rt.matrix, {},
+                                      {}, false, rt.proxy});
+    return {true, "Querying Matrix homeserver /versions & /v3/capabilities..."};
+  }
+
+  if (cmd == "powers") {
+    const auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "Room not found: " + room.value};
+    const auto &pl = rs->powers;
+    std::string out = "PowerLevels [" + rs->id.value +
+                      "] users_def=" + std::to_string(pl.users_default) +
+                      " events=" + std::to_string(pl.events_default) +
+                      " state=" + std::to_string(pl.state_default) +
+                      " ban=" + std::to_string(pl.ban) +
+                      " kick=" + std::to_string(pl.kick) +
+                      " redact=" + std::to_string(pl.redact) +
+                      " invite=" + std::to_string(pl.invite);
+    if (!pl.users.empty()) {
+      out += " | overrides:";
+      std::size_t shown = 0;
+      for (const auto &[uid, lvl] : pl.users) {
+        if (shown++ >= 8u)
+          break;
+        out += " " + uid + "=" + std::to_string(lvl);
+      }
+    }
+    return {true, out};
+  }
+
+  if (cmd == "policy") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "add" && args.size() >= 3) {
+      const std::string &kind = args[1];
+      if (kind != "user" && kind != "server" && kind != "room")
+        return {true, "Invalid policy rule kind: " + kind + " (expected user|server|room)"};
+      std::string reason;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          reason.push_back(' ');
+        reason += args[i];
+      }
+      core::policy_rule_entry pr{kind, args[2], "m.ban", std::move(reason)};
+      bool replaced = false;
+      for (auto &ex : chat.policy_rules) {
+        if (ex.kind == pr.kind && ex.entity_glob == pr.entity_glob) {
+          ex = pr;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced)
+        chat.policy_rules.push_back(std::move(pr));
+      return {true, "Added Draupnir/Mjolnir policy rule [" + kind + "] " + args[2] +
+                        " (total=" + std::to_string(chat.policy_rules.size()) + ")."};
+    }
+    if (sub == "check" && args.size() >= 3) {
+      const auto *hit = proto::matrix::match_policy_rule(chat, args[1], args[2]);
+      if (!hit)
+        return {true, "Policy check CLEAN for [" + args[1] + "] " + args[2] + "."};
+      return {true, "Policy MATCH [" + hit->kind + "] " + args[2] + " -> glob=" + hit->entity_glob +
+                        " rec=" + hit->recommendation +
+                        (hit->reason.empty() ? std::string{} : (" reason='" + hit->reason + "'"))};
+    }
+    if (chat.policy_rules.empty())
+      return {true, "Draupnir/Mjolnir policy rules: 0 loaded. Use /policy add <user|server|room> <glob> [reason]"};
+    std::string out = "Policy rules (" + std::to_string(chat.policy_rules.size()) + "):";
+    for (std::size_t i = 0; i < chat.policy_rules.size() && i < 8u; ++i) {
+      const auto &r = chat.policy_rules[i];
+      out += " [" + r.kind + "]" + r.entity_glob +
+             (r.reason.empty() ? std::string{} : ("(" + r.reason + ")"));
+    }
+    return {true, out};
+  }
+
+  if (cmd == "workflow") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "save" && args.size() >= 3) {
+      std::string joined;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          joined.push_back(' ');
+        joined += args[i];
+      }
+      std::vector<std::string> steps;
+      std::size_t pos = 0;
+      while (pos <= joined.size()) {
+        const std::size_t sep = joined.find(";;", pos);
+        std::string seg = (sep == std::string::npos) ? joined.substr(pos)
+                                                     : joined.substr(pos, sep - pos);
+        const auto f = seg.find_first_not_of(" \t");
+        const auto l = seg.find_last_not_of(" \t");
+        if (f != std::string::npos)
+          steps.push_back(seg.substr(f, l - f + 1));
+        if (sep == std::string::npos)
+          break;
+        pos = sep + 2;
+      }
+      if (steps.empty())
+        return {true, "Usage: /workflow save <name> <step1> ;; <step2> ..."};
+      const std::size_t nsteps = steps.size();
+      rt.workflows.upsert(args[1], std::move(steps));
+      return {true, "Saved workflow '" + args[1] + "' (" + std::to_string(nsteps) + " step(s))."};
+    }
+    if ((sub == "delete" || sub == "remove") && args.size() >= 2) {
+      const bool ok = rt.workflows.remove(args[1]);
+      return {true, ok ? ("Deleted workflow '" + args[1] + "'.")
+                       : ("Workflow not found: " + args[1])};
+    }
+    if (sub == "run" && args.size() >= 2) {
+      if (rt.workflow_depth >= 3u)
+        return {true, "Workflow recursion limit reached (max depth=3)."};
+      const auto *wf = rt.workflows.find(args[1]);
+      if (!wf)
+        return {true, "Workflow not found: " + args[1]};
+      const std::vector<std::string> steps = wf->steps;
+      ++rt.workflow_depth;
+      std::string summary =
+          "Ran workflow '" + args[1] + "' (" + std::to_string(steps.size()) + " step(s)):";
+      for (std::size_t i = 0; i < steps.size(); ++i) {
+        const auto r = handle_slash_command(steps[i], room, chat, rt, worker, wm_mgr);
+        summary += " [" + std::to_string(i + 1) + "] " +
+                   (r.handled ? r.message : ("skipped: " + steps[i]));
+      }
+      --rt.workflow_depth;
+      return {true, summary};
+    }
+    return {true, rt.workflows.summary()};
+  }
+
   if (cmd == "emoji") {
     const std::string sub = args.empty() ? "list" : args[0];
     if (sub == "add" && args.size() >= 3) {
@@ -6380,6 +6562,62 @@ struct command_reply {
       }
       return {true, "Built IRCv3 typing frame for " + args[1]};
     }
+    if (sub == "react" && args.size() >= 4) {
+      const std::string wire =
+          proto::irc::ircv3_session::build_reaction(args[1], args[2], args[3]);
+      if (worker.irc_live_connected()) {
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "Sent IRCv3 +draft/react '" + args[3] + "' on " + args[2] + " in " + args[1]};
+      }
+      return {true, "Built IRCv3 reaction frame: " + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "reply" && args.size() >= 4) {
+      std::string msg;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          msg.push_back(' ');
+        msg += args[i];
+      }
+      const std::string wire =
+          proto::irc::ircv3_session::build_privmsg(args[1], msg, args[2]);
+      if (worker.irc_live_connected()) {
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "Sent IRCv3 +draft/reply to " + args[2] + " in " + args[1]};
+      }
+      return {true, "Built IRCv3 reply frame: " + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "multiline" && args.size() >= 3) {
+      std::string joined;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          joined.push_back(' ');
+        joined += args[i];
+      }
+      std::vector<std::string> lines;
+      std::size_t pos = 0;
+      while (pos <= joined.size()) {
+        const std::size_t bar = joined.find('|', pos);
+        std::string seg =
+            (bar == std::string::npos) ? joined.substr(pos) : joined.substr(pos, bar - pos);
+        const auto f = seg.find_first_not_of(" \t");
+        const auto l = seg.find_last_not_of(" \t");
+        if (f != std::string::npos)
+          lines.push_back(seg.substr(f, l - f + 1));
+        if (bar == std::string::npos)
+          break;
+        pos = bar + 1;
+      }
+      const auto frames = proto::irc::ircv3_session::build_multiline_batch(
+          args[1], lines, "ml" + std::to_string(rt.current_round++));
+      if (worker.irc_live_connected()) {
+        for (const auto &f : frames)
+          worker.enqueue(cmd_irc_raw_send{room, f});
+        return {true, "Sent IRCv3 draft/multiline batch (" + std::to_string(lines.size()) +
+                          " line(s), " + std::to_string(frames.size()) + " frame(s)) to " + args[1]};
+      }
+      return {true, "Built IRCv3 draft/multiline batch (" + std::to_string(lines.size()) +
+                        " line(s), " + std::to_string(frames.size()) + " frame(s)) for " + args[1]};
+    }
     if (sub == "raw" && args.size() >= 2) {
       const std::size_t sp = parsed->args.find(' ');
       const std::string line = sp == std::string::npos ? args[1] : parsed->args.substr(sp + 1);
@@ -6493,6 +6731,39 @@ struct command_reply {
                           " to " + args[1]};
       }
       return {true, "Built XEP-0085 chatstate stanza for " + args[1]};
+    }
+    if (sub == "correct" && args.size() >= 4) {
+      std::string body;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          body.push_back(' ');
+        body += args[i];
+      }
+      const std::string st = proto::xmpp::build_correction_stanza(
+          args[1], "corr-" + std::to_string(rt.current_round++), args[2], body);
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, st});
+        return {true, "Sent XEP-0308 correction for " + args[2] + " to " + args[1]};
+      }
+      return {true, "Built XEP-0308 correction stanza: " + st};
+    }
+    if (sub == "retract" && args.size() >= 3) {
+      const std::string st = proto::xmpp::build_retraction_stanza(
+          args[1], "retr-" + std::to_string(rt.current_round++), args[2]);
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, st});
+        return {true, "Sent XEP-0424 retraction for " + args[2] + " to " + args[1]};
+      }
+      return {true, "Built XEP-0424 retraction stanza: " + st};
+    }
+    if (sub == "react" && args.size() >= 4) {
+      const std::string st = proto::xmpp::build_reaction_stanza(
+          args[1], "xrx-" + std::to_string(rt.current_round++), args[2], args[3]);
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, st});
+        return {true, "Sent XEP-0444 reaction '" + args[3] + "' for " + args[2] + " to " + args[1]};
+      }
+      return {true, "Built XEP-0444 reaction stanza: " + st};
     }
     if (sub == "omemo-publish") {
       const std::array<std::uint32_t, 1> dev_ids = {rt.xmpp_sess.device_id()};

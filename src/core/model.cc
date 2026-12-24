@@ -270,6 +270,13 @@ struct user_presence {
   bool currently_active = false;
 };
 
+struct policy_rule_entry {
+  std::string kind;            // "user", "server", "room"
+  std::string entity_glob;     // Draupnir / Mjolnir glob pattern
+  std::string recommendation;  // e.g. "m.ban"
+  std::string reason;
+};
+
 struct chat_store {
   std::vector<account_profile> accounts;
   std::vector<space_node> spaces;
@@ -278,6 +285,7 @@ struct chat_store {
   std::set<std::string, std::less<>> ignored_users;   // Matrix m.ignored_user_list
   std::set<std::string, std::less<>> custom_folders;  // Voyage custom folders (u.<name>)
   std::map<std::string, user_presence, std::less<>> presences;  // Matrix m.presence
+  std::vector<policy_rule_entry> policy_rules;                  // Matrix m.policy.rule.* (Draupnir)
   std::map<std::string, std::vector<timeline_event>, std::less<>> timelines;
   std::map<std::string, std::string, std::less<>> drafts;
   std::vector<timeline_event> offline_outbox;

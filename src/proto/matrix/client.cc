@@ -702,6 +702,28 @@ class sliding_sync_session {
                         {cname, desc.is_string() ? std::string(desc.as_string()) : std::string{}});
                 }
               }
+            } else if (t == "m.policy.rule.user" || t == "m.policy.rule.server" ||
+                       t == "m.policy.rule.room" || t == "org.matrix.mjolnir.rule.user" ||
+                       t == "org.matrix.mjolnir.rule.server" ||
+                       t == "org.matrix.mjolnir.rule.room") {
+              const std::string_view entity = c->string_at("entity", "");
+              if (!entity.empty()) {
+                const std::string kind =
+                    t.ends_with(".user") ? "user" : (t.ends_with(".server") ? "server" : "room");
+                core::policy_rule_entry pr{kind, std::string(entity),
+                                           std::string(c->string_at("recommendation", "m.ban")),
+                                           std::string(c->string_at("reason", ""))};
+                bool replaced = false;
+                for (auto &ex : store.policy_rules) {
+                  if (ex.kind == pr.kind && ex.entity_glob == pr.entity_glob) {
+                    ex = pr;
+                    replaced = true;
+                    break;
+                  }
+                }
+                if (!replaced)
+                  store.policy_rules.push_back(std::move(pr));
+              }
             } else if (t == "m.room.member") {
               const std::string_view uid = se.string_at("state_key", "");
               const std::string_view mem = c->string_at("membership", "");
@@ -1015,6 +1037,29 @@ class sliding_sync_session {
                     room->bot_commands.push_back(
                         {cname, desc.is_string() ? std::string(desc.as_string()) : std::string{}});
                 }
+              }
+            } else if (etype == "m.policy.rule.user" || etype == "m.policy.rule.server" ||
+                       etype == "m.policy.rule.room" || etype == "org.matrix.mjolnir.rule.user" ||
+                       etype == "org.matrix.mjolnir.rule.server" ||
+                       etype == "org.matrix.mjolnir.rule.room") {
+              const std::string_view entity = content->string_at("entity", "");
+              if (!entity.empty()) {
+                const std::string kind = etype.ends_with(".user")
+                                             ? "user"
+                                             : (etype.ends_with(".server") ? "server" : "room");
+                core::policy_rule_entry pr{kind, std::string(entity),
+                                           std::string(content->string_at("recommendation", "m.ban")),
+                                           std::string(content->string_at("reason", ""))};
+                bool replaced = false;
+                for (auto &ex : store.policy_rules) {
+                  if (ex.kind == pr.kind && ex.entity_glob == pr.entity_glob) {
+                    ex = pr;
+                    replaced = true;
+                    break;
+                  }
+                }
+                if (!replaced)
+                  store.policy_rules.push_back(std::move(pr));
               }
             } else if (etype == "m.room.tombstone") {
               room->historical = true;
@@ -4231,6 +4276,100 @@ struct banned_member_info {
     out.push_back(std::move(info));
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 61: Matrix Server Discovery (/versions & /capabilities) &
+// Draupnir / Mjolnir Policy Rule Matching (m.policy.rule.*)
+// ---------------------------------------------------------------------------
+
+struct server_versions_info {
+  std::vector<std::string> versions;
+  std::map<std::string, bool, std::less<>> unstable_features;
+  bool ok = false;
+};
+
+[[nodiscard]] inline net::http_request build_server_versions_request(
+    std::string_view homeserver_base) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/versions";
+  return req;
+}
+
+[[nodiscard]] inline server_versions_info parse_server_versions_response(
+    const net::http_response &resp) {
+  server_versions_info out;
+  if (!resp.ok())
+    return out;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return out;
+  if (const auto *vers = doc->find("versions"); vers && vers->is_array()) {
+    for (const auto &v : *vers->as_array())
+      if (v.is_string() && !v.as_string().empty())
+        out.versions.emplace_back(v.as_string());
+  }
+  if (const auto *uf = doc->find("unstable_features"); uf && uf->is_object()) {
+    for (const auto &[k, v] : *uf->as_object())
+      if (v.is_bool())
+        out.unstable_features.insert_or_assign(k, v.as_bool());
+  }
+  out.ok = !out.versions.empty() || !out.unstable_features.empty();
+  return out;
+}
+
+struct server_capabilities_info {
+  bool change_password = true;
+  std::string default_room_version;
+  std::int64_t max_upload_size = 0;
+  bool ok = false;
+};
+
+[[nodiscard]] inline net::http_request build_server_capabilities_request(
+    std::string_view homeserver_base, std::string_view access_token) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/capabilities";
+  if (!access_token.empty())
+    req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline server_capabilities_info parse_server_capabilities_response(
+    const net::http_response &resp) {
+  server_capabilities_info out;
+  if (!resp.ok())
+    return out;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return out;
+  const auto *caps = doc->find("capabilities");
+  if (!caps || !caps->is_object())
+    return out;
+  if (const auto *cp = caps->find("m.change_password"); cp && cp->is_object())
+    out.change_password = cp->bool_at("enabled", true);
+  if (const auto *rv = caps->find("m.room_versions"); rv && rv->is_object())
+    out.default_room_version = std::string(rv->string_at("default", ""));
+  if (const auto *ul = caps->find("m.upload_size"); ul && ul->is_object())
+    out.max_upload_size = ul->int_at("max_bytes", 0);
+  out.ok = true;
+  return out;
+}
+
+[[nodiscard]] inline const core::policy_rule_entry *match_policy_rule(
+    const core::chat_store &store, std::string_view kind, std::string_view entity) noexcept {
+  for (const auto &r : store.policy_rules) {
+    if (r.kind == kind && policy_glob_match(r.entity_glob, entity))
+      return &r;
+  }
+  return nullptr;
 }
 
 }  // namespace pchat::proto::matrix

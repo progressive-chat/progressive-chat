@@ -138,6 +138,36 @@ struct xmpp_config {
          " xmlns='http://jabber.org/protocol/chatstates'/></message>";
 }
 
+// Milestone 62: XEP-0308 Correction, XEP-0424 Retraction, and XEP-0444 Reaction builders.
+[[nodiscard]] inline std::string build_correction_stanza(std::string_view to_jid,
+                                                         std::string_view msg_id,
+                                                         std::string_view replace_id,
+                                                         std::string_view new_body,
+                                                         std::string_view msg_type = "chat") {
+  return build_chat_stanza(to_jid, msg_id, new_body, msg_type, std::nullopt, replace_id);
+}
+
+[[nodiscard]] inline std::string build_retraction_stanza(std::string_view to_jid,
+                                                         std::string_view msg_id,
+                                                         std::string_view retract_id,
+                                                         std::string_view msg_type = "chat") {
+  return "<message to='" + xml::escape_text(to_jid) + "' id='" + xml::escape_text(msg_id) +
+         "' type='" + xml::escape_text(msg_type) +
+         "'><retract xmlns='urn:xmpp:message-retract:1' id='" + xml::escape_text(retract_id) +
+         "'/></message>";
+}
+
+[[nodiscard]] inline std::string build_reaction_stanza(std::string_view to_jid,
+                                                       std::string_view msg_id,
+                                                       std::string_view target_id,
+                                                       std::string_view emoji,
+                                                       std::string_view msg_type = "chat") {
+  return "<message to='" + xml::escape_text(to_jid) + "' id='" + xml::escape_text(msg_id) +
+         "' type='" + xml::escape_text(msg_type) +
+         "'><reactions xmlns='urn:xmpp:reactions:0' id='" + xml::escape_text(target_id) +
+         "'><reaction>" + xml::escape_text(emoji) + "</reaction></reactions></message>";
+}
+
 // XEP-0045 Multi-User Chat (MUC) join presence.
 [[nodiscard]] inline std::string build_muc_join(std::string_view room_jid, std::string_view nick,
                                                 std::uint32_t max_stanzas = 30) {
