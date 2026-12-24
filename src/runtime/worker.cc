@@ -42,6 +42,7 @@ import pchat.agent.executor;
 import pchat.agent.remote;
 import pchat.agent.swarm;
 import pchat.agent.stdio_bridge;
+import pchat.agent.scheduler;
 
 export namespace pchat::runtime {
 
@@ -117,6 +118,12 @@ struct mcp_server_binding {
   std::vector<agent::protocols::mcp_tool_info> tools;
 };
 
+struct lsp_server_binding {
+  std::string language;
+  std::vector<std::string> argv;
+  std::string root_uri = "file:///workspace";
+};
+
 struct cmd_agent_prompt {
   core::room_id room;
   std::string target_event_id;
@@ -128,6 +135,7 @@ struct cmd_agent_prompt {
   bool enable_tool_loop = true;
   bool originates_from_human_room = false;
   std::vector<mcp_server_binding> mcp_servers{};
+  std::vector<lsp_server_binding> lsp_servers{};
 };
 
 struct cmd_matrix_oidc {
@@ -227,13 +235,19 @@ struct cmd_ssh_exec {
   net::proxy_config proxy;
 };
 
+struct cmd_discover_local_models {
+  core::room_id reply_room;
+  std::string base_url;
+  net::proxy_config proxy;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
                                     cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
                                     cmd_codeserver_probe, cmd_radio_stream_probe,
                                     cmd_matrix_sliding_sync, cmd_matrix_media_upload,
-                                    cmd_stdio_probe, cmd_ssh_exec>;
+                                    cmd_stdio_probe, cmd_ssh_exec, cmd_discover_local_models>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -509,8 +523,36 @@ class live_worker {
             [this](const cmd_matrix_media_upload &c) { do_matrix_media_upload(c); },
             [this](const cmd_stdio_probe &c) { do_stdio_probe(c); },
             [this](const cmd_ssh_exec &c) { do_ssh_exec(c); },
+            [this](const cmd_discover_local_models &c) { do_discover_local_models(c); },
         },
         cmd);
+  }
+
+  void do_discover_local_models(const cmd_discover_local_models &c) {
+    std::vector<std::string> models;
+    const auto r1 = net::perform_http(agent::client::build_openai_models_request(c.base_url),
+                                      c.proxy, "local-llm");
+    if (r1.ok())
+      models = agent::client::parse_discovered_models(r1.body);
+    if (models.empty()) {
+      const auto r2 = net::perform_http(agent::client::build_ollama_tags_request(c.base_url),
+                                        c.proxy, "local-llm");
+      if (r2.ok())
+        models = agent::client::parse_discovered_models(r2.body);
+    }
+    if (models.empty()) {
+      push_event(ev_notice{c.reply_room,
+                           "Local LLM discovery at " + c.base_url + " found 0 models.", true});
+      return;
+    }
+    std::string out = "Discovered " + std::to_string(models.size()) + " local model(s) at " +
+                      c.base_url + ": ";
+    for (std::size_t i = 0; i < models.size() && i < 8; ++i) {
+      if (i > 0)
+        out += ", ";
+      out += models[i];
+    }
+    push_event(ev_notice{c.reply_room, std::move(out), false});
   }
 
   void do_ssh_exec(const cmd_ssh_exec &c) {
@@ -935,6 +977,11 @@ class live_worker {
                                                         : mt.input_schema_json});
         }
       }
+      if (!c.lsp_servers.empty()) {
+        tools.push_back({"lsp_definition",
+                         "Query attached LSP 3.17 language server for symbol definition location.",
+                         R"({"type":"object","properties":{"language":{"type":"string"},"uri":{"type":"string"},"line":{"type":"integer"},"character":{"type":"integer"}},"required":["uri","line","character"]})"});
+      }
     }
 
     std::vector<agent::wire::chat_turn> conversation = c.turns;
@@ -1086,6 +1133,45 @@ class live_worker {
           continue;
         }
 
+        // Dispatch live LSP 3.17 code intelligence tool under Cordis read-only permission.
+        if (tc.name == "lsp_definition") {
+          tr.risk = agent::tool_risk::read_only;
+          const auto verdict = agent::evaluate_permission(c.harness, tr);
+          if (verdict != agent::permission_verdict::allow) {
+            push_event(ev_tool_approval_needed{c.room, tr, tr.arguments_json});
+            halted = true;
+            break;
+          }
+          std::string lang, uri;
+          std::int64_t line = 0, ch = 0;
+          if (auto doc = core::json::parse(tr.arguments_json); doc && doc->is_object()) {
+            lang = std::string(doc->string_at("language", ""));
+            uri = std::string(doc->string_at("uri", ""));
+            line = doc->int_at("line", 0);
+            ch = doc->int_at("character", 0);
+          }
+          const lsp_server_binding *srv = c.lsp_servers.empty() ? nullptr : &c.lsp_servers.front();
+          for (const auto &ls : c.lsp_servers) {
+            if (!lang.empty() && ls.language == lang) {
+              srv = &ls;
+              break;
+            }
+          }
+          if (!srv || uri.empty()) {
+            const std::string err = "ERROR: no LSP server attached or missing uri";
+            push_event(ev_agent_tool_event{c.room, tr.tool_name, false, err, {}, {}});
+            conversation.push_back({"tool", err, tr.call_id, tr.tool_name});
+            continue;
+          }
+          const auto lres =
+              agent::stdio_bridge::query_lsp_definition(srv->argv, srv->root_uri, uri, line, ch);
+          const bool ok = lres.has_value();
+          const std::string text = ok ? *lres : std::string("ERROR: LSP definition query failed");
+          push_event(ev_agent_tool_event{c.room, tr.tool_name, ok, text, {}, {}});
+          conversation.push_back({"tool", text, tr.call_id, tr.tool_name});
+          continue;
+        }
+
         if (tc.name == "apply_patch" || tc.name == "delete_file")
           tr.risk = agent::tool_risk::workspace_write;
         else if (tc.name == "run_command")
@@ -1128,6 +1214,59 @@ struct pending_tool_approval {
   std::string preview_detail;
 };
 
+// Multi-Account Hub (simultaneous Matrix, IRCv3, and XMPP profiles with per-account proxy).
+struct account_profile {
+  std::string alias;
+  core::protocol_kind protocol = core::protocol_kind::matrix;
+  std::string endpoint;
+  std::string username;
+  std::string token;
+  net::proxy_config proxy{};
+  bool connected = false;
+};
+
+class multi_account_hub {
+ public:
+  void upsert(account_profile profile) {
+    const std::string key = profile.alias;
+    if (key.empty())
+      return;
+    accounts_.insert_or_assign(key, std::move(profile));
+    if (active_alias_.empty())
+      active_alias_ = key;
+  }
+
+  bool switch_active(std::string_view alias) {
+    const std::string key(alias);
+    if (!accounts_.contains(key))
+      return false;
+    active_alias_ = key;
+    return true;
+  }
+
+  [[nodiscard]] const account_profile *active() const noexcept {
+    auto it = accounts_.find(active_alias_);
+    return it == accounts_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] std::size_t count() const noexcept { return accounts_.size(); }
+
+  [[nodiscard]] std::string list_summary() const {
+    if (accounts_.empty())
+      return "Multi-Account Hub: 0 profiles. Use /account add <alias> matrix|irc|xmpp <url> <user> [proxy]";
+    std::string out = "Accounts (" + std::to_string(accounts_.size()) + "):";
+    for (const auto &[k, a] : accounts_) {
+      out += " " + std::string(k == active_alias_ ? "*" : "") + k + "[" +
+             std::string(core::protocol_badge(a.protocol)) + ":" + a.username + "]";
+    }
+    return out;
+  }
+
+ private:
+  std::map<std::string, account_profile, std::less<>> accounts_;
+  std::string active_alias_;
+};
+
 // State bundle mutated by slash commands and worker callbacks.
 struct runtime_state {
   net::proxy_config proxy{};
@@ -1156,6 +1295,9 @@ struct runtime_state {
   agent::swarm::swarm_orchestrator swarm{};
   wm::ecosystem::ecosystem_host ecosystem{};
   std::vector<mcp_server_binding> mcp_servers{};
+  std::vector<lsp_server_binding> lsp_servers{};
+  agent::scheduler::hermes_scheduler scheduler{};
+  multi_account_hub accounts{};
   agent::remote::ssh_known_hosts ssh_hosts{};
   std::optional<crypto::ed25519_keypair> ssh_client_key{};
   applets::radio::radio_controller radio{};
@@ -1397,8 +1539,9 @@ struct command_reply {
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec | /approve [always] | /deny | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | "
-            "/ecosystem list|ping <id>|theme | /mcp ping <cmd> [args...] | /lsp ping <cmd> [root] | "
-            "/ssh probe <host> [port] | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
+            "/ecosystem list|ping <id>|theme | /mcp ping|attach|list | /lsp ping|attach|list | "
+            "/account add|switch|list | /cron add|list|remove | "
+            "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
@@ -1455,7 +1598,93 @@ struct command_reply {
       worker.enqueue(cmd_stdio_probe{room, true, std::move(argv), root});
       return {true, "Probing LSP 3.17 stdio server: " + args[1] + "..."};
     }
-    return {true, "Usage: /lsp ping <executable> [root_uri]"};
+    if (args.size() >= 3 && args[0] == "attach") {
+      const std::string lang = args[1];
+      std::vector<std::string> argv(args.begin() + 2, args.end());
+      std::erase_if(rt.lsp_servers, [&](const lsp_server_binding &b) { return b.language == lang; });
+      rt.lsp_servers.push_back({lang, std::move(argv), "file:///workspace"});
+      return {true, "Attached LSP 3.17 server for '" + lang + "' (" +
+                        std::to_string(rt.lsp_servers.size()) + " active)"};
+    }
+    if (!args.empty() && args[0] == "list") {
+      if (rt.lsp_servers.empty())
+        return {true, "No LSP servers attached. Use /lsp attach <lang> <executable> [args...]"};
+      std::string out = "Attached LSP servers:";
+      for (const auto &s : rt.lsp_servers)
+        out += " " + s.language + "(" + (s.argv.empty() ? "?" : s.argv[0]) + ")";
+      return {true, out};
+    }
+    return {true, "Usage: /lsp ping <exe> [root] | /lsp attach <lang> <exe> [args...] | /lsp list"};
+  }
+
+  if (cmd == "account") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "add" && args.size() >= 5) {
+      account_profile prof;
+      prof.alias = args[1];
+      if (args[2] == "irc")
+        prof.protocol = core::protocol_kind::irc;
+      else if (args[2] == "xmpp")
+        prof.protocol = core::protocol_kind::xmpp;
+      else
+        prof.protocol = core::protocol_kind::matrix;
+      prof.endpoint = args[3];
+      prof.username = args[4];
+      if (args.size() >= 6) {
+        if (args[5] == "tor") {
+          prof.proxy.kind = core::transport_proxy_kind::tor;
+          prof.proxy.proxy_host = "127.0.0.1";
+          prof.proxy.proxy_port = 9050;
+        } else if (args[5] == "socks5") {
+          prof.proxy.kind = core::transport_proxy_kind::socks5;
+          prof.proxy.proxy_host = "127.0.0.1";
+          prof.proxy.proxy_port = 1080;
+        } else if (args[5] == "i2p") {
+          prof.proxy.kind = core::transport_proxy_kind::i2p;
+          prof.proxy.proxy_host = "127.0.0.1";
+          prof.proxy.proxy_port = 4444;
+        }
+      }
+      rt.accounts.upsert(std::move(prof));
+      return {true, "Saved account profile '" + args[1] + "' (" + rt.accounts.list_summary() + ")"};
+    }
+    if (sub == "switch" && args.size() >= 2) {
+      if (!rt.accounts.switch_active(args[1]))
+        return {true, "Unknown account alias: " + args[1]};
+      if (const auto *act = rt.accounts.active()) {
+        rt.proxy = act->proxy;
+        if (act->protocol == core::protocol_kind::matrix) {
+          rt.matrix.account = core::account_id{act->alias};
+          rt.matrix.homeserver = act->endpoint;
+          rt.matrix.user = core::user_id{act->username};
+        }
+        rt.refresh_banner();
+      }
+      return {true, "Switched active account to '" + args[1] + "' (" + rt.status_banner + ")"};
+    }
+    return {true, rt.accounts.list_summary()};
+  }
+
+  if (cmd == "cron") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "add" && args.size() >= 8) {
+      const std::string expr =
+          args[2] + " " + args[3] + " " + args[4] + " " + args[5] + " " + args[6];
+      std::string prompt;
+      for (std::size_t i = 7; i < args.size(); ++i) {
+        if (i > 7)
+          prompt.push_back(' ');
+        prompt += args[i];
+      }
+      const auto id = rt.scheduler.add_cron(args[1], expr, std::move(prompt), room);
+      return {true, id ? ("Scheduled cron job " + *id + " [" + expr + "]")
+                       : ("Invalid 5-field cron expression: " + expr)};
+    }
+    if (sub == "remove" && args.size() >= 2) {
+      const bool ok = rt.scheduler.remove(args[1]);
+      return {true, ok ? ("Removed cron job: " + args[1]) : ("Cron job not found: " + args[1])};
+    }
+    return {true, rt.scheduler.list_summary()};
   }
 
   if (cmd == "swarm") {
@@ -2189,8 +2418,22 @@ struct command_reply {
   }
 
   if (cmd == "provider") {
+    if (!args.empty() && args[0] == "local") {
+      const std::string base = args.size() >= 2 ? args[1] : "http://127.0.0.1:11434";
+      rt.provider.kind = ai_provider_kind::openai;
+      rt.provider.base_url = base;
+      rt.provider.secret.clear();
+      if (args.size() >= 3) {
+        rt.provider.model_id = args[2];
+        rt.agent_cfg.model_id = args[2];
+      }
+      worker.enqueue(cmd_discover_local_models{room, base, rt.proxy});
+      rt.refresh_banner();
+      return {true, "Configured local LLM endpoint " + base + " (discovering models...)"};
+    }
     if (args.size() < 3)
-      return {true, "Usage: /provider openai|anthropic|agyremote <base_url> <key_or_csrf> [model]"};
+      return {true,
+              "Usage: /provider openai|anthropic|agyremote <base_url> <key> [model] | /provider local [url] [model]"};
     if (args[0] == "openai")
       rt.provider.kind = ai_provider_kind::openai;
     else if (args[0] == "anthropic")

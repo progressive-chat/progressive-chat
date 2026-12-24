@@ -86,6 +86,16 @@ class megolm_keyring {
     return it->second;
   }
 
+  // Forward-secret Megolm rotation (used on room membership leave or device blacklisting).
+  crypto::olm::megolm_outbound_session &rotate_outbound(std::string_view room_id) {
+    const std::string key(room_id);
+    auto created = crypto::olm::megolm_outbound_session::create();
+    const std::string skey = created.session_key_b64();
+    (void)import_inbound_key(room_id, skey);
+    auto [it, _] = outbound_.insert_or_assign(key, std::move(created));
+    return it->second;
+  }
+
   [[nodiscard]] const crypto::olm::megolm_inbound_session *find_inbound(
       std::string_view session_id) const noexcept {
     auto it = inbound_.find(std::string(session_id));
@@ -1214,6 +1224,162 @@ struct pagination_result {
   if (parsed)
     parsed->encrypted = true;
   return parsed;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 26: Batched Megolm m.room_key Sharing over Olm to-device
+// (enforces device_trust_store blacklisting & anti-unknown-key-share checks)
+// ---------------------------------------------------------------------------
+
+struct key_share_recipient {
+  std::string user_id;
+  std::string device_id;
+  std::string ed25519_b64;
+  std::string curve25519_b64;
+  crypto::key32 curve25519_pub{};
+  crypto::key32 one_time_key_pub{};
+  bool allowed_by_trust = true;
+};
+
+struct key_share_batch_result {
+  net::http_request request;
+  std::size_t shared_devices = 0;
+  std::size_t blocked_devices = 0;
+};
+
+// Build batched PUT /_matrix/client/v3/sendToDevice/m.room.encrypted/{txnId} encrypting
+// a room's Megolm session key via Olm 3DH for every trusted recipient device.
+[[nodiscard]] inline key_share_batch_result build_megolm_room_key_share_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view txn_id,
+    std::string_view sender_user, std::string_view sender_device,
+    const crypto::olm::olm_account &sender_account, std::string_view room_id,
+    const crypto::olm::megolm_outbound_session &megolm,
+    std::span<const key_share_recipient> recipients) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  key_share_batch_result res;
+  json::object messages_by_user;
+  const std::string skey_b64 = megolm.session_key_b64();
+  const std::string sid = megolm.session_id();
+  const std::string sender_c25519 = sender_account.curve25519_b64();
+  const std::string sender_ed25519 = sender_account.ed25519_b64();
+
+  for (const auto &r : recipients) {
+    if (!r.allowed_by_trust) {
+      ++res.blocked_devices;
+      continue;
+    }
+    auto olm = crypto::olm::olm_session::create_outbound(sender_account, r.curve25519_pub,
+                                                         r.one_time_key_pub);
+    if (!olm) {
+      ++res.blocked_devices;
+      continue;
+    }
+
+    json::object rk_content;
+    rk_content.insert_or_assign("algorithm", json::value("m.megolm.v1.aes-sha2"));
+    rk_content.insert_or_assign("room_id", json::value(std::string(room_id)));
+    rk_content.insert_or_assign("session_id", json::value(sid));
+    rk_content.insert_or_assign("session_key", json::value(skey_b64));
+
+    json::object sender_keys;
+    sender_keys.insert_or_assign("ed25519", json::value(sender_ed25519));
+    json::object recip_keys;
+    recip_keys.insert_or_assign("ed25519", json::value(r.ed25519_b64));
+
+    json::object inner;
+    inner.insert_or_assign("type", json::value("m.room_key"));
+    inner.insert_or_assign("sender", json::value(std::string(sender_user)));
+    inner.insert_or_assign("sender_device", json::value(std::string(sender_device)));
+    inner.insert_or_assign("keys", json::value(std::move(sender_keys)));
+    inner.insert_or_assign("recipient", json::value(r.user_id));
+    inner.insert_or_assign("recipient_keys", json::value(std::move(recip_keys)));
+    inner.insert_or_assign("content", json::value(std::move(rk_content)));
+
+    const auto ct = olm->encrypt_text(json::dump_canonical(json::value(std::move(inner))));
+
+    json::object ct_entry;
+    ct_entry.insert_or_assign("type", json::value(static_cast<std::int64_t>(ct.type)));
+    ct_entry.insert_or_assign("body", json::value(ct.body_b64));
+    json::object ct_map;
+    ct_map.insert_or_assign(r.curve25519_b64, json::value(std::move(ct_entry)));
+
+    json::object olm_payload;
+    olm_payload.insert_or_assign("algorithm", json::value("m.olm.v1.curve25519-aes-sha2"));
+    olm_payload.insert_or_assign("sender_key", json::value(sender_c25519));
+    olm_payload.insert_or_assign("ciphertext", json::value(std::move(ct_map)));
+
+    auto it = messages_by_user.find(r.user_id);
+    if (it == messages_by_user.end()) {
+      json::object dev_map;
+      dev_map.insert_or_assign(r.device_id, json::value(std::move(olm_payload)));
+      messages_by_user.insert_or_assign(r.user_id, json::value(std::move(dev_map)));
+    } else if (auto *dev_map = it->second.as_object()) {
+      dev_map->insert_or_assign(r.device_id, json::value(std::move(olm_payload)));
+    }
+    ++res.shared_devices;
+  }
+
+  json::object body;
+  body.insert_or_assign("messages", json::value(std::move(messages_by_user)));
+  res.request.method = "PUT";
+  res.request.url = base + "/_matrix/client/v3/sendToDevice/m.room.encrypted/" +
+                    net::url_encode(txn_id);
+  res.request.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  res.request.headers.push_back({"Content-Type", "application/json"});
+  res.request.body = json::dump_canonical(json::value(std::move(body)));
+  return res;
+}
+
+// Decrypt an incoming Olm m.room.encrypted to-device payload, verify recipient binding,
+// and import the Megolm m.room_key directly into the recipient's megolm_keyring.
+[[nodiscard]] inline std::optional<std::string> receive_olm_room_key_to_device(
+    crypto::olm::olm_account &recipient_account, std::string_view expected_recipient_user,
+    const json::value &olm_content, megolm_keyring &keyring) {
+  if (!olm_content.is_object() ||
+      olm_content.string_at("algorithm", "") != "m.olm.v1.curve25519-aes-sha2") {
+    return std::nullopt;
+  }
+  const json::value *ct_map = olm_content.find("ciphertext");
+  if (!ct_map || !ct_map->is_object())
+    return std::nullopt;
+  const json::value *mine = ct_map->find(recipient_account.curve25519_b64());
+  if (!mine || !mine->is_object())
+    return std::nullopt;
+
+  crypto::olm::olm_ciphertext ct;
+  ct.type = static_cast<std::uint8_t>(mine->int_at("type", 0));
+  ct.body_b64 = std::string(mine->string_at("body", ""));
+  if (ct.body_b64.empty())
+    return std::nullopt;
+
+  auto dec = crypto::olm::olm_session::create_inbound_and_decrypt(recipient_account, ct);
+  if (!dec)
+    return std::nullopt;
+
+  const std::string_view plain(reinterpret_cast<const char *>(dec->second.data()),
+                               dec->second.size());
+  auto inner = json::parse(plain);
+  if (!inner || !inner->is_object() || inner->string_at("type", "") != "m.room_key")
+    return std::nullopt;
+  // Matrix anti-unknown-key-share validation: verify recipient user & Ed25519 key match us.
+  if (inner->string_at("recipient", "") != expected_recipient_user)
+    return std::nullopt;
+  const json::value *rkeys = inner->find("recipient_keys");
+  if (!rkeys || rkeys->string_at("ed25519", "") != recipient_account.ed25519_b64())
+    return std::nullopt;
+
+  const json::value *rk = inner->find("content");
+  if (!rk || !rk->is_object() || rk->string_at("algorithm", "") != "m.megolm.v1.aes-sha2")
+    return std::nullopt;
+  const std::string_view room_id = rk->string_at("room_id", "");
+  const std::string_view skey = rk->string_at("session_key", "");
+  const std::string_view sid = rk->string_at("session_id", "");
+  if (room_id.empty() || skey.empty() || !keyring.import_inbound_key(room_id, skey))
+    return std::nullopt;
+  return std::string(sid);
 }
 
 }  // namespace pchat::proto::matrix

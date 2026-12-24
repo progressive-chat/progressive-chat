@@ -406,4 +406,24 @@ class stdio_jsonrpc_client {
   return protocols::parse_mcp_tool_call_result(*reply);
 }
 
+// Query live LSP 3.17 textDocument/definition over Content-Length stdio pipes.
+[[nodiscard]] inline std::optional<std::string> query_lsp_definition(
+    const std::vector<std::string> &argv, std::string_view root_uri, std::string_view file_uri,
+    std::int64_t line, std::int64_t character, int timeout_ms = 5000) {
+  stdio_jsonrpc_client cli(framing_mode::content_length);
+  if (!cli.spawn(argv))
+    return std::nullopt;
+  if (!cli.send_raw(protocols::build_lsp_initialize(1, root_uri)) || !cli.read_json(timeout_ms)) {
+    cli.close();
+    return std::nullopt;
+  }
+  if (!cli.send_raw(protocols::build_lsp_definition(2, file_uri, line, character))) {
+    cli.close();
+    return std::nullopt;
+  }
+  const auto reply = cli.read_json(timeout_ms);
+  cli.close();
+  return reply;
+}
+
 }  // namespace pchat::agent::stdio_bridge
