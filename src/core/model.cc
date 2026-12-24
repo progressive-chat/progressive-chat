@@ -223,13 +223,42 @@ struct chat_store {
 
   void append_event(timeline_event ev) {
     const std::string key = ev.room.value;
+    auto &tl = timelines[key];
+    if (!ev.id.empty()) {
+      for (const auto &existing : tl) {
+        if (existing.id == ev.id)
+          return;  // Deduplicate repeated /sync or backfill events by event_id.
+      }
+    }
     if (auto *room = find_room(key)) {
       room->last_preview = ev.kind == message_kind::redacted ? "Message redacted" : ev.body;
       room->last_activity_ts = std::max(room->last_activity_ts, ev.origin_server_ts);
     }
     if (ev.delivery == delivery_state::offline_queued)
       offline_outbox.push_back(ev);
-    timelines[key].push_back(std::move(ev));
+    tl.push_back(std::move(ev));
+  }
+
+  // Prepend historical backfill events chronologically while deduplicating by event_id.
+  std::size_t prepend_events_dedup(const room_id &room, std::vector<timeline_event> batch) {
+    auto &tl = timelines[room.value];
+    std::set<std::string, std::less<>> seen;
+    for (const auto &existing : tl)
+      if (!existing.id.empty())
+        seen.insert(existing.id.value);
+    std::vector<timeline_event> unique;
+    unique.reserve(batch.size());
+    for (auto &ev : batch) {
+      if (!ev.id.empty() && !seen.insert(ev.id.value).second)
+        continue;
+      unique.push_back(std::move(ev));
+    }
+    const std::size_t added = unique.size();
+    if (added > 0) {
+      tl.insert(tl.begin(), std::make_move_iterator(unique.begin()),
+                std::make_move_iterator(unique.end()));
+    }
+    return added;
   }
 
   // Deterministic Voyage / Progressive-Android inspired room comparator:

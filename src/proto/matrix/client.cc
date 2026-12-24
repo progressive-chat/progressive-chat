@@ -125,10 +125,13 @@ class megolm_keyring {
   std::map<std::string, std::string, std::less<>> inbound_keys_b64_;
 };
 
-// Forward declaration for live Megolm decryption inside ingest_sync_response.
+// Forward declarations for live Olm/Megolm decryption inside sync ingestion.
 [[nodiscard]] inline std::optional<core::timeline_event> decrypt_megolm_event(
     const core::room_id &room, const json::value &encrypted_ev, std::string_view self_user_id,
     const crypto::olm::megolm_inbound_session &inbound);
+[[nodiscard]] inline std::optional<std::string> receive_olm_room_key_to_device(
+    crypto::olm::olm_account &recipient_account, std::string_view expected_recipient_user,
+    const json::value &olm_content, megolm_keyring &keyring);
 
 // Parse /.well-known/matrix/client homeserver base_url.
 [[nodiscard]] inline std::optional<std::string> parse_well_known_homeserver(
@@ -360,7 +363,8 @@ class sliding_sync_session {
                                             std::string_view self_user_id,
                                             std::string_view raw_json,
                                             sync_metrics *metrics = nullptr,
-                                            megolm_keyring *keyring = nullptr) {
+                                            megolm_keyring *keyring = nullptr,
+                                            crypto::olm::olm_account *self_olm = nullptr) {
     sliding_sync_outcome out;
     auto doc = json::parse(raw_json);
     if (!doc || !doc->is_object()) {
@@ -437,18 +441,25 @@ class sliding_sync_session {
       }
     }
 
-    // 2. Extensions (pre-rooms): to_device Megolm m.room_key auto-import so encrypted timelines decrypt immediately.
+    // 2. Extensions (pre-rooms): to_device Megolm m.room_key & Olm m.room.encrypted auto-import.
     if (const auto *exts = doc->find("extensions"); exts && exts->is_object()) {
       if (keyring) {
         if (const auto *td = exts->find("to_device"); td && td->is_object()) {
           if (const auto *evs = td->find("events"); evs && evs->is_array()) {
             for (const auto &ev : *evs->as_array()) {
-              if (!ev.is_object() || ev.string_at("type", "") != "m.room_key")
+              if (!ev.is_object())
                 continue;
-              if (const auto *c = ev.find("content"); c && c->is_object()) {
+              const std::string_view etype = ev.string_at("type", "");
+              const auto *c = ev.find("content");
+              if (!c || !c->is_object())
+                continue;
+              if (etype == "m.room_key") {
                 const std::string_view rid = c->string_at("room_id", "");
                 const std::string_view sk = c->string_at("session_key", "");
                 if (!rid.empty() && !sk.empty() && keyring->import_inbound_key(rid, sk))
+                  ++out.room_keys_imported;
+              } else if (etype == "m.room.encrypted" && self_olm && !self_user_id.empty()) {
+                if (receive_olm_room_key_to_device(*self_olm, self_user_id, *c, *keyring))
                   ++out.room_keys_imported;
               }
             }
@@ -586,11 +597,11 @@ class sliding_sync_session {
 };
 
 // Ingest a Matrix /sync JSON response directly into core::chat_store (with
-// optional live Megolm to_device key import and automatic m.room.encrypted decryption).
+// optional live Olm/Megolm to_device key import and automatic m.room.encrypted decryption).
 [[nodiscard]] inline sync_outcome ingest_sync_response(
     core::chat_store &store, const core::account_id &account, std::string_view self_user_id,
     std::string_view raw_json, sync_metrics *metrics = nullptr,
-    megolm_keyring *keyring = nullptr) {
+    megolm_keyring *keyring = nullptr, crypto::olm::olm_account *self_olm = nullptr) {
   sync_outcome out;
   auto doc = json::parse(raw_json);
   if (!doc || !doc->is_object()) {
@@ -599,22 +610,26 @@ class sliding_sync_session {
   }
   out.next_batch = std::string(doc->string_at("next_batch", ""));
 
-  // Import Megolm room keys from to_device events first so room timeline events decrypt immediately.
+  // Import Megolm room keys from to_device events first (both plain m.room_key and Olm-encrypted).
   if (keyring) {
     if (const json::value *td = doc->find("to_device"); td && td->is_object()) {
       if (const json::value *evs = td->find("events"); evs && evs->is_array()) {
         for (const auto &ev : *evs->as_array()) {
-          if (ev.string_at("type", "") != "m.room_key")
-            continue;
+          const std::string_view etype = ev.string_at("type", "");
           const json::value *content = ev.find("content");
           if (!content || !content->is_object())
             continue;
-          if (content->string_at("algorithm", "") != "m.megolm.v1.aes-sha2")
-            continue;
-          const std::string_view rid = content->string_at("room_id", "");
-          const std::string_view skey = content->string_at("session_key", "");
-          if (!rid.empty() && !skey.empty() && keyring->import_inbound_key(rid, skey))
-            ++out.room_keys_imported;
+          if (etype == "m.room_key") {
+            if (content->string_at("algorithm", "") != "m.megolm.v1.aes-sha2")
+              continue;
+            const std::string_view rid = content->string_at("room_id", "");
+            const std::string_view skey = content->string_at("session_key", "");
+            if (!rid.empty() && !skey.empty() && keyring->import_inbound_key(rid, skey))
+              ++out.room_keys_imported;
+          } else if (etype == "m.room.encrypted" && self_olm && !self_user_id.empty()) {
+            if (receive_olm_room_key_to_device(*self_olm, self_user_id, *content, *keyring))
+              ++out.room_keys_imported;
+          }
         }
       }
     }
@@ -1192,12 +1207,9 @@ struct pagination_result {
       batch.push_back(std::move(*parsed));
   }
   if (prepend_history) {
-    // /messages?dir=b returns newest-first; reverse so older messages stay chronological.
+    // /messages?dir=b returns newest-first; reverse so older messages stay chronological & deduplicated.
     std::ranges::reverse(batch);
-    auto &tl = store.timelines[room.value];
-    tl.insert(tl.begin(), std::make_move_iterator(batch.begin()),
-              std::make_move_iterator(batch.end()));
-    out.events_added = batch.size();
+    out.events_added = store.prepend_events_dedup(room, std::move(batch));
   } else {
     for (auto &ev : batch) {
       store.append_event(std::move(ev));
@@ -1779,6 +1791,170 @@ struct public_room_entry {
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = json::dump_canonical(json::value(std::move(body)));
   return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 32: Matrix E2EE /keys/query & /keys/claim Builders + Ed25519
+// Signature Verification for Automatic Device Hydration & Olm Key Sharing
+// ---------------------------------------------------------------------------
+
+struct queried_device_keys {
+  std::string user_id;
+  std::string device_id;
+  std::string curve25519_b64;
+  std::string ed25519_b64;
+  bool signature_valid = false;
+};
+
+struct claimed_one_time_key {
+  std::string user_id;
+  std::string device_id;
+  std::string key_id;
+  std::string curve25519_b64;
+  bool signature_valid = false;
+};
+
+[[nodiscard]] inline net::http_request build_keys_query_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::span<const std::string> user_ids) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object dk;
+  for (const auto &u : user_ids)
+    dk.insert_or_assign(u, json::value(json::array{}));
+  json::object body;
+  body.insert_or_assign("device_keys", json::value(std::move(dk)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/keys/query";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::vector<queried_device_keys> parse_keys_query_response(
+    std::string_view raw_json) {
+  std::vector<queried_device_keys> out;
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  const json::value *dk = doc->find("device_keys");
+  if (!dk || !dk->is_object())
+    return out;
+  for (const auto &[uid, devs] : *dk->as_object()) {
+    if (!devs.is_object())
+      continue;
+    for (const auto &[did, dobj] : *devs.as_object()) {
+      if (!dobj.is_object())
+        continue;
+      if (dobj.string_at("user_id", "") != uid || dobj.string_at("device_id", "") != did)
+        continue;
+      const json::value *keys = dobj.find("keys");
+      if (!keys || !keys->is_object())
+        continue;
+      queried_device_keys item;
+      item.user_id = uid;
+      item.device_id = did;
+      item.curve25519_b64 = std::string(keys->string_at("curve25519:" + did, ""));
+      item.ed25519_b64 = std::string(keys->string_at("ed25519:" + did, ""));
+      if (item.curve25519_b64.empty() || item.ed25519_b64.empty())
+        continue;
+
+      // Verify Ed25519 self-signature over canonical device_keys object.
+      if (const json::value *sigs = dobj.find("signatures"); sigs && sigs->is_object()) {
+        if (const json::value *usig = sigs->find(uid); usig && usig->is_object()) {
+          const std::string_view sig_b64 = usig->string_at("ed25519:" + did, "");
+          if (!sig_b64.empty()) {
+            const std::string canon = canonical_signing_json(*dobj.as_object());
+            item.signature_valid =
+                crypto::olm::verify_canonical_signature(item.ed25519_b64, canon, sig_b64);
+          }
+        }
+      }
+      out.push_back(std::move(item));
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_keys_claim_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::span<const std::pair<std::string, std::string>> user_devices) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object otks;
+  for (const auto &[uid, did] : user_devices) {
+    auto it = otks.find(uid);
+    if (it == otks.end()) {
+      json::object dm;
+      dm.insert_or_assign(did, json::value("signed_curve25519"));
+      otks.insert_or_assign(uid, json::value(std::move(dm)));
+    } else if (auto *dm = it->second.as_object()) {
+      dm->insert_or_assign(did, json::value("signed_curve25519"));
+    }
+  }
+  json::object body;
+  body.insert_or_assign("one_time_keys", json::value(std::move(otks)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/keys/claim";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::vector<claimed_one_time_key> parse_keys_claim_response(
+    std::string_view raw_json,
+    const std::map<std::string, std::string, std::less<>> &device_ed25519_by_user_device) {
+  std::vector<claimed_one_time_key> out;
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  const json::value *otks = doc->find("one_time_keys");
+  if (!otks || !otks->is_object())
+    return out;
+  for (const auto &[uid, devs] : *otks->as_object()) {
+    if (!devs.is_object())
+      continue;
+    for (const auto &[did, kmap] : *devs.as_object()) {
+      if (!kmap.is_object())
+        continue;
+      const auto edit = device_ed25519_by_user_device.find(uid + "|" + did);
+      const std::string_view ed_pub =
+          edit == device_ed25519_by_user_device.end() ? std::string_view{} : edit->second;
+      for (const auto &[full_kid, kobj] : *kmap.as_object()) {
+        if (!full_kid.starts_with("signed_curve25519:") || !kobj.is_object())
+          continue;
+        claimed_one_time_key item;
+        item.user_id = uid;
+        item.device_id = did;
+        item.key_id = full_kid.substr(18);
+        item.curve25519_b64 = std::string(kobj.string_at("key", ""));
+        if (item.curve25519_b64.empty())
+          continue;
+        if (!ed_pub.empty()) {
+          if (const json::value *sigs = kobj.find("signatures"); sigs && sigs->is_object()) {
+            if (const json::value *usig = sigs->find(uid); usig && usig->is_object()) {
+              const std::string_view sig_b64 = usig->string_at("ed25519:" + did, "");
+              if (!sig_b64.empty()) {
+                const std::string canon = canonical_signing_json(*kobj.as_object());
+                item.signature_valid =
+                    crypto::olm::verify_canonical_signature(ed_pub, canon, sig_b64);
+              }
+            }
+          }
+        }
+        out.push_back(std::move(item));
+      }
+    }
+  }
+  return out;
 }
 
 }  // namespace pchat::proto::matrix

@@ -9,6 +9,7 @@ module;
 #include <errno.h>
 #include <netdb.h>
 #include <signal.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -379,6 +380,32 @@ class stream_socket {
       ::close(fd_);
       fd_ = -1;
     }
+  }
+
+  [[nodiscard]] bool set_read_timeout(std::int32_t timeout_ms) noexcept {
+    if (fd_ < 0)
+      return false;
+    timeval tv{};
+    tv.tv_sec = std::max(timeout_ms, 1) / 1000;
+    tv.tv_usec = (std::max(timeout_ms, 1) % 1000) * 1000;
+    return ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
+  }
+
+  // Poll socket for incoming bytes (returns true if readable without blocking).
+  [[nodiscard]] bool wait_readable(std::int32_t timeout_ms) noexcept {
+    if (fd_ < 0)
+      return false;
+#if defined(PCHAT_HAS_OPENSSL)
+    if (tls_active_ && ssl_ && ::SSL_pending(static_cast<SSL *>(ssl_)) > 0)
+      return true;
+#endif
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd_, &rfds);
+    timeval tv{};
+    tv.tv_sec = std::max(timeout_ms, 0) / 1000;
+    tv.tv_usec = (std::max(timeout_ms, 0) % 1000) * 1000;
+    return ::select(fd_ + 1, &rfds, nullptr, nullptr, &tv) > 0;
   }
 
   [[nodiscard]] bool is_open() const noexcept { return fd_ >= 0; }

@@ -25,6 +25,8 @@ class stream_socket {
   bool write_all(std::span<const std::uint8_t>) { return false; }
   bool write_text(std::string_view) { return false; }
   [[nodiscard]] std::ptrdiff_t read_some(std::span<std::uint8_t>) { return -1; }
+  [[nodiscard]] bool set_read_timeout(std::int32_t) noexcept { return false; }
+  [[nodiscard]] bool wait_readable(std::int32_t) noexcept { return false; }
   void close() noexcept {}
   [[nodiscard]] bool is_open() const noexcept { return false; }
   [[nodiscard]] bool is_tls() const noexcept { return false; }

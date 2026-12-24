@@ -70,6 +70,28 @@ struct xmpp_config {
          xml::escape_text(prev_id) + "'/>";
 }
 
+// Plain XMPP chat/groupchat <message> stanza and XEP-0199 Ping/Pong keepalives.
+[[nodiscard]] inline std::string build_chat_message_stanza(std::string_view to_jid,
+                                                           std::string_view msg_id,
+                                                           std::string_view body_text,
+                                                           std::string_view msg_type = "chat") {
+  return "<message to='" + xml::escape_text(to_jid) + "' id='" + xml::escape_text(msg_id) +
+         "' type='" + xml::escape_text(msg_type) + "'><body>" + xml::escape_text(body_text) +
+         "</body></message>";
+}
+
+[[nodiscard]] inline std::string build_xmpp_ping_iq(std::string_view iq_id,
+                                                    std::string_view to_domain) {
+  return "<iq to='" + xml::escape_text(to_domain) + "' id='" + xml::escape_text(iq_id) +
+         "' type='get'><ping xmlns='urn:xmpp:ping'/></iq>";
+}
+
+[[nodiscard]] inline std::string build_xmpp_pong_iq(std::string_view iq_id,
+                                                    std::string_view to_jid) {
+  return "<iq to='" + xml::escape_text(to_jid) + "' id='" + xml::escape_text(iq_id) +
+         "' type='result'/>";
+}
+
 // XEP-0313 Message Archive Management (MAM v2) query IQ.
 [[nodiscard]] inline std::string build_mam_query(std::string_view iq_id, std::string_view with_jid,
                                                  std::uint32_t max_items = 50) {

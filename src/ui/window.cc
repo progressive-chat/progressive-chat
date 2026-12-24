@@ -4,8 +4,10 @@
 export module pchat.ui:window;
 
 import std;
+import skia;
 import skiff.scene;
 import skiff.nodes;
+import skiff.nodes.image;
 import skiff.widgets.textarea;
 import pchat.core.types;
 import pchat.core.model;
@@ -222,12 +224,25 @@ struct room_row_node : scene::Node {
   }
 };
 
+struct decoded_media_source {
+  const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> *images = nullptr;
+  std::string key;
+
+  [[nodiscard]] const skia::Sp<skia::SkImage> *operator()() const {
+    if (!images || key.empty())
+      return nullptr;
+    auto it = images->find(key);
+    return (it != images->end() && it->second) ? &it->second : nullptr;
+  }
+};
+
 struct message_row_node : scene::Node {
   nodes::Box<> bubble{0u};
   nodes::Box<> quote_bar{0u};
   nodes::Box<> code_card{0u};
   nodes::Box<> media_card{0u};
   nodes::Box<> media_swatch{0u};
+  nodes::Image<decoded_media_source> media_thumb{decoded_media_source{}, nodes::fit::cover{}};
   nodes::Text sender_line{"", 12.0f, 0u, true};
   nodes::Text trace_line{"", 11.5f, 0u, false};
   nodes::Text body_line{"", 14.0f, 0u, false};
@@ -239,6 +254,7 @@ struct message_row_node : scene::Node {
   label_button react_btn{};
 
   message_row_node() {
+    media_thumb.keepBox(true);
     sender_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 6.0f});
     trace_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 22.0f});
     body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 24.0f});
@@ -249,8 +265,9 @@ struct message_row_node : scene::Node {
   }
 
   void sync(const theme::palette &pal, const core::timeline_event &ev,
-            const std::map<std::string, std::string, std::less<>> &media_badges, float y,
-            float width, app::request_queue *q) {
+            const std::map<std::string, std::string, std::less<>> &media_badges,
+            const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
+            float y, float width, app::request_queue *q) {
     const bool is_agent = (ev.kind == core::message_kind::agent_response);
     const bool has_trace = ev.agent_meta.has_value();
     const bool has_footer = ev.reply_to.has_value() || !ev.reactions.empty();
@@ -392,6 +409,23 @@ struct message_row_node : scene::Node {
                           .cornerRadius = 5.0f,
                           .background = att.encrypted ? pal.thought_green : pal.accent,
                           .visible = true});
+      const bool has_raster = decoded_images.contains(att.mxc_url);
+      if (has_raster) {
+        if (media_thumb.source().key != att.mxc_url ||
+            media_thumb.source().images != &decoded_images) {
+          media_thumb.setSource(decoded_media_source{&decoded_images, att.mxc_url});
+        }
+        media_thumb.apply({.anchor = scene::anchor::kTopLeft,
+                           .x = 18.0f,
+                           .y = media_y + 6.0f,
+                           .width = 30.0f,
+                           .height = 30.0f,
+                           .relativeSize = scene::axes::kNone,
+                           .cornerRadius = 5.0f,
+                           .visible = true});
+      } else {
+        media_thumb.setVisible(false);
+      }
       std::string fname = att.filename.empty() ? att.mxc_url : att.filename;
       if (fname.size() > 38)
         fname = fname.substr(0, 35) + "...";
@@ -430,6 +464,7 @@ struct message_row_node : scene::Node {
     } else {
       media_card.setVisible(false);
       media_swatch.setVisible(false);
+      media_thumb.setVisible(false);
       media_title.setVisible(false);
       media_meta.setVisible(false);
       media_btn.setVisible(false);
@@ -464,6 +499,7 @@ struct message_row_node : scene::Node {
     f(code_card);
     f(media_card);
     f(media_swatch);
+    f(media_thumb);
     f(sender_line);
     f(trace_line);
     f(body_line);
@@ -705,6 +741,7 @@ struct wm_pane_node : scene::Node {
   };
   label_button term_demo_btn{};
   label_button term_env_btn{};
+  label_button term_kill_btn{};
   label_button term_clear_btn{};
   label_button diff_apply_btn{};
   label_button diff_discard_btn{};
@@ -745,6 +782,7 @@ struct wm_pane_node : scene::Node {
       cl.setVisible(false);
     term_demo_btn.setVisible(false);
     term_env_btn.setVisible(false);
+    term_kill_btn.setVisible(false);
     term_clear_btn.setVisible(false);
     diff_apply_btn.setVisible(false);
     diff_discard_btn.setVisible(false);
@@ -765,6 +803,7 @@ struct wm_pane_node : scene::Node {
   void sync(const theme::palette &pal, const wm::computed_pane_rect &pane,
             const core::chat_store &store, const core::room_summary *active_room,
             const std::map<std::string, std::string, std::less<>> &media_badges,
+            const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             const radio_view &radio, const browser_view &browser, const terminal_view &term,
             const diff_view &diff, const core::i18n::catalog &i18n, bool show_composer_reserve,
             app::request_queue *q) {
@@ -908,7 +947,7 @@ struct wm_pane_node : scene::Node {
                                (has_media ? 48.0f : 0.0f) + (has_foot ? 16.0f : 0.0f);
             if (y + step > 42.0f + usable_h)
               break;
-            messages[slot].sync(pal, (*tl)[i], media_badges, y, pane.bounds.w, q);
+            messages[slot].sync(pal, (*tl)[i], media_badges, decoded_images, y, pane.bounds.w, q);
             y += step;
           }
         }
@@ -1026,8 +1065,11 @@ struct wm_pane_node : scene::Node {
         term_env_btn.sync(q, app::term_run_toolchain_check{},
                           {.anchor = scene::anchor::kTopLeft, .x = 86.0f, .y = 184.0f, .width = 76.0f, .height = 24.0f},
                           "Toolchain", pal.surface_raised, pal.thought_green);
+        term_kill_btn.sync(q, app::term_kill_run{},
+                           {.anchor = scene::anchor::kTopLeft, .x = 168.0f, .y = 184.0f, .width = 48.0f, .height = 24.0f},
+                           "Kill", pal.highlight_bg, 0xFFFFFFFFu);
         term_clear_btn.sync(q, app::term_clear{},
-                            {.anchor = scene::anchor::kTopLeft, .x = 168.0f, .y = 184.0f, .width = 56.0f, .height = 24.0f},
+                            {.anchor = scene::anchor::kTopLeft, .x = 222.0f, .y = 184.0f, .width = 56.0f, .height = 24.0f},
                             "Clear", pal.toolbar, pal.text_secondary);
       }
     } else if (kind == wm::applet_kind::code_diff) {
@@ -1094,6 +1136,7 @@ struct wm_pane_node : scene::Node {
       f(cl);
     f(term_demo_btn);
     f(term_env_btn);
+    f(term_kill_btn);
     f(term_clear_btn);
     f(diff_apply_btn);
     f(diff_discard_btn);
@@ -1870,6 +1913,7 @@ struct voyage_window : scene::Node {
             const tool_approval_view &approval_info, const swarm_panel_view &swarm_info,
             const rooms_panel_view &rooms_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
+            const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             std::string_view agents_hint_text, const core::i18n::catalog &i18n, bool drawer_open,
             float width, float height, app::request_queue *q) {
     const float w = std::max(width, 320.0f);
@@ -2082,8 +2126,8 @@ struct voyage_window : scene::Node {
     for (std::size_t i = 0; i < layout.panes.size() && i < kMaxPanes; ++i) {
       const auto &p = layout.panes[i];
       const bool is_focused_chat = p.focused || (!has_composer_pane && i == 0);
-      panes[i].sync(pal, p, store, active_room, media_badges, radio_info, browser_info, term_info,
-                    diff_info, i18n, is_focused_chat, q);
+      panes[i].sync(pal, p, store, active_room, media_badges, decoded_images, radio_info,
+                    browser_info, term_info, diff_info, i18n, is_focused_chat, q);
       if (is_focused_chat) {
         composer_rect = {p.bounds.x, p.bounds.y + p.bounds.h - 50.0f, p.bounds.w, 50.0f};
         has_composer_pane = true;

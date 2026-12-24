@@ -18,6 +18,7 @@ import skiff.platform.events;
 import pchat.core.types;
 import pchat.core.model;
 import pchat.core.markdown;
+import pchat.core.media;
 import pchat.core.i18n;
 import pchat.theme.palette;
 import pchat.crypto.primitives;
@@ -136,6 +137,7 @@ class program {
   float width_ = 1200.0f;
   float height_ = 760.0f;
   std::uint64_t next_event_seq_ = 100;
+  std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> decoded_media_images_{};
   request_queue requests_;
   window_scene scene_{std::in_place};
   skiff::model::Model<empty_root, empty_reactions> bound_{};
@@ -200,11 +202,17 @@ class program {
                   rt_.matrix.device_id = lg.result.device_id;
                   rt_.matrix.connected = true;
                   rt_.auto_sync_enabled = true;
+                  rt_.ensure_e2ee_identity();
                   rt_.refresh_banner();
                   append_system_notice(lg.reply_room,
                                        "Logged in to Matrix as " + lg.result.user.value +
                                            " (device " + lg.result.device_id +
-                                           "). Starting live sync...");
+                                           "). Uploading E2EE keys & starting live sync...");
+                  const auto otks = rt_.e2ee_account->generate_one_time_keys(10);
+                  worker_.enqueue(runtime::cmd_matrix_keys_upload{
+                      lg.reply_room, rt_.matrix, lg.result.user.value,
+                      lg.result.device_id.empty() ? std::string("PCHAT26") : lg.result.device_id,
+                      *rt_.e2ee_account, otks, rt_.proxy});
                   if (rt_.prefer_sliding_sync) {
                     rt_.autosync_in_flight = true;
                     worker_.enqueue(runtime::cmd_matrix_sliding_sync{
@@ -225,9 +233,10 @@ class program {
                   return;
                 }
                 rt_.sync_stats.record_latency(sy.latency_ms);
+                rt_.ensure_e2ee_identity();
                 const auto outcome = proto::matrix::ingest_sync_response(
                     store_, sy.account, sy.self_user_id, sy.raw_json, &rt_.sync_stats,
-                    &rt_.megolm);
+                    &rt_.megolm, rt_.e2ee_account ? &(*rt_.e2ee_account) : nullptr);
                 if (outcome.ok) {
                   if (!outcome.next_batch.empty())
                     rt_.matrix.since_token = outcome.next_batch;
@@ -237,8 +246,18 @@ class program {
                                     " event(s)";
                   if (outcome.decrypted_events > 0)
                     msg += " (" + std::to_string(outcome.decrypted_events) + " E2EE decrypted)";
+                  if (outcome.room_keys_imported > 0)
+                    msg += " (+" + std::to_string(outcome.room_keys_imported) + " room key(s))";
                   msg += " in " + std::to_string(sy.latency_ms) + "ms.";
                   append_system_notice(sy.reply_room, std::move(msg));
+                  // Milestone 32: Automatic Desync Gap Backfill on limited timeline responses.
+                  for (const auto &gap : outcome.gaps) {
+                    if (gap.limited_timeline && !gap.prev_batch_token.empty()) {
+                      worker_.enqueue(runtime::cmd_matrix_history{
+                          core::room_id{gap.room_id}, rt_.matrix, gap.prev_batch_token, rt_.proxy,
+                          false});
+                    }
+                  }
                   if (store_.active_room)
                     auto_enqueue_room_media(*store_.active_room);
                 } else {
@@ -347,9 +366,15 @@ class program {
                   append_system_notice(xs.reply_room, "XMPP connect error: " + xs.error);
                   return;
                 }
-                append_system_notice(xs.reply_room,
-                                     "XMPP " + xs.domain + ": received " +
-                                         std::to_string(xs.stanzas.size()) + " stream frame(s).");
+                std::size_t ingested = 0;
+                for (const auto &st : xs.stanzas)
+                  if (rt_.xmpp_sess.ingest_xml(st, store_, now_ms()))
+                    ++ingested;
+                if (ingested == 0) {
+                  append_system_notice(xs.reply_room,
+                                       "XMPP " + xs.domain + ": received " +
+                                           std::to_string(xs.stanzas.size()) + " stream frame(s).");
+                }
               },
               [this](const runtime::ev_rtc_focus &rf) {
                 if (!rf.error.empty()) {
@@ -437,8 +462,10 @@ class program {
                   return;
                 }
                 rt_.sync_stats.record_latency(ss.latency_ms);
-                const auto res = rt_.sliding_sync.ingest(store_, ss.account, ss.self_user_id,
-                                                         ss.raw_json, &rt_.sync_stats, &rt_.megolm);
+                rt_.ensure_e2ee_identity();
+                const auto res = rt_.sliding_sync.ingest(
+                    store_, ss.account, ss.self_user_id, ss.raw_json, &rt_.sync_stats, &rt_.megolm,
+                    rt_.e2ee_account ? &(*rt_.e2ee_account) : nullptr);
                 if (res.ok) {
                   if (store_.active_room)
                     auto_enqueue_room_media(*store_.active_room);
@@ -508,6 +535,10 @@ class program {
                   return;
                 }
                 const std::size_t nbytes = md.bytes.size();
+                if (!md.bytes.empty()) {
+                  if (auto img = skia::decodeImage(md.bytes.data(), md.bytes.size()))
+                    decoded_media_images_.insert_or_assign(md.mxc_uri, std::move(img));
+                }
                 rt_.media_cache.put_ready(md.mxc_uri, md.filename, md.mimetype, md.bytes,
                                           md.encrypted, md.sha256_verified);
                 if (md.event_id.empty()) {
@@ -519,12 +550,31 @@ class program {
                           (md.sha256_verified ? ", E2EE SHA-256 OK" : "") + ")");
                 }
               },
+              [this](const runtime::ev_workspace_run_chunk &ch) {
+                rt_.executor.terminal().feed(ch.chunk);
+              },
               [this](const runtime::ev_workspace_run_done &wr) {
-                rt_.executor.terminal().feed("$ " + wr.command_line + "\n" + wr.output +
-                                             "\n[exit=" + std::to_string(wr.exit_code) + "]\n");
+                rt_.executor.terminal().feed(
+                    wr.terminated ? "\n[terminated by user]\n"
+                                  : ("\n[exit=" + std::to_string(wr.exit_code) + "]\n"));
                 append_system_notice(wr.reply_room,
-                                     "Toolchain run '" + wr.command_line + "' exited with code " +
-                                         std::to_string(wr.exit_code));
+                                     "Toolchain run '" + wr.command_line + "' " +
+                                         (wr.terminated ? "terminated"
+                                                        : ("exited with code " +
+                                                           std::to_string(wr.exit_code))));
+              },
+              [this](const runtime::ev_matrix_e2ee_key_shared &ks) {
+                if (!ks.updated_trust_json.empty())
+                  (void)rt_.device_trust.load_json(ks.updated_trust_json);
+                if (!ks.error.empty()) {
+                  append_system_notice(ks.reply_room, "E2EE key share error: " + ks.error);
+                  return;
+                }
+                append_system_notice(
+                    ks.reply_room,
+                    "E2EE Megolm key shared to " + std::to_string(ks.shared_devices) +
+                        " device(s) (blocked=" + std::to_string(ks.blocked_devices) +
+                        ", mitm_blocked=" + std::to_string(ks.mitm_blocked) + ").");
               },
           },
           ev);
@@ -613,6 +663,17 @@ class program {
         send_cmd.prebuilt_encrypted_body = enc_req.body;
       }
       worker_.enqueue(std::move(send_cmd));
+      return;
+    }
+
+    // Send live over persistent IRCv3 or XMPP socket when targeting those rooms.
+    if (room && room->protocol == core::protocol_kind::irc && worker_.irc_live_connected()) {
+      worker_.enqueue(runtime::cmd_irc_send{msg.room, room->name, msg.text});
+      return;
+    }
+    if (room && room->protocol == core::protocol_kind::xmpp && worker_.xmpp_live_connected()) {
+      const std::string mtype = (room->kind == core::room_kind::xmpp_muc) ? "groupchat" : "chat";
+      worker_.enqueue(runtime::cmd_xmpp_send{msg.room, room->name, msg.text, mtype});
       return;
     }
 
@@ -953,6 +1014,7 @@ class program {
               [&](const term_clear &) {
                 rt_.executor.terminal() = agent::protocols::terminal_buffer{300};
               },
+              [&](const term_kill_run &) { worker_.cancel_active_run(); },
               [&](const browser_back &) {
                 const std::string u = rt_.browser.go_back();
                 if (!u.empty()) {
@@ -1217,6 +1279,13 @@ class program {
         for (const auto &ev : *tl) {
           if (!ev.attachment)
             continue;
+          if (!ev.attachment->blurhash.empty() &&
+              !decoded_media_images_.contains(ev.attachment->mxc_url)) {
+            if (const auto bh = core::media::decode_blurhash(ev.attachment->blurhash, 16, 16)) {
+              if (auto bimg = skia::imageFromRGBA(16, 16, bh->pixels.data()))
+                decoded_media_images_.insert_or_assign(ev.attachment->mxc_url, std::move(bimg));
+            }
+          }
           if (const auto *mc = rt_.media_cache.find(ev.attachment->mxc_url)) {
             if (mc->status == proto::matrix::media::media_cache_status::ready) {
               std::string badge = mc->format_label;
@@ -1246,8 +1315,8 @@ class program {
     }
 
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
-                       tview, dview, aview, sview, rdir, media_badges, agents_hint_text, rt_.i18n,
-                       drawer_open_, width_, height_, &requests_);
+                       tview, dview, aview, sview, rdir, media_badges, decoded_media_images_,
+                       agents_hint_text, rt_.i18n, drawer_open_, width_, height_, &requests_);
   }
 };
 
