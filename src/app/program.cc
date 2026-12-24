@@ -31,6 +31,7 @@ import pchat.agent.wire;
 import pchat.agent.protocols;
 import pchat.agent.executor;
 import pchat.agent.remote;
+import pchat.agent.swarm;
 import pchat.proto.matrix.client;
 import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
@@ -115,6 +116,8 @@ class program {
   theme::palette palette_;
   bool drawer_open_ = false;
   bool e2ee_panel_open_ = false;
+  bool swarm_panel_open_ = false;
+  std::uint32_t demo_worker_seq_ = 1;
   float width_ = 1200.0f;
   float height_ = 760.0f;
   std::uint64_t next_event_seq_ = 100;
@@ -520,7 +523,7 @@ class program {
         worker_.enqueue(runtime::cmd_agent_prompt{
             msg.room, reply_id, rt_.provider, rt_.agent_cfg, std::move(turns), rt_.proxy,
             rt_.executor.workspace(), true,
-            (room && room->protocol != core::protocol_kind::agent)});
+            (room && room->protocol != core::protocol_kind::agent), rt_.mcp_servers});
       } else {
         meta.thinking_ms = 320;
         reply.body = "Queued under " + meta.harness_profile +
@@ -767,6 +770,23 @@ class program {
                   break;
                 }
               },
+              [&](const toggle_swarm_panel &) { swarm_panel_open_ = !swarm_panel_open_; },
+              [&](const swarm_spawn_demo &) {
+                const std::string name = "worker-" + std::to_string(demo_worker_seq_++);
+                rt_.swarm.set_parent_policy(rt_.agent_cfg.approvals);
+                (void)rt_.swarm.spawn_worker(
+                    name, agent::swarm::swarm_role::coder, rt_.agent_cfg.profile,
+                    rt_.agent_cfg.approvals, rt_.agent_cfg.model_id, "share", 200'000,
+                    "Verify C++26 module invariants and run headless tests.", now_ms());
+              },
+              [&](const ecosystem_ping_applet &r) {
+                const auto resp = rt_.ecosystem.dispatch(r.applet_id, "ping", "{}");
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                append_system_notice(target, resp.ok
+                                                 ? ("Ecosystem " + r.applet_id + " OK: " + resp.result_json)
+                                                 : ("Ecosystem error: " + resp.error));
+              },
           },
           req);
     }
@@ -876,8 +896,23 @@ class program {
       aview.preview_detail = rt_.pending_approval.preview_detail;
     }
 
+    ui::swarm_panel_view sview;
+    sview.visible = swarm_panel_open_;
+    if (sview.visible) {
+      sview.swarm_summary = rt_.swarm.status_summary();
+      sview.ecosystem_summary = rt_.ecosystem.list_summary();
+      sview.mcp_summary = "MCP servers attached: " + std::to_string(rt_.mcp_servers.size()) +
+                          " | SSH known hosts: " + std::to_string(rt_.ssh_hosts.size());
+      const auto &board = rt_.swarm.board();
+      const std::size_t start = board.size() > 3 ? (board.size() - 3) : 0;
+      for (std::size_t i = start; i < board.size(); ++i)
+        sview.board_lines.push_back("#" + std::to_string(board[i].seq) + " " + board[i].from +
+                                    ": " + board[i].body);
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
-                       tview, dview, aview, rt_.i18n, drawer_open_, width_, height_, &requests_);
+                       tview, dview, aview, sview, rt_.i18n, drawer_open_, width_, height_,
+                       &requests_);
   }
 };
 

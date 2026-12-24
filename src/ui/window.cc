@@ -1337,6 +1337,136 @@ struct tool_approval_overlay : scene::Node {
   }
 };
 
+// Snapshot for interactive Swarm Board & Ecosystem Applets overlay panel.
+struct swarm_panel_view {
+  bool visible = false;
+  std::string swarm_summary;
+  std::string ecosystem_summary;
+  std::string mcp_summary;
+  std::vector<std::string> board_lines;
+};
+
+struct swarm_ecosystem_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"Swarm Board & Ecosystem Host (ABI v1)", 13.5f, 0u, true};
+  nodes::Text line_swarm{"", 11.5f, 0u, false};
+  nodes::Text line_eco{"", 11.5f, 0u, false};
+  nodes::Text line_mcp{"", 11.5f, 0u, false};
+  std::array<nodes::Text, 3> board_rows = {
+      nodes::Text{"", 11.0f, 0u, false},
+      nodes::Text{"", 11.0f, 0u, false},
+      nodes::Text{"", 11.0f, 0u, false},
+  };
+  label_button btn_spawn{};
+  label_button btn_ping_browser{};
+  label_button btn_ping_radio{};
+  label_button btn_close{};
+
+  swarm_ecosystem_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    line_swarm.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 40.0f});
+    line_eco.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 62.0f});
+    line_mcp.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 84.0f});
+    for (std::size_t i = 0; i < board_rows.size(); ++i) {
+      board_rows[i].apply(
+          {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 110.0f + static_cast<float>(i) * 20.0f});
+    }
+  }
+
+  void sync(const theme::palette &pal, const swarm_panel_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float panel_w = std::min(500.0f, std::max(320.0f, win_w - 32.0f));
+    this->apply({.anchor = scene::anchor::kTopRight,
+                 .origin = scene::anchor::kTopRight,
+                 .x = -16.0f,
+                 .y = 54.0f,
+                 .width = panel_w,
+                 .height = 228.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.badge_agent);
+    heading.setColour(pal.text_primary);
+
+    auto clip = [](std::string s, std::size_t n) {
+      if (s.size() > n)
+        s = s.substr(0, n - 3) + "...";
+      return s;
+    };
+    line_swarm.setText(clip(info.swarm_summary, 66));
+    line_swarm.setColour(pal.accent);
+    line_eco.setText(clip(info.ecosystem_summary, 66));
+    line_eco.setColour(pal.text_secondary);
+    line_mcp.setText(clip(info.mcp_summary, 66));
+    line_mcp.setColour(pal.thought_green);
+
+    for (std::size_t i = 0; i < board_rows.size(); ++i) {
+      if (i < info.board_lines.size()) {
+        board_rows[i].setText(clip(info.board_lines[i], 66));
+        board_rows[i].setColour(pal.text_primary);
+        board_rows[i].setVisible(true);
+      } else {
+        board_rows[i].setVisible(false);
+      }
+    }
+
+    btn_spawn.sync(q, app::swarm_spawn_demo{},
+                   {.anchor = scene::anchor::kBottomLeft,
+                    .origin = scene::anchor::kBottomLeft,
+                    .x = 16.0f,
+                    .y = -14.0f,
+                    .width = 112.0f,
+                    .height = 30.0f},
+                   "+ Spawn Worker", pal.accent_fill, pal.on_accent);
+    btn_ping_browser.sync(q, app::ecosystem_ping_applet{"progressive.browser"},
+                          {.anchor = scene::anchor::kBottomLeft,
+                           .origin = scene::anchor::kBottomLeft,
+                           .x = 136.0f,
+                           .y = -14.0f,
+                           .width = 100.0f,
+                           .height = 30.0f},
+                          "Ping Browser", pal.toolbar, pal.text_primary);
+    btn_ping_radio.sync(q, app::ecosystem_ping_applet{"progressive.radio"},
+                        {.anchor = scene::anchor::kBottomLeft,
+                         .origin = scene::anchor::kBottomLeft,
+                         .x = 244.0f,
+                         .y = -14.0f,
+                         .width = 92.0f,
+                         .height = 30.0f},
+                        "Ping Radio", pal.toolbar, pal.text_primary);
+    btn_close.sync(q, app::toggle_swarm_panel{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -14.0f,
+                    .y = -14.0f,
+                    .width = 64.0f,
+                    .height = 30.0f},
+                   "Close", pal.toolbar, pal.text_secondary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(line_swarm);
+    f(line_eco);
+    f(line_mcp);
+    for (auto &r : board_rows)
+      f(r);
+    f(btn_spawn);
+    f(btn_ping_browser);
+    f(btn_ping_radio);
+    f(btn_close);
+  }
+};
+
 // Complete Voyage + Quasi-WM application window.
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
@@ -1344,6 +1474,7 @@ struct voyage_window : scene::Node {
   icon_button menu_btn{icons::menu()};
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
   nodes::Text status_pill{"", 11.5f, 0u, false};
+  label_button swarm_btn{};
   label_button e2ee_btn{};
   label_button call_btn{};
   label_button pip_btn{};
@@ -1367,6 +1498,7 @@ struct voyage_window : scene::Node {
   call_status_bar call_bar{};
   floating_pip_card pip_card{};
   tool_approval_overlay approval_overlay{};
+  swarm_ecosystem_overlay swarm_overlay{};
   e2ee_inspector_overlay e2ee_overlay{};
 
   voyage_window() {
@@ -1383,8 +1515,9 @@ struct voyage_window : scene::Node {
             const e2ee_panel_view &e2ee_info, const radio_view &radio_info,
             const browser_view &browser_info, const call_view &call_info,
             const terminal_view &term_info, const diff_view &diff_info,
-            const tool_approval_view &approval_info, const core::i18n::catalog &i18n,
-            bool drawer_open, float width, float height, app::request_queue *q) {
+            const tool_approval_view &approval_info, const swarm_panel_view &swarm_info,
+            const core::i18n::catalog &i18n, bool drawer_open, float width, float height,
+            app::request_queue *q) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -1412,6 +1545,16 @@ struct voyage_window : scene::Node {
                   {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
                   0u, pal.accent);
 
+    swarm_btn.sync(q, app::toggle_swarm_panel{},
+                   {.anchor = scene::anchor::kTopRight,
+                    .origin = scene::anchor::kTopRight,
+                    .x = -492.0f,
+                    .y = 8.0f,
+                    .width = 52.0f,
+                    .height = 28.0f},
+                   "Swarm",
+                   swarm_info.visible ? pal.badge_agent : pal.surface_raised,
+                   swarm_info.visible ? 0xFFFFFFFFu : pal.text_primary);
     e2ee_btn.sync(q, app::toggle_e2ee_panel{},
                   {.anchor = scene::anchor::kTopRight,
                    .origin = scene::anchor::kTopRight,
@@ -1589,6 +1732,7 @@ struct voyage_window : scene::Node {
     composer.sync(pal, active_room, composer_rect.x, composer_rect.y, composer_rect.w, q);
     pip_card.sync(pal, wm_mgr, radio_info, q);
     approval_overlay.sync(pal, approval_info, w, q);
+    swarm_overlay.sync(pal, swarm_info, w, q);
     e2ee_overlay.sync(pal, e2ee_info, w, q);
   }
 
@@ -1612,6 +1756,7 @@ struct voyage_window : scene::Node {
     f(menu_btn);
     f(brand_title);
     f(status_pill);
+    f(swarm_btn);
     f(e2ee_btn);
     f(call_btn);
     f(pip_btn);
@@ -1622,6 +1767,7 @@ struct voyage_window : scene::Node {
     f(theme_btn);
     f(pip_card);
     f(approval_overlay);
+    f(swarm_overlay);
     f(e2ee_overlay);
   }
 };

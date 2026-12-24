@@ -39,8 +39,14 @@ inline constexpr std::uint8_t kSshMsgUserauthRequest = 50;
 inline constexpr std::uint8_t kSshMsgUserauthFailure = 51;
 inline constexpr std::uint8_t kSshMsgUserauthSuccess = 52;
 inline constexpr std::uint8_t kSshMsgChannelOpen = 90;
+inline constexpr std::uint8_t kSshMsgChannelOpenConfirm = 91;
+inline constexpr std::uint8_t kSshMsgChannelOpenFailure = 92;
 inline constexpr std::uint8_t kSshMsgChannelData = 94;
+inline constexpr std::uint8_t kSshMsgChannelEof = 96;
+inline constexpr std::uint8_t kSshMsgChannelClose = 97;
 inline constexpr std::uint8_t kSshMsgChannelRequest = 98;
+inline constexpr std::uint8_t kSshMsgChannelSuccess = 99;
+inline constexpr std::uint8_t kSshMsgChannelFailure = 100;
 
 struct ssh_config {
   std::string host = "127.0.0.1";
@@ -897,6 +903,138 @@ class ssh_transport_session {
 }
 
 // ---------------------------------------------------------------------------
+// 1c. SSH TOFU / MITM Known-Hosts Store & Channel Wire Helpers
+// ---------------------------------------------------------------------------
+
+enum class host_key_verdict : std::uint8_t {
+  newly_trusted = 0,
+  matched = 1,
+  mismatch_blocked = 2,
+};
+
+[[nodiscard]] inline std::string ssh_ed25519_fingerprint(const crypto::key32 &pub) {
+  const auto blob = encode_ssh_ed25519_pubkey(pub);
+  const auto hash = crypto::sha256(blob);
+  return "SHA256:" + crypto::base64_encode(hash, false);
+}
+
+class ssh_known_hosts {
+ public:
+  [[nodiscard]] host_key_verdict observe_host_key(std::string_view host_port,
+                                                  const crypto::key32 &ed25519_pub) {
+    const std::string key(host_port);
+    if (auto it = entries_.find(key); it != entries_.end()) {
+      return crypto::constant_time_equal(it->second, ed25519_pub)
+                 ? host_key_verdict::matched
+                 : host_key_verdict::mismatch_blocked;
+    }
+    entries_.insert_or_assign(key, ed25519_pub);
+    return host_key_verdict::newly_trusted;
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+
+ private:
+  std::map<std::string, crypto::key32, std::less<>> entries_;
+};
+
+struct ssh_kex_ecdh_reply {
+  std::vector<std::uint8_t> host_key_blob;
+  crypto::key32 server_ephemeral_pub{};
+  std::vector<std::uint8_t> signature_blob;
+};
+
+[[nodiscard]] inline std::vector<std::uint8_t> build_kex_ecdh_reply(
+    std::span<const std::uint8_t> host_key_blob, const crypto::key32 &server_ephemeral_pub,
+    std::span<const std::uint8_t> signature_blob) {
+  ssh_writer w;
+  w.put_byte(kSshMsgKexEcdhReply);
+  w.put_bytes(host_key_blob);
+  w.put_bytes(server_ephemeral_pub);
+  w.put_bytes(signature_blob);
+  return w.take();
+}
+
+[[nodiscard]] inline std::optional<ssh_kex_ecdh_reply> parse_kex_ecdh_reply(
+    std::span<const std::uint8_t> payload) {
+  ssh_reader r(payload);
+  if (r.get_byte() != kSshMsgKexEcdhReply)
+    return std::nullopt;
+  ssh_kex_ecdh_reply out;
+  out.host_key_blob = r.get_bytes();
+  const auto spub = r.get_bytes();
+  out.signature_blob = r.get_bytes();
+  if (!r.ok() || spub.size() != 32u)
+    return std::nullopt;
+  std::copy_n(spub.data(), 32, out.server_ephemeral_pub.data());
+  return out;
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> build_service_accept(
+    std::string_view service = "ssh-userauth") {
+  ssh_writer w;
+  w.put_byte(kSshMsgServiceAccept);
+  w.put_string(service);
+  return w.take();
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> build_channel_open_confirmation(
+    std::uint32_t recipient_channel, std::uint32_t sender_channel,
+    std::uint32_t initial_window = 2 * 1024 * 1024, std::uint32_t max_packet = 32768) {
+  ssh_writer w;
+  w.put_byte(kSshMsgChannelOpenConfirm);
+  w.put_u32(recipient_channel);
+  w.put_u32(sender_channel);
+  w.put_u32(initial_window);
+  w.put_u32(max_packet);
+  return w.take();
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> build_channel_data(
+    std::uint32_t recipient_channel, std::span<const std::uint8_t> data) {
+  ssh_writer w;
+  w.put_byte(kSshMsgChannelData);
+  w.put_u32(recipient_channel);
+  w.put_bytes(data);
+  return w.take();
+}
+
+[[nodiscard]] inline std::optional<std::pair<std::uint32_t, std::vector<std::uint8_t>>>
+parse_channel_data(std::span<const std::uint8_t> payload) {
+  ssh_reader r(payload);
+  if (r.get_byte() != kSshMsgChannelData)
+    return std::nullopt;
+  const std::uint32_t ch = r.get_u32();
+  auto bytes = r.get_bytes();
+  if (!r.ok())
+    return std::nullopt;
+  return std::pair{ch, std::move(bytes)};
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> build_channel_success(
+    std::uint32_t recipient_channel) {
+  ssh_writer w;
+  w.put_byte(kSshMsgChannelSuccess);
+  w.put_u32(recipient_channel);
+  return w.take();
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> build_channel_eof(std::uint32_t recipient_channel) {
+  ssh_writer w;
+  w.put_byte(kSshMsgChannelEof);
+  w.put_u32(recipient_channel);
+  return w.take();
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> build_channel_close(
+    std::uint32_t recipient_channel) {
+  ssh_writer w;
+  w.put_byte(kSshMsgChannelClose);
+  w.put_u32(recipient_channel);
+  return w.take();
+}
+
+// ---------------------------------------------------------------------------
 // 2. SFTP v3 Binary Packet Codec (draft-ietf-secsh-filexfer-02)
 // ---------------------------------------------------------------------------
 
@@ -977,6 +1115,28 @@ struct sftp_packet {
   return wrap_sftp_frame(sftp_type::write, b.bytes());
 }
 
+[[nodiscard]] inline std::vector<std::uint8_t> encode_sftp_version(std::uint32_t version = 3) {
+  ssh_writer b;
+  b.put_u32(version);
+  return wrap_sftp_frame(sftp_type::version, b.bytes());
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> encode_sftp_handle(std::uint32_t req_id,
+                                                                  std::string_view handle) {
+  ssh_writer b;
+  b.put_u32(req_id);
+  b.put_string(handle);
+  return wrap_sftp_frame(sftp_type::handle, b.bytes());
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> encode_sftp_data(
+    std::uint32_t req_id, std::span<const std::uint8_t> payload) {
+  ssh_writer b;
+  b.put_u32(req_id);
+  b.put_bytes(payload);
+  return wrap_sftp_frame(sftp_type::data, b.bytes());
+}
+
 [[nodiscard]] inline std::optional<std::pair<sftp_packet, std::size_t>> decode_sftp_packet(
     std::span<const std::uint8_t> data) {
   if (data.size() < 9)
@@ -1039,6 +1199,331 @@ struct sftp_packet {
     res.error = "peer did not advertise an SSH-2.0 banner";
   return res;
 }
+
+// ---------------------------------------------------------------------------
+// 2b. Full Live Encrypted SSH v2 Client Session (Exec & SFTP v3 over AEAD)
+// ---------------------------------------------------------------------------
+
+struct ssh_exec_result {
+  bool ok = false;
+  std::string stdout_text;
+  std::string host_fingerprint;
+  std::string error;
+};
+
+struct sftp_read_result {
+  bool ok = false;
+  std::vector<std::uint8_t> bytes;
+  std::string error;
+};
+
+class ssh_client_session {
+ public:
+  bool connect_and_authenticate(const ssh_config &cfg, const crypto::ed25519_keypair &client_kp,
+                                ssh_known_hosts *known_hosts = nullptr,
+                                const net::proxy_config &proxy = {}) {
+    close();
+    if (!sock_.connect(cfg.host, cfg.port, false, proxy, 8'000, "ssh-live-" + cfg.host)) {
+      last_error_ = sock_.last_error();
+      return false;
+    }
+    if (!sock_.write_text(cfg.client_banner + "\r\n")) {
+      last_error_ = sock_.last_error();
+      return false;
+    }
+    const auto srv_banner = read_banner_line();
+    if (!srv_banner) {
+      last_error_ = "failed to read server SSH-2.0 banner";
+      return false;
+    }
+    server_banner_ = *srv_banner;
+
+    // 1. Exchange KEXINIT.
+    const auto cli_kex = build_kexinit_payload();
+    if (!send_packet(cli_kex)) {
+      last_error_ = "failed to send KEXINIT";
+      return false;
+    }
+    const auto srv_kex = read_packet();
+    if (!srv_kex || !parse_kexinit_payload(*srv_kex)) {
+      last_error_ = "invalid server KEXINIT";
+      return false;
+    }
+
+    // 2. curve25519-sha256 ECDH exchange + RFC 8709 hostkey signature + TOFU check.
+    const auto eph = crypto::generate_x25519_keypair();
+    if (!send_packet(build_kex_ecdh_init(eph.public_key))) {
+      last_error_ = "failed to send KEX_ECDH_INIT";
+      return false;
+    }
+    const auto reply_pkt = read_packet();
+    const auto reply = reply_pkt ? parse_kex_ecdh_reply(*reply_pkt) : std::nullopt;
+    if (!reply) {
+      last_error_ = "invalid KEX_ECDH_REPLY";
+      return false;
+    }
+    const auto shared = crypto::x25519_ecdh(eph.secret, reply->server_ephemeral_pub);
+    if (!shared) {
+      last_error_ = "X25519 low-order point rejected";
+      return false;
+    }
+    const auto H = compute_curve25519_exchange_hash(
+        cfg.client_banner, server_banner_, cli_kex, *srv_kex, reply->host_key_blob,
+        eph.public_key, reply->server_ephemeral_pub, *shared);
+
+    if (!verify_ssh_ed25519_host_signature(reply->host_key_blob, H, reply->signature_blob)) {
+      last_error_ = "ssh-ed25519 hostkey signature verification failed";
+      return false;
+    }
+    const auto host_pk = parse_ssh_ed25519_pubkey(reply->host_key_blob);
+    if (!host_pk) {
+      last_error_ = "invalid ssh-ed25519 host public key";
+      return false;
+    }
+    host_fingerprint_ = ssh_ed25519_fingerprint(*host_pk);
+    if (known_hosts) {
+      const std::string hp = cfg.host + ":" + std::to_string(cfg.port);
+      if (known_hosts->observe_host_key(hp, *host_pk) == host_key_verdict::mismatch_blocked) {
+        last_error_ = "MITM WARNING: host key mismatch for " + hp;
+        return false;
+      }
+    }
+
+    // 3. Exchange NEWKEYS and activate chacha20-poly1305@openssh.com AEAD.
+    if (!send_packet(build_newkeys())) {
+      last_error_ = "failed to send NEWKEYS";
+      return false;
+    }
+    const auto srv_nk = read_packet();
+    if (!srv_nk || srv_nk->empty() || (*srv_nk)[0] != kSshMsgNewKeys) {
+      last_error_ = "expected server NEWKEYS";
+      return false;
+    }
+    const auto keys = derive_ssh_session_keys(*shared, H, H);
+    transport_.activate_chacha20_poly1305(keys.c2s_enc_key, keys.s2c_enc_key, true);
+    session_id_ = H;
+
+    // 4. Encrypted ssh-userauth service request + RFC 4252 Ed25519 publickey auth.
+    if (!send_packet(build_service_request("ssh-userauth"))) {
+      last_error_ = "failed to send encrypted service request";
+      return false;
+    }
+    const auto svc_acc = read_packet();
+    if (!svc_acc || svc_acc->empty() || (*svc_acc)[0] != kSshMsgServiceAccept) {
+      last_error_ = "server did not accept ssh-userauth";
+      return false;
+    }
+    if (!send_packet(build_userauth_publickey_ed25519(session_id_, cfg.username, client_kp))) {
+      last_error_ = "failed to send Ed25519 publickey userauth";
+      return false;
+    }
+    const auto auth_resp = read_packet();
+    if (!auth_resp || auth_resp->empty() || (*auth_resp)[0] != kSshMsgUserauthSuccess) {
+      last_error_ = "SSH Ed25519 publickey authentication rejected";
+      return false;
+    }
+    authenticated_ = true;
+    return true;
+  }
+
+  [[nodiscard]] ssh_exec_result exec_command(std::string_view command) {
+    ssh_exec_result res;
+    res.host_fingerprint = host_fingerprint_;
+    if (!authenticated_) {
+      res.error = "SSH session not authenticated";
+      return res;
+    }
+    const std::uint32_t local_ch = next_channel_++;
+    auto peer_ch = open_session_channel(local_ch);
+    if (!peer_ch) {
+      res.error = last_error_;
+      return res;
+    }
+    if (!send_packet(build_exec_request(*peer_ch, command))) {
+      res.error = "failed to send exec request";
+      return res;
+    }
+    for (int i = 0; i < 64; ++i) {
+      const auto pkt = read_packet();
+      if (!pkt || pkt->empty())
+        break;
+      const std::uint8_t msg = (*pkt)[0];
+      if (msg == kSshMsgChannelSuccess) {
+        continue;
+      } else if (msg == kSshMsgChannelFailure) {
+        res.error = "remote exec request rejected";
+        return res;
+      } else if (msg == kSshMsgChannelData) {
+        if (auto cd = parse_channel_data(*pkt)) {
+          res.stdout_text.append(reinterpret_cast<const char *>(cd->second.data()),
+                                 cd->second.size());
+        }
+      } else if (msg == kSshMsgChannelEof || msg == kSshMsgChannelClose) {
+        break;
+      }
+    }
+    (void)send_packet(build_channel_close(*peer_ch));
+    res.ok = true;
+    return res;
+  }
+
+  [[nodiscard]] sftp_read_result sftp_read_file(std::string_view remote_path) {
+    sftp_read_result res;
+    if (!authenticated_) {
+      res.error = "SSH session not authenticated";
+      return res;
+    }
+    const std::uint32_t local_ch = next_channel_++;
+    auto peer_ch = open_session_channel(local_ch);
+    if (!peer_ch) {
+      res.error = last_error_;
+      return res;
+    }
+    if (!send_packet(build_subsystem_request(*peer_ch, "sftp"))) {
+      res.error = "failed to request sftp subsystem";
+      return res;
+    }
+    const auto sub_ack = read_packet();
+    if (!sub_ack || sub_ack->empty() || (*sub_ack)[0] != kSshMsgChannelSuccess) {
+      res.error = "sftp subsystem rejected";
+      return res;
+    }
+
+    auto sftp_exchange = [&](std::span<const std::uint8_t> req) -> std::optional<sftp_packet> {
+      if (!send_packet(build_channel_data(*peer_ch, req)))
+        return std::nullopt;
+      std::vector<std::uint8_t> buf;
+      for (int i = 0; i < 16; ++i) {
+        const auto pkt = read_packet();
+        if (!pkt || pkt->empty())
+          return std::nullopt;
+        if ((*pkt)[0] == kSshMsgChannelData) {
+          if (auto cd = parse_channel_data(*pkt)) {
+            buf.insert(buf.end(), cd->second.begin(), cd->second.end());
+            if (auto sp = decode_sftp_packet(buf))
+              return sp->first;
+          }
+        } else if ((*pkt)[0] == kSshMsgChannelEof || (*pkt)[0] == kSshMsgChannelClose) {
+          break;
+        }
+      }
+      return std::nullopt;
+    };
+
+    const auto ver = sftp_exchange(encode_sftp_init(3));
+    if (!ver || ver->type != sftp_type::version) {
+      res.error = "SFTP INIT failed";
+      return res;
+    }
+    const auto hdl = sftp_exchange(encode_sftp_open_read(1, remote_path));
+    if (!hdl || hdl->type != sftp_type::handle) {
+      res.error = "SFTP OPEN failed";
+      return res;
+    }
+    ssh_reader hr(hdl->body);
+    const std::string handle_str = hr.get_string();
+    if (!hr.ok() || handle_str.empty()) {
+      res.error = "invalid SFTP handle";
+      return res;
+    }
+    const auto dat = sftp_exchange(encode_sftp_read(2, handle_str, 0, 65536));
+    if (!dat || dat->type != sftp_type::data) {
+      res.error = "SFTP READ failed";
+      return res;
+    }
+    ssh_reader dr(dat->body);
+    res.bytes = dr.get_bytes();
+    if (!dr.ok()) {
+      res.error = "malformed SFTP DATA frame";
+      return res;
+    }
+    (void)send_packet(build_channel_close(*peer_ch));
+    res.ok = true;
+    return res;
+  }
+
+  void close() {
+    authenticated_ = false;
+    rx_buf_.clear();
+    sock_.close();
+  }
+
+  [[nodiscard]] const std::string &last_error() const noexcept { return last_error_; }
+  [[nodiscard]] const std::string &host_fingerprint() const noexcept { return host_fingerprint_; }
+
+ private:
+  net::stream_socket sock_{};
+  ssh_transport_session transport_{};
+  crypto::key32 session_id_{};
+  std::string server_banner_;
+  std::string host_fingerprint_;
+  std::string last_error_;
+  std::vector<std::uint8_t> rx_buf_;
+  std::uint32_t next_channel_ = 0;
+  bool authenticated_ = false;
+
+  bool send_packet(std::span<const std::uint8_t> payload) {
+    const auto wire = transport_.seal_packet(payload);
+    return sock_.write_all(wire);
+  }
+
+  std::optional<std::string> read_banner_line() {
+    std::array<std::uint8_t, 1024> chunk{};
+    for (int i = 0; i < 16 && rx_buf_.size() < 4096; ++i) {
+      const std::string_view sv(reinterpret_cast<const char *>(rx_buf_.data()), rx_buf_.size());
+      const std::size_t nl = sv.find('\n');
+      if (nl != std::string_view::npos) {
+        auto b = parse_ssh_banner(sv.substr(0, nl + 1));
+        rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + static_cast<std::ptrdiff_t>(nl + 1));
+        if (b)
+          return b;
+        continue;
+      }
+      const std::ptrdiff_t n = sock_.read_some(chunk);
+      if (n <= 0)
+        return std::nullopt;
+      rx_buf_.insert(rx_buf_.end(), chunk.begin(), chunk.begin() + n);
+    }
+    return std::nullopt;
+  }
+
+  std::optional<std::vector<std::uint8_t>> read_packet() {
+    std::array<std::uint8_t, 4096> chunk{};
+    for (int i = 0; i < 64; ++i) {
+      if (auto pkt = transport_.open_packet(rx_buf_)) {
+        rx_buf_.erase(rx_buf_.begin(),
+                      rx_buf_.begin() + static_cast<std::ptrdiff_t>(pkt->second));
+        return std::move(pkt->first);
+      }
+      const std::ptrdiff_t n = sock_.read_some(chunk);
+      if (n <= 0)
+        return std::nullopt;
+      rx_buf_.insert(rx_buf_.end(), chunk.begin(), chunk.begin() + n);
+    }
+    return std::nullopt;
+  }
+
+  std::optional<std::uint32_t> open_session_channel(std::uint32_t local_ch) {
+    if (!send_packet(build_channel_open_session(local_ch))) {
+      last_error_ = "failed to send channel open";
+      return std::nullopt;
+    }
+    const auto resp = read_packet();
+    if (!resp || resp->empty() || (*resp)[0] != kSshMsgChannelOpenConfirm) {
+      last_error_ = "channel open not confirmed";
+      return std::nullopt;
+    }
+    ssh_reader r(*resp);
+    (void)r.get_byte();
+    (void)r.get_u32();  // recipient (local_ch)
+    const std::uint32_t sender_peer_ch = r.get_u32();
+    if (!r.ok()) {
+      last_error_ = "malformed channel open confirmation";
+      return std::nullopt;
+    }
+    return sender_peer_ch;
+  }
+};
 
 // ---------------------------------------------------------------------------
 // 3. Remote Code-Server / VS Code Workspace & AgyRemote Control Builders

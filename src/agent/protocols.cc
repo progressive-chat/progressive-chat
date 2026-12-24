@@ -125,6 +125,63 @@ struct mcp_tool_info {
   return out;
 }
 
+struct mcp_call_result {
+  bool ok = false;
+  bool is_error = false;
+  std::string text;
+};
+
+[[nodiscard]] inline std::string build_mcp_tools_call(std::int64_t id, std::string_view tool_name,
+                                                      std::string_view arguments_json = "{}") {
+  json::object params;
+  params.insert_or_assign("name", json::value(std::string(tool_name)));
+  if (auto args = json::parse(arguments_json.empty() ? "{}" : arguments_json);
+      args && args->is_object()) {
+    params.insert_or_assign("arguments", std::move(*args));
+  } else {
+    params.insert_or_assign("arguments", json::value(json::object{}));
+  }
+  json::object req;
+  req.insert_or_assign("jsonrpc", json::value("2.0"));
+  req.insert_or_assign("id", json::value(id));
+  req.insert_or_assign("method", json::value("tools/call"));
+  req.insert_or_assign("params", json::value(std::move(params)));
+  return json::dump_canonical(json::value(std::move(req)));
+}
+
+[[nodiscard]] inline mcp_call_result parse_mcp_tool_call_result(std::string_view raw_json) {
+  mcp_call_result out;
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  if (const json::value *err = doc->find("error"); err && err->is_object()) {
+    out.ok = false;
+    out.is_error = true;
+    out.text = std::string(err->string_at("message", "MCP JSON-RPC error"));
+    return out;
+  }
+  const json::value *res = doc->find("result");
+  if (!res || !res->is_object())
+    return out;
+  out.is_error = res->bool_at("isError", false);
+  if (const json::value *content = res->find("content"); content && content->is_array()) {
+    for (const auto &item : *content->as_array()) {
+      if (!item.is_object())
+        continue;
+      const std::string_view txt = item.string_at("text", "");
+      if (!txt.empty()) {
+        if (!out.text.empty())
+          out.text.push_back('\n');
+        out.text.append(txt);
+      }
+    }
+  }
+  if (out.text.empty())
+    out.text = json::dump_canonical(*res);
+  out.ok = !out.is_error;
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // 3. Language Server Protocol (LSP 3.17) Builders & Diagnostics Parser
 // ---------------------------------------------------------------------------

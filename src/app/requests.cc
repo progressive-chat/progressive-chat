@@ -113,6 +113,12 @@ struct toggle_reaction {
   std::string key;
 };
 
+struct toggle_swarm_panel {};
+struct swarm_spawn_demo {};
+struct ecosystem_ping_applet {
+  std::string applet_id;
+};
+
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
                              cycle_proxy_mode, cycle_surface_mode, cycle_accent, cycle_harness,
@@ -124,7 +130,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              browser_forward, browser_reload, browser_toggle_bookmark,
                              browser_open_url, call_toggle_join, call_toggle_mute,
                              call_toggle_video, approve_pending_tool, deny_pending_tool,
-                             toggle_reaction>;
+                             toggle_reaction, toggle_swarm_panel, swarm_spawn_demo,
+                             ecosystem_ping_applet>;
 
 class request_queue {
  public:
