@@ -305,11 +305,17 @@ struct workspace_snapshot {
   std::string hermes_memory_json;
   std::string agent_log_jsonl;
   std::string matrix_key_backup_version;
+  // Milestone 41 (Vault v4): Push Rules, account filter, active room, and session auto-save.
+  std::string push_rules_json;
+  std::string active_account_filter;
+  std::string active_room_id;
+  bool session_autosave = false;
+  std::string session_vault_path;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
   core::json::object root;
-  root.insert_or_assign("schema", core::json::value(3));
+  root.insert_or_assign("schema", core::json::value(4));
   root.insert_or_assign("matrix_homeserver", core::json::value(s.matrix_homeserver));
   root.insert_or_assign("matrix_user", core::json::value(s.matrix_user));
   root.insert_or_assign("matrix_device_id", core::json::value(s.matrix_device_id));
@@ -350,6 +356,11 @@ struct workspace_snapshot {
   root.insert_or_assign("agent_log_jsonl", core::json::value(s.agent_log_jsonl));
   root.insert_or_assign("matrix_key_backup_version",
                         core::json::value(s.matrix_key_backup_version));
+  root.insert_or_assign("push_rules_json", core::json::value(s.push_rules_json));
+  root.insert_or_assign("active_account_filter", core::json::value(s.active_account_filter));
+  root.insert_or_assign("active_room_id", core::json::value(s.active_room_id));
+  root.insert_or_assign("session_autosave", core::json::value(s.session_autosave));
+  root.insert_or_assign("session_vault_path", core::json::value(s.session_vault_path));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -401,6 +412,11 @@ struct workspace_snapshot {
   s.hermes_memory_json = std::string(doc->string_at("hermes_memory_json", ""));
   s.agent_log_jsonl = std::string(doc->string_at("agent_log_jsonl", ""));
   s.matrix_key_backup_version = std::string(doc->string_at("matrix_key_backup_version", ""));
+  s.push_rules_json = std::string(doc->string_at("push_rules_json", ""));
+  s.active_account_filter = std::string(doc->string_at("active_account_filter", ""));
+  s.active_room_id = std::string(doc->string_at("active_room_id", ""));
+  s.session_autosave = doc->bool_at("session_autosave", false);
+  s.session_vault_path = std::string(doc->string_at("session_vault_path", ""));
   return s;
 }
 
@@ -731,7 +747,7 @@ class device_trust_store {
         ev.sender = core::user_id{std::string(eo.string_at("sender", ""))};
         ev.sender_display_name = std::string(eo.string_at("sender_name", ev.sender.value));
         ev.kind = static_cast<core::message_kind>(
-            std::clamp<std::int64_t>(eo.int_at("kind", 0), 0, 8));
+            std::clamp<std::int64_t>(eo.int_at("kind", 0), 0, 10));
         ev.body = std::string(eo.string_at("body", ""));
         ev.origin_server_ts = eo.int_at("ts", 0);
         ev.outgoing = eo.bool_at("outgoing", false);

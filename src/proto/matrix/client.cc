@@ -96,6 +96,7 @@ struct sync_outcome {
   std::size_t events_added = 0;
   std::size_t decrypted_events = 0;
   std::size_t room_keys_imported = 0;
+  std::size_t invites_received = 0;
   bool ok = false;
   std::string error;
 };
@@ -821,6 +822,7 @@ class sliding_sync_session {
       if (!rdata.is_object())
         continue;
       ++out.rooms_updated;
+      (void)store.remove_invite(rid);
       core::room_summary *room = store.find_room(rid);
       if (!room) {
         core::room_summary created;
@@ -961,6 +963,45 @@ class sliding_sync_session {
         }
       }
     }
+  }
+
+  // Pending room invitations (`rooms.invite`) and removals (`rooms.leave`).
+  if (const json::value *inv = rooms ? rooms->find("invite") : nullptr; inv && inv->is_object()) {
+    for (const auto &[rid, idata] : *inv->as_object()) {
+      if (!idata.is_object())
+        continue;
+      core::pending_invite pi;
+      pi.id = core::room_id{rid};
+      pi.account = account;
+      pi.room_name = rid;
+      if (const json::value *ist = idata.find("invite_state"); ist && ist->is_object()) {
+        if (const json::value *evs = ist->find("events"); evs && evs->is_array()) {
+          for (const auto &ev : *evs->as_array()) {
+            const std::string_view etype = ev.string_at("type", "");
+            const json::value *content = ev.find("content");
+            if (!content || !content->is_object())
+              continue;
+            if (etype == "m.room.name") {
+              if (const std::string_view n = content->string_at("name", ""); !n.empty())
+                pi.room_name = std::string(n);
+            } else if (etype == "m.room.topic") {
+              pi.topic = std::string(content->string_at("topic", ""));
+            } else if (etype == "m.room.avatar") {
+              pi.avatar_mxc = std::string(content->string_at("url", ""));
+            } else if (etype == "m.room.member" && content->string_at("membership", "") == "invite") {
+              pi.inviter = std::string(ev.string_at("sender", ""));
+              pi.is_direct = content->bool_at("is_direct", false);
+            }
+          }
+        }
+      }
+      store.upsert_invite(std::move(pi));
+      ++out.invites_received;
+    }
+  }
+  if (const json::value *lv = rooms ? rooms->find("leave") : nullptr; lv && lv->is_object()) {
+    for (const auto &[rid, _] : *lv->as_object())
+      (void)store.remove_invite(rid);
   }
 
   store.sort_rooms();
@@ -2964,6 +3005,149 @@ struct room_member_info {
   body.insert_or_assign("url", json::value(std::string(mxc_url)));
   return build_put_room_state_request(homeserver_base, access_token, room_id, "m.room.avatar", "",
                                       body);
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 42: MSC2403 Room Knock, MSC1772 Spaces, MSC4095 Link Previews,
+// and MSC3245/MSC3246 Voice Messages with Normalized Waveform
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_knock_room_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view room_id_or_alias, std::string_view reason = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  if (!reason.empty())
+    body.insert_or_assign("reason", json::value(std::string(reason)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/knock/" + net::url_encode(room_id_or_alias);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_create_space_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view name,
+    std::string_view topic = {}, bool is_public = false) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object creation;
+  creation.insert_or_assign("type", json::value("m.space"));
+  json::object body;
+  body.insert_or_assign("creation_content", json::value(std::move(creation)));
+  body.insert_or_assign("name", json::value(std::string(name)));
+  if (!topic.empty())
+    body.insert_or_assign("topic", json::value(std::string(topic)));
+  body.insert_or_assign("preset", json::value(is_public ? "public_chat" : "private_chat"));
+  body.insert_or_assign("visibility", json::value(is_public ? "public" : "private"));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/createRoom";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_add_space_child_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view space_room_id, std::string_view child_room_id, std::string_view via_server,
+    bool suggested = true) {
+  json::array via;
+  if (!via_server.empty())
+    via.emplace_back(std::string(via_server));
+  json::object content;
+  content.insert_or_assign("suggested", json::value(suggested));
+  content.insert_or_assign("via", json::value(std::move(via)));
+  return build_put_room_state_request(homeserver_base, access_token, space_room_id, "m.space.child",
+                                      child_room_id, content);
+}
+
+[[nodiscard]] inline net::http_request build_message_with_link_preview_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view body_text, const core::link_preview &preview) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object pv;
+  if (!preview.url.empty())
+    pv.insert_or_assign("og:url", json::value(preview.url));
+  if (!preview.title.empty())
+    pv.insert_or_assign("og:title", json::value(preview.title));
+  if (!preview.description.empty())
+    pv.insert_or_assign("og:description", json::value(preview.description));
+  if (!preview.site_name.empty())
+    pv.insert_or_assign("og:site_name", json::value(preview.site_name));
+  if (!preview.image_mxc.empty())
+    pv.insert_or_assign("og:image", json::value(preview.image_mxc));
+  json::array previews;
+  previews.emplace_back(std::move(pv));
+
+  json::object content;
+  content.insert_or_assign("body", json::value(std::string(body_text)));
+  content.insert_or_assign("msgtype", json::value("m.text"));
+  content.insert_or_assign("org.matrix.msc4095.url_previews", json::value(std::move(previews)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.message/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(content)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_voice_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view mxc_url, std::string_view filename,
+    std::size_t size_bytes, std::uint32_t duration_ms, std::span<const std::uint16_t> waveform,
+    std::string_view mimetype = "audio/ogg", std::string_view encrypted_file_json = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::object info;
+  info.insert_or_assign("duration", json::value(static_cast<std::int64_t>(duration_ms)));
+  info.insert_or_assign("mimetype", json::value(std::string(mimetype)));
+  info.insert_or_assign("size", json::value(static_cast<std::int64_t>(size_bytes)));
+
+  json::array wf_arr;
+  for (std::uint16_t pt : waveform)
+    wf_arr.emplace_back(static_cast<std::int64_t>(std::min<std::uint16_t>(1024u, pt)));
+  json::object audio_ext;
+  audio_ext.insert_or_assign("duration", json::value(static_cast<std::int64_t>(duration_ms)));
+  audio_ext.insert_or_assign("waveform", json::value(std::move(wf_arr)));
+
+  json::object content;
+  content.insert_or_assign("body", json::value(std::string(filename)));
+  content.insert_or_assign("filename", json::value(std::string(filename)));
+  content.insert_or_assign("info", json::value(std::move(info)));
+  content.insert_or_assign("msgtype", json::value("m.audio"));
+  content.insert_or_assign("org.matrix.msc1767.audio", json::value(std::move(audio_ext)));
+  content.insert_or_assign("org.matrix.msc3245.voice", json::value(json::object{}));
+  if (!encrypted_file_json.empty()) {
+    if (auto fobj = json::parse(encrypted_file_json); fobj && fobj->is_object())
+      content.insert_or_assign("file", std::move(*fobj));
+    else
+      content.insert_or_assign("url", json::value(std::string(mxc_url)));
+  } else {
+    content.insert_or_assign("url", json::value(std::string(mxc_url)));
+  }
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.message/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(content)));
+  return req;
 }
 
 }  // namespace pchat::proto::matrix

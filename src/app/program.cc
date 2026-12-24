@@ -86,6 +86,8 @@ class program {
     sync_scene();
   }
 
+  ~program() { (void)rt_.auto_persist_session(store_, &wm_); }
+
   void broadcast_ecosystem_theme() {
     rt_.ecosystem.broadcast_theme({palette_.canvas, palette_.toolbar, palette_.surface_raised,
                                    palette_.accent, palette_.text_primary, palette_.text_secondary});

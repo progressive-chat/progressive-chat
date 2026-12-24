@@ -297,4 +297,223 @@ struct rgba_image {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 42: MSC3246 Voice Waveform Analyzer & MSC4095 OpenGraph Extractor
+// ---------------------------------------------------------------------------
+
+struct voice_waveform_info {
+  std::uint32_t sample_rate = 0;
+  std::uint16_t channels = 0;
+  std::uint32_t duration_ms = 0;
+  std::vector<std::uint16_t> samples;  // MSC3246 amplitudes in [0..1024]
+  bool valid = false;
+};
+
+// Compute MSC3246 normalized [0..1024] RMS amplitude waveform from signed 16-bit PCM.
+[[nodiscard]] inline std::vector<std::uint16_t> compute_msc3246_waveform(
+    std::span<const std::int16_t> pcm, std::size_t target_points = 48) {
+  const std::size_t pts = std::clamp<std::size_t>(target_points, 30u, 120u);
+  std::vector<std::uint16_t> out(pts, 0u);
+  if (pcm.empty())
+    return out;
+  const std::size_t total = pcm.size();
+  for (std::size_t i = 0; i < pts; ++i) {
+    const std::size_t lo = (i * total) / pts;
+    const std::size_t hi = std::max(lo + 1u, ((i + 1u) * total) / pts);
+    double sum_sq = 0.0;
+    std::size_t cnt = 0;
+    for (std::size_t j = lo; j < hi && j < total; ++j) {
+      const double norm = static_cast<double>(pcm[j]) / 32768.0;
+      sum_sq += norm * norm;
+      ++cnt;
+    }
+    const double rms = cnt > 0 ? std::sqrt(sum_sq / static_cast<double>(cnt)) : 0.0;
+    out[i] = static_cast<std::uint16_t>(std::clamp(static_cast<int>(rms * 1024.0 + 0.5), 0, 1024));
+  }
+  return out;
+}
+
+// Parse standard uncompressed 16-bit PCM RIFF/WAVE file into MSC3246 duration & waveform.
+[[nodiscard]] inline voice_waveform_info analyze_wav_voice_message(
+    std::span<const std::uint8_t> wav, std::size_t target_points = 48) {
+  voice_waveform_info info;
+  if (wav.size() < 44u || wav[0] != 'R' || wav[1] != 'I' || wav[2] != 'F' || wav[3] != 'F' ||
+      wav[8] != 'W' || wav[9] != 'A' || wav[10] != 'V' || wav[11] != 'E') {
+    return info;
+  }
+  auto rd16 = [&](std::size_t off) -> std::uint16_t {
+    return static_cast<std::uint16_t>(wav[off] | (static_cast<std::uint16_t>(wav[off + 1]) << 8));
+  };
+  auto rd32 = [&](std::size_t off) -> std::uint32_t {
+    return static_cast<std::uint32_t>(wav[off]) | (static_cast<std::uint32_t>(wav[off + 1]) << 8) |
+           (static_cast<std::uint32_t>(wav[off + 2]) << 16) |
+           (static_cast<std::uint32_t>(wav[off + 3]) << 24);
+  };
+
+  std::uint16_t audio_fmt = 0;
+  std::uint16_t bits_per_sample = 0;
+  std::size_t data_off = 0;
+  std::size_t data_len = 0;
+  std::size_t pos = 12;
+  while (pos + 8 <= wav.size()) {
+    const std::string_view cid(reinterpret_cast<const char *>(wav.data() + pos), 4);
+    const std::uint32_t clen = rd32(pos + 4);
+    pos += 8;
+    if (pos + clen > wav.size())
+      break;
+    if (cid == "fmt " && clen >= 16) {
+      audio_fmt = rd16(pos);
+      info.channels = rd16(pos + 2);
+      info.sample_rate = rd32(pos + 4);
+      bits_per_sample = rd16(pos + 14);
+    } else if (cid == "data") {
+      data_off = pos;
+      data_len = clen;
+    }
+    pos += clen + (clen & 1u);
+  }
+  if (audio_fmt != 1u || bits_per_sample != 16u || info.channels == 0 || info.sample_rate == 0 ||
+      data_len < 2u) {
+    return info;
+  }
+  const std::size_t sample_count = data_len / 2u;
+  std::vector<std::int16_t> pcm;
+  pcm.reserve(sample_count / info.channels + 1u);
+  for (std::size_t i = 0; i + info.channels <= sample_count; i += info.channels) {
+    std::int32_t acc = 0;
+    for (std::uint16_t ch = 0; ch < info.channels; ++ch) {
+      const std::size_t boff = data_off + (i + ch) * 2u;
+      acc += static_cast<std::int16_t>(rd16(boff));
+    }
+    pcm.push_back(static_cast<std::int16_t>(acc / info.channels));
+  }
+  info.duration_ms = static_cast<std::uint32_t>(
+      (static_cast<std::uint64_t>(pcm.size()) * 1000ULL) / info.sample_rate);
+  info.samples = compute_msc3246_waveform(pcm, target_points);
+  info.valid = !info.samples.empty();
+  return info;
+}
+
+[[nodiscard]] inline std::string render_waveform_ascii(std::span<const std::uint16_t> samples,
+                                                       std::size_t width = 24) {
+  static constexpr std::string_view kLevels = "._-=+*#%@";
+  if (samples.empty() || width == 0)
+    return {};
+  std::string out;
+  out.reserve(width);
+  for (std::size_t i = 0; i < width; ++i) {
+    const std::size_t idx = (i * samples.size()) / width;
+    const std::uint16_t amp = std::min<std::uint16_t>(1024u, samples[idx]);
+    const std::size_t lvl = (static_cast<std::size_t>(amp) * (kLevels.size() - 1u)) / 1024u;
+    out.push_back(kLevels[lvl]);
+  }
+  return out;
+}
+
+struct og_preview {
+  std::string url;
+  std::string title;
+  std::string description;
+  std::string site_name;
+  std::string image_url;
+  bool valid = false;
+};
+
+// Zero-dependency HTML OpenGraph (og:*) metadata extractor for MSC4095 client-side link previews.
+[[nodiscard]] inline og_preview extract_opengraph_preview(std::string_view page_url,
+                                                          std::string_view html) {
+  auto to_lower = [](std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+      const unsigned char u = static_cast<unsigned char>(c);
+      out.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u - 'A' + 'a') : c);
+    }
+    return out;
+  };
+  auto unescape = [](std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '&') {
+        if (s.substr(i).starts_with("&amp;")) { out.push_back('&'); i += 4; continue; }
+        if (s.substr(i).starts_with("&lt;")) { out.push_back('<'); i += 3; continue; }
+        if (s.substr(i).starts_with("&gt;")) { out.push_back('>'); i += 3; continue; }
+        if (s.substr(i).starts_with("&quot;")) { out.push_back('"'); i += 5; continue; }
+        if (s.substr(i).starts_with("&#39;")) { out.push_back('\''); i += 4; continue; }
+      }
+      out.push_back(s[i]);
+    }
+    return out;
+  };
+  auto find_attr = [&](std::string_view tag_raw, std::string_view tag_low,
+                       std::string_view attr) -> std::string {
+    const std::string pat = std::string(attr) + "=";
+    std::size_t p = tag_low.find(pat);
+    if (p == std::string_view::npos)
+      return {};
+    p += pat.size();
+    while (p < tag_raw.size() && (tag_raw[p] == ' ' || tag_raw[p] == '\t'))
+      ++p;
+    if (p >= tag_raw.size())
+      return {};
+    if (tag_raw[p] == '"' || tag_raw[p] == '\'') {
+      const char q = tag_raw[p++];
+      const std::size_t end = tag_raw.find(q, p);
+      if (end == std::string_view::npos)
+        return {};
+      return unescape(tag_raw.substr(p, end - p));
+    }
+    const std::size_t end = tag_raw.find_first_of(" \t\r\n/>", p);
+    return unescape(end == std::string_view::npos ? tag_raw.substr(p) : tag_raw.substr(p, end - p));
+  };
+
+  og_preview out;
+  out.url = std::string(page_url);
+  const std::string low = to_lower(html);
+
+  std::size_t pos = 0;
+  while ((pos = low.find("<meta", pos)) != std::string::npos) {
+    const std::size_t gt = html.find('>', pos);
+    if (gt == std::string_view::npos)
+      break;
+    const std::string_view raw_tag = html.substr(pos, gt - pos + 1);
+    const std::string_view low_tag = std::string_view(low).substr(pos, gt - pos + 1);
+    std::string prop = to_lower(find_attr(raw_tag, low_tag, "property"));
+    if (prop.empty())
+      prop = to_lower(find_attr(raw_tag, low_tag, "name"));
+    const std::string content = find_attr(raw_tag, low_tag, "content");
+    if (!content.empty()) {
+      if (prop == "og:title" && out.title.empty())
+        out.title = content;
+      else if ((prop == "og:description" || prop == "description") && out.description.empty())
+        out.description = content;
+      else if (prop == "og:site_name" && out.site_name.empty())
+        out.site_name = content;
+      else if (prop == "og:image" && out.image_url.empty())
+        out.image_url = content;
+      else if (prop == "og:url")
+        out.url = content;
+    }
+    pos = gt + 1;
+  }
+
+  if (out.title.empty()) {
+    if (const std::size_t ts = low.find("<title"); ts != std::string::npos) {
+      const std::size_t gt = html.find('>', ts);
+      const std::size_t te = gt == std::string_view::npos ? std::string::npos
+                                                          : low.find("</title>", gt + 1);
+      if (gt != std::string_view::npos && te != std::string::npos) {
+        std::string t = unescape(html.substr(gt + 1, te - (gt + 1)));
+        const auto f = t.find_first_not_of(" \t\r\n");
+        const auto l = t.find_last_not_of(" \t\r\n");
+        if (f != std::string::npos)
+          out.title = t.substr(f, l - f + 1);
+      }
+    }
+  }
+  out.valid = !out.title.empty() || !out.description.empty();
+  return out;
+}
+
 }  // namespace pchat::core::media
