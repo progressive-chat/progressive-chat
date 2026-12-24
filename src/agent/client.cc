@@ -506,4 +506,117 @@ class provider_preset_registry {
   std::string active_name_;
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 58: Reusable Agent Prompt Templates with {{input}} Substitution
+// ---------------------------------------------------------------------------
+
+struct prompt_template {
+  std::string name;
+  std::string body;
+};
+
+class prompt_template_registry {
+ public:
+  void upsert(std::string name, std::string body) {
+    if (name.empty() || body.empty())
+      return;
+    templates_.insert_or_assign(name, prompt_template{name, std::move(body)});
+  }
+
+  bool remove(std::string_view name) {
+    return templates_.erase(std::string(name)) > 0;
+  }
+
+  [[nodiscard]] const prompt_template *find(std::string_view name) const noexcept {
+    if (auto it = templates_.find(name); it != templates_.end())
+      return &it->second;
+    return nullptr;
+  }
+
+  [[nodiscard]] std::optional<std::string> render(std::string_view name,
+                                                  std::string_view input = {}) const {
+    const auto *tpl = find(name);
+    if (!tpl)
+      return std::nullopt;
+    static constexpr std::string_view kPlaceholder = "{{input}}";
+    std::string out;
+    out.reserve(tpl->body.size() + input.size() + 8);
+    std::size_t pos = 0;
+    bool replaced = false;
+    while (pos < tpl->body.size()) {
+      const std::size_t hit = tpl->body.find(kPlaceholder, pos);
+      if (hit == std::string::npos) {
+        out.append(tpl->body, pos, std::string::npos);
+        break;
+      }
+      out.append(tpl->body, pos, hit - pos);
+      out.append(input);
+      pos = hit + kPlaceholder.size();
+      replaced = true;
+    }
+    if (!replaced && !input.empty()) {
+      out += "\n";
+      out.append(input);
+    }
+    return out;
+  }
+
+  [[nodiscard]] const std::map<std::string, prompt_template, std::less<>> &entries()
+      const noexcept {
+    return templates_;
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return templates_.size(); }
+
+  [[nodiscard]] std::string summary() const {
+    if (templates_.empty()) {
+      return "Prompt templates: 0 saved. Use /template save <name> <body...> | "
+             "/template run <name> [input...] | /template delete <name>";
+    }
+    std::string out = "Prompt templates (" + std::to_string(templates_.size()) + "):";
+    for (const auto &[k, t] : templates_) {
+      std::string preview = t.body.size() > 36u ? (t.body.substr(0, 33u) + "...") : t.body;
+      out += " " + k + "=\"" + preview + "\"";
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    json::array arr;
+    for (const auto &[_, t] : templates_) {
+      json::object o;
+      o.insert_or_assign("name", json::value(t.name));
+      o.insert_or_assign("body", json::value(t.body));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("count", json::value(static_cast<std::int64_t>(templates_.size())));
+    root.insert_or_assign("templates", json::value(std::move(arr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+  std::size_t restore_json(std::string_view raw) {
+    auto doc = json::parse(raw);
+    if (!doc || !doc->is_object())
+      return 0;
+    templates_.clear();
+    std::size_t count = 0;
+    if (const auto *arr = doc->find("templates"); arr && arr->is_array()) {
+      for (const auto &v : *arr->as_array()) {
+        if (!v.is_object())
+          continue;
+        std::string name(v.string_at("name", ""));
+        std::string body(v.string_at("body", ""));
+        if (!name.empty() && !body.empty()) {
+          upsert(std::move(name), std::move(body));
+          ++count;
+        }
+      }
+    }
+    return count;
+  }
+
+ private:
+  std::map<std::string, prompt_template, std::less<>> templates_;
+};
+
 }  // namespace pchat::agent::client

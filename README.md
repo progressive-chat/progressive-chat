@@ -52,9 +52,9 @@
 
 ---
 
-## Current Progress (Milestone 50)
+## Current Progress (Milestone 58)
 
-- **33 Headless C++26 CTest Suites** passing continuously across Linux (`x86_64`), Windows (`x86_64` `llvm-mingw`), and macOS (`arm64`) with **0% Rust** and **zero JVM UI**.
+- **37 Headless C++26 CTest Suites** passing continuously across Linux (`x86_64`), Windows (`x86_64` `llvm-mingw`), and macOS (`arm64`) with **0% Rust** and **zero JVM UI**.
 - **8 Continuously Built Platform Targets** in GitHub Actions:
   - **Linux Desktop** (`x86_64` & `arm64`, SDL3 + Skia Voyage UI)
   - **Windows** (`x86_64`, native Win32 GUI shell + C++26 core)
@@ -62,10 +62,10 @@
   - **iOS / iPadOS 15+** (`arm64`, native UIKit + AVFoundation sideloadable `.ipa`)
   - **Android** (`arm64-v8a` & `armeabi-v7a`, pure C++26 zero-Java APKs)
   - **Web** (Emscripten WASM deployed to GitHub Pages)
-- **Implemented Subsystems (M0-M50)**:
-  - **Matrix**: Classic `/sync` & MSC4186 Sliding Sync, Olm/Megolm E2EE + Cross-Signing + SAS v1 + SSSS + Server Key Backup, MatrixRTC/LiveKit, OIDC PKCE + Refresh, Reactions/Edits/Redactions, MSC3381 Polls, MSC3440 Threads + Sidebar Index, MSC1772 Spaces, Invites & MSC2403 Knock, MSC4095 OpenGraph Link Previews, MSC3245/MSC3246 E2EE Voice Waveforms, Spec 11.13 Push Rules, Room Upgrades (`m.room.tombstone`), Message Pinning (`m.room.pinned_events`), Account Data (`m.direct`, `m.ignored_user_list`, `m.tag` Voyage folders), Server-Side Search (`/search-remote`), Presence (`m.presence`), and Room Aliases (`/alias`).
+- **Implemented Subsystems (M0-M58)**:
+  - **Matrix**: Classic `/sync` & MSC4186 Sliding Sync, Olm/Megolm E2EE + Cross-Signing + SAS v1 + SSSS + Server Key Backup, MatrixRTC/LiveKit, OIDC PKCE + Refresh, Reactions/Edits/Redactions, Rich Replies (`/reply`) & Message Forwarding (`/forward`), Interactive Spoilers (`/spoiler` + Voyage click-to-reveal), Event Context Jump (`/context`), Scheduled Messages (`/schedule`), Device Management (`/devices`), User Directory Search (`/users`) & Profile Lookup (`/whois`), MSC3381 Polls, MSC3440 Threads + Sidebar Index, MSC1772 Spaces, Invites & MSC2403 Knocks (`/knocks`, `/approve-knock`, `/deny-knock`), Room Security State (`/join-rule`, `/history-vis`, `/room-info`), MSC2545 Stickers (`/sticker`), MSC3488 Location Sharing (`/location`), MSC4095 OpenGraph Link Previews, MSC3245/MSC3246 E2EE Voice Waveforms, Spec 11.13 Push Rules + Server Sync (`/notify sync`), Room Upgrades (`m.room.tombstone`), Message Pinning (`m.room.pinned_events`), Account Data (`m.direct`, `m.ignored_user_list`, `m.tag` Voyage folders), Server-Side Search (`/search-remote`), Presence (`m.presence`), and Room Aliases (`/alias`).
   - **IRCv3 & XMPP**: Persistent TLS sockets, SASL, STS, `CHATHISTORY`, typing/read markers, XEP-0280 Carbons, XEP-0313 MAM RSM, XEP-0085 ChatStates, and OMEMO 2 primitives.
-  - **Agentic AI**: 8 harnesses (Antigravity, Claude Code, Codex, DeepSeek, FreeHand, Hermes, OpenCode, Cordis), OpenAI/Anthropic/AgyRemote SSE streaming tool loops, Cordis monotonic anti-escalation & HITL approval UI, Git Worktree sandboxes, Hermes memory & cron, MCP/LSP stdio bridges, SSH/code-server probes, Swarm orchestrator, and non-invasive `AGENTS.md` workspace onboarding.
+  - **Agentic AI**: 8 harnesses (Antigravity, Claude Code, Codex, DeepSeek, FreeHand, Hermes, OpenCode, Cordis), live OpenAI/Anthropic/Google Gemini/AgyRemote SSE streaming tool loops, named AI presets & automatic HTTP 429/5xx provider failover (`/preset`), token & cost accounting (`/usage`), custom agent system prompt (`/system`), cost budget guardrail (`/budget`), `/context-stats`, Cordis monotonic anti-escalation & HITL approval UI, Git Worktree sandboxes, Hermes memory & cron, MCP/LSP stdio bridges, SSH/code-server probes, Swarm orchestrator, reusable prompt templates (`/template` + `{{input}}`), and non-invasive `AGENTS.md` workspace onboarding + Issue #51 Project Actions (`/action`).
   - **Voyage UI, Quasi-WM & Ecosystem**: Binary split-tree tiling manager (`pchat.wm`), PCV1 Vault v4 encrypted session auto-save/restore, multi-protocol offline outbox with exponential backoff, pure C++26 composer autocomplete (`@ # / :` + MSC2545), compiled-in **Progressive Radio** & **Progressive Browser** (multi-tab history + zero-JS Markdown Reader Mode), bi-directional JSON-RPC 2.0 Ecosystem IPC (ABI v1), and `/doctor` self-diagnostics.
 
 ---

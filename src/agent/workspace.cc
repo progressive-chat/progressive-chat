@@ -220,6 +220,89 @@ struct scaffold_result {
   return out;
 }
 
+// Milestone 58 (Issue #51): Project Actions discovery and loading from
+// `<project>/agent-base/actions/` (fallback `<project>/actions/`).
+struct project_action {
+  std::string name;
+  std::filesystem::path path;
+  std::string summary;
+  std::string content;
+};
+
+[[nodiscard]] inline std::vector<project_action> list_project_actions(
+    const std::filesystem::path &root, std::size_t max_bytes_per_action = 16384) {
+  std::vector<project_action> out;
+  const auto env = project_envelope::from_root(root);
+  std::error_code ec;
+  std::filesystem::path dir;
+  if (std::filesystem::is_directory(env.actions_dir, ec)) {
+    dir = env.actions_dir;
+  } else if (std::filesystem::is_directory(root / "actions", ec)) {
+    dir = root / "actions";
+  } else {
+    return out;
+  }
+  for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec)
+      break;
+    std::error_code fe;
+    if (!entry.is_regular_file(fe))
+      continue;
+    const auto ext = entry.path().extension().string();
+    if (ext != ".md" && ext != ".txt" && ext != ".sh")
+      continue;
+    std::ifstream ifs(entry.path(), std::ios::binary);
+    if (!ifs)
+      continue;
+    std::string body(max_bytes_per_action, '\0');
+    ifs.read(body.data(), static_cast<std::streamsize>(max_bytes_per_action));
+    body.resize(static_cast<std::size_t>(ifs.gcount()));
+
+    std::string summary;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+      const std::size_t nl = body.find('\n', pos);
+      std::string line =
+          (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      const auto first = line.find_first_not_of(" \t#");
+      if (first != std::string::npos) {
+        const auto last = line.find_last_not_of(" \t");
+        summary = line.substr(first, last - first + 1);
+        if (summary.size() > 80u)
+          summary = summary.substr(0, 77u) + "...";
+        break;
+      }
+      if (nl == std::string::npos)
+        break;
+      pos = nl + 1;
+    }
+    project_action act;
+    act.name = entry.path().stem().string();
+    act.path = entry.path();
+    act.summary = std::move(summary);
+    act.content = std::move(body);
+    if (!act.name.empty())
+      out.push_back(std::move(act));
+  }
+  std::ranges::sort(out, [](const project_action &a, const project_action &b) {
+    return a.name < b.name;
+  });
+  return out;
+}
+
+[[nodiscard]] inline std::optional<project_action> load_project_action(
+    const std::filesystem::path &root, std::string_view name, std::size_t max_bytes = 16384) {
+  if (name.empty())
+    return std::nullopt;
+  for (auto &act : list_project_actions(root, max_bytes)) {
+    if (act.name == name)
+      return std::move(act);
+  }
+  return std::nullopt;
+}
+
 // ---------------------------------------------------------------------------
 // 2. Isolated Git Worktree Sandbox for Swarm Workers (Milestone 29)
 // ---------------------------------------------------------------------------
