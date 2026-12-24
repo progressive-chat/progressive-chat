@@ -427,6 +427,29 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                             (void)action;
                                             [self onShowWorkspaceHub];
                                           }]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Switch Voyage Folder"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onSwitchFolders];
+                                          }]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Run System Doctor (/doctor)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            const char *doc = pchat_ios_doctor_json();
+                                            NSString *txt = doc ? [NSString stringWithUTF8String:doc] : @"{}";
+                                            if (txt.length > 850)
+                                              txt = [[txt substringToIndex:847] stringByAppendingString:@"..."];
+                                            UIAlertController *d = [UIAlertController
+                                                alertControllerWithTitle:@"Pure C++26 System Doctor"
+                                                                 message:txt
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+                                            [d addAction:[UIAlertAction actionWithTitle:@"Close"
+                                                                                  style:UIAlertActionStyleCancel
+                                                                                handler:nil]];
+                                            [self presentViewController:d animated:YES completion:nil];
+                                          }]];
   [alert addAction:[UIAlertAction actionWithTitle:@"Progressive Browser Reader"
                                             style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
@@ -647,6 +670,46 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                             pchat_ios_submit_input("/browser share");
                                             [self refreshUI];
                                           }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Close"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)onSwitchFolders {
+  const char *raw = pchat_ios_folders_json();
+  NSData *data = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  NSArray *folders = [doc isKindOfClass:[NSDictionary class]] ? doc[@"folders"] : @[];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Voyage Room Folders"
+                                          message:[NSString stringWithUTF8String:pchat_ios_presence_summary()]
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"All Rooms"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            pchat_ios_select_folder("all");
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Favourites (m.favourite)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            pchat_ios_select_folder("favourite");
+                                            [self refreshUI];
+                                          }]];
+  for (NSString *fname in folders) {
+    if (![fname isKindOfClass:[NSString class]])
+      continue;
+    [sheet addAction:[UIAlertAction actionWithTitle:fname
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              pchat_ios_select_folder(fname.UTF8String);
+                                              [self refreshUI];
+                                            }]];
+  }
   [sheet addAction:[UIAlertAction actionWithTitle:@"Close"
                                             style:UIAlertActionStyleCancel
                                           handler:nil]];

@@ -251,6 +251,13 @@ struct thread_summary {
   std::set<std::string, std::less<>> participants;
 };
 
+struct user_presence {
+  presence_kind status = presence_kind::offline;
+  std::string status_msg;
+  std::int64_t last_active_ago_ms = 0;
+  bool currently_active = false;
+};
+
 struct chat_store {
   std::vector<account_profile> accounts;
   std::vector<space_node> spaces;
@@ -258,6 +265,7 @@ struct chat_store {
   std::vector<pending_invite> pending_invites;
   std::set<std::string, std::less<>> ignored_users;   // Matrix m.ignored_user_list
   std::set<std::string, std::less<>> custom_folders;  // Voyage custom folders (u.<name>)
+  std::map<std::string, user_presence, std::less<>> presences;  // Matrix m.presence
   std::map<std::string, std::vector<timeline_event>, std::less<>> timelines;
   std::map<std::string, std::string, std::less<>> drafts;
   std::vector<timeline_event> offline_outbox;
@@ -344,6 +352,17 @@ struct chat_store {
 
   [[nodiscard]] bool is_ignored(std::string_view uid) const noexcept {
     return ignored_users.contains(uid);
+  }
+
+  void set_presence(std::string user_id, user_presence p) {
+    if (!user_id.empty())
+      presences.insert_or_assign(std::move(user_id), std::move(p));
+  }
+
+  [[nodiscard]] const user_presence *presence_of(std::string_view user_id) const noexcept {
+    if (auto it = presences.find(user_id); it != presences.end())
+      return &it->second;
+    return nullptr;
   }
 
   [[nodiscard]] std::uint32_t unread_for_account(std::string_view acct_id) const noexcept {
