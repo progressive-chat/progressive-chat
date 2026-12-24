@@ -462,7 +462,7 @@ extern "C++" int main() {
   PCHAT_EXPECT(reqs[0].body.find("\"m.in_reply_to\":{\"event_id\":\"$ev100\"}") != std::string::npos);
   PCHAT_EXPECT(reqs[0].body.find("<mx-reply><blockquote>") != std::string::npos);
   PCHAT_EXPECT(reqs[1].method == "PUT");
-  PCHAT_EXPECT(reqs[1].path.find("!ops%3Aprogressive.chat") != std::string::npos);
+  PCHAT_EXPECT(reqs[1].path.find("%21ops%3Aprogressive.chat") != std::string::npos);
   PCHAT_EXPECT(reqs[1].body.find("[Forwarded from Alice] Ship v1.0 today") != std::string::npos);
   PCHAT_EXPECT(reqs[2].method == "GET" && reqs[2].path == "/_matrix/client/v3/devices");
   PCHAT_EXPECT(reqs[3].method == "PUT" && reqs[3].path == "/_matrix/client/v3/devices/IOS15");
