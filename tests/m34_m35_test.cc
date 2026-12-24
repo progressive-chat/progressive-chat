@@ -143,29 +143,29 @@ void test_key_backup_crypto() {
   const std::string payload = R"({"algorithm":"m.megolm.v1.aes-sha2","session_key":"secret123"})";
 
   const auto enc = crypto::e2ee::encrypt_megolm_backup_session(kp.public_key, payload);
-  PCHAT_CHECK(enc.has_value());
-  PCHAT_CHECK(!enc->ephemeral_b64.empty());
-  PCHAT_CHECK(!enc->ciphertext_b64.empty());
-  PCHAT_CHECK(!enc->mac_b64.empty());
+  PCHAT_EXPECT(enc.has_value());
+  PCHAT_EXPECT(!enc->ephemeral_b64.empty());
+  PCHAT_EXPECT(!enc->ciphertext_b64.empty());
+  PCHAT_EXPECT(!enc->mac_b64.empty());
 
   const auto dec = crypto::e2ee::decrypt_megolm_backup_session(kp.secret, *enc);
-  PCHAT_CHECK(dec.has_value() && *dec == payload);
+  PCHAT_EXPECT(dec.has_value() && *dec == payload);
 
   // Wrong recovery key must fail MAC check.
   crypto::key32 wrong_secret = raw_secret;
   wrong_secret[0] ^= 0xFFu;
-  PCHAT_CHECK(!crypto::e2ee::decrypt_megolm_backup_session(wrong_secret, *enc).has_value());
+  PCHAT_EXPECT(!crypto::e2ee::decrypt_megolm_backup_session(wrong_secret, *enc).has_value());
 
   // Tampered MAC must be rejected.
   auto tampered = *enc;
   tampered.mac_b64[0] = (tampered.mac_b64[0] == 'A') ? 'B' : 'A';
-  PCHAT_CHECK(!crypto::e2ee::decrypt_megolm_backup_session(kp.secret, tampered).has_value());
+  PCHAT_EXPECT(!crypto::e2ee::decrypt_megolm_backup_session(kp.secret, tampered).has_value());
 }
 
 void test_live_key_backup_and_cross_signing_loopback() {
   wsa_guard wsa;
   auto [ls, port] = bind_loopback();
-  PCHAT_CHECK(ls != kInvalidSock && port != 0);
+  PCHAT_EXPECT(ls != kInvalidSock && port != 0);
 
   std::string stored_version_auth_data;
   std::string stored_rooms_json;
@@ -288,9 +288,9 @@ void test_live_key_backup_and_cross_signing_loopback() {
       rt.ssss_recovery_key, {}, {}, rt.e2ee_account->curve25519_b64(), rt.cross_signing,
       rt.e2ee_account, rt.proxy});
   auto evs1 = worker.drain_events();
-  PCHAT_CHECK(evs1.size() == 1u);
+  PCHAT_EXPECT(evs1.size() == 1u);
   const auto *kb1 = std::get_if<runtime::ev_matrix_key_backup_done>(&evs1[0]);
-  PCHAT_CHECK(kb1 != nullptr && kb1->error.empty() && kb1->version == "7");
+  PCHAT_EXPECT(kb1 != nullptr && kb1->error.empty() && kb1->version == "7");
   rt.key_backup_version = kb1->version;
 
   // 2. Upload Megolm inbound keys
@@ -299,9 +299,9 @@ void test_live_key_backup_and_cross_signing_loopback() {
       rt.key_backup_version, rt.megolm.exported_inbound_keys(), rt.e2ee_account->curve25519_b64(),
       rt.cross_signing, rt.e2ee_account, rt.proxy});
   auto evs2 = worker.drain_events();
-  PCHAT_CHECK(evs2.size() == 1u);
+  PCHAT_EXPECT(evs2.size() == 1u);
   const auto *kb2 = std::get_if<runtime::ev_matrix_key_backup_done>(&evs2[0]);
-  PCHAT_CHECK(kb2 != nullptr && kb2->error.empty() && kb2->keys_uploaded == 1u);
+  PCHAT_EXPECT(kb2 != nullptr && kb2->error.empty() && kb2->keys_uploaded == 1u);
 
   // 3. Restore with WRONG SSSS recovery key -> must fail cleanly
   crypto::key32 wrong_raw{};
@@ -311,45 +311,45 @@ void test_live_key_backup_and_cross_signing_loopback() {
       core::room_id{room_id}, runtime::key_backup_op::restore_all, rt.matrix, wrong_rk,
       rt.key_backup_version, {}, {}, std::nullopt, std::nullopt, rt.proxy});
   auto evs3 = worker.drain_events();
-  PCHAT_CHECK(evs3.size() == 1u);
+  PCHAT_EXPECT(evs3.size() == 1u);
   const auto *kb3 = std::get_if<runtime::ev_matrix_key_backup_done>(&evs3[0]);
-  PCHAT_CHECK(kb3 != nullptr && kb3->keys_restored == 0u && kb3->keys_failed == 1u &&
+  PCHAT_EXPECT(kb3 != nullptr && kb3->keys_restored == 0u && kb3->keys_failed == 1u &&
               !kb3->error.empty());
 
   // 4. Wipe local keyring and restore with REAL SSSS recovery key -> must decrypt original message!
   rt.megolm = proto::matrix::megolm_keyring{};
-  PCHAT_CHECK(rt.megolm.inbound_count() == 0u);
+  PCHAT_EXPECT(rt.megolm.inbound_count() == 0u);
   worker.execute_sync(runtime::cmd_matrix_key_backup{
       core::room_id{room_id}, runtime::key_backup_op::restore_all, rt.matrix, rt.ssss_recovery_key,
       rt.key_backup_version, {}, {}, std::nullopt, std::nullopt, rt.proxy});
   auto evs4 = worker.drain_events();
-  PCHAT_CHECK(evs4.size() == 1u);
+  PCHAT_EXPECT(evs4.size() == 1u);
   const auto *kb4 = std::get_if<runtime::ev_matrix_key_backup_done>(&evs4[0]);
-  PCHAT_CHECK(kb4 != nullptr && kb4->error.empty() && kb4->keys_restored == 1u);
+  PCHAT_EXPECT(kb4 != nullptr && kb4->error.empty() && kb4->keys_restored == 1u);
   rt.megolm.restore_inbound_keys(kb4->restored_keys);
   const auto *inb = rt.megolm.find_inbound(sid);
-  PCHAT_CHECK(inb != nullptr);
+  PCHAT_EXPECT(inb != nullptr);
   const auto decrypted = inb->decrypt(encrypted_msg);
-  PCHAT_CHECK(decrypted.has_value());
+  PCHAT_EXPECT(decrypted.has_value());
   const std::string plain(reinterpret_cast<const char *>(decrypted->plaintext.data()),
                           decrypted->plaintext.size());
-  PCHAT_CHECK(plain == "Secret backed up in M34!");
+  PCHAT_EXPECT(plain == "Secret backed up in M34!");
 
   // 5 & 6. Live Cross-Signing Bootstrap upload + own-device signature upload
   worker.execute_sync(runtime::cmd_matrix_cross_signing_upload{
       core::room_id{room_id}, rt.matrix, *rt.cross_signing, *rt.e2ee_account, rt.proxy});
   auto evs5 = worker.drain_events();
-  PCHAT_CHECK(evs5.size() == 1u);
+  PCHAT_EXPECT(evs5.size() == 1u);
   const auto *nt = std::get_if<runtime::ev_notice>(&evs5[0]);
-  PCHAT_CHECK(nt != nullptr && !nt->is_error &&
+  PCHAT_EXPECT(nt != nullptr && !nt->is_error &&
               nt->text.find("Cross-signing uploaded") != std::string::npos);
 
   srv.join();
   close_native(ls);
 
-  PCHAT_CHECK(verified_version_sigs);
-  PCHAT_CHECK(verified_xsign_chain);
-  PCHAT_CHECK(verified_device_sig_by_ssk);
+  PCHAT_EXPECT(verified_version_sigs);
+  PCHAT_EXPECT(verified_xsign_chain);
+  PCHAT_EXPECT(verified_device_sig_by_ssk);
 }
 
 void test_multi_account_switcher_hub() {
@@ -364,22 +364,22 @@ void test_multi_account_switcher_hub() {
       "/account add onion matrix http://matrix.onion @anon:onion tor", room, chat, rt, worker);
   auto r3 = runtime::handle_slash_command(
       "/account add libera irc irc.libera.chat pchat_nick socks5", room, chat, rt, worker);
-  PCHAT_CHECK(r1.handled && r2.handled && r3.handled);
-  PCHAT_CHECK(rt.accounts.count() == 3u);
-  PCHAT_CHECK(rt.accounts.entries().size() == 3u);
-  PCHAT_CHECK(rt.accounts.active_alias() == "primary");
+  PCHAT_EXPECT(r1.handled && r2.handled && r3.handled);
+  PCHAT_EXPECT(rt.accounts.count() == 3u);
+  PCHAT_EXPECT(rt.accounts.entries().size() == 3u);
+  PCHAT_EXPECT(rt.accounts.active_alias() == "primary");
 
   auto sw1 = runtime::handle_slash_command("/account switch onion", room, chat, rt, worker);
-  PCHAT_CHECK(sw1.handled);
-  PCHAT_CHECK(rt.accounts.active_alias() == "onion");
-  PCHAT_CHECK(rt.proxy.kind == core::transport_proxy_kind::tor);
-  PCHAT_CHECK(rt.matrix.homeserver == "http://matrix.onion");
-  PCHAT_CHECK(rt.matrix.user.value == "@anon:onion");
+  PCHAT_EXPECT(sw1.handled);
+  PCHAT_EXPECT(rt.accounts.active_alias() == "onion");
+  PCHAT_EXPECT(rt.proxy.kind == core::transport_proxy_kind::tor);
+  PCHAT_EXPECT(rt.matrix.homeserver == "http://matrix.onion");
+  PCHAT_EXPECT(rt.matrix.user.value == "@anon:onion");
 
   auto sw2 = runtime::handle_slash_command("/account switch libera", room, chat, rt, worker);
-  PCHAT_CHECK(sw2.handled);
-  PCHAT_CHECK(rt.accounts.active_alias() == "libera");
-  PCHAT_CHECK(rt.proxy.kind == core::transport_proxy_kind::socks5);
+  PCHAT_EXPECT(sw2.handled);
+  PCHAT_EXPECT(rt.accounts.active_alias() == "libera");
+  PCHAT_EXPECT(rt.proxy.kind == core::transport_proxy_kind::socks5);
 }
 
 void test_agent_context_compaction_and_vault_v3_fork() {
@@ -398,18 +398,18 @@ void test_agent_context_compaction_and_vault_v3_fork() {
                      {}});
   }
   const auto untouched = agent::wire::compact_conversation_turns(turns, 100'000, 4);
-  PCHAT_CHECK(!untouched.did_compact && untouched.turns.size() == turns.size());
+  PCHAT_EXPECT(!untouched.did_compact && untouched.turns.size() == turns.size());
 
   const auto compacted = agent::wire::compact_conversation_turns(turns, 1200, 4);
-  PCHAT_CHECK(compacted.did_compact);
-  PCHAT_CHECK(compacted.compacted_turns == 16u);
+  PCHAT_EXPECT(compacted.did_compact);
+  PCHAT_EXPECT(compacted.compacted_turns == 16u);
   // 1 system + 1 compacted summary + 4 recent turns = 6 turns
-  PCHAT_CHECK(compacted.turns.size() == 6u);
-  PCHAT_CHECK(compacted.turns[0].role == "system");
-  PCHAT_CHECK(compacted.turns[1].text.find("[Compacted context summary of 16 earlier turn(s)]") !=
+  PCHAT_EXPECT(compacted.turns.size() == 6u);
+  PCHAT_EXPECT(compacted.turns[0].role == "system");
+  PCHAT_EXPECT(compacted.turns[1].text.find("[Compacted context summary of 16 earlier turn(s)]") !=
               std::string::npos);
-  PCHAT_CHECK(compacted.turns.back().text == turns.back().text);
-  PCHAT_CHECK(compacted.chars_after < compacted.chars_before);
+  PCHAT_EXPECT(compacted.turns.back().text == turns.back().text);
+  PCHAT_EXPECT(compacted.chars_after < compacted.chars_before);
 
   // 2. /compact slash command on a populated room
   core::chat_store chat;
@@ -425,7 +425,7 @@ void test_agent_context_compaction_and_vault_v3_fork() {
     chat.append_event(std::move(ev));
   }
   const auto crep = runtime::handle_slash_command("/compact 400", room, chat, rt, worker);
-  PCHAT_CHECK(crep.handled && crep.message.find("Compacted 4 turn(s)") != std::string::npos);
+  PCHAT_EXPECT(crep.handled && crep.message.find("Compacted 4 turn(s)") != std::string::npos);
 
   // 3. Vault v3 cold-restart persistence of Hermes memory, skills, backup version & session_log
   rt.memory.upsert("workspace", "compiler", "Clang 23 C++26 modules", 100);
@@ -443,27 +443,27 @@ void test_agent_context_compaction_and_vault_v3_fork() {
   const std::filesystem::path vault_path =
       std::filesystem::temp_directory_path() / "pchat_m35_vault_v3_test.pcv1";
   const auto snap = rt.capture_snapshot();
-  PCHAT_CHECK(store::save_encrypted_vault_file(vault_path, snap, "vault-v3-secret"));
+  PCHAT_EXPECT(store::save_encrypted_vault_file(vault_path, snap, "vault-v3-secret"));
 
   // Cold-restart into a brand-new runtime_state
   const auto loaded = store::load_encrypted_vault_file(vault_path, "vault-v3-secret");
-  PCHAT_CHECK(loaded.has_value());
+  PCHAT_EXPECT(loaded.has_value());
   runtime::runtime_state rt2;
   rt2.apply_snapshot(*loaded);
 
-  PCHAT_CHECK(rt2.key_backup_version == "7");
-  PCHAT_CHECK(rt2.memory.memory_count() == 2u);
-  PCHAT_CHECK(rt2.memory.skill_count() == 1u);
+  PCHAT_EXPECT(rt2.key_backup_version == "7");
+  PCHAT_EXPECT(rt2.memory.memory_count() == 2u);
+  PCHAT_EXPECT(rt2.memory.skill_count() == 1u);
   const auto hits = rt2.memory.recall("clang", 5);
-  PCHAT_CHECK(hits.size() == 1u && hits[0]->key == "compiler");
-  PCHAT_CHECK(rt2.agent_log.size() == 3u);
-  PCHAT_CHECK(rt2.current_round >= 4u);
+  PCHAT_EXPECT(hits.size() == 1u && hits[0]->key == "compiler");
+  PCHAT_EXPECT(rt2.agent_log.size() == 3u);
+  PCHAT_EXPECT(rt2.current_round >= 4u);
 
   // Time-travel /fork 2 AFTER cold restart must prune round 3 cleanly!
   const auto frep = runtime::handle_slash_command("/fork 2", room, chat, rt2, worker);
-  PCHAT_CHECK(frep.handled);
-  PCHAT_CHECK(rt2.agent_log.size() == 2u);
-  PCHAT_CHECK(rt2.agent_log.entries().back().round == 2u);
+  PCHAT_EXPECT(frep.handled);
+  PCHAT_EXPECT(rt2.agent_log.size() == 2u);
+  PCHAT_EXPECT(rt2.agent_log.entries().back().round == 2u);
 
   std::error_code ec;
   std::filesystem::remove(vault_path, ec);
