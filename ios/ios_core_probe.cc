@@ -32,6 +32,7 @@ import pchat.agent.client;
 import pchat.agent.protocols;
 import pchat.agent.executor;
 import pchat.agent.remote;
+import pchat.agent.workspace;
 import pchat.runtime.worker;
 import pchat.wm.layout;
 import pchat.theme.palette;
@@ -54,6 +55,9 @@ struct ios_engine {
   std::string room_label_cache;
   std::string version_cache;
   std::string diag_cache;
+  std::string sas_cache;
+  std::string workspace_cache;
+  std::string accounts_cache;
 
   void init() {
     if (initialized)
@@ -347,6 +351,23 @@ struct ios_engine {
                                     " device(s) (mitm_blocked=" + std::to_string(ks.mitm_blocked) +
                                     ")");
               },
+              [this](const runtime::ev_matrix_key_backup_done &kb) {
+                if (!kb.version.empty())
+                  rt.key_backup_version = kb.version;
+                if (!kb.restored_keys.empty())
+                  rt.megolm.restore_inbound_keys(kb.restored_keys);
+                if (!kb.error.empty()) {
+                  append_notice(kb.reply_room, "Matrix Key Backup error: " + kb.error);
+                } else if (kb.op == runtime::key_backup_op::create_version) {
+                  append_notice(kb.reply_room, "Key Backup version created: " + kb.version);
+                } else if (kb.op == runtime::key_backup_op::upload_all) {
+                  append_notice(kb.reply_room, "Backed up " + std::to_string(kb.keys_uploaded) +
+                                                   " Megolm key(s) to v" + kb.version);
+                } else {
+                  append_notice(kb.reply_room, "Restored " + std::to_string(kb.keys_restored) +
+                                                   " Megolm key(s) from backup v" + kb.version);
+                }
+              },
           },
           ev);
     }
@@ -490,6 +511,11 @@ void pchat_ios_submit_input(const char *text) {
   if (e.rt.matrix.connected && rs && rs->protocol == core::protocol_kind::matrix) {
     e.worker.enqueue(
         runtime::cmd_matrix_send{room, local_id, txn_id, input, e.rt.matrix, e.rt.proxy});
+  } else if (rs && rs->protocol == core::protocol_kind::irc && e.worker.irc_live_connected()) {
+    e.worker.enqueue(runtime::cmd_irc_send{room, rs->name, input});
+  } else if (rs && rs->protocol == core::protocol_kind::xmpp && e.worker.xmpp_live_connected()) {
+    const std::string mtype = (rs->kind == core::room_kind::xmpp_muc) ? "groupchat" : "chat";
+    e.worker.enqueue(runtime::cmd_xmpp_send{room, rs->name, input, mtype});
   } else if (rs && rs->protocol == core::protocol_kind::agent) {
     const std::string rid = "$agent-" + std::to_string(e.next_seq++);
     core::timeline_event reply;
@@ -514,6 +540,115 @@ void pchat_ios_submit_input(const char *text) {
 }
 
 int pchat_ios_poll_worker(void) { return eng().drain_worker(); }
+
+const char *pchat_ios_cycle_proxy(void) {
+  auto &e = eng();
+  if (e.rt.proxy.kind == core::transport_proxy_kind::direct) {
+    e.rt.proxy.kind = core::transport_proxy_kind::tor;
+    e.rt.proxy.proxy_host = "127.0.0.1";
+    e.rt.proxy.proxy_port = 9050;
+  } else if (e.rt.proxy.kind == core::transport_proxy_kind::tor) {
+    e.rt.proxy.kind = core::transport_proxy_kind::socks5;
+    e.rt.proxy.proxy_host = "127.0.0.1";
+    e.rt.proxy.proxy_port = 1080;
+  } else if (e.rt.proxy.kind == core::transport_proxy_kind::socks5) {
+    e.rt.proxy.kind = core::transport_proxy_kind::i2p;
+    e.rt.proxy.proxy_host = "127.0.0.1";
+    e.rt.proxy.proxy_port = 4444;
+  } else {
+    e.rt.proxy = {};
+  }
+  e.rt.refresh_banner();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  e.append_notice(room, "Transport proxy switched: " + e.rt.status_banner);
+  return e.rt.status_banner.c_str();
+}
+
+const char *pchat_ios_run_sas_step(int confirm_match) {
+  auto &e = eng();
+  e.rt.ensure_e2ee_identity();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  if (confirm_match < 0) {
+    crypto::e2ee::sas_verification_session init_s;
+    crypto::e2ee::sas_verification_session resp_s;
+    const auto peer_acct = crypto::olm::olm_account::create();
+    const std::string self_u =
+        e.rt.matrix.connected ? e.rt.matrix.user.value : "@anton:progressive.chat";
+    const std::string self_d = e.rt.matrix.device_id.empty() ? "PCHAT26" : e.rt.matrix.device_id;
+    const std::string st =
+        init_s.start_as_initiator("sas-native-1", self_u, self_d, "@peer:progressive.chat", "PEER1");
+    const std::string comm = resp_s.accept_as_responder(
+        "sas-native-1", "@peer:progressive.chat", "PEER1", self_u, self_d, st);
+    if (const auto ipub = init_s.on_accept(comm)) {
+      if (const auto rpub = resp_s.on_peer_key(*ipub)) {
+        (void)init_s.on_peer_key(*rpub);
+        std::string p;
+        for (std::size_t i = 0; i < 7; ++i) {
+          if (i > 0)
+            p += " - ";
+          p += init_s.sas().emojis[i].name;
+        }
+        p += " (" + std::to_string(init_s.sas().decimals[0]) + " " +
+             std::to_string(init_s.sas().decimals[1]) + " " +
+             std::to_string(init_s.sas().decimals[2]) + ")";
+        e.rt.last_sas_preview = p;
+        e.rt.active_sas = std::move(init_s);
+        e.rt.active_sas_peer_user = "@peer:progressive.chat";
+        e.rt.active_sas_peer_device = "PEER1";
+        e.rt.active_sas_peer_ed25519 = peer_acct.ed25519_b64();
+        (void)e.rt.device_trust.observe_device(e.rt.active_sas_peer_user,
+                                               e.rt.active_sas_peer_device,
+                                               e.rt.active_sas_peer_ed25519,
+                                               peer_acct.curve25519_b64(), 0);
+      }
+    }
+    e.sas_cache = e.rt.last_sas_preview;
+    return e.sas_cache.c_str();
+  }
+  if (e.rt.active_sas) {
+    if (confirm_match > 0) {
+      (void)e.rt.device_trust.mark_verified(e.rt.active_sas_peer_user,
+                                            e.rt.active_sas_peer_device, true, 0);
+      e.sas_cache = "SAS v1 Verified & Cross-Signed (" + e.rt.active_sas_peer_device + ")";
+    } else {
+      (void)e.rt.device_trust.mark_blacklisted(e.rt.active_sas_peer_user,
+                                               e.rt.active_sas_peer_device);
+      e.sas_cache = "SAS v1 Mismatch -> Device Blacklisted";
+    }
+    e.rt.last_e2ee_self_test = e.sas_cache;
+    e.rt.active_sas.reset();
+    e.append_notice(room, e.sas_cache);
+  } else {
+    e.sas_cache = "No active SAS v1 session.";
+  }
+  return e.sas_cache.c_str();
+}
+
+const char *pchat_ios_init_agents_workspace(void) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"agent:pchat-core"};
+  const auto insp = agent::workspace::inspect_workspace(e.rt.executor.workspace());
+  if (insp.has_agents_md) {
+    e.workspace_cache = "AGENTS.md ready: " + insp.agents_md_path.string();
+  } else {
+    const auto res = agent::workspace::scaffold_noninvasive_workspace(
+        e.rt.executor.workspace(), "progressive-project");
+    e.workspace_cache = res.ok ? ("Initialized non-invasive AGENTS.md workspace: " +
+                                  res.envelope.agents_md_file.string())
+                               : ("Workspace init error: " + res.error);
+  }
+  e.append_notice(room, e.workspace_cache);
+  return e.workspace_cache.c_str();
+}
+
+const char *pchat_ios_accounts_summary(void) {
+  auto &e = eng();
+  e.accounts_cache = e.rt.accounts.list_summary();
+  return e.accounts_cache.c_str();
+}
 
 const char *pchat_ios_radio_station_name(void) {
   const auto *st = eng().rt.radio.current_station();

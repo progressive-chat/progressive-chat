@@ -309,6 +309,82 @@ class hermes_memory_store {
 
   [[nodiscard]] std::size_t memory_count() const noexcept { return entries_.size(); }
   [[nodiscard]] std::size_t skill_count() const noexcept { return skills_.size(); }
+  [[nodiscard]] const std::vector<memory_entry> &entries() const noexcept { return entries_; }
+  [[nodiscard]] const std::vector<skill_descriptor> &skills() const noexcept { return skills_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("next_id", json::value(static_cast<std::int64_t>(next_id_)));
+    json::array earr;
+    for (const auto &m : entries_) {
+      json::object o;
+      o.insert_or_assign("id", json::value(m.id));
+      o.insert_or_assign("scope", json::value(m.scope));
+      o.insert_or_assign("key", json::value(m.key));
+      o.insert_or_assign("content", json::value(m.content));
+      o.insert_or_assign("updated_at", json::value(m.updated_at));
+      o.insert_or_assign("recall_count", json::value(static_cast<std::int64_t>(m.recall_count)));
+      earr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("entries", json::value(std::move(earr)));
+
+    json::array sarr;
+    for (const auto &s : skills_) {
+      json::object o;
+      o.insert_or_assign("name", json::value(s.name));
+      o.insert_or_assign("description", json::value(s.description));
+      o.insert_or_assign("source_path", json::value(s.source_path));
+      o.insert_or_assign("self_evolved", json::value(s.self_evolved));
+      sarr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("skills", json::value(std::move(sarr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+  std::size_t restore_json(std::string_view raw) {
+    auto doc = json::parse(raw);
+    if (!doc || !doc->is_object())
+      return 0;
+    entries_.clear();
+    skills_.clear();
+    next_id_ = static_cast<std::uint64_t>(std::max<std::int64_t>(1, doc->int_at("next_id", 1)));
+    std::size_t restored = 0;
+    if (const auto *earr = doc->find("entries"); earr && earr->is_array()) {
+      for (const auto &v : *earr->as_array()) {
+        if (!v.is_object())
+          continue;
+        memory_entry m;
+        m.id = std::string(v.string_at("id", ""));
+        m.scope = std::string(v.string_at("scope", "workspace"));
+        m.key = std::string(v.string_at("key", ""));
+        m.content = std::string(v.string_at("content", ""));
+        m.updated_at = v.int_at("updated_at", 0);
+        m.recall_count = static_cast<std::uint32_t>(std::max<std::int64_t>(0, v.int_at("recall_count", 0)));
+        if (!m.key.empty()) {
+          if (m.id.empty())
+            m.id = "mem-" + std::to_string(next_id_++);
+          entries_.push_back(std::move(m));
+          ++restored;
+        }
+      }
+    }
+    if (const auto *sarr = doc->find("skills"); sarr && sarr->is_array()) {
+      for (const auto &v : *sarr->as_array()) {
+        if (!v.is_object())
+          continue;
+        skill_descriptor s;
+        s.name = std::string(v.string_at("name", ""));
+        s.description = std::string(v.string_at("description", ""));
+        s.source_path = std::string(v.string_at("source_path", ""));
+        s.self_evolved = v.bool_at("self_evolved", false);
+        if (!s.name.empty()) {
+          skills_.push_back(std::move(s));
+          ++restored;
+        }
+      }
+    }
+    return restored;
+  }
 
  private:
   std::vector<memory_entry> entries_;

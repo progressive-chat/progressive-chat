@@ -234,4 +234,77 @@ struct stream_delta {
   return std::nullopt;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 35: Agent Session Context Compaction
+// ---------------------------------------------------------------------------
+
+struct compaction_result {
+  std::vector<chat_turn> turns;
+  std::size_t compacted_turns = 0;
+  std::size_t chars_before = 0;
+  std::size_t chars_after = 0;
+  bool did_compact = false;
+};
+
+// Compact long agent histories once they exceed max_chars_budget while preserving
+// system prompts and the latest keep_recent turns verbatim.
+[[nodiscard]] inline compaction_result compact_conversation_turns(
+    std::span<const chat_turn> input, std::size_t max_chars_budget,
+    std::size_t keep_recent = 4) {
+  compaction_result res;
+  for (const auto &t : input)
+    res.chars_before += t.role.size() + t.text.size();
+
+  std::vector<chat_turn> system_turns;
+  std::vector<chat_turn> dialog_turns;
+  for (const auto &t : input) {
+    if (t.role == "system")
+      system_turns.push_back(t);
+    else
+      dialog_turns.push_back(t);
+  }
+
+  if (res.chars_before <= max_chars_budget || dialog_turns.size() <= keep_recent) {
+    res.turns.assign(input.begin(), input.end());
+    res.chars_after = res.chars_before;
+    return res;
+  }
+
+  const std::size_t split_at = dialog_turns.size() - keep_recent;
+  const std::size_t summary_cap = std::max<std::size_t>(256u, max_chars_budget / 2u);
+  std::string summary =
+      "[Compacted context summary of " + std::to_string(split_at) + " earlier turn(s)]\n";
+  for (std::size_t i = 0; i < split_at; ++i) {
+    const auto &t = dialog_turns[i];
+    std::string gist = t.text;
+    for (char &ch : gist) {
+      if (ch == '\r' || ch == '\n')
+        ch = ' ';
+    }
+    if (gist.size() > 140u)
+      gist = gist.substr(0, 137u) + "...";
+    std::string line = "- " + t.role;
+    if (!t.tool_name.empty())
+      line += "(" + t.tool_name + ")";
+    line += ": " + gist + "\n";
+    if (summary.size() + line.size() > summary_cap) {
+      summary += "... (" + std::to_string(split_at - i) + " more turn(s) elided)\n";
+      break;
+    }
+    summary += line;
+  }
+
+  for (auto &st : system_turns)
+    res.turns.push_back(std::move(st));
+  res.turns.push_back({"user", std::move(summary), {}, {}});
+  for (std::size_t i = split_at; i < dialog_turns.size(); ++i)
+    res.turns.push_back(std::move(dialog_turns[i]));
+
+  res.compacted_turns = split_at;
+  res.did_compact = true;
+  for (const auto &t : res.turns)
+    res.chars_after += t.role.size() + t.text.size();
+  return res;
+}
+
 }  // namespace pchat::agent::wire

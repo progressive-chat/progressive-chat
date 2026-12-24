@@ -11,6 +11,7 @@ import pchat.core.model;
 import pchat.crypto.primitives;
 import pchat.crypto.curve25519;
 import pchat.crypto.olm;
+import pchat.crypto.verification;
 import pchat.proto.matrix;
 import pchat.net.url;
 import pchat.net.http;
@@ -1965,6 +1966,342 @@ struct claimed_one_time_key {
     }
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 34: Matrix Server-Side Key Backup (/room_keys/version, /room_keys/keys)
+// & Live Cross-Signing Bootstrap (/keys/device_signing/upload, /keys/signatures/upload)
+// ---------------------------------------------------------------------------
+
+struct backup_version_info {
+  std::string version;
+  std::string algorithm;
+  std::string public_key_b64;
+  std::int64_t count = 0;
+  bool valid = false;
+};
+
+struct backup_restore_result {
+  std::size_t keys_restored = 0;
+  std::size_t keys_failed = 0;
+  std::map<std::string, std::string, std::less<>> restored_keys;
+  bool ok = false;
+  std::string error;
+};
+
+[[nodiscard]] inline net::http_request build_room_keys_version_create_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view backup_public_key_b64,
+    const crypto::e2ee::cross_signing_bundle *xsign = nullptr, std::string_view user_id = {},
+    const crypto::olm::olm_account *device_acct = nullptr, std::string_view device_id = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::object auth_data;
+  auth_data.insert_or_assign("public_key", json::value(std::string(backup_public_key_b64)));
+  if (!user_id.empty() && (xsign || (device_acct && !device_id.empty()))) {
+    const std::string canon = canonical_signing_json(auth_data);
+    json::object usigs;
+    if (xsign) {
+      usigs.insert_or_assign("ed25519:" + xsign->master_b64(),
+                             json::value(xsign->sign_with_master(canon)));
+    }
+    if (device_acct && !device_id.empty()) {
+      usigs.insert_or_assign("ed25519:" + std::string(device_id),
+                             json::value(device_acct->sign_canonical(canon)));
+    }
+    json::object sigs;
+    sigs.insert_or_assign(std::string(user_id), json::value(std::move(usigs)));
+    auth_data.insert_or_assign("signatures", json::value(std::move(sigs)));
+  }
+
+  json::object body;
+  body.insert_or_assign("algorithm", json::value("m.megolm_backup.v1.curve25519-aes-sha2"));
+  body.insert_or_assign("auth_data", json::value(std::move(auth_data)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/room_keys/version";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_room_keys_version_get_request(
+    std::string_view homeserver_base, std::string_view access_token) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/room_keys/version";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline backup_version_info parse_room_keys_version_response(
+    const net::http_response &resp) {
+  backup_version_info out;
+  if (!resp.ok())
+    return out;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return out;
+  out.version = std::string(doc->string_at("version", ""));
+  out.algorithm = std::string(doc->string_at("algorithm", ""));
+  out.count = doc->int_at("count", 0);
+  if (const json::value *ad = doc->find("auth_data"); ad && ad->is_object())
+    out.public_key_b64 = std::string(ad->string_at("public_key", ""));
+  out.valid = !out.version.empty();
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_room_keys_put_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view version,
+    std::span<const std::uint8_t, 32> backup_public_key,
+    const std::map<std::string, std::string, std::less<>> &inbound_keys_b64,
+    std::string_view sender_curve25519_b64 = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::object rooms_obj;
+  for (const auto &[compound, session_key_b64] : inbound_keys_b64) {
+    const std::size_t bar = compound.find('|');
+    if (bar == std::string::npos || bar == 0 || bar + 1 >= compound.size())
+      continue;
+    const std::string rid = compound.substr(0, bar);
+    const std::string sid = compound.substr(bar + 1);
+
+    json::object plain;
+    plain.insert_or_assign("algorithm", json::value("m.megolm.v1.aes-sha2"));
+    plain.insert_or_assign("forwarding_curve25519_key_chain", json::value(json::array{}));
+    plain.insert_or_assign("sender_claimed_keys", json::value(json::object{}));
+    plain.insert_or_assign("sender_key", json::value(std::string(sender_curve25519_b64)));
+    plain.insert_or_assign("session_key", json::value(session_key_b64));
+    const std::string plain_json = json::dump_canonical(json::value(std::move(plain)));
+
+    const auto enc = crypto::e2ee::encrypt_megolm_backup_session(backup_public_key, plain_json);
+    if (!enc)
+      continue;
+
+    json::object sdata;
+    sdata.insert_or_assign("ciphertext", json::value(enc->ciphertext_b64));
+    sdata.insert_or_assign("ephemeral", json::value(enc->ephemeral_b64));
+    sdata.insert_or_assign("mac", json::value(enc->mac_b64));
+
+    json::object entry;
+    entry.insert_or_assign("first_message_index", json::value(0));
+    entry.insert_or_assign("forwarded_count", json::value(0));
+    entry.insert_or_assign("is_verified", json::value(true));
+    entry.insert_or_assign("session_data", json::value(std::move(sdata)));
+
+    auto rit = rooms_obj.find(rid);
+    if (rit == rooms_obj.end()) {
+      json::object sessions;
+      sessions.insert_or_assign(sid, json::value(std::move(entry)));
+      json::object room_wrap;
+      room_wrap.insert_or_assign("sessions", json::value(std::move(sessions)));
+      rooms_obj.insert_or_assign(rid, json::value(std::move(room_wrap)));
+    } else if (auto *rwrap = rit->second.as_object()) {
+      if (auto sit = rwrap->find("sessions"); sit != rwrap->end() && sit->second.as_object())
+        sit->second.as_object()->insert_or_assign(sid, json::value(std::move(entry)));
+    }
+  }
+
+  json::object body;
+  body.insert_or_assign("rooms", json::value(std::move(rooms_obj)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/room_keys/keys?version=" + net::url_encode(version);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_room_keys_get_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view version) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/room_keys/keys?version=" + net::url_encode(version);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline backup_restore_result parse_and_decrypt_room_keys_backup(
+    std::string_view raw_json, std::span<const std::uint8_t, 32> backup_secret_key,
+    megolm_keyring *keyring = nullptr) {
+  backup_restore_result out;
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object()) {
+    out.error = "invalid /room_keys/keys JSON";
+    return out;
+  }
+  const json::value *rooms = doc->find("rooms");
+  if (!rooms || !rooms->is_object()) {
+    out.ok = true;
+    return out;
+  }
+  for (const auto &[rid, rwrap] : *rooms->as_object()) {
+    if (!rwrap.is_object())
+      continue;
+    const json::value *sessions = rwrap.find("sessions");
+    if (!sessions || !sessions->is_object())
+      continue;
+    for (const auto &[sid, sobj] : *sessions->as_object()) {
+      if (!sobj.is_object())
+        continue;
+      const json::value *sdata = sobj.find("session_data");
+      if (!sdata || !sdata->is_object()) {
+        ++out.keys_failed;
+        continue;
+      }
+      crypto::e2ee::megolm_backup_ciphertext ct{
+          std::string(sdata->string_at("ephemeral", "")),
+          std::string(sdata->string_at("ciphertext", "")),
+          std::string(sdata->string_at("mac", "")),
+      };
+      const auto plain_str = crypto::e2ee::decrypt_megolm_backup_session(backup_secret_key, ct);
+      if (!plain_str) {
+        ++out.keys_failed;
+        continue;
+      }
+      const auto plain_doc = json::parse(*plain_str);
+      if (!plain_doc || !plain_doc->is_object() ||
+          plain_doc->string_at("algorithm", "") != "m.megolm.v1.aes-sha2") {
+        ++out.keys_failed;
+        continue;
+      }
+      const std::string skey(plain_doc->string_at("session_key", ""));
+      if (skey.empty()) {
+        ++out.keys_failed;
+        continue;
+      }
+      if (keyring && !keyring->import_inbound_key(rid, skey)) {
+        ++out.keys_failed;
+        continue;
+      }
+      out.restored_keys.insert_or_assign(rid + "|" + sid, skey);
+      ++out.keys_restored;
+    }
+  }
+  out.ok = (out.keys_restored > 0 || out.keys_failed == 0);
+  if (!out.ok)
+    out.error = "failed to decrypt backed up Megolm keys (wrong recovery key or tampered MAC)";
+  return out;
+}
+
+// POST /_matrix/client/v3/keys/device_signing/upload (MSK, SSK, USK with master signatures).
+[[nodiscard]] inline net::http_request build_device_signing_upload_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    const crypto::e2ee::cross_signing_bundle &bundle,
+    const crypto::olm::olm_account *signing_device = nullptr, std::string_view device_id = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  auto make_key_obj = [&](std::string_view usage, std::string_view pub_b64) {
+    json::object keys;
+    keys.insert_or_assign("ed25519:" + std::string(pub_b64), json::value(std::string(pub_b64)));
+    json::array us;
+    us.emplace_back(std::string(usage));
+    json::object obj;
+    obj.insert_or_assign("keys", json::value(std::move(keys)));
+    obj.insert_or_assign("usage", json::value(std::move(us)));
+    obj.insert_or_assign("user_id", json::value(std::string(user_id)));
+    return obj;
+  };
+
+  json::object msk = make_key_obj("master", bundle.master_b64());
+  if (signing_device && !device_id.empty()) {
+    const std::string sig = signing_device->sign_canonical(canonical_signing_json(msk));
+    json::object usigs;
+    usigs.insert_or_assign("ed25519:" + std::string(device_id), json::value(sig));
+    json::object sigs;
+    sigs.insert_or_assign(std::string(user_id), json::value(std::move(usigs)));
+    msk.insert_or_assign("signatures", json::value(std::move(sigs)));
+  }
+
+  auto sign_by_master = [&](json::object &sub) {
+    const std::string sig = bundle.sign_with_master(canonical_signing_json(sub));
+    json::object usigs;
+    usigs.insert_or_assign("ed25519:" + bundle.master_b64(), json::value(sig));
+    json::object sigs;
+    sigs.insert_or_assign(std::string(user_id), json::value(std::move(usigs)));
+    sub.insert_or_assign("signatures", json::value(std::move(sigs)));
+  };
+
+  json::object ssk = make_key_obj("self_signing", bundle.self_signing_b64());
+  sign_by_master(ssk);
+  json::object usk = make_key_obj("user_signing", bundle.user_signing_b64());
+  sign_by_master(usk);
+
+  json::object body;
+  body.insert_or_assign("master_key", json::value(std::move(msk)));
+  body.insert_or_assign("self_signing_key", json::value(std::move(ssk)));
+  body.insert_or_assign("user_signing_key", json::value(std::move(usk)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/keys/device_signing/upload";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// POST /_matrix/client/v3/keys/signatures/upload (cross-sign own device with SSK).
+[[nodiscard]] inline net::http_request build_signatures_upload_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view device_id, const crypto::olm::olm_account &device_acct,
+    const crypto::e2ee::cross_signing_bundle &bundle) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::array algs;
+  algs.emplace_back("m.olm.v1.curve25519-aes-sha2");
+  algs.emplace_back("m.megolm.v1.aes-sha2");
+  json::object keys;
+  keys.insert_or_assign("curve25519:" + std::string(device_id),
+                        json::value(device_acct.curve25519_b64()));
+  keys.insert_or_assign("ed25519:" + std::string(device_id),
+                        json::value(device_acct.ed25519_b64()));
+
+  json::object dev_obj;
+  dev_obj.insert_or_assign("algorithms", json::value(std::move(algs)));
+  dev_obj.insert_or_assign("device_id", json::value(std::string(device_id)));
+  dev_obj.insert_or_assign("keys", json::value(std::move(keys)));
+  dev_obj.insert_or_assign("user_id", json::value(std::string(user_id)));
+
+  const std::string canon = canonical_signing_json(dev_obj);
+  const std::string ssk_sig = bundle.sign_own_device(canon);
+
+  json::object usigs;
+  usigs.insert_or_assign("ed25519:" + bundle.self_signing_b64(), json::value(ssk_sig));
+  json::object sigs;
+  sigs.insert_or_assign(std::string(user_id), json::value(std::move(usigs)));
+  dev_obj.insert_or_assign("signatures", json::value(std::move(sigs)));
+
+  json::object dev_map;
+  dev_map.insert_or_assign(std::string(device_id), json::value(std::move(dev_obj)));
+  json::object body;
+  body.insert_or_assign(std::string(user_id), json::value(std::move(dev_map)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/keys/signatures/upload";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
 }
 
 }  // namespace pchat::proto::matrix

@@ -31,6 +31,9 @@ constexpr int kIdRadioNextBtn = 1009;
 constexpr int kIdLangBtn = 1010;
 constexpr int kIdStatusLbl = 1011;
 constexpr int kIdRadioLbl = 1012;
+constexpr int kIdProxyBtn = 1013;
+constexpr int kIdSasBtn = 1014;
+constexpr int kIdAgentsBtn = 1015;
 
 HWND g_rooms = nullptr;
 HWND g_timeline = nullptr;
@@ -143,7 +146,10 @@ void layout_controls(HWND hwnd) {
   const int body_h = (h - top_h - bottom_h > 100) ? (h - top_h - bottom_h) : 100;
 
   ::MoveWindow(g_status, 12, 8, (w > 460 ? w - 450 : 120), 24, TRUE);
-  ::MoveWindow(g_radio_lbl, 160, 42, (w > 180 ? w - 172 : 100), 24, TRUE);
+  ::MoveWindow(g_radio_lbl, 160, 42, (w > 440 ? w - 428 : 100), 24, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdProxyBtn), w - 256, 38, 64, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdSasBtn), w - 186, 38, 54, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdAgentsBtn), w - 126, 38, 114, 26, TRUE);
   ::MoveWindow(g_rooms, 8, top_h, side_w, body_h, TRUE);
   ::MoveWindow(g_timeline, side_w + 16, top_h, (w - side_w - 24 > 120 ? w - side_w - 24 : 120),
                body_h, TRUE);
@@ -184,8 +190,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
       g_radio_play = mk(L"BUTTON", L"Play", BS_PUSHBUTTON, 12, 38, 64, 26, kIdRadioPlayBtn, g_ui_font);
       mk(L"BUTTON", L"Next", BS_PUSHBUTTON, 82, 38, 64, 26, kIdRadioNextBtn, g_ui_font);
-      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 160, 42, 860, 24, kIdRadioLbl,
+      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 160, 42, 680, 24, kIdRadioLbl,
                        g_ui_font);
+      mk(L"BUTTON", L"Proxy", BS_PUSHBUTTON, 864, 38, 64, 26, kIdProxyBtn, g_ui_font);
+      mk(L"BUTTON", L"SAS", BS_PUSHBUTTON, 934, 38, 54, 26, kIdSasBtn, g_ui_font);
+      mk(L"BUTTON", L"AGENTS.md", BS_PUSHBUTTON, 994, 38, 114, 26, kIdAgentsBtn, g_ui_font);
 
       g_rooms = mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 8, 74, 250, 560,
                    kIdRoomList, g_ui_font);
@@ -253,6 +262,24 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == kIdLangBtn) {
         g_use_ru = !g_use_ru;
         pchat_ios_submit_input(g_use_ru ? "/lang ru" : "/lang en");
+        refresh_ui(hwnd);
+      } else if (id == kIdProxyBtn) {
+        pchat_ios_cycle_proxy();
+        refresh_ui(hwnd);
+      } else if (id == kIdSasBtn) {
+        const std::wstring preview = utf8_to_wide(pchat_ios_run_sas_step(-1));
+        const std::wstring msg =
+            L"Compare these SAS v1 emojis and decimals with peer:\n\n" + preview +
+            L"\n\nYes = They Match (Cross-Sign)\nNo = Mismatch (Blacklist)";
+        const int ans = ::MessageBoxW(hwnd, msg.c_str(), L"Matrix SAS v1 Verification",
+                                      MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (ans == IDYES)
+          pchat_ios_run_sas_step(1);
+        else if (ans == IDNO)
+          pchat_ios_run_sas_step(0);
+        refresh_ui(hwnd);
+      } else if (id == kIdAgentsBtn) {
+        pchat_ios_init_agents_workspace();
         refresh_ui(hwnd);
       }
       return 0;

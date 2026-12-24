@@ -66,32 +66,47 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
   self.statusLabel = [NSTextField labelWithString:@""];
   self.statusLabel.font = [NSFont systemFontOfSize:12.0];
-  self.statusLabel.frame = NSMakeRect(172, 15, 560, 20);
+  self.statusLabel.frame = NSMakeRect(172, 15, 396, 20);
   self.statusLabel.autoresizingMask = NSViewWidthSizable;
   [self.topBar addSubview:self.statusLabel];
 
+  NSButton *proxyBtn = [NSButton buttonWithTitle:@"Proxy" target:self action:@selector(onCycleProxy:)];
+  proxyBtn.frame = NSMakeRect(576, 10, 56, 28);
+  proxyBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:proxyBtn];
+
+  NSButton *sasBtn = [NSButton buttonWithTitle:@"SAS" target:self action:@selector(onSASVerify:)];
+  sasBtn.frame = NSMakeRect(638, 10, 48, 28);
+  sasBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:sasBtn];
+
+  NSButton *agentsBtn = [NSButton buttonWithTitle:@"AGENTS.md" target:self action:@selector(onInitAgents:)];
+  agentsBtn.frame = NSMakeRect(692, 10, 84, 28);
+  agentsBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:agentsBtn];
+
   NSButton *e2eeBtn = [NSButton buttonWithTitle:@"E2EE" target:self action:@selector(onE2EE:)];
-  e2eeBtn.frame = NSMakeRect(760, 10, 66, 28);
+  e2eeBtn.frame = NSMakeRect(782, 10, 60, 28);
   e2eeBtn.autoresizingMask = NSViewMinXMargin;
   [self.topBar addSubview:e2eeBtn];
 
   NSButton *sshBtn = [NSButton buttonWithTitle:@"SSH" target:self action:@selector(onSSHHelp:)];
-  sshBtn.frame = NSMakeRect(832, 10, 58, 28);
+  sshBtn.frame = NSMakeRect(848, 10, 54, 28);
   sshBtn.autoresizingMask = NSViewMinXMargin;
   [self.topBar addSubview:sshBtn];
 
   NSButton *accentBtn = [NSButton buttonWithTitle:@"Accent" target:self action:@selector(onAccent:)];
-  accentBtn.frame = NSMakeRect(896, 10, 74, 28);
+  accentBtn.frame = NSMakeRect(908, 10, 70, 28);
   accentBtn.autoresizingMask = NSViewMinXMargin;
   [self.topBar addSubview:accentBtn];
 
   NSButton *themeBtn = [NSButton buttonWithTitle:@"Theme" target:self action:@selector(onTheme:)];
-  themeBtn.frame = NSMakeRect(976, 10, 72, 28);
+  themeBtn.frame = NSMakeRect(984, 10, 70, 28);
   themeBtn.autoresizingMask = NSViewMinXMargin;
   [self.topBar addSubview:themeBtn];
 
   NSButton *langBtn = [NSButton buttonWithTitle:@"RU/EN" target:self action:@selector(onToggleLang:)];
-  langBtn.frame = NSMakeRect(1054, 10, 72, 28);
+  langBtn.frame = NSMakeRect(1060, 10, 68, 28);
   langBtn.autoresizingMask = NSViewMinXMargin;
   [self.topBar addSubview:langBtn];
 
@@ -270,6 +285,37 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   alert.messageText = @"E2EE & Transport Security (0% Rust)";
   alert.informativeText = [NSString stringWithUTF8String:pchat_ios_run_e2ee_diagnostics()];
   [alert runModal];
+  [self refreshUI];
+}
+
+- (void)onCycleProxy:(id)sender {
+  (void)sender;
+  pchat_ios_cycle_proxy();
+  [self refreshUI];
+}
+
+- (void)onSASVerify:(id)sender {
+  (void)sender;
+  const char *preview = pchat_ios_run_sas_step(-1);
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Matrix SAS v1 Verification";
+  alert.informativeText = [NSString
+      stringWithFormat:@"Compare these 7 emojis & 3 decimals with peer:\n\n%s",
+                       preview ? preview : ""];
+  [alert addButtonWithTitle:@"They Match! (Cross-Sign)"];
+  [alert addButtonWithTitle:@"Mismatch (Blacklist)"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSModalResponse resp = [alert runModal];
+  if (resp == NSAlertFirstButtonReturn)
+    pchat_ios_run_sas_step(1);
+  else if (resp == NSAlertSecondButtonReturn)
+    pchat_ios_run_sas_step(0);
+  [self refreshUI];
+}
+
+- (void)onInitAgents:(id)sender {
+  (void)sender;
+  pchat_ios_init_agents_workspace();
   [self refreshUI];
 }
 

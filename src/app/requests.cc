@@ -151,6 +151,17 @@ struct fetch_media_attachment {
   std::string mimetype;
   std::string encrypted_file_json;
 };
+struct toggle_accounts_panel {};
+struct switch_account_profile {
+  std::string alias;
+};
+struct add_quick_account_profile {
+  core::protocol_kind protocol = core::protocol_kind::matrix;
+  bool use_tor = false;
+};
+struct e2ee_backup_upload {};
+struct e2ee_backup_restore {};
+struct e2ee_xsign_upload {};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -168,7 +179,10 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              init_noninvasive_workspace, dismiss_agents_md_hint,
                              toggle_rooms_panel, directory_refresh, directory_join_room,
                              directory_create_e2ee_room, worktree_apply, worktree_discard,
-                             term_run_toolchain_check, fetch_media_attachment>;
+                             term_run_toolchain_check, fetch_media_attachment,
+                             toggle_accounts_panel, switch_account_profile,
+                             add_quick_account_profile, e2ee_backup_upload, e2ee_backup_restore,
+                             e2ee_xsign_upload>;
 
 class request_queue {
  public:

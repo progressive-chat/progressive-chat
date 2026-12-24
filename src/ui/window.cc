@@ -713,6 +713,20 @@ struct rooms_panel_view {
   std::vector<directory_room_item> rooms;
 };
 
+struct account_item_view {
+  std::string alias;
+  std::string badge;
+  std::string username;
+  std::string proxy_label;
+  bool active = false;
+};
+
+struct accounts_panel_view {
+  bool visible = false;
+  std::string active_summary;
+  std::vector<account_item_view> accounts;
+};
+
 inline constexpr std::size_t kMaxCodeLines = 6;
 
 // One tiled Quasi-WM leaf pane (header with tabs + Web + Split H/V/Max/Close + content).
@@ -1340,6 +1354,8 @@ struct e2ee_inspector_overlay : scene::Node {
   label_button btn_proxy{};
   label_button btn_sas_primary{};
   label_button btn_sas_cancel{};
+  label_button btn_backup{};
+  label_button btn_xsign{};
   label_button btn_test{};
   label_button btn_close{};
 
@@ -1431,6 +1447,8 @@ struct e2ee_inspector_overlay : scene::Node {
                            .width = 96.0f,
                            .height = 28.0f},
                           "Mismatch", pal.highlight_bg, 0xFFFFFFFFu);
+      btn_backup.setVisible(false);
+      btn_xsign.setVisible(false);
     } else {
       btn_sas_primary.sync(q, app::e2ee_start_sas{},
                            {.anchor = scene::anchor::kBottomLeft,
@@ -1441,6 +1459,22 @@ struct e2ee_inspector_overlay : scene::Node {
                             .height = 28.0f},
                            "Start SAS", pal.toolbar, pal.accent);
       btn_sas_cancel.setVisible(false);
+      btn_backup.sync(q, app::e2ee_backup_upload{},
+                      {.anchor = scene::anchor::kBottomLeft,
+                       .origin = scene::anchor::kBottomLeft,
+                       .x = 136.0f,
+                       .y = -50.0f,
+                       .width = 92.0f,
+                       .height = 28.0f},
+                      "Key Backup", pal.toolbar, pal.thought_green);
+      btn_xsign.sync(q, app::e2ee_xsign_upload{},
+                     {.anchor = scene::anchor::kBottomLeft,
+                      .origin = scene::anchor::kBottomLeft,
+                      .x = 236.0f,
+                      .y = -50.0f,
+                      .width = 94.0f,
+                      .height = 28.0f},
+                     "Cross-Sign", pal.toolbar, pal.text_primary);
     }
     btn_close.sync(q, app::toggle_e2ee_panel{},
                    {.anchor = scene::anchor::kBottomRight,
@@ -1466,6 +1500,8 @@ struct e2ee_inspector_overlay : scene::Node {
     f(btn_proxy);
     f(btn_sas_primary);
     f(btn_sas_cancel);
+    f(btn_backup);
+    f(btn_xsign);
     f(btn_test);
     f(btn_close);
   }
@@ -1859,6 +1895,122 @@ struct room_directory_overlay : scene::Node {
   }
 };
 
+// Milestone 34: Interactive Multi-Account Switcher overlay (1-click Matrix/IRC/XMPP + Proxy switch).
+struct accounts_switcher_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"Multi-Account Switcher (Per-Account Proxy)", 13.5f, 0u, true};
+  nodes::Text summary_line{"", 11.5f, 0u, false};
+  std::array<nodes::Text, 4> acct_labels = {
+      nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false},
+  };
+  std::array<label_button, 4> switch_btns{};
+  label_button btn_add_tor{};
+  label_button btn_add_irc{};
+  label_button btn_close{};
+
+  accounts_switcher_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    summary_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 38.0f});
+    for (std::size_t i = 0; i < acct_labels.size(); ++i) {
+      acct_labels[i].apply(
+          {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 66.0f + static_cast<float>(i) * 28.0f});
+    }
+  }
+
+  void sync(const theme::palette &pal, const accounts_panel_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float panel_w = std::min(500.0f, std::max(320.0f, win_w - 32.0f));
+    this->apply({.anchor = scene::anchor::kTopRight,
+                 .origin = scene::anchor::kTopRight,
+                 .x = -16.0f,
+                 .y = 54.0f,
+                 .width = panel_w,
+                 .height = 232.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.accent);
+    heading.setColour(pal.text_primary);
+    summary_line.setText(info.active_summary);
+    summary_line.setColour(pal.thought_green);
+
+    for (std::size_t i = 0; i < acct_labels.size(); ++i) {
+      if (i < info.accounts.size()) {
+        const auto &a = info.accounts[i];
+        std::string lbl =
+            "[" + a.badge + "] " + a.alias + " (" + a.username + ") | " + a.proxy_label;
+        if (lbl.size() > 50)
+          lbl = lbl.substr(0, 47) + "...";
+        acct_labels[i].setText(lbl);
+        acct_labels[i].setColour(a.active ? pal.accent : pal.text_primary);
+        acct_labels[i].setVisible(true);
+        switch_btns[i].sync(q, app::switch_account_profile{a.alias},
+                            {.anchor = scene::anchor::kTopRight,
+                             .origin = scene::anchor::kTopRight,
+                             .x = -14.0f,
+                             .y = 62.0f + static_cast<float>(i) * 28.0f,
+                             .width = 64.0f,
+                             .height = 22.0f},
+                            a.active ? "Active" : "Switch",
+                            a.active ? pal.thought_green : pal.accent_fill,
+                            a.active ? 0xFF000000u : pal.on_accent, 4.0f);
+      } else {
+        acct_labels[i].setVisible(false);
+        switch_btns[i].setVisible(false);
+      }
+    }
+
+    btn_add_tor.sync(q, app::add_quick_account_profile{core::protocol_kind::matrix, true},
+                     {.anchor = scene::anchor::kBottomLeft,
+                      .origin = scene::anchor::kBottomLeft,
+                      .x = 16.0f,
+                      .y = -14.0f,
+                      .width = 122.0f,
+                      .height = 30.0f},
+                     "+ Tor Matrix", pal.toolbar, pal.accent);
+    btn_add_irc.sync(q, app::add_quick_account_profile{core::protocol_kind::irc, false},
+                     {.anchor = scene::anchor::kBottomLeft,
+                      .origin = scene::anchor::kBottomLeft,
+                      .x = 146.0f,
+                      .y = -14.0f,
+                      .width = 96.0f,
+                      .height = 30.0f},
+                     "+ IRCv3", pal.toolbar, pal.text_primary);
+    btn_close.sync(q, app::toggle_accounts_panel{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -14.0f,
+                    .y = -14.0f,
+                    .width = 64.0f,
+                    .height = 30.0f},
+                   "Close", pal.toolbar, pal.text_secondary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(summary_line);
+    for (auto &al : acct_labels)
+      f(al);
+    for (auto &sb : switch_btns)
+      f(sb);
+    f(btn_add_tor);
+    f(btn_add_irc);
+    f(btn_close);
+  }
+};
+
 // Complete Voyage + Quasi-WM application window.
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
@@ -1866,6 +2018,7 @@ struct voyage_window : scene::Node {
   icon_button menu_btn{icons::menu()};
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
   nodes::Text status_pill{"", 11.5f, 0u, false};
+  label_button accounts_btn{};
   label_button rooms_btn{};
   label_button swarm_btn{};
   label_button e2ee_btn{};
@@ -1892,6 +2045,7 @@ struct voyage_window : scene::Node {
   agents_hint_bar agents_hint{};
   floating_pip_card pip_card{};
   tool_approval_overlay approval_overlay{};
+  accounts_switcher_overlay accounts_overlay{};
   room_directory_overlay rooms_overlay{};
   swarm_ecosystem_overlay swarm_overlay{};
   e2ee_inspector_overlay e2ee_overlay{};
@@ -1911,7 +2065,7 @@ struct voyage_window : scene::Node {
             const browser_view &browser_info, const call_view &call_info,
             const terminal_view &term_info, const diff_view &diff_info,
             const tool_approval_view &approval_info, const swarm_panel_view &swarm_info,
-            const rooms_panel_view &rooms_info,
+            const rooms_panel_view &rooms_info, const accounts_panel_view &accounts_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             std::string_view agents_hint_text, const core::i18n::catalog &i18n, bool drawer_open,
@@ -1942,6 +2096,21 @@ struct voyage_window : scene::Node {
     menu_btn.sync(q, app::toggle_drawer{},
                   {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
                   0u, pal.accent);
+
+    if (w >= 820.0f) {
+      accounts_btn.sync(q, app::toggle_accounts_panel{},
+                        {.anchor = scene::anchor::kTopRight,
+                         .origin = scene::anchor::kTopRight,
+                         .x = -608.0f,
+                         .y = 8.0f,
+                         .width = 52.0f,
+                         .height = 28.0f},
+                        "Accts",
+                        accounts_info.visible ? pal.accent_fill : pal.surface_raised,
+                        accounts_info.visible ? pal.on_accent : pal.text_primary);
+    } else {
+      accounts_btn.setVisible(false);
+    }
 
     if (w >= 760.0f) {
       rooms_btn.sync(q, app::toggle_rooms_panel{},
@@ -2148,6 +2317,7 @@ struct voyage_window : scene::Node {
     composer.sync(pal, active_room, composer_rect.x, composer_rect.y, composer_rect.w, q);
     pip_card.sync(pal, wm_mgr, radio_info, q);
     approval_overlay.sync(pal, approval_info, w, q);
+    accounts_overlay.sync(pal, accounts_info, w, q);
     rooms_overlay.sync(pal, rooms_info, w, q);
     swarm_overlay.sync(pal, swarm_info, w, q);
     e2ee_overlay.sync(pal, e2ee_info, w, q);
@@ -2174,6 +2344,7 @@ struct voyage_window : scene::Node {
     f(menu_btn);
     f(brand_title);
     f(status_pill);
+    f(accounts_btn);
     f(rooms_btn);
     f(swarm_btn);
     f(e2ee_btn);
@@ -2186,6 +2357,7 @@ struct voyage_window : scene::Node {
     f(theme_btn);
     f(pip_card);
     f(approval_overlay);
+    f(accounts_overlay);
     f(rooms_overlay);
     f(swarm_overlay);
     f(e2ee_overlay);

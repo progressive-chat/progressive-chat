@@ -259,6 +259,33 @@ struct cmd_matrix_share_room_key {
   net::proxy_config proxy;
 };
 
+enum class key_backup_op : std::uint8_t {
+  create_version = 0,
+  upload_all = 1,
+  restore_all = 2,
+};
+
+struct cmd_matrix_key_backup {
+  core::room_id reply_room;
+  key_backup_op op = key_backup_op::upload_all;
+  matrix_session session;
+  std::string recovery_key;
+  std::string version;
+  std::map<std::string, std::string, std::less<>> inbound_keys;
+  std::string sender_curve25519_b64;
+  std::optional<crypto::e2ee::cross_signing_bundle> cross_signing;
+  std::optional<crypto::olm::olm_account> device_account;
+  net::proxy_config proxy;
+};
+
+struct cmd_matrix_cross_signing_upload {
+  core::room_id reply_room;
+  matrix_session session;
+  crypto::e2ee::cross_signing_bundle bundle;
+  crypto::olm::olm_account device_account;
+  net::proxy_config proxy;
+};
+
 struct cmd_matrix_rtc_join {
   core::room_id room;
   std::string homeserver;
@@ -356,7 +383,8 @@ using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matri
                                     cmd_matrix_media_download, cmd_stdio_probe, cmd_ssh_exec,
                                     cmd_discover_local_models, cmd_matrix_room_op,
                                     cmd_workspace_run, cmd_matrix_keys_upload,
-                                    cmd_matrix_share_room_key>;
+                                    cmd_matrix_share_room_key, cmd_matrix_key_backup,
+                                    cmd_matrix_cross_signing_upload>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -558,6 +586,17 @@ struct ev_matrix_e2ee_key_shared {
   std::string error;
 };
 
+struct ev_matrix_key_backup_done {
+  core::room_id reply_room;
+  key_backup_op op = key_backup_op::upload_all;
+  std::string version;
+  std::size_t keys_uploaded = 0;
+  std::size_t keys_restored = 0;
+  std::size_t keys_failed = 0;
+  std::map<std::string, std::string, std::less<>> restored_keys;
+  std::string error;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
                                   ev_agent_delta, ev_agent_done, ev_matrix_history,
                                   ev_radio_results, ev_irc_lines, ev_xmpp_stanzas, ev_rtc_focus,
@@ -567,7 +606,7 @@ using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_sync
                                   ev_matrix_media_uploaded, ev_matrix_oidc_ready,
                                   ev_matrix_token_refreshed, ev_matrix_media_downloaded,
                                   ev_workspace_run_chunk, ev_workspace_run_done,
-                                  ev_matrix_e2ee_key_shared>;
+                                  ev_matrix_e2ee_key_shared, ev_matrix_key_backup_done>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -753,6 +792,8 @@ class live_worker {
             [this](const cmd_workspace_run &c) { do_workspace_run(c); },
             [this](const cmd_matrix_keys_upload &c) { do_matrix_keys_upload(c); },
             [this](const cmd_matrix_share_room_key &c) { do_matrix_share_room_key(c); },
+            [this](const cmd_matrix_key_backup &c) { do_matrix_key_backup(c); },
+            [this](const cmd_matrix_cross_signing_upload &c) { do_matrix_cross_signing_upload(c); },
         },
         cmd);
   }
@@ -1214,6 +1255,134 @@ class live_worker {
     }
     push_event(ev_matrix_e2ee_key_shared{c.reply_room, c.room, shared, blocked, mitm_blocked,
                                          trust.to_json(), {}});
+  }
+
+  void do_matrix_key_backup(const cmd_matrix_key_backup &c) {
+    const auto raw_key = crypto::parse_matrix_recovery_key(c.recovery_key);
+    if (!raw_key) {
+      push_event(ev_matrix_key_backup_done{c.reply_room, c.op, {}, 0, 0, 0, {},
+                                           "invalid SSSS recovery key"});
+      return;
+    }
+    const auto kp = crypto::e2ee::megolm_backup_keypair_from_secret(*raw_key);
+    const std::string pub_b64 = crypto::base64_encode(kp.public_key, false);
+    const std::string dev =
+        c.session.device_id.empty() ? std::string("PCHAT26") : c.session.device_id;
+
+    auto create_version_now = [&]() -> std::pair<std::string, std::string> {
+      const auto req = proto::matrix::build_room_keys_version_create_request(
+          c.session.homeserver, c.session.access_token, pub_b64,
+          c.cross_signing ? &(*c.cross_signing) : nullptr, c.session.user.value,
+          c.device_account ? &(*c.device_account) : nullptr, dev);
+      const auto resp = net::perform_http(req, c.proxy, c.session.account.value);
+      if (!resp.ok()) {
+        return {{},
+                "POST /room_keys/version failed: " +
+                    (resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error)};
+      }
+      const auto info = proto::matrix::parse_room_keys_version_response(resp);
+      if (!info.valid)
+        return {{}, "homeserver did not return a backup version"};
+      return {info.version, {}};
+    };
+
+    if (c.op == key_backup_op::create_version) {
+      auto [ver, err] = create_version_now();
+      push_event(ev_matrix_key_backup_done{c.reply_room, c.op, std::move(ver), 0, 0, 0, {},
+                                           std::move(err)});
+      return;
+    }
+
+    std::string ver = c.version;
+    if (ver.empty()) {
+      const auto greq = proto::matrix::build_room_keys_version_get_request(c.session.homeserver,
+                                                                           c.session.access_token);
+      const auto gresp = net::perform_http(greq, c.proxy, c.session.account.value);
+      if (gresp.ok()) {
+        const auto info = proto::matrix::parse_room_keys_version_response(gresp);
+        if (info.valid)
+          ver = info.version;
+      }
+      if (ver.empty() && c.op == key_backup_op::upload_all) {
+        auto [created_ver, err] = create_version_now();
+        if (!err.empty()) {
+          push_event(ev_matrix_key_backup_done{c.reply_room, c.op, {}, 0, 0, 0, {}, std::move(err)});
+          return;
+        }
+        ver = std::move(created_ver);
+      }
+    }
+    if (ver.empty()) {
+      push_event(ev_matrix_key_backup_done{c.reply_room, c.op, {}, 0, 0, 0, {},
+                                           "no server-side key backup version found"});
+      return;
+    }
+
+    if (c.op == key_backup_op::upload_all) {
+      const auto preq = proto::matrix::build_room_keys_put_request(
+          c.session.homeserver, c.session.access_token, ver, kp.public_key, c.inbound_keys,
+          c.sender_curve25519_b64);
+      const auto presp = net::perform_http(preq, c.proxy, c.session.account.value);
+      if (!presp.ok()) {
+        push_event(ev_matrix_key_backup_done{
+            c.reply_room, c.op, ver, 0, 0, 0, {},
+            "PUT /room_keys/keys failed: " +
+                (presp.error.empty() ? ("HTTP " + std::to_string(presp.status)) : presp.error)});
+        return;
+      }
+      push_event(ev_matrix_key_backup_done{c.reply_room, c.op, ver, c.inbound_keys.size(), 0, 0,
+                                           {}, {}});
+      return;
+    }
+
+    // restore_all
+    const auto rreq = proto::matrix::build_room_keys_get_request(c.session.homeserver,
+                                                                 c.session.access_token, ver);
+    const auto rresp = net::perform_http(rreq, c.proxy, c.session.account.value);
+    if (!rresp.ok()) {
+      push_event(ev_matrix_key_backup_done{
+          c.reply_room, c.op, ver, 0, 0, 0, {},
+          "GET /room_keys/keys failed: " +
+              (rresp.error.empty() ? ("HTTP " + std::to_string(rresp.status)) : rresp.error)});
+      return;
+    }
+    auto dec = proto::matrix::parse_and_decrypt_room_keys_backup(rresp.body, kp.secret, nullptr);
+    push_event(ev_matrix_key_backup_done{c.reply_room, c.op, ver, 0, dec.keys_restored,
+                                         dec.keys_failed, std::move(dec.restored_keys),
+                                         std::move(dec.error)});
+  }
+
+  void do_matrix_cross_signing_upload(const cmd_matrix_cross_signing_upload &c) {
+    const std::string dev =
+        c.session.device_id.empty() ? std::string("PCHAT26") : c.session.device_id;
+    const auto req1 = proto::matrix::build_device_signing_upload_request(
+        c.session.homeserver, c.session.access_token, c.session.user.value, c.bundle,
+        &c.device_account, dev);
+    const auto resp1 = net::perform_http(req1, c.proxy, c.session.account.value);
+    if (!resp1.ok()) {
+      push_event(ev_notice{
+          c.reply_room,
+          "Cross-signing /keys/device_signing/upload failed: " +
+              (resp1.error.empty() ? ("HTTP " + std::to_string(resp1.status)) : resp1.error),
+          true});
+      return;
+    }
+    const auto req2 = proto::matrix::build_signatures_upload_request(
+        c.session.homeserver, c.session.access_token, c.session.user.value, dev, c.device_account,
+        c.bundle);
+    const auto resp2 = net::perform_http(req2, c.proxy, c.session.account.value);
+    if (!resp2.ok()) {
+      push_event(ev_notice{
+          c.reply_room,
+          "Cross-signing /keys/signatures/upload failed: " +
+              (resp2.error.empty() ? ("HTTP " + std::to_string(resp2.status)) : resp2.error),
+          true});
+      return;
+    }
+    push_event(ev_notice{c.reply_room,
+                         "Cross-signing uploaded (MSK/SSK/USK) and device " + dev +
+                             " signed with SSK.",
+                         false});
   }
 
   void do_ssh_probe(const cmd_ssh_probe &c) {
@@ -1780,6 +1949,15 @@ class live_worker {
     constexpr int kMaxToolRounds = 4;
 
     for (int round = 0; round < kMaxToolRounds; ++round) {
+      if (const auto comp = agent::wire::compact_conversation_turns(conversation, 32'000, 4);
+          comp.did_compact) {
+        conversation = comp.turns;
+        push_event(ev_notice{c.room,
+                             "Compacted agent context (" + std::to_string(comp.compacted_turns) +
+                                 " turns: " + std::to_string(comp.chars_before) + " -> " +
+                                 std::to_string(comp.chars_after) + " chars).",
+                             false});
+      }
       net::http_request req;
       if (c.provider.kind == ai_provider_kind::openai) {
         std::vector<agent::wire::chat_turn> turns;
@@ -2039,6 +2217,11 @@ class multi_account_hub {
   }
 
   [[nodiscard]] std::size_t count() const noexcept { return accounts_.size(); }
+  [[nodiscard]] const std::string &active_alias() const noexcept { return active_alias_; }
+  [[nodiscard]] const std::map<std::string, account_profile, std::less<>> &entries()
+      const noexcept {
+    return accounts_;
+  }
 
   [[nodiscard]] std::string list_summary() const {
     if (accounts_.empty())
@@ -2127,6 +2310,7 @@ struct runtime_state {
   std::string active_sas_peer_device;
   std::string active_sas_peer_ed25519;
   std::string ssss_recovery_key{};
+  std::string key_backup_version{};
   std::string last_sas_preview = "Not verified yet";
   std::string last_e2ee_self_test = "Ready";
   bool agents_md_hint_dismissed = false;
@@ -2217,6 +2401,9 @@ struct runtime_state {
     s.accounts_json = accounts.serialize_json();
     s.swarm_json = swarm.to_json();
     s.agent_workspace_root = executor.workspace().string();
+    s.hermes_memory_json = memory.serialize_json();
+    s.agent_log_jsonl = agent_log.to_jsonl();
+    s.matrix_key_backup_version = key_backup_version;
     return s;
   }
 
@@ -2250,6 +2437,15 @@ struct runtime_state {
       (void)swarm.restore_json(s.swarm_json);
     if (!s.agent_workspace_root.empty())
       executor.set_workspace(s.agent_workspace_root);
+    if (!s.hermes_memory_json.empty())
+      (void)memory.restore_json(s.hermes_memory_json);
+    if (!s.agent_log_jsonl.empty()) {
+      agent_log = agent::cordis::session_log::from_jsonl(s.agent_log_jsonl);
+      for (const auto &e : agent_log.entries())
+        current_round = std::max(current_round, e.round + 1u);
+    }
+    if (!s.matrix_key_backup_version.empty())
+      key_backup_version = s.matrix_key_backup_version;
     refresh_banner();
   }
 
@@ -2408,7 +2604,7 @@ struct command_reply {
   if (cmd == "help") {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
-            "/history | /watch <room> | /e2ee init|test|sas|qr | /trust list|observe|verify|blacklist | "
+            "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign | /trust list|observe|verify|blacklist | "
             "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|agyremote <url> <key> [model] | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
@@ -2420,7 +2616,7 @@ struct command_reply {
             "/join <room> | /leave | /create <name> [public] | /rooms [q] | /thread <root_id> <msg> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
-            "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
+            "/memory save|recall | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
   }
@@ -3354,6 +3550,40 @@ struct command_reply {
                       " (entries=" + std::to_string(rt.agent_log.size()) + ")"};
   }
 
+  if (cmd == "compact") {
+    rt.ensure_cordis_defaults();
+    std::size_t budget = 4000u;
+    if (!args.empty()) {
+      std::size_t parsed_b = 0;
+      auto [ptr, ec] =
+          std::from_chars(args[0].data(), args[0].data() + args[0].size(), parsed_b);
+      if (ec == std::errc{} && parsed_b >= 256u)
+        budget = parsed_b;
+    }
+    std::vector<agent::wire::chat_turn> turns;
+    if (const auto *tl = chat.timeline_of(room.value)) {
+      for (const auto &ev : *tl) {
+        const std::string role =
+            (ev.kind == core::message_kind::agent_response) ? "assistant" : "user";
+        turns.push_back({role, ev.body, {}, {}});
+      }
+    }
+    const auto comp = agent::wire::compact_conversation_turns(turns, budget, 4);
+    (void)rt.agent_log.append(
+        rt.current_round++, 0, 0, agent::cordis::log_entry_kind::checkpoint, "system",
+        "Context compaction (" + std::to_string(comp.chars_before) + " -> " +
+            std::to_string(comp.chars_after) + " chars)");
+    if (!comp.did_compact) {
+      return {true, "Context within budget (" + std::to_string(comp.chars_before) + " <= " +
+                        std::to_string(budget) + " chars; turns=" +
+                        std::to_string(turns.size()) + ")."};
+    }
+    return {true, "Compacted " + std::to_string(comp.compacted_turns) + " turn(s): " +
+                      std::to_string(comp.chars_before) + " -> " +
+                      std::to_string(comp.chars_after) + " chars (kept " +
+                      std::to_string(comp.turns.size()) + " turn(s))."};
+  }
+
   if (cmd == "highlight") {
     if (args.size() < 2)
       return {true, "Usage: /highlight <lang> <code>"};
@@ -3419,6 +3649,42 @@ struct command_reply {
           room, room, rt.matrix, *rt.e2ee_account, meg.session_key_b64(), std::move(members),
           rt.device_trust.to_json(), false, rt.proxy});
       return {true, "Querying device keys, claiming OTKs, and sharing Megolm room key via Olm..."};
+    }
+    if (sub == "backup") {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login or /oidc first."};
+      rt.ensure_e2ee_identity();
+      const std::string action = args.size() >= 2 ? args[1] : "upload";
+      std::string rkey = rt.ssss_recovery_key;
+      if (args.size() >= 3) {
+        rkey.clear();
+        for (std::size_t i = 2; i < args.size(); ++i) {
+          if (i > 2)
+            rkey.push_back(' ');
+          rkey += args[i];
+        }
+      }
+      key_backup_op op = key_backup_op::upload_all;
+      if (action == "create")
+        op = key_backup_op::create_version;
+      else if (action == "restore")
+        op = key_backup_op::restore_all;
+      else if (action != "upload")
+        return {true, "Usage: /e2ee backup create|upload|restore [ssss_recovery_key]"};
+      worker.enqueue(cmd_matrix_key_backup{room, op, rt.matrix, std::move(rkey),
+                                           rt.key_backup_version,
+                                           rt.megolm.exported_inbound_keys(),
+                                           rt.e2ee_account->curve25519_b64(), rt.cross_signing,
+                                           rt.e2ee_account, rt.proxy});
+      return {true, "Running Matrix server-side key backup (" + action + ")..."};
+    }
+    if (sub == "xsign") {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login or /oidc first."};
+      rt.ensure_e2ee_identity();
+      worker.enqueue(cmd_matrix_cross_signing_upload{room, rt.matrix, *rt.cross_signing,
+                                                     *rt.e2ee_account, rt.proxy});
+      return {true, "Uploading Matrix cross-signing keys (MSK/SSK/USK) and signing own device..."};
     }
     if (sub == "init") {
       rt.e2ee_account.reset();
@@ -3674,7 +3940,9 @@ struct command_reply {
       rt.apply_snapshot(*snap, wm_mgr);
       return {true, "PCV1 disk vault restored from " + args[1] +
                         " (megolm_keys=" + std::to_string(rt.megolm.inbound_count()) +
-                        ", bookmarks=" + std::to_string(rt.browser.bookmarks().size()) + ")"};
+                        ", bookmarks=" + std::to_string(rt.browser.bookmarks().size()) +
+                        ", memories=" + std::to_string(rt.memory.memory_count()) +
+                        ", log=" + std::to_string(rt.agent_log.size()) + ")"};
     }
     const std::string pass = args.size() > 1 ? args[1] : "progressive-chat-session";
     const auto *rs = chat.find_room(room.value);

@@ -51,6 +51,10 @@ void pchat_ios_select_room(size_t idx);
 const char *pchat_ios_active_timeline_text(void);
 void pchat_ios_submit_input(const char *text);
 int pchat_ios_poll_worker(void);
+const char *pchat_ios_cycle_proxy(void);
+const char *pchat_ios_run_sas_step(int confirm_match);
+const char *pchat_ios_init_agents_workspace(void);
+const char *pchat_ios_accounts_summary(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
