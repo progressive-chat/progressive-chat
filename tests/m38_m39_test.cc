@@ -563,7 +563,7 @@ void test_m39_native_c_abi_parity() {
 
 }  // namespace
 
-int main() {
+extern "C++" int main() {
   wsa_guard wsa;
   test_m38_multi_account_room_isolation();
   test_m38_matrix_dm_members_typing_receipts_and_sync();

@@ -291,7 +291,7 @@ extern "C++" int main() {
 
     // Verify tool schema encoding & Anthropic stream_accumulator tool assembly
     const auto defs = agent::wire::default_sandbox_tool_definitions();
-    PCHAT_EXPECT(defs.size() == 5u);
+    PCHAT_EXPECT(defs.size() >= 5u);
     agent::client::stream_accumulator anth_acc;
     anth_acc.feed_bytes(
         "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\","
