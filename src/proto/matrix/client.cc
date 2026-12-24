@@ -684,6 +684,24 @@ class sliding_sync_session {
             } else if (t == "m.room.guest_access") {
               if (const std::string_view ga = c->string_at("guest_access", ""); !ga.empty())
                 rs->guest_access = std::string(ga);
+            } else if (t == "m.room.bot_commands" || t == "org.matrix.msc4391.bot_commands") {
+              rs->bot_commands.clear();
+              if (const auto *cmds = c->find("commands"); cmds && cmds->is_array()) {
+                for (const auto &it : *cmds->as_array()) {
+                  if (!it.is_object())
+                    continue;
+                  const std::string_view cname = it.string_at("command", "");
+                  if (!cname.empty())
+                    rs->bot_commands.push_back(
+                        {std::string(cname), std::string(it.string_at("description", ""))});
+                }
+              } else if (cmds && cmds->is_object()) {
+                for (const auto &[cname, desc] : *cmds->as_object()) {
+                  if (!cname.empty())
+                    rs->bot_commands.push_back(
+                        {cname, desc.is_string() ? std::string(desc.as_string()) : std::string{}});
+                }
+              }
             } else if (t == "m.room.member") {
               const std::string_view uid = se.string_at("state_key", "");
               const std::string_view mem = c->string_at("membership", "");
@@ -693,12 +711,20 @@ class sliding_sync_session {
                   rs->members.insert_or_assign(
                       std::string(uid), dname.empty() ? std::string(uid) : std::string(dname));
                   rs->pending_knocks.erase(std::string(uid));
+                  rs->banned_users.erase(std::string(uid));
                 } else if (mem == "knock") {
                   rs->pending_knocks.insert_or_assign(std::string(uid),
                                                       std::string(c->string_at("reason", "")));
-                } else if (mem == "leave" || mem == "ban" || mem == "invite") {
+                  rs->banned_users.erase(std::string(uid));
+                } else if (mem == "ban") {
                   rs->members.erase(std::string(uid));
                   rs->pending_knocks.erase(std::string(uid));
+                  rs->banned_users.insert_or_assign(std::string(uid),
+                                                    std::string(c->string_at("reason", "")));
+                } else if (mem == "leave" || mem == "invite") {
+                  rs->members.erase(std::string(uid));
+                  rs->pending_knocks.erase(std::string(uid));
+                  rs->banned_users.erase(std::string(uid));
                 }
                 rs->member_count = static_cast<std::uint32_t>(rs->members.size());
               }
@@ -971,6 +997,25 @@ class sliding_sync_session {
             } else if (etype == "m.room.guest_access") {
               if (const std::string_view ga = content->string_at("guest_access", ""); !ga.empty())
                 room->guest_access = std::string(ga);
+            } else if (etype == "m.room.bot_commands" ||
+                       etype == "org.matrix.msc4391.bot_commands") {
+              room->bot_commands.clear();
+              if (const auto *cmds = content->find("commands"); cmds && cmds->is_array()) {
+                for (const auto &it : *cmds->as_array()) {
+                  if (!it.is_object())
+                    continue;
+                  const std::string_view cname = it.string_at("command", "");
+                  if (!cname.empty())
+                    room->bot_commands.push_back(
+                        {std::string(cname), std::string(it.string_at("description", ""))});
+                }
+              } else if (cmds && cmds->is_object()) {
+                for (const auto &[cname, desc] : *cmds->as_object()) {
+                  if (!cname.empty())
+                    room->bot_commands.push_back(
+                        {cname, desc.is_string() ? std::string(desc.as_string()) : std::string{}});
+                }
+              }
             } else if (etype == "m.room.tombstone") {
               room->historical = true;
               room->tombstone_reason =
@@ -995,12 +1040,20 @@ class sliding_sync_session {
                   room->members.insert_or_assign(std::string(uid),
                                                  dname.empty() ? std::string(uid) : std::string(dname));
                   room->pending_knocks.erase(std::string(uid));
+                  room->banned_users.erase(std::string(uid));
                 } else if (mem == "knock") {
                   room->pending_knocks.insert_or_assign(std::string(uid),
                                                         std::string(content->string_at("reason", "")));
-                } else if (mem == "leave" || mem == "ban" || mem == "invite") {
+                  room->banned_users.erase(std::string(uid));
+                } else if (mem == "ban") {
                   room->members.erase(std::string(uid));
                   room->pending_knocks.erase(std::string(uid));
+                  room->banned_users.insert_or_assign(std::string(uid),
+                                                      std::string(content->string_at("reason", "")));
+                } else if (mem == "leave" || mem == "invite") {
+                  room->members.erase(std::string(uid));
+                  room->pending_knocks.erase(std::string(uid));
+                  room->banned_users.erase(std::string(uid));
                 }
                 room->member_count = static_cast<std::uint32_t>(room->members.size());
               }
@@ -1096,12 +1149,20 @@ class sliding_sync_session {
                     room->members.insert_or_assign(
                         std::string(uid), dname.empty() ? std::string(uid) : std::string(dname));
                     room->pending_knocks.erase(std::string(uid));
+                    room->banned_users.erase(std::string(uid));
                   } else if (mem == "knock") {
                     room->pending_knocks.insert_or_assign(
                         std::string(uid), std::string(content->string_at("reason", "")));
-                  } else if (mem == "leave" || mem == "ban" || mem == "invite") {
+                    room->banned_users.erase(std::string(uid));
+                  } else if (mem == "ban") {
                     room->members.erase(std::string(uid));
                     room->pending_knocks.erase(std::string(uid));
+                    room->banned_users.insert_or_assign(
+                        std::string(uid), std::string(content->string_at("reason", "")));
+                  } else if (mem == "leave" || mem == "invite") {
+                    room->members.erase(std::string(uid));
+                    room->pending_knocks.erase(std::string(uid));
+                    room->banned_users.erase(std::string(uid));
                   }
                   room->member_count = static_cast<std::uint32_t>(room->members.size());
                 }
@@ -1236,6 +1297,17 @@ class sliding_sync_session {
     json::object relates;
     relates.insert_or_assign("m.in_reply_to", json::value(std::move(in_reply)));
     content.insert_or_assign("m.relates_to", json::value(std::move(relates)));
+  }
+  const auto ment = extract_intentional_mentions(body_text);
+  if (!ment.user_ids.empty() || ment.room) {
+    json::object mobj;
+    json::array uids;
+    for (const auto &u : ment.user_ids)
+      uids.emplace_back(u);
+    mobj.insert_or_assign("user_ids", json::value(std::move(uids)));
+    if (ment.room)
+      mobj.insert_or_assign("room", json::value(true));
+    content.insert_or_assign("m.mentions", json::value(std::move(mobj)));
   }
 
   net::http_request req;
@@ -3710,7 +3782,13 @@ struct event_context_result {
   html += html_escape_minimal(quoted_body.empty() ? reply_to_event_id : quoted_body);
   html += "</blockquote></mx-reply>" + html_escape_minimal(reply_body);
 
-  json::object content = build_message_content(plain, html);
+  auto ment = extract_intentional_mentions(reply_body);
+  if (!quoted_sender.empty() && quoted_sender.front() == '@' &&
+      quoted_sender.find(':') != std::string_view::npos &&
+      std::ranges::find(ment.user_ids, quoted_sender) == ment.user_ids.end()) {
+    ment.user_ids.emplace_back(quoted_sender);
+  }
+  json::object content = build_message_content(plain, html, ment.user_ids, ment.room);
   json::object in_reply;
   in_reply.insert_or_assign("event_id", json::value(std::string(reply_to_event_id)));
   json::object rel;
@@ -4101,6 +4179,58 @@ struct remote_push_rules {
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = json::dump_canonical(json::value(std::move(body)));
   return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 59: Matrix Banned Members Audit API (GET /members?membership=ban)
+// ---------------------------------------------------------------------------
+
+struct banned_member_info {
+  std::string user_id;
+  std::string display_name;
+  std::string reason;
+};
+
+[[nodiscard]] inline net::http_request build_banned_members_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/members?membership=ban";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline std::vector<banned_member_info> parse_banned_members_response(
+    const net::http_response &resp) {
+  std::vector<banned_member_info> out;
+  if (!resp.ok())
+    return out;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return out;
+  const auto *chunk = doc->find("chunk");
+  if (!chunk || !chunk->is_array())
+    return out;
+  for (const auto &ev : *chunk->as_array()) {
+    if (!ev.is_object())
+      continue;
+    const std::string_view uid = ev.string_at("state_key", "");
+    const auto *content = ev.find("content");
+    if (uid.empty() || !content || !content->is_object())
+      continue;
+    if (content->string_at("membership", "") != "ban")
+      continue;
+    banned_member_info info;
+    info.user_id = std::string(uid);
+    info.display_name = std::string(content->string_at("displayname", ""));
+    info.reason = std::string(content->string_at("reason", ""));
+    out.push_back(std::move(info));
+  }
+  return out;
 }
 
 }  // namespace pchat::proto::matrix

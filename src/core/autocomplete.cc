@@ -96,7 +96,10 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/deny-knock", "/deny-knock <@user:server> [reason]"},
     {"/join-rule", "/join-rule <public|invite|knock|restricted>"},
     {"/history-vis", "/history-vis <shared|invited|joined|world_readable>"},
+    {"/guest-access", "/guest-access <can_join|forbidden>"},
     {"/room-info", "Inspect active Matrix room security & state"},
+    {"/bans", "List banned members in active Matrix room"},
+    {"/bot-cmd", "List MSC4391 Matrix room bot commands"},
     {"/sticker", "/sticker <shortcode_or_mxc> [desc...] (MSC2545)"},
     {"/location", "/location <lat> <lon> [label...] (MSC3488)"},
     {"/schedule", "/schedule <seconds> <msg...> | list | cancel <id>"},
@@ -120,6 +123,10 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/context-stats", "Inspect context window usage, cache & cost stats"},
     {"/action", "/action list|run <name> [extra...] (Issue #51 actions)"},
     {"/template", "/template list|save|run|delete (agent prompt templates)"},
+    {"/nuance", "/nuance list|add <text...> (Issue #51 nuances.md)"},
+    {"/plan", "/plan show|add <item...>|done <idx> (Issue #51 scope-plan.md)"},
+    {"/transcript", "/transcript [export <rel_path>] (agent Markdown export)"},
+    {"/retry", "Retry last agent prompt with active provider/model"},
     {"/harness", "/harness antigravity|claude|codex|deepseek|hermes"},
     {"/proxy", "/proxy direct|tor|socks5|i2p|http"},
     {"/e2ee", "Inspect E2EE Olm/Megolm status"},
@@ -206,6 +213,23 @@ inline constexpr emoji_entry kBuiltinEmojis[] = {
     for (const auto &sc : detail::kSlashCommands) {
       consider(std::string(sc.name), std::string(sc.name), std::string(sc.usage),
                sc.name.substr(1));
+    }
+    if (active_room) {
+      if (const auto *rs = store.find_room(active_room->value)) {
+        for (const auto &bc : rs->bot_commands) {
+          if (bc.command.empty())
+            continue;
+          const std::string ins =
+              (bc.command.front() == '/' || bc.command.front() == '!') ? bc.command
+                                                                       : ("/" + bc.command);
+          std::string_view key = bc.command;
+          if (!key.empty() && (key.front() == '/' || key.front() == '!'))
+            key.remove_prefix(1);
+          consider(ins, ins,
+                   bc.description.empty() ? "MSC4391 bot command" : ("Bot: " + bc.description),
+                   key, bc.description);
+        }
+      }
     }
   } else if (trig == '@') {
     consider("@room", "@room", "Notify all room members (MSC3952)", "room");

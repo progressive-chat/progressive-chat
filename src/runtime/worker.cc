@@ -477,6 +477,7 @@ enum class matrix_room_op_kind : std::uint8_t {
   set_guest_access = 51,
   send_sticker = 52,
   send_location = 53,
+  fetch_bans = 54,
 };
 
 struct cmd_matrix_room_op {
@@ -1224,6 +1225,9 @@ class live_worker {
       const std::string lbl = c.extra_args.empty() ? std::string{} : c.extra_args.front();
       req = proto::matrix::build_location_message_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, txn, lat, lon, lbl);
+    } else if (c.op == matrix_room_op_kind::fetch_bans) {
+      req = proto::matrix::build_banned_members_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value);
     }
 
     const net::http_response resp =
@@ -1443,6 +1447,14 @@ class live_worker {
                            "Sent MSC3488 location geo:" + c.arg1 + "," + c.arg2 +
                                (eid ? (" -> " + *eid) : std::string{}),
                            false});
+    } else if (c.op == matrix_room_op_kind::fetch_bans) {
+      const auto bans = proto::matrix::parse_banned_members_response(resp);
+      std::string out = "Banned members (" + std::to_string(bans.size()) + "):";
+      for (std::size_t i = 0; i < bans.size() && i < 10u; ++i) {
+        out += " " + bans[i].user_id +
+               (bans[i].reason.empty() ? std::string{} : ("(" + bans[i].reason + ")"));
+      }
+      push_event(ev_notice{c.reply_room, std::move(out), false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3230,6 +3242,7 @@ struct runtime_state {
   agent::client::provider_preset_registry presets{};
   agent::client::prompt_template_registry templates{};
   std::string custom_system_prompt{};
+  std::string last_agent_prompt{};
   std::vector<proto::matrix::matrix_device_info> matrix_devices{};
   store::outbox_queue outbox{};
   store::device_trust_store device_trust{};
@@ -3712,6 +3725,13 @@ struct runtime_state {
                           core::json::value(usage.budget_exceeded(provider.model_id)));
     root.insert_or_assign("prompt_templates",
                           core::json::value(static_cast<std::int64_t>(templates.size())));
+    std::size_t active_bot_cmds = 0;
+    if (chat.active_room) {
+      if (const auto *ars = chat.find_room(chat.active_room->value))
+        active_bot_cmds = ars->bot_commands.size();
+    }
+    root.insert_or_assign("bot_commands_active_room",
+                          core::json::value(static_cast<std::int64_t>(active_bot_cmds)));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -4020,7 +4040,7 @@ struct command_reply {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
             "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss | /trust list|observe|verify|blacklist | "
-            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | "
+            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | /nuance list|add | /plan show|add|done | /transcript [export <path>] | /retry | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
@@ -4038,7 +4058,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /room-info | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -5198,6 +5218,7 @@ struct command_reply {
         std::string blocked;
         if (!rt.can_dispatch_agent_prompt(blocked))
           return {true, std::move(blocked)};
+        rt.last_agent_prompt = prompt;
         const std::string rid = "$act-" + std::to_string(rt.current_round++);
         core::timeline_event ev;
         ev.id = core::event_id{rid};
@@ -5263,6 +5284,7 @@ struct command_reply {
         std::string blocked;
         if (!rt.can_dispatch_agent_prompt(blocked))
           return {true, std::move(blocked)};
+        rt.last_agent_prompt = *rendered;
         const std::string rid = "$tpl-" + std::to_string(rt.current_round++);
         core::timeline_event ev;
         ev.id = core::event_id{rid};
@@ -5282,6 +5304,175 @@ struct command_reply {
       return {true, "Rendered template '" + args[1] + "': " + *rendered};
     }
     return {true, rt.templates.summary()};
+  }
+
+  if (cmd == "guest-access") {
+    if (args.empty()) {
+      const auto *rs = chat.find_room(room.value);
+      return {true, "Usage: /guest-access <can_join|forbidden> (current=" +
+                        (rs ? rs->guest_access : std::string("unknown")) + ")"};
+    }
+    const std::string &mode = args[0];
+    if (mode != "can_join" && mode != "forbidden")
+      return {true, "Invalid Matrix guest_access: " + mode + " (expected can_join|forbidden)"};
+    if (auto *rs = chat.find_room(room.value))
+      rs->guest_access = mode;
+    if (!rt.matrix.connected)
+      return {true, "Updated local m.room.guest_access to '" + mode + "'."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_guest_access, rt.matrix, mode,
+                                      {}, false, rt.proxy});
+    return {true, "Updating Matrix m.room.guest_access to '" + mode + "'..."};
+  }
+
+  if (cmd == "bans") {
+    if (rt.matrix.connected) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_bans, rt.matrix, {}, {},
+                                        false, rt.proxy});
+      return {true, "Fetching banned members for " + room.value + "..."};
+    }
+    const auto *rs = chat.find_room(room.value);
+    if (!rs || rs->banned_users.empty())
+      return {true, "No banned members cached in " + room.value};
+    std::string out = "Banned members (" + std::to_string(rs->banned_users.size()) + "):";
+    for (const auto &[uid, reason] : rs->banned_users)
+      out += " " + uid + (reason.empty() ? std::string{} : ("(" + reason + ")"));
+    return {true, out};
+  }
+
+  if (cmd == "bot-cmd") {
+    const auto *rs = chat.find_room(room.value);
+    if (!rs || rs->bot_commands.empty())
+      return {true, "No MSC4391 bot commands advertised in " + room.value};
+    std::string out =
+        "MSC4391 bot commands (" + std::to_string(rs->bot_commands.size()) + "):";
+    for (const auto &bc : rs->bot_commands) {
+      out += " " + bc.command +
+             (bc.description.empty() ? std::string{} : ("(" + bc.description + ")"));
+    }
+    return {true, out};
+  }
+
+  if (cmd == "nuance") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "add" && args.size() >= 2) {
+      std::string text_item;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          text_item.push_back(' ');
+        text_item += args[i];
+      }
+      if (!agent::workspace::append_project_nuance(rt.executor.workspace(), text_item))
+        return {true, "Failed writing nuance to agent-base/nuances.md."};
+      const auto all = agent::workspace::list_project_nuances(rt.executor.workspace());
+      return {true, "Added nuance to agent-base/nuances.md (total=" +
+                        std::to_string(all.size()) + ")."};
+    }
+    const auto all = agent::workspace::list_project_nuances(rt.executor.workspace());
+    if (all.empty())
+      return {true, "No nuances recorded yet (use /nuance add <note...>)."};
+    std::string out = "Project nuances (" + std::to_string(all.size()) + "):";
+    for (std::size_t i = 0; i < all.size() && i < 6u; ++i)
+      out += " [" + std::to_string(i + 1) + "] " + all[i];
+    return {true, out};
+  }
+
+  if (cmd == "plan") {
+    const std::string sub = args.empty() ? "show" : args[0];
+    if (sub == "add" && args.size() >= 2) {
+      std::string item;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          item.push_back(' ');
+        item += args[i];
+      }
+      const std::size_t idx = agent::workspace::add_scope_plan_item(rt.executor.workspace(), item);
+      if (idx == 0)
+        return {true, "Failed adding item to agent-base/scope-plan.md."};
+      return {true, "Added scope-plan item #" + std::to_string(idx) + ": " + item};
+    }
+    if (sub == "done" && args.size() >= 2) {
+      std::size_t idx = 0;
+      auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), idx);
+      if (ec != std::errc{} || ptr != args[1].data() + args[1].size() || idx == 0)
+        return {true, "Invalid scope-plan item index: " + args[1]};
+      const bool ok = agent::workspace::complete_scope_plan_item(rt.executor.workspace(), idx);
+      return {true, ok ? ("Marked scope-plan item #" + std::to_string(idx) + " done.")
+                       : ("Scope-plan item not found: #" + std::to_string(idx))};
+    }
+    const auto items = agent::workspace::read_scope_plan(rt.executor.workspace());
+    if (items.empty())
+      return {true, "Scope plan is empty (use /plan add <task...> or /workspace init)."};
+    std::size_t done_cnt = 0;
+    for (const auto &it : items)
+      if (it.done)
+        ++done_cnt;
+    std::string out = "Scope plan (" + std::to_string(done_cnt) + "/" +
+                      std::to_string(items.size()) + " done):";
+    for (std::size_t i = 0; i < items.size() && i < 8u; ++i) {
+      out += " [" + std::string(items[i].done ? "x" : " ") + "] #" +
+             std::to_string(items[i].index) + " " + items[i].text;
+    }
+    return {true, out};
+  }
+
+  if (cmd == "transcript") {
+    const auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "Room not found: " + room.value};
+    const auto *tl = chat.timeline_of(room.value);
+    const std::span<const core::timeline_event> evs =
+        tl ? std::span<const core::timeline_event>(*tl) : std::span<const core::timeline_event>{};
+    const std::string md = store::export_agent_transcript_markdown(
+        *rs, evs, rt.usage.summary(rt.provider.model_id));
+    if (args.size() >= 2 && args[0] == "export") {
+      const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+      if (!resolved)
+        return {true, "Transcript export path escapes workspace sandbox."};
+      std::error_code ec;
+      if (resolved->has_parent_path())
+        std::filesystem::create_directories(resolved->parent_path(), ec);
+      std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+      if (!ofs)
+        return {true, "Failed writing transcript to " + resolved->string()};
+      ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
+      if (!ofs.good())
+        return {true, "Failed flushing transcript file: " + resolved->string()};
+      return {true, "Exported agent transcript (" + std::to_string(md.size()) + " bytes) to " +
+                        resolved->string()};
+    }
+    const std::string preview = md.size() > 320u ? (md.substr(0, 317u) + "...") : md;
+    return {true, "Agent transcript (" + std::to_string(md.size()) + " bytes, " +
+                      std::to_string(evs.size()) + " event(s)):\n" + preview};
+  }
+
+  if (cmd == "retry") {
+    if (rt.last_agent_prompt.empty())
+      return {true, "No previous agent prompt recorded to retry."};
+    if (rt.provider.kind == ai_provider_kind::none) {
+      return {true, "Offline retry preview (" +
+                        std::string(agent::harness_name(rt.agent_cfg.profile)) + "): " +
+                        rt.last_agent_prompt};
+    }
+    std::string blocked;
+    if (!rt.can_dispatch_agent_prompt(blocked))
+      return {true, std::move(blocked)};
+    const std::string rid = "$rty-" + std::to_string(rt.current_round++);
+    core::timeline_event ev;
+    ev.id = core::event_id{rid};
+    ev.room = room;
+    ev.sender = core::user_id{"agent:" + rt.agent_cfg.model_id};
+    ev.sender_display_name = "Agent";
+    ev.kind = core::message_kind::agent_response;
+    ev.body = "Retrying response...";
+    chat.append_event(std::move(ev));
+    std::vector<agent::wire::chat_turn> turns = {{"user", rt.last_agent_prompt, {}, {}}};
+    worker.enqueue(cmd_agent_prompt{
+        room, rid, rt.provider, rt.agent_cfg, std::move(turns), rt.proxy,
+        rt.executor.workspace(), true, false, rt.mcp_servers, rt.lsp_servers,
+        rt.build_failover_providers(), rt.custom_system_prompt});
+    return {true, "Retrying last agent prompt via " +
+                      std::string(provider_name(rt.provider.kind)) + " (" + rt.provider.model_id +
+                      ")..."};
   }
 
   if (cmd == "emoji") {

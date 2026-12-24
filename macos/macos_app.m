@@ -464,17 +464,22 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *budget = pchat_ios_budget_status();
   const char *presets = pchat_ios_presets_json();
   const char *devices = pchat_ios_devices_json();
+  const char *roomInfo = pchat_ios_room_info_json();
+  const char *templates = pchat_ios_templates_json();
+  const char *wsPlan = pchat_ios_workspace_plan_json();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nTemplates: %s\nWorkspace: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
-                       usage ? usage : "", budget ? budget : "", presets ? presets : "{}",
-                       devices ? devices : "{}", folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 980)
-    info = [[info substringToIndex:977] stringByAppendingString:@"..."];
+                       usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
+                       templates ? templates : "{}", wsPlan ? wsPlan : "{}",
+                       presets ? presets : "{}", devices ? devices : "{}",
+                       folders ? folders : "{}", doctor ? doctor : "{}"];
+  if (info.length > 1080)
+    info = [[info substringToIndex:1077] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M56 Doctor, AI & Devices)";
+  alert.messageText = @"Workspace Hub (M40-M60 Doctor, AI, Room & Plan)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Toggle DND"];
