@@ -807,6 +807,37 @@ class sliding_sync_session {
   }
   out.next_batch = std::string(doc->string_at("next_batch", ""));
 
+  // Global account_data events: m.ignored_user_list and m.direct (1:1 DM map).
+  std::set<std::string, std::less<>> direct_room_ids;
+  if (const json::value *ad = doc->find("account_data"); ad && ad->is_object()) {
+    if (const json::value *evs = ad->find("events"); evs && evs->is_array()) {
+      for (const auto &ev : *evs->as_array()) {
+        if (!ev.is_object())
+          continue;
+        const std::string_view etype = ev.string_at("type", "");
+        const json::value *content = ev.find("content");
+        if (!content || !content->is_object())
+          continue;
+        if (etype == "m.ignored_user_list") {
+          if (const json::value *iu = content->find("ignored_users"); iu && iu->is_object()) {
+            store.ignored_users.clear();
+            for (const auto &[uid, _] : *iu->as_object())
+              store.ignore_user(uid);
+          }
+        } else if (etype == "m.direct") {
+          for (const auto &[peer_uid, rarr] : *content->as_object()) {
+            (void)peer_uid;
+            if (!rarr.is_array())
+              continue;
+            for (const auto &rv : *rarr.as_array())
+              if (rv.is_string() && !rv.as_string().empty())
+                direct_room_ids.emplace(rv.as_string());
+          }
+        }
+      }
+    }
+  }
+
   // Import Megolm room keys & collect remote SAS v1 verification events from to_device.
   if (const json::value *td = doc->find("to_device"); td && td->is_object()) {
     if (const json::value *evs = td->find("events"); evs && evs->is_array()) {
@@ -862,6 +893,25 @@ class sliding_sync_session {
           notif && notif->is_object()) {
         room->unread_count = static_cast<std::uint32_t>(notif->int_at("notification_count", 0));
         room->highlight_count = static_cast<std::uint32_t>(notif->int_at("highlight_count", 0));
+      }
+
+      // Per-room account_data: m.tag (m.favourite, m.lowpriority, u.<folder>)
+      if (const json::value *rad = rdata.find("account_data"); rad && rad->is_object()) {
+        if (const json::value *evs = rad->find("events"); evs && evs->is_array()) {
+          for (const auto &ev : *evs->as_array()) {
+            if (!ev.is_object() || ev.string_at("type", "") != "m.tag")
+              continue;
+            const json::value *content = ev.find("content");
+            const json::value *tags_obj = content ? content->find("tags") : nullptr;
+            if (!tags_obj || !tags_obj->is_object())
+              continue;
+            room->tags.clear();
+            room->favourite = false;
+            room->low_priority = false;
+            for (const auto &[tkey, _] : *tags_obj->as_object())
+              store.set_room_tag(rid, tkey, true);
+          }
+        }
       }
 
       // State events (name, topic/MSC3765, power levels, encryption)
@@ -1063,6 +1113,11 @@ class sliding_sync_session {
   if (const json::value *lv = rooms ? rooms->find("leave") : nullptr; lv && lv->is_object()) {
     for (const auto &[rid, _] : *lv->as_object())
       (void)store.remove_invite(rid);
+  }
+
+  for (const auto &drid : direct_room_ids) {
+    if (auto *r = store.find_room(drid))
+      r->kind = core::room_kind::direct;
   }
 
   store.sort_rooms();
@@ -3256,6 +3311,63 @@ struct room_member_info {
     return std::nullopt;
   const std::string_view rr = doc->string_at("replacement_room", "");
   return rr.empty() ? std::nullopt : std::optional<std::string>(std::string(rr));
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 47: Matrix Account Data (m.tag, m.ignored_user_list)
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_put_room_tag_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view room_id, std::string_view tag, double order = 0.5) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("order", json::value(order));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/rooms/" +
+            net::url_encode(room_id) + "/tags/" + net::url_encode(tag);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_delete_room_tag_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view room_id, std::string_view tag) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "DELETE";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/rooms/" +
+            net::url_encode(room_id) + "/tags/" + net::url_encode(tag);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_put_ignored_users_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    const std::set<std::string, std::less<>> &ignored_users) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object iu;
+  for (const auto &u : ignored_users)
+    iu.insert_or_assign(u, json::value(json::object{}));
+  json::object body;
+  body.insert_or_assign("ignored_users", json::value(std::move(iu)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) +
+            "/account_data/m.ignored_user_list";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
 }
 
 }  // namespace pchat::proto::matrix

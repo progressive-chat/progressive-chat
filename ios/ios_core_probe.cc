@@ -73,6 +73,7 @@ struct ios_engine {
   std::string spaces_json_cache;
   std::string pins_json_cache;
   std::string autocomplete_json_cache;
+  std::string folders_json_cache;
 
   void init() {
     if (initialized)
@@ -998,6 +999,39 @@ const char *pchat_ios_autocomplete_json(const char *partial_input) {
       sv, e.store, active, e.rt.custom_emoji_shortcodes, 8);
   e.autocomplete_json_cache = core::autocomplete::serialize_completion_json(res);
   return e.autocomplete_json_cache.c_str();
+}
+
+const char *pchat_ios_folders_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign(
+      "active", core::json::value(e.store.active_folder ? *e.store.active_folder : std::string{}));
+  root.insert_or_assign(
+      "ignored_count",
+      core::json::value(static_cast<std::int64_t>(e.store.ignored_users.size())));
+  core::json::array farr;
+  for (const auto &f : e.store.custom_folders)
+    farr.emplace_back(f);
+  root.insert_or_assign("folders", core::json::value(std::move(farr)));
+  e.folders_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.folders_json_cache.c_str();
+}
+
+int pchat_ios_select_folder(const char *folder_name) {
+  auto &e = eng();
+  if (!folder_name || !*folder_name || std::string_view(folder_name) == "all") {
+    e.store.active_folder.reset();
+  } else {
+    e.store.active_folder = std::string(folder_name);
+  }
+  const auto visible = e.store.filtered_rooms();
+  if (!visible.empty() &&
+      (!e.store.active_room ||
+       std::ranges::none_of(visible,
+                            [&](const core::room_summary *r) { return r->id == *e.store.active_room; }))) {
+    e.store.active_room = visible.front()->id;
+  }
+  return 1;
 }
 
 const char *pchat_ios_radio_station_name(void) {

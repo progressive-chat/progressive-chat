@@ -438,6 +438,9 @@ enum class matrix_room_op_kind : std::uint8_t {
   send_link_preview = 28,
   set_pinned_events = 29,
   upgrade_room = 30,
+  put_room_tag = 31,
+  delete_room_tag = 32,
+  put_ignored_users = 33,
 };
 
 struct cmd_matrix_room_op {
@@ -1068,6 +1071,18 @@ class live_worker {
       req = proto::matrix::build_upgrade_room_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value,
           c.arg1.empty() ? std::string_view("11") : std::string_view(c.arg1));
+    } else if (c.op == matrix_room_op_kind::put_room_tag) {
+      req = proto::matrix::build_put_room_tag_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, c.reply_room.value,
+          c.arg1, 0.5);
+    } else if (c.op == matrix_room_op_kind::delete_room_tag) {
+      req = proto::matrix::build_delete_room_tag_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, c.reply_room.value,
+          c.arg1);
+    } else if (c.op == matrix_room_op_kind::put_ignored_users) {
+      std::set<std::string, std::less<>> iu(c.extra_args.begin(), c.extra_args.end());
+      req = proto::matrix::build_put_ignored_users_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, iu);
     }
 
     const net::http_response resp =
@@ -1175,6 +1190,17 @@ class live_worker {
       const std::string ver = c.arg1.empty() ? std::string("11") : c.arg1;
       push_event(ev_notice{c.reply_room,
                            "Upgraded room to v" + ver + (rr ? (" -> " + *rr) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::put_room_tag) {
+      push_event(ev_notice{c.reply_room,
+                           "Tagged room " + c.reply_room.value + " with " + c.arg1, false});
+    } else if (c.op == matrix_room_op_kind::delete_room_tag) {
+      push_event(ev_notice{c.reply_room,
+                           "Removed tag " + c.arg1 + " from " + c.reply_room.value, false});
+    } else if (c.op == matrix_room_op_kind::put_ignored_users) {
+      push_event(ev_notice{c.reply_room,
+                           "Synced m.ignored_user_list (" + std::to_string(c.extra_args.size()) +
+                               " user(s))",
                            false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
@@ -3017,6 +3043,29 @@ struct runtime_state {
         s.active_account_filter = chat->active_account_filter->value;
       if (chat->active_room)
         s.active_room_id = chat->active_room->value;
+      core::json::array iu_arr;
+      for (const auto &u : chat->ignored_users)
+        iu_arr.emplace_back(u);
+      s.ignored_users_json = core::json::dump_canonical(core::json::value(std::move(iu_arr)));
+
+      core::json::object froot;
+      if (chat->active_folder)
+        froot.insert_or_assign("active_folder", core::json::value(*chat->active_folder));
+      core::json::array farr;
+      for (const auto &f : chat->custom_folders)
+        farr.emplace_back(f);
+      froot.insert_or_assign("folders", core::json::value(std::move(farr)));
+      core::json::object rtags;
+      for (const auto &r : chat->rooms) {
+        if (r.tags.empty())
+          continue;
+        core::json::array tarr;
+        for (const auto &t : r.tags)
+          tarr.emplace_back(t);
+        rtags.insert_or_assign(r.id.value, core::json::value(std::move(tarr)));
+      }
+      froot.insert_or_assign("room_tags", core::json::value(std::move(rtags)));
+      s.folders_json = core::json::dump_canonical(core::json::value(std::move(froot)));
     }
     s.session_autosave = session_autosave;
     s.session_vault_path = session_vault_path;
@@ -3081,6 +3130,39 @@ struct runtime_state {
         chat->active_account_filter = core::account_id{s.active_account_filter};
       if (!s.active_room_id.empty() && chat->find_room(s.active_room_id))
         chat->active_room = core::room_id{s.active_room_id};
+      if (!s.ignored_users_json.empty()) {
+        if (auto idoc = core::json::parse(s.ignored_users_json); idoc && idoc->is_array()) {
+          chat->ignored_users.clear();
+          for (const auto &v : *idoc->as_array())
+            if (v.is_string() && !v.as_string().empty())
+              chat->ignore_user(std::string(v.as_string()));
+        }
+      }
+      if (!s.folders_json.empty()) {
+        if (auto fdoc = core::json::parse(s.folders_json); fdoc && fdoc->is_object()) {
+          chat->custom_folders.clear();
+          if (const auto *farr = fdoc->find("folders"); farr && farr->is_array()) {
+            for (const auto &v : *farr->as_array())
+              if (v.is_string() && !v.as_string().empty())
+                chat->custom_folders.emplace(v.as_string());
+          }
+          const std::string_view af = fdoc->string_at("active_folder", "");
+          if (af.empty())
+            chat->active_folder.reset();
+          else
+            chat->active_folder = std::string(af);
+          if (const auto *rt = fdoc->find("room_tags"); rt && rt->is_object()) {
+            for (const auto &[rid, tarr] : *rt->as_object()) {
+              if (!tarr.is_array())
+                continue;
+              for (const auto &tv : *tarr.as_array())
+                if (tv.is_string() && !tv.as_string().empty())
+                  chat->set_room_tag(rid, tv.as_string(), true);
+            }
+          }
+          chat->sort_rooms();
+        }
+      }
     }
     refresh_banner();
   }
@@ -3477,7 +3559,7 @@ struct command_reply {
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
-            "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /emoji add|list | /complete <text> | "
+            "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -3866,6 +3948,89 @@ struct command_reply {
     worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::upgrade_room, rt.matrix, ver, {},
                                       false, rt.proxy});
     return {true, "Upgrading Matrix room " + room.value + " to version " + ver + "..."};
+  }
+
+  if (cmd == "fav" || cmd == "lowprio") {
+    auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "Active room not found."};
+    const std::string tag = (cmd == "fav") ? "m.favourite" : "m.lowpriority";
+    const bool enable = !rs->has_tag(tag);
+    chat.set_room_tag(room.value, tag, enable);
+    chat.sort_rooms();
+    if (!rt.matrix.connected) {
+      return {true, std::string(enable ? "Added " : "Removed ") + tag + " on " + room.value +
+                        " locally."};
+    }
+    worker.enqueue(cmd_matrix_room_op{
+        room, enable ? matrix_room_op_kind::put_room_tag : matrix_room_op_kind::delete_room_tag,
+        rt.matrix, tag, {}, false, rt.proxy});
+    return {true, std::string(enable ? "Tagging " : "Untagging ") + room.value + " with " + tag +
+                      "..."};
+  }
+
+  if (cmd == "ignore" || cmd == "unignore") {
+    if (args.empty()) {
+      if (chat.ignored_users.empty())
+        return {true, "No ignored users in m.ignored_user_list."};
+      std::string out = "Ignored users (" + std::to_string(chat.ignored_users.size()) + "):";
+      for (const auto &u : chat.ignored_users)
+        out += " " + u;
+      return {true, out};
+    }
+    if (cmd == "ignore")
+      chat.ignore_user(args[0]);
+    else
+      (void)chat.unignore_user(args[0]);
+    if (!rt.matrix.connected) {
+      return {true, std::string(cmd == "ignore" ? "Ignored " : "Unignored ") + args[0] +
+                        " locally (total=" + std::to_string(chat.ignored_users.size()) + ")."};
+    }
+    std::vector<std::string> users(chat.ignored_users.begin(), chat.ignored_users.end());
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::put_ignored_users, rt.matrix, {},
+                                      {}, false, rt.proxy, {}, std::move(users)});
+    return {true, std::string(cmd == "ignore" ? "Ignoring " : "Unignoring ") + args[0] +
+                      " via m.ignored_user_list..."};
+  }
+
+  if (cmd == "folder") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "create" && args.size() >= 2) {
+      chat.custom_folders.insert(args[1]);
+      return {true, "Created Voyage folder '" + args[1] + "' (tag u." + args[1] + ")."};
+    }
+    if ((sub == "add" || sub == "remove") && args.size() >= 2) {
+      const std::string fname = args[1];
+      const std::string target_rid = args.size() >= 3 ? args[2] : room.value;
+      const std::string utag = fname.starts_with("u.") ? fname : ("u." + fname);
+      const bool add = (sub == "add");
+      chat.set_room_tag(target_rid, utag, add);
+      if (!rt.matrix.connected) {
+        return {true, std::string(add ? "Added " : "Removed ") + target_rid + " " +
+                          (add ? "to" : "from") + " folder '" + fname + "' locally."};
+      }
+      worker.enqueue(cmd_matrix_room_op{
+          core::room_id{target_rid},
+          add ? matrix_room_op_kind::put_room_tag : matrix_room_op_kind::delete_room_tag, rt.matrix,
+          utag, {}, false, rt.proxy});
+      return {true, std::string(add ? "Adding " : "Removing ") + target_rid + " (" + utag + ")..."};
+    }
+    if (sub == "select" && args.size() >= 2) {
+      if (args[1] == "all" || args[1] == "clear") {
+        chat.active_folder.reset();
+        return {true, "Showing all folders (" + std::to_string(chat.filtered_rooms().size()) +
+                          " room(s))."};
+      }
+      chat.active_folder = args[1];
+      return {true, "Filtered to folder '" + args[1] + "' (" +
+                        std::to_string(chat.filtered_rooms().size()) + " room(s))."};
+    }
+    std::string out = "Voyage folders [active=" +
+                      (chat.active_folder ? *chat.active_folder : std::string("all")) + "] (" +
+                      std::to_string(chat.custom_folders.size()) + " custom):";
+    for (const auto &f : chat.custom_folders)
+      out += " " + f;
+    return {true, out};
   }
 
   if (cmd == "emoji") {

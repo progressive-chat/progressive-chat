@@ -12,6 +12,7 @@ import skiff.widgets.textarea;
 import pchat.core.types;
 import pchat.core.model;
 import pchat.core.i18n;
+import pchat.core.autocomplete;
 import pchat.theme.palette;
 import pchat.wm.layout;
 import pchat.app.requests;
@@ -516,6 +517,45 @@ struct composer_sink {
   app::request_queue *queue = nullptr;
   core::room_id room;
   bool submitted = false;
+  std::optional<std::string> pending_text;
+};
+
+struct autocomplete_pill : scene::Node {
+  nodes::Box<> pill{0u};
+  nodes::Text label{"", 11.5f, 0u, true};
+  std::shared_ptr<composer_sink> sink;
+  std::string completed_text;
+
+  autocomplete_pill() {
+    pill.apply({.fill = true, .cornerRadius = 6.0f});
+    label.apply({.anchor = scene::anchor::kCentreLeft,
+                 .origin = scene::anchor::kCentreLeft,
+                 .x = 8.0f});
+  }
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool hoverChangesAppearance() const { return true; }
+  [[nodiscard]] bool onClick(float, float) {
+    if (sink && !completed_text.empty())
+      sink->pending_text = completed_text;
+    return true;
+  }
+
+  void sync(std::shared_ptr<composer_sink> s, std::string text, std::string full_completed,
+            const scene::Spec &where, scene::Colour bg, scene::Colour fg) {
+    sink = std::move(s);
+    completed_text = std::move(full_completed);
+    this->apply(where);
+    pill.setColour(bg);
+    label.setText(std::move(text));
+    label.setColour(fg);
+    this->setVisible(true);
+  }
+
+  void forEachChild(auto &&f) {
+    f(pill);
+    f(label);
+  }
 };
 
 struct composer_submit {
@@ -577,6 +617,7 @@ struct classic_composer : scene::Node {
                                            composer_submit{sink}};
   nodes::Icon meter_ring{icons::context_ring(0.0f, 0u, 0u), 0u};
   composer_send_button send_btn{};
+  std::array<autocomplete_pill, 4> ac_pills{};
 
   classic_composer() {
     bg.apply({.fill = true});
@@ -589,8 +630,10 @@ struct classic_composer : scene::Node {
                       .height = 18.0f});
   }
 
-  void sync(const theme::palette &pal, const core::room_summary *room, float x, float y, float w,
-            app::request_queue *q) {
+  void sync(const theme::palette &pal, const core::chat_store &store,
+            const core::room_summary *room,
+            const std::map<std::string, std::string, std::less<>> &custom_emoji, float x, float y,
+            float w, app::request_queue *q) {
     this->apply({.anchor = scene::anchor::kTopLeft,
                  .x = x,
                  .y = y,
@@ -606,6 +649,10 @@ struct classic_composer : scene::Node {
     if (sink->submitted) {
       sink->submitted = false;
       input.setText("");
+    }
+    if (sink->pending_text) {
+      input.setText(*sink->pending_text);
+      sink->pending_text.reset();
     }
 
     attach_btn.sync(q, app::cycle_harness{},
@@ -637,13 +684,38 @@ struct classic_composer : scene::Node {
       meter_ring.setColour(pal.accent);
     }
 
-    send_btn.sync(sink, std::string(input.plainText()),
+    const std::string cur_txt(input.plainText());
+    send_btn.sync(sink, cur_txt,
                   {.anchor = scene::anchor::kCentreRight,
                    .origin = scene::anchor::kCentreRight,
                    .x = -8.0f,
                    .width = 34.0f,
                    .height = 34.0f},
                   pal.accent);
+
+    const core::room_id *active_rid = room ? &room->id : nullptr;
+    const auto ac =
+        core::autocomplete::complete_composer_input(cur_txt, store, active_rid, custom_emoji, 4);
+    float px = 46.0f;
+    for (std::size_t i = 0; i < ac_pills.size(); ++i) {
+      if (i < ac.items.size() && px + 110.0f < w) {
+        std::string lbl = ac.items[i].insert_text;
+        if (lbl.size() > 16u)
+          lbl = lbl.substr(0, 14u) + "..";
+        const float pw = std::clamp(static_cast<float>(lbl.size()) * 7.5f + 18.0f, 54.0f, 148.0f);
+        ac_pills[i].sync(sink, std::move(lbl),
+                         core::autocomplete::apply_completion(cur_txt, ac, i),
+                         {.anchor = scene::anchor::kTopLeft,
+                          .x = px,
+                          .y = -30.0f,
+                          .width = pw,
+                          .height = 24.0f},
+                         pal.surface_raised, pal.accent);
+        px += pw + 6.0f;
+      } else {
+        ac_pills[i].setVisible(false);
+      }
+    }
   }
 
   void forEachChild(auto &&f) {
@@ -653,6 +725,8 @@ struct classic_composer : scene::Node {
     f(input);
     f(meter_ring);
     f(send_btn);
+    for (auto &p : ac_pills)
+      f(p);
   }
 };
 
@@ -759,6 +833,9 @@ struct wm_pane_node : scene::Node {
   nodes::Text radio_meta_line{"", 11.5f, 0u, false};
   nodes::Text browser_p2_line{"", 11.5f, 0u, false};
   nodes::Text typing_line{"", 11.0f, 0u, false};
+  nodes::Box<> ctx_banner_bg{0u};
+  nodes::Text ctx_banner_text{"", 11.5f, 0u, true};
+  label_button ctx_banner_btn{};
   std::array<nodes::Text, kMaxCodeLines> code_lines{
       nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
       nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
@@ -803,6 +880,9 @@ struct wm_pane_node : scene::Node {
     radio_meta_line.setVisible(false);
     browser_p2_line.setVisible(false);
     typing_line.setVisible(false);
+    ctx_banner_bg.setVisible(false);
+    ctx_banner_text.setVisible(false);
+    ctx_banner_btn.setVisible(false);
     for (auto &cl : code_lines)
       cl.setVisible(false);
     term_demo_btn.setVisible(false);
@@ -956,23 +1036,93 @@ struct wm_pane_node : scene::Node {
       if (shown_room) {
         applet_subtitle.setVisible(false);
         applet_detail.setVisible(false);
-        const auto *tl = store.timeline_of(shown_room->id.value);
-        if (tl) {
+
+        // Milestone 48: Context banner for m.room.tombstone, active MSC3440 thread, or pinned events.
+        float banner_h = 0.0f;
+        const bool show_tombstone = shown_room->historical && shown_room->replacement_room.has_value();
+        const bool show_thread = !show_tombstone && store.active_thread.has_value();
+        const bool show_pinned = !show_tombstone && !show_thread && !shown_room->pinned_events.empty();
+        if (show_tombstone || show_thread || show_pinned) {
+          banner_h = 30.0f;
+          ctx_banner_bg.apply({.anchor = scene::anchor::kTopLeft,
+                               .x = 0.0f,
+                               .y = 34.0f,
+                               .width = pane.bounds.w,
+                               .height = 28.0f,
+                               .relativeSize = scene::axes::kNone,
+                               .background = pal.surface_raised,
+                               .visible = true});
+          ctx_banner_text.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 41.0f});
+          ctx_banner_text.setVisible(true);
+          if (show_tombstone) {
+            ctx_banner_text.setText("Room upgraded: " + shown_room->tombstone_reason);
+            ctx_banner_text.setColour(pal.highlight_bg);
+            ctx_banner_btn.sync(q, app::jump_to_room_req{*shown_room->replacement_room},
+                                {.anchor = scene::anchor::kTopRight,
+                                 .origin = scene::anchor::kTopRight,
+                                 .x = -10.0f,
+                                 .y = 37.0f,
+                                 .width = 58.0f,
+                                 .height = 22.0f},
+                                "Jump", pal.accent_fill, pal.on_accent);
+          } else if (show_thread) {
+            const auto th_evs =
+                store.thread_events(shown_room->id.value, store.active_thread->value);
+            ctx_banner_text.setText("Thread " + store.active_thread->value + " (" +
+                                    std::to_string(th_evs.size()) + ")");
+            ctx_banner_text.setColour(pal.accent);
+            ctx_banner_btn.sync(q, app::clear_thread_filter{},
+                                {.anchor = scene::anchor::kTopRight,
+                                 .origin = scene::anchor::kTopRight,
+                                 .x = -10.0f,
+                                 .y = 37.0f,
+                                 .width = 52.0f,
+                                 .height = 22.0f},
+                                "All", pal.toolbar, pal.text_primary);
+          } else {
+            std::string pv = shown_room->pinned_events.back().value;
+            if (const auto *tl_p = store.timeline_of(shown_room->id.value)) {
+              for (const auto &ev : *tl_p) {
+                if (ev.id == shown_room->pinned_events.back()) {
+                  pv = ev.body.size() > 54u ? (ev.body.substr(0, 51u) + "...") : ev.body;
+                  break;
+                }
+              }
+            }
+            ctx_banner_text.setText("Pinned (" + std::to_string(shown_room->pinned_events.size()) +
+                                    "): " + pv);
+            ctx_banner_text.setColour(pal.text_secondary);
+            ctx_banner_btn.setVisible(false);
+          }
+        }
+
+        std::vector<const core::timeline_event *> visible_evs;
+        if (show_thread) {
+          visible_evs = store.thread_events(shown_room->id.value, store.active_thread->value);
+        } else if (const auto *tl = store.timeline_of(shown_room->id.value)) {
+          visible_evs.reserve(tl->size());
+          for (const auto &ev : *tl)
+            visible_evs.push_back(&ev);
+        }
+        if (!visible_evs.empty()) {
           const float typing_reserve = shown_room->typing_users.empty() ? 0.0f : 18.0f;
+          const float top_y = 42.0f + banner_h;
           const float usable_h =
-              pane.bounds.h - 42.0f - (show_composer_reserve ? 54.0f : 0.0f) - typing_reserve;
-          float y = 42.0f;
-          const std::size_t start = tl->size() > kMaxMessages ? tl->size() - kMaxMessages : 0;
+              pane.bounds.h - top_y - (show_composer_reserve ? 54.0f : 0.0f) - typing_reserve;
+          float y = top_y;
+          const std::size_t start =
+              visible_evs.size() > kMaxMessages ? visible_evs.size() - kMaxMessages : 0;
           std::size_t slot = 0;
-          for (std::size_t i = start; i < tl->size() && slot < kMaxMessages; ++i, ++slot) {
-            const bool has_foot = (*tl)[i].reply_to.has_value() || !(*tl)[i].reactions.empty();
-            const bool has_code = (*tl)[i].body.find("```") != std::string::npos;
-            const bool has_media = (*tl)[i].attachment.has_value();
-            const float step = ((*tl)[i].agent_meta ? 82.0f : 62.0f) + (has_code ? 26.0f : 0.0f) +
+          for (std::size_t i = start; i < visible_evs.size() && slot < kMaxMessages; ++i, ++slot) {
+            const auto &ev = *visible_evs[i];
+            const bool has_foot = ev.reply_to.has_value() || !ev.reactions.empty();
+            const bool has_code = ev.body.find("```") != std::string::npos;
+            const bool has_media = ev.attachment.has_value();
+            const float step = (ev.agent_meta ? 82.0f : 62.0f) + (has_code ? 26.0f : 0.0f) +
                                (has_media ? 48.0f : 0.0f) + (has_foot ? 16.0f : 0.0f);
-            if (y + step > 42.0f + usable_h)
+            if (y + step > top_y + usable_h)
               break;
-            messages[slot].sync(pal, (*tl)[i], media_badges, decoded_images, y, pane.bounds.w, q);
+            messages[slot].sync(pal, ev, media_badges, decoded_images, y, pane.bounds.w, q);
             y += step;
           }
         }
@@ -1157,6 +1307,9 @@ struct wm_pane_node : scene::Node {
     f(radio_meta_line);
     f(browser_p2_line);
     f(typing_line);
+    f(ctx_banner_bg);
+    f(ctx_banner_text);
+    f(ctx_banner_btn);
     for (auto &cl : code_lines)
       f(cl);
     f(term_demo_btn);
@@ -1244,6 +1397,66 @@ struct call_status_bar : scene::Node {
     f(mute_btn);
     f(cam_btn);
     f(leave_btn);
+  }
+};
+
+// Milestone 48: Pending Matrix room invitations strip with Accept/Reject buttons.
+struct invites_banner_bar : scene::Node {
+  nodes::Box<> bg{0u};
+  nodes::Text summary{"", 12.0f, 0u, true};
+  label_button accept_btn{};
+  label_button reject_btn{};
+
+  invites_banner_bar() {
+    bg.apply({.fill = true});
+    summary.apply({.anchor = scene::anchor::kCentreLeft,
+                   .origin = scene::anchor::kCentreLeft,
+                   .x = 14.0f});
+  }
+
+  void sync(const theme::palette &pal, const core::chat_store &store, float x, float y, float w,
+            app::request_queue *q) {
+    if (store.pending_invites.empty()) {
+      this->setVisible(false);
+      return;
+    }
+    const auto &inv = store.pending_invites.front();
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = x,
+                 .y = y,
+                 .width = w,
+                 .height = 34.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    bg.setColour(pal.surface_raised);
+    std::string txt = "Invite: " + inv.room_name;
+    if (!inv.inviter.empty())
+      txt += " from " + inv.inviter;
+    if (store.pending_invites.size() > 1u)
+      txt += " (+" + std::to_string(store.pending_invites.size() - 1u) + ")";
+    summary.setText(std::move(txt));
+    summary.setColour(pal.accent);
+    accept_btn.sync(q, app::accept_invite_req{inv.id.value},
+                    {.anchor = scene::anchor::kCentreRight,
+                     .origin = scene::anchor::kCentreRight,
+                     .x = -76.0f,
+                     .width = 60.0f,
+                     .height = 24.0f},
+                    "Accept", pal.accent_fill, pal.on_accent);
+    reject_btn.sync(q, app::reject_invite_req{inv.id.value},
+                    {.anchor = scene::anchor::kCentreRight,
+                     .origin = scene::anchor::kCentreRight,
+                     .x = -10.0f,
+                     .width = 58.0f,
+                     .height = 24.0f},
+                    "Reject", pal.toolbar, pal.text_primary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(bg);
+    f(summary);
+    f(accept_btn);
+    f(reject_btn);
   }
 };
 
@@ -2207,6 +2420,7 @@ struct voyage_window : scene::Node {
   nodes::Box<> sidebar_bg{0u};
   nodes::Box<> sidebar_divider{0u};
   nodes::Text sidebar_heading{"ALL CHATS", 11.5f, 0u, true};
+  std::array<label_button, 4> folder_chips{};
   std::array<room_row_node, kMaxRooms> room_rows{};
 
   std::array<wm_pane_node, kMaxPanes> panes{};
@@ -2214,6 +2428,7 @@ struct voyage_window : scene::Node {
   classic_composer composer{};
   call_status_bar call_bar{};
   agents_hint_bar agents_hint{};
+  invites_banner_bar invites_bar{};
   floating_pip_card pip_card{};
   tool_approval_overlay approval_overlay{};
   search_export_overlay search_overlay{};
@@ -2241,6 +2456,7 @@ struct voyage_window : scene::Node {
             const search_panel_view &search_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
+            const std::map<std::string, std::string, std::less<>> &custom_emoji,
             std::string_view agents_hint_text, const core::i18n::catalog &i18n, bool drawer_open,
             float width, float height, app::request_queue *q) {
     const float w = std::max(width, 320.0f);
@@ -2441,6 +2657,36 @@ struct voyage_window : scene::Node {
       }
     }
 
+    for (auto &fc : folder_chips)
+      fc.setVisible(false);
+    if (show_nav) {
+      std::vector<std::pair<std::string, std::optional<std::string>>> fopts;
+      fopts.push_back({"All", std::nullopt});
+      fopts.push_back({"Fav", std::string("favourite")});
+      for (const auto &cf : store.custom_folders) {
+        if (fopts.size() >= folder_chips.size())
+          break;
+        fopts.push_back({cf.size() > 7u ? cf.substr(0, 7u) : cf, cf});
+      }
+      float fx = rail_w + 8.0f;
+      for (std::size_t i = 0; i < fopts.size() && i < folder_chips.size(); ++i) {
+        const bool is_sel = (fopts[i].second == store.active_folder);
+        const float fw = std::clamp(static_cast<float>(fopts[i].first.size()) * 7.5f + 16.0f, 38.0f,
+                                    72.0f);
+        if (fx + fw < rail_w + list_w - 4.0f) {
+          folder_chips[i].sync(q, app::select_folder_req{fopts[i].second},
+                               {.anchor = scene::anchor::kTopLeft,
+                                .x = fx,
+                                .y = top_h + 28.0f,
+                                .width = fw,
+                                .height = 22.0f},
+                               fopts[i].first, is_sel ? pal.accent_fill : pal.surface_raised,
+                               is_sel ? pal.on_accent : pal.text_secondary);
+          fx += fw + 4.0f;
+        }
+      }
+    }
+
     for (auto &row : room_rows)
       row.hide();
     if (show_nav) {
@@ -2448,19 +2694,11 @@ struct voyage_window : scene::Node {
       for (const auto &room : store.rooms) {
         if (slot >= kMaxRooms)
           break;
-        if (!store.room_visible_for_account(room))
+        if (!store.room_visible_for_filter(room))
           continue;
-        if (store.active_space) {
-          bool in_space = false;
-          for (const auto &ps : room.parent_spaces)
-            if (ps == *store.active_space)
-              in_space = true;
-          if (!in_space)
-            continue;
-        }
         const bool selected = store.active_room && *store.active_room == room.id;
         room_rows[slot].sync(pal, room, selected, rail_w,
-                             top_h + 32.0f + static_cast<float>(slot) * 62.0f, list_w - 1.0f, q);
+                             top_h + 56.0f + static_cast<float>(slot) * 62.0f, list_w - 1.0f, q);
         ++slot;
       }
     }
@@ -2469,8 +2707,10 @@ struct voyage_window : scene::Node {
     call_bar.sync(pal, call_info, wm_x, top_h, wm_w, q);
     const float hint_h = agents_hint_text.empty() ? 0.0f : 34.0f;
     agents_hint.sync(pal, agents_hint_text, wm_x, top_h + call_h, wm_w, q);
-    const wm::rect wm_viewport{wm_x, top_h + call_h + hint_h, wm_w,
-                               std::max(h - top_h - call_h - hint_h, 80.0f)};
+    const float inv_h = store.pending_invites.empty() ? 0.0f : 34.0f;
+    invites_bar.sync(pal, store, wm_x, top_h + call_h + hint_h, wm_w, q);
+    const wm::rect wm_viewport{wm_x, top_h + call_h + hint_h + inv_h, wm_w,
+                               std::max(h - top_h - call_h - hint_h - inv_h, 80.0f)};
     const wm::computed_layout layout = wm_mgr.compute(wm_viewport, 3.0f, 520.0f);
     const core::room_summary *active_room =
         store.active_room ? store.find_room(store.active_room->value) : nullptr;
@@ -2504,7 +2744,8 @@ struct voyage_window : scene::Node {
                          .visible = true});
     }
 
-    composer.sync(pal, active_room, composer_rect.x, composer_rect.y, composer_rect.w, q);
+    composer.sync(pal, store, active_room, custom_emoji, composer_rect.x, composer_rect.y,
+                  composer_rect.w, q);
     pip_card.sync(pal, wm_mgr, radio_info, q);
     approval_overlay.sync(pal, approval_info, w, q);
     search_overlay.sync(pal, search_info, w, q);
@@ -2523,12 +2764,15 @@ struct voyage_window : scene::Node {
     f(composer);
     f(call_bar);
     f(agents_hint);
+    f(invites_bar);
     f(spaces_rail);
     for (auto &sb : space_buttons)
       f(sb);
     f(sidebar_bg);
     f(sidebar_divider);
     f(sidebar_heading);
+    for (auto &fc : folder_chips)
+      f(fc);
     for (auto &rr : room_rows)
       f(rr);
     f(top_chrome);
