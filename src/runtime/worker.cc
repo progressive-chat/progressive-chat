@@ -29,6 +29,7 @@ import pchat.proto.irc.client;
 import pchat.proto.xmpp;
 import pchat.proto.xmpp.client;
 import pchat.wm.layout;
+import pchat.wm.ecosystem;
 import pchat.applets.radio;
 import pchat.applets.radio.stream;
 import pchat.applets.browser;
@@ -40,6 +41,7 @@ import pchat.agent.protocols;
 import pchat.agent.executor;
 import pchat.agent.remote;
 import pchat.agent.swarm;
+import pchat.agent.stdio_bridge;
 
 export namespace pchat::runtime {
 
@@ -203,12 +205,20 @@ struct cmd_matrix_media_upload {
   net::proxy_config proxy;
 };
 
+struct cmd_stdio_probe {
+  core::room_id reply_room;
+  bool is_lsp = false;  // false = MCP NDJSON, true = LSP Content-Length
+  std::vector<std::string> argv;
+  std::string root_uri;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
                                     cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
                                     cmd_codeserver_probe, cmd_radio_stream_probe,
-                                    cmd_matrix_sliding_sync, cmd_matrix_media_upload>;
+                                    cmd_matrix_sliding_sync, cmd_matrix_media_upload,
+                                    cmd_stdio_probe>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -482,8 +492,45 @@ class live_worker {
             [this](const cmd_radio_stream_probe &c) { do_radio_stream_probe(c); },
             [this](const cmd_matrix_sliding_sync &c) { do_matrix_sliding_sync(c); },
             [this](const cmd_matrix_media_upload &c) { do_matrix_media_upload(c); },
+            [this](const cmd_stdio_probe &c) { do_stdio_probe(c); },
         },
         cmd);
+  }
+
+  void do_stdio_probe(const cmd_stdio_probe &c) {
+    const auto mode = c.is_lsp ? agent::stdio_bridge::framing_mode::content_length
+                               : agent::stdio_bridge::framing_mode::ndjson;
+    agent::stdio_bridge::stdio_jsonrpc_client client(mode);
+    if (!client.spawn(c.argv)) {
+      push_event(ev_notice{c.reply_room,
+                           std::string(c.is_lsp ? "LSP" : "MCP") + " stdio spawn failed: " +
+                               client.last_error(),
+                           true});
+      return;
+    }
+    const bool sent = c.is_lsp
+                          ? client.send_raw(agent::protocols::build_lsp_initialize(
+                                1, c.root_uri.empty() ? "file:///workspace" : c.root_uri))
+                          : client.send_json(agent::protocols::build_mcp_initialize(1));
+    if (!sent) {
+      push_event(ev_notice{c.reply_room, "stdio JSON-RPC write failed.", true});
+      return;
+    }
+    const auto reply = client.read_json(3000);
+    client.close();
+    if (!reply) {
+      push_event(ev_notice{c.reply_room,
+                           std::string(c.is_lsp ? "LSP" : "MCP") +
+                               " server produced no JSON-RPC reply within 3s.",
+                           true});
+      return;
+    }
+    std::string snippet = *reply;
+    if (snippet.size() > 160)
+      snippet = snippet.substr(0, 157) + "...";
+    push_event(ev_notice{c.reply_room,
+                         std::string(c.is_lsp ? "LSP" : "MCP") + " stdio reply: " + snippet,
+                         false});
   }
 
   void do_matrix_media_upload(const cmd_matrix_media_upload &c) {
@@ -1018,6 +1065,7 @@ struct runtime_state {
   agent::cordis::session_log agent_log{};
   agent::protocols::hermes_memory_store memory{};
   agent::swarm::swarm_orchestrator swarm{};
+  wm::ecosystem::ecosystem_host ecosystem{};
   applets::radio::radio_controller radio{};
   applets::browser::browser_controller browser{};
   core::i18n::catalog i18n{};
@@ -1136,6 +1184,12 @@ struct runtime_state {
     (void)plugins.mount_scope("core.mcp", "MCP JSON-RPC 2.0");
     (void)plugins.mount_scope("core.lsp", "LSP 3.17 Code Intelligence");
     (void)plugins.mount_scope("core.hermes", "Hermes Persistent Memory");
+    (void)ecosystem.register_ipc_applet(
+        {"progressive.browser", "Progressive Browser", "0.1.0", "AGPL-3.0-only", true, true},
+        "ipc://progressive-browser");
+    (void)ecosystem.register_ipc_applet(
+        {"progressive.radio", "Progressive Radio", "0.1.0", "AGPL-3.0-only", true, true},
+        "ipc://progressive-radio");
     prefix_cache.pin_static_prefix(agent::build_harness_preamble(agent_cfg), "[]");
   }
 
@@ -1251,11 +1305,48 @@ struct command_reply {
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec | /approve [always] | /deny | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | "
+            "/ecosystem list|ping <id>|theme | /mcp ping <cmd> [args...] | /lsp ping <cmd> [root] | "
             "/ssh probe <host> [port] | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
+  }
+
+  if (cmd == "ecosystem") {
+    rt.ensure_cordis_defaults();
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "ping" && args.size() >= 2) {
+      const auto r = rt.ecosystem.dispatch(args[1], "ping", "{}");
+      return {true, r.ok ? ("Ecosystem " + args[1] + " -> " + r.result_json)
+                         : ("Ecosystem error: " + r.error)};
+    }
+    if (sub == "theme") {
+      rt.ecosystem.broadcast_theme({});
+      return {true, "Broadcast Voyage theme tokens (ABI v" +
+                        std::to_string(wm::ecosystem::kExpectedAbiVersion) + ") to " +
+                        std::to_string(rt.ecosystem.mounted_count()) + " applet(s)."};
+    }
+    return {true, rt.ecosystem.list_summary()};
+  }
+
+  if (cmd == "mcp") {
+    if (args.size() >= 2 && args[0] == "ping") {
+      std::vector<std::string> argv(args.begin() + 1, args.end());
+      worker.enqueue(cmd_stdio_probe{room, false, std::move(argv), {}});
+      return {true, "Probing MCP stdio server: " + args[1] + "..."};
+    }
+    return {true, "Usage: /mcp ping <executable> [args...]"};
+  }
+
+  if (cmd == "lsp") {
+    if (args.size() >= 2 && args[0] == "ping") {
+      std::vector<std::string> argv = {args[1]};
+      const std::string root = args.size() >= 3 ? args[2] : "file:///workspace";
+      worker.enqueue(cmd_stdio_probe{room, true, std::move(argv), root});
+      return {true, "Probing LSP 3.17 stdio server: " + args[1] + "..."};
+    }
+    return {true, "Usage: /lsp ping <executable> [root_uri]"};
   }
 
   if (cmd == "swarm") {

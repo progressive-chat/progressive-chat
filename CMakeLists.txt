@@ -207,7 +207,8 @@ target_sources(pchat_agent PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
         src/agent/protocols.cc
         src/agent/executor.cc
         src/agent/remote.cc
-        src/agent/swarm.cc)
+        src/agent/swarm.cc
+        src/agent/stdio_bridge.cc)
 target_compile_features(pchat_agent PUBLIC cxx_std_26)
 target_compile_options(pchat_agent PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_agent PUBLIC pchat_core pchat_crypto pchat_net)
@@ -215,7 +216,9 @@ target_link_libraries(pchat_agent PUBLIC pchat_core pchat_crypto pchat_net)
 add_library(pchat_wm STATIC)
 target_sources(pchat_wm PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/wm/layout.cc
-        src/wm/applet.cc)
+        src/wm/applet.cc
+        src/wm/ecosystem.cc)
+target_include_directories(pchat_wm PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_features(pchat_wm PUBLIC cxx_std_26)
 target_compile_options(pchat_wm PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_wm PUBLIC pchat_core)
@@ -255,6 +258,23 @@ elseif(APPLE)
   target_include_directories(pchat_macos_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ios")
   target_link_libraries(pchat_macos_core PUBLIC
     pchat_runtime pchat_applets pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
+elseif(WIN32 AND NOT PCHAT_UI)
+  add_library(pchat_win32_core STATIC ios/ios_core_probe.cc)
+  target_compile_features(pchat_win32_core PUBLIC cxx_std_26)
+  target_compile_options(pchat_win32_core PUBLIC ${pchat_std_flags})
+  target_include_directories(pchat_win32_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ios")
+  target_link_libraries(pchat_win32_core PUBLIC
+    pchat_runtime pchat_applets pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
+
+  add_executable(progressive-chat-win32 WIN32 win32/win32_app.cc)
+  set_target_properties(progressive-chat-win32 PROPERTIES OUTPUT_NAME "progressive-chat")
+  target_compile_features(progressive-chat-win32 PRIVATE cxx_std_26)
+  target_compile_options(progressive-chat-win32 PRIVATE ${pchat_std_flags})
+  target_include_directories(progressive-chat-win32 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ios")
+  target_link_libraries(progressive-chat-win32 PRIVATE pchat_win32_core user32 gdi32)
+  if(MINGW)
+    target_link_options(progressive-chat-win32 PRIVATE -municode)
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Native Windows x86_64 Win32 GUI shell hosting the full pure C++26
+// Progressive Chat engine (Matrix/MatrixRTC, IRCv3, XMPP/OMEMO 2, 8 Agent
+// Harnesses + Swarm + SSH/Code-Server/AgyRemote, Voyage theme, and Radio).
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "ios_bridge.h"
+
+namespace {
+
+constexpr UINT_PTR kPollTimerId = 101;
+constexpr int kIdRoomList = 1001;
+constexpr int kIdTimeline = 1002;
+constexpr int kIdComposer = 1003;
+constexpr int kIdSendBtn = 1004;
+constexpr int kIdE2eeBtn = 1005;
+constexpr int kIdThemeBtn = 1006;
+constexpr int kIdAccentBtn = 1007;
+constexpr int kIdRadioPlayBtn = 1008;
+constexpr int kIdRadioNextBtn = 1009;
+constexpr int kIdLangBtn = 1010;
+constexpr int kIdStatusLbl = 1011;
+constexpr int kIdRadioLbl = 1012;
+
+HWND g_rooms = nullptr;
+HWND g_timeline = nullptr;
+HWND g_composer = nullptr;
+HWND g_status = nullptr;
+HWND g_radio_lbl = nullptr;
+HWND g_radio_play = nullptr;
+HFONT g_ui_font = nullptr;
+HFONT g_mono_font = nullptr;
+HBRUSH g_bg_brush = nullptr;
+HBRUSH g_panel_brush = nullptr;
+COLORREF g_bg_col = RGB(14, 17, 23);
+COLORREF g_panel_col = RGB(22, 27, 34);
+COLORREF g_fg_col = RGB(230, 237, 243);
+bool g_use_ru = false;
+
+std::wstring utf8_to_wide(const char *s) {
+  if (!s || !*s)
+    return {};
+  const int need = ::MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+  if (need <= 1)
+    return {};
+  std::wstring w(static_cast<std::size_t>(need - 1), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), need);
+  return w;
+}
+
+std::string wide_to_utf8(const std::wstring &w) {
+  if (w.empty())
+    return {};
+  const int need = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                         nullptr, 0, nullptr, nullptr);
+  if (need <= 0)
+    return {};
+  std::string out(static_cast<std::size_t>(need), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), need,
+                        nullptr, nullptr);
+  return out;
+}
+
+COLORREF argb_to_colorref(uint32_t argb) {
+  return RGB((argb >> 16) & 0xFFu, (argb >> 8) & 0xFFu, argb & 0xFFu);
+}
+
+std::wstring normalize_crlf(const std::wstring &in) {
+  std::wstring out;
+  out.reserve(in.size() + 64);
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == L'\n' && (i == 0 || in[i - 1] != L'\r'))
+      out.push_back(L'\r');
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
+void refresh_ui(HWND hwnd) {
+  const pchat_ios_palette pal = pchat_ios_current_palette();
+  g_bg_col = argb_to_colorref(pal.canvas);
+  g_panel_col = argb_to_colorref(pal.toolbar);
+  g_fg_col = argb_to_colorref(pal.text_primary);
+  if (g_bg_brush)
+    ::DeleteObject(g_bg_brush);
+  if (g_panel_brush)
+    ::DeleteObject(g_panel_brush);
+  g_bg_brush = ::CreateSolidBrush(g_bg_col);
+  g_panel_brush = ::CreateSolidBrush(g_panel_col);
+
+  ::SetWindowTextW(g_status, utf8_to_wide(pchat_ios_status_banner()).c_str());
+
+  const std::string radio_line = std::string(pchat_ios_radio_station_name()) + " | " +
+                                 pchat_ios_radio_now_playing() + " (" +
+                                 std::to_string(pchat_ios_radio_volume_pct()) + "%)";
+  ::SetWindowTextW(g_radio_lbl, utf8_to_wide(radio_line.c_str()).c_str());
+  ::SetWindowTextW(g_radio_play, pchat_ios_radio_is_playing() ? L"Stop" : L"Play");
+
+  const std::wstring tl = normalize_crlf(utf8_to_wide(pchat_ios_active_timeline_text()));
+  ::SetWindowTextW(g_timeline, tl.c_str());
+
+  ::SendMessageW(g_rooms, LB_RESETCONTENT, 0, 0);
+  const size_t n = pchat_ios_room_count();
+  for (size_t i = 0; i < n; ++i) {
+    const std::wstring lbl = utf8_to_wide(pchat_ios_room_label(i));
+    ::SendMessageW(g_rooms, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+  }
+  ::SendMessageW(g_rooms, LB_SETCURSEL, static_cast<WPARAM>(pchat_ios_active_room_index()), 0);
+  ::InvalidateRect(hwnd, nullptr, TRUE);
+}
+
+void submit_composer(HWND hwnd) {
+  const int len = ::GetWindowTextLengthW(g_composer);
+  if (len <= 0)
+    return;
+  std::wstring buf(static_cast<std::size_t>(len) + 1u, L'\0');
+  ::GetWindowTextW(g_composer, buf.data(), len + 1);
+  buf.resize(static_cast<std::size_t>(len));
+  const std::string utf8 = wide_to_utf8(buf);
+  pchat_ios_submit_input(utf8.c_str());
+  ::SetWindowTextW(g_composer, L"");
+  refresh_ui(hwnd);
+}
+
+void layout_controls(HWND hwnd) {
+  RECT rc{};
+  ::GetClientRect(hwnd, &rc);
+  const int w = rc.right - rc.left;
+  const int h = rc.bottom - rc.top;
+  const int side_w = 250;
+  const int top_h = 74;
+  const int bottom_h = 46;
+  const int body_h = (h - top_h - bottom_h > 100) ? (h - top_h - bottom_h) : 100;
+
+  ::MoveWindow(g_status, 12, 8, (w > 460 ? w - 450 : 120), 24, TRUE);
+  ::MoveWindow(g_radio_lbl, 160, 42, (w > 180 ? w - 172 : 100), 24, TRUE);
+  ::MoveWindow(g_rooms, 8, top_h, side_w, body_h, TRUE);
+  ::MoveWindow(g_timeline, side_w + 16, top_h, (w - side_w - 24 > 120 ? w - side_w - 24 : 120),
+               body_h, TRUE);
+  ::MoveWindow(g_composer, 8, top_h + body_h + 8, (w - 108 > 120 ? w - 108 : 120), 30, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 8, 84, 30, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdE2eeBtn), w - 420, 6, 66, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdThemeBtn), w - 348, 6, 74, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdAccentBtn), w - 268, 6, 78, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdLangBtn), w - 184, 6, 76, 26, TRUE);
+}
+
+LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      pchat_ios_engine_init();
+      g_ui_font = ::CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+      g_mono_font = ::CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                  FIXED_PITCH | FF_MODERN, L"Consolas");
+
+      auto mk = [&](const wchar_t *cls, const wchar_t *txt, DWORD style, int x, int y, int w,
+                    int h, int id, HFONT font) {
+        HWND c = ::CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr,
+                                   nullptr);
+        if (font)
+          ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        return c;
+      };
+
+      g_status = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 12, 8, 560, 24, kIdStatusLbl, g_ui_font);
+      mk(L"BUTTON", L"E2EE", BS_PUSHBUTTON, 700, 6, 66, 26, kIdE2eeBtn, g_ui_font);
+      mk(L"BUTTON", L"Theme", BS_PUSHBUTTON, 772, 6, 74, 26, kIdThemeBtn, g_ui_font);
+      mk(L"BUTTON", L"Accent", BS_PUSHBUTTON, 852, 6, 78, 26, kIdAccentBtn, g_ui_font);
+      mk(L"BUTTON", L"RU/EN", BS_PUSHBUTTON, 936, 6, 76, 26, kIdLangBtn, g_ui_font);
+
+      g_radio_play = mk(L"BUTTON", L"Play", BS_PUSHBUTTON, 12, 38, 64, 26, kIdRadioPlayBtn, g_ui_font);
+      mk(L"BUTTON", L"Next", BS_PUSHBUTTON, 82, 38, 64, 26, kIdRadioNextBtn, g_ui_font);
+      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 160, 42, 860, 24, kIdRadioLbl,
+                       g_ui_font);
+
+      g_rooms = mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 8, 74, 250, 560,
+                   kIdRoomList, g_ui_font);
+      g_timeline = mk(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                      266, 74, 830, 560, kIdTimeline, g_mono_font);
+      g_composer = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 8, 642, 990, 30, kIdComposer,
+                      g_ui_font);
+      mk(L"BUTTON", L"Send", BS_DEFPUSHBUTTON, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
+
+      ::SetTimer(hwnd, kPollTimerId, 150, nullptr);
+      layout_controls(hwnd);
+      refresh_ui(hwnd);
+      return 0;
+    }
+    case WM_SIZE:
+      layout_controls(hwnd);
+      return 0;
+    case WM_TIMER:
+      if (wp == kPollTimerId && pchat_ios_poll_worker())
+        refresh_ui(hwnd);
+      return 0;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+      HDC hdc = reinterpret_cast<HDC>(wp);
+      ::SetTextColor(hdc, g_fg_col);
+      ::SetBkColor(hdc, g_panel_col);
+      return reinterpret_cast<LRESULT>(g_panel_brush ? g_panel_brush
+                                                     : ::GetStockObject(BLACK_BRUSH));
+    }
+    case WM_ERASEBKGND: {
+      HDC hdc = reinterpret_cast<HDC>(wp);
+      RECT rc{};
+      ::GetClientRect(hwnd, &rc);
+      ::FillRect(hdc, &rc, g_bg_brush ? g_bg_brush : static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH)));
+      return 1;
+    }
+    case WM_COMMAND: {
+      const int id = LOWORD(wp);
+      const int code = HIWORD(wp);
+      if (id == kIdSendBtn) {
+        submit_composer(hwnd);
+      } else if (id == kIdRoomList && code == LBN_SELCHANGE) {
+        const LRESULT idx = ::SendMessageW(g_rooms, LB_GETCURSEL, 0, 0);
+        if (idx >= 0) {
+          pchat_ios_select_room(static_cast<size_t>(idx));
+          refresh_ui(hwnd);
+        }
+      } else if (id == kIdE2eeBtn) {
+        const std::wstring diag = utf8_to_wide(pchat_ios_run_e2ee_diagnostics());
+        ::MessageBoxW(hwnd, diag.c_str(), L"E2EE & Transport Security (0% Rust)", MB_OK);
+        refresh_ui(hwnd);
+      } else if (id == kIdThemeBtn) {
+        pchat_ios_cycle_theme();
+        refresh_ui(hwnd);
+      } else if (id == kIdAccentBtn) {
+        pchat_ios_cycle_accent();
+        refresh_ui(hwnd);
+      } else if (id == kIdRadioPlayBtn) {
+        pchat_ios_radio_toggle_play();
+        refresh_ui(hwnd);
+      } else if (id == kIdRadioNextBtn) {
+        pchat_ios_radio_next();
+        refresh_ui(hwnd);
+      } else if (id == kIdLangBtn) {
+        g_use_ru = !g_use_ru;
+        pchat_ios_submit_input(g_use_ru ? "/lang ru" : "/lang en");
+        refresh_ui(hwnd);
+      }
+      return 0;
+    }
+    case WM_DESTROY:
+      ::KillTimer(hwnd, kPollTimerId);
+      if (g_bg_brush) ::DeleteObject(g_bg_brush);
+      if (g_panel_brush) ::DeleteObject(g_panel_brush);
+      if (g_ui_font) ::DeleteObject(g_ui_font);
+      if (g_mono_font) ::DeleteObject(g_mono_font);
+      ::PostQuitMessage(0);
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = main_wnd_proc;
+  wc.hInstance = hInst;
+  wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+  wc.lpszClassName = L"ProgressiveChatWin32";
+  ::RegisterClassW(&wc);
+
+  HWND hwnd = ::CreateWindowExW(
+      0, wc.lpszClassName, L"Progressive Chat (Pure C++26 | Windows x86_64)",
+      WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 720, nullptr, nullptr, hInst,
+      nullptr);
+  if (!hwnd)
+    return 1;
+  ::ShowWindow(hwnd, nCmdShow);
+  ::UpdateWindow(hwnd);
+
+  MSG msg{};
+  while (::GetMessageW(&msg, nullptr, 0, 0)) {
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && ::GetFocus() == g_composer) {
+      submit_composer(hwnd);
+      continue;
+    }
+    ::TranslateMessage(&msg);
+    ::DispatchMessageW(&msg);
+  }
+  return static_cast<int>(msg.wParam);
+}

@@ -38,6 +38,7 @@ import pchat.store.vault;
 import pchat.runtime.worker;
 import pchat.wm.layout;
 import pchat.wm.applet;
+import pchat.wm.ecosystem;
 import pchat.applets.radio;
 import pchat.applets.radio.stream;
 import pchat.applets.browser;
@@ -65,8 +66,14 @@ class program {
     wm_.apply_chat_agent_radio_preset("!prog:matrix", "agent:pchat-core");
     rt_.ensure_e2ee_identity();
     rt_.ensure_cordis_defaults();
+    broadcast_ecosystem_theme();
     rt_.refresh_banner();
     sync_scene();
+  }
+
+  void broadcast_ecosystem_theme() {
+    rt_.ecosystem.broadcast_theme({palette_.canvas, palette_.toolbar, palette_.surface_raised,
+                                   palette_.accent, palette_.text_primary, palette_.text_secondary});
   }
 
   [[nodiscard]] window_scene &window() noexcept { return scene_; }
@@ -572,12 +579,14 @@ class program {
                 const auto next = (static_cast<std::uint8_t>(surface_mode_) + 1u) % 3u;
                 surface_mode_ = static_cast<theme::surface_mode>(next);
                 palette_ = theme::build_palette(surface_mode_, accent_preset_);
+                broadcast_ecosystem_theme();
               },
               [&](const cycle_accent &) {
                 const auto next = (static_cast<std::uint8_t>(accent_preset_) + 1u) %
                                   static_cast<std::uint8_t>(theme::voyage_accents.size());
                 accent_preset_ = static_cast<theme::accent_preset>(next);
                 palette_ = theme::build_palette(surface_mode_, accent_preset_);
+                broadcast_ecosystem_theme();
               },
               [&](const cycle_harness &) {
                 const auto next = (static_cast<std::uint8_t>(rt_.agent_cfg.profile) + 1u) %

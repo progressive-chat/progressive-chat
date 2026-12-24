@@ -7,6 +7,11 @@ on:
     branches: [main]
     paths:
       - 'src/**'
+      - 'include/**'
+      - 'win32/**'
+      - 'ios/ios_bridge.h'
+      - 'ios/ios_core_probe.cc'
+      - 'l10n/**'
       - 'tests/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
@@ -104,7 +109,31 @@ jobs:
             -DPCHAT_UI=OFF `
             "-DPCHAT_REVISION=$rev"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-win --target pchat-tests --parallel 4
+          cmake --build build-win --target pchat-tests progressive-chat-win32 --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build-win --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package Windows x86_64 release zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:USERPROFILE\pchat-toolchain"
+          $mingw = "$root\llvm-mingw"
+          $rev = (git rev-parse --short=12 HEAD).Trim()
+          $stage = "dist\progressive-chat-0.1.0-$rev-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build-win\progressive-chat.exe" "$stage\progressive-chat.exe"
+          foreach ($dll in @("libc++.dll", "libunwind.dll", "libwinpthread-1.dll")) {
+            $p = "$mingw\x86_64-w64-mingw32\bin\$dll"
+            if (Test-Path $p) { Copy-Item $p "$stage\$dll" }
+          }
+          if (Test-Path "l10n") { Copy-Item -Recurse "l10n" "$stage\l10n" }
+          Copy-Item "LICENSE" "$stage\LICENSE"
+          $zipPath = "dist\progressive-chat-0.1.0-$rev-windows-x86_64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Get-Item $zipPath | Format-List Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: progressive-chat-windows-x86_64
+          path: dist/progressive-chat-*-windows-x86_64.zip
+          if-no-files-found: error
