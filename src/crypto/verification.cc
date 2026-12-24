@@ -95,6 +95,189 @@ struct sas_result {
 }
 
 // ---------------------------------------------------------------------------
+// Interactive Matrix SAS v1 Verification State Machine (m.sas.v1)
+// ---------------------------------------------------------------------------
+
+enum class sas_phase : std::uint8_t {
+  idle = 0,
+  started = 1,
+  accepted = 2,
+  key_exchanged = 3,
+  done = 4,
+  cancelled = 5,
+};
+
+struct sas_mac_pair {
+  std::string device_key_mac;
+  std::string keys_mac;
+};
+
+class sas_verification_session {
+ public:
+  // Initiator begins verification and returns canonical m.key.verification.start JSON.
+  [[nodiscard]] std::string start_as_initiator(std::string txn_id, std::string local_user,
+                                               std::string local_device, std::string peer_user,
+                                               std::string peer_device) {
+    txn_id_ = std::move(txn_id);
+    local_user_ = std::move(local_user);
+    local_device_ = std::move(local_device);
+    peer_user_ = std::move(peer_user);
+    peer_device_ = std::move(peer_device);
+    is_initiator_ = true;
+    ephemeral_ = generate_x25519_keypair();
+    start_canonical_json_ =
+        "{\"from_device\":\"" + local_device_ +
+        "\",\"hashes\":[\"sha256\"],\"key_agreement_protocols\":[\"curve25519-hkdf-sha256\"],"
+        "\"message_authentication_codes\":[\"hkdf-hmac-sha256.v2\"],\"method\":\"m.sas.v1\","
+        "\"short_authentication_string\":[\"decimal\",\"emoji\"],\"transaction_id\":\"" +
+        txn_id_ + "\"}";
+    phase_ = sas_phase::started;
+    return start_canonical_json_;
+  }
+
+  // Responder accepts start event, generates ephemeral key, and returns SHA-256 commitment.
+  [[nodiscard]] std::string accept_as_responder(std::string txn_id, std::string local_user,
+                                                std::string local_device, std::string peer_user,
+                                                std::string peer_device,
+                                                std::string start_canonical_json) {
+    txn_id_ = std::move(txn_id);
+    local_user_ = std::move(local_user);
+    local_device_ = std::move(local_device);
+    peer_user_ = std::move(peer_user);
+    peer_device_ = std::move(peer_device);
+    is_initiator_ = false;
+    ephemeral_ = generate_x25519_keypair();
+    start_canonical_json_ = std::move(start_canonical_json);
+    const std::string pub_b64 = base64_encode(ephemeral_.public_key, false);
+    commitment_b64_ = compute_commitment(pub_b64, start_canonical_json_);
+    phase_ = sas_phase::accepted;
+    return commitment_b64_;
+  }
+
+  // Initiator receives responder's commitment and returns initiator's ephemeral public key.
+  [[nodiscard]] std::optional<std::string> on_accept(std::string commitment_b64) {
+    if (!is_initiator_ || phase_ != sas_phase::started || commitment_b64.empty())
+      return std::nullopt;
+    commitment_b64_ = std::move(commitment_b64);
+    phase_ = sas_phase::accepted;
+    return base64_encode(ephemeral_.public_key, false);
+  }
+
+  // Receive peer's ephemeral Curve25519 key, verify commitment (if initiator), and derive SAS.
+  // Returns our own ephemeral public key (needed by responder to send back to initiator).
+  [[nodiscard]] std::optional<std::string> on_peer_key(std::string_view peer_pub_b64) {
+    if (phase_ != sas_phase::accepted)
+      return std::nullopt;
+    if (is_initiator_) {
+      const std::string expected = compute_commitment(peer_pub_b64, start_canonical_json_);
+      const std::span<const std::uint8_t> a(
+          reinterpret_cast<const std::uint8_t *>(expected.data()), expected.size());
+      const std::span<const std::uint8_t> b(
+          reinterpret_cast<const std::uint8_t *>(commitment_b64_.data()), commitment_b64_.size());
+      if (!constant_time_equal(a, b)) {
+        phase_ = sas_phase::cancelled;
+        return std::nullopt;
+      }
+    }
+    const auto decoded = base64_decode(peer_pub_b64);
+    if (!decoded || decoded->size() != 32u) {
+      phase_ = sas_phase::cancelled;
+      return std::nullopt;
+    }
+    std::copy_n(decoded->data(), 32, peer_pub_.data());
+    const auto shared = x25519_ecdh(ephemeral_.secret, peer_pub_);
+    if (!shared) {
+      phase_ = sas_phase::cancelled;
+      return std::nullopt;
+    }
+    shared_secret_ = *shared;
+    const std::string local_pub_b64 = base64_encode(ephemeral_.public_key, false);
+    const std::string init_u = is_initiator_ ? local_user_ : peer_user_;
+    const std::string init_d = is_initiator_ ? local_device_ : peer_device_;
+    const std::string init_k = is_initiator_ ? local_pub_b64 : std::string(peer_pub_b64);
+    const std::string resp_u = is_initiator_ ? peer_user_ : local_user_;
+    const std::string resp_d = is_initiator_ ? peer_device_ : local_device_;
+    const std::string resp_k = is_initiator_ ? std::string(peer_pub_b64) : local_pub_b64;
+    const std::string sas_info = "MATRIX_KEY_VERIFICATION_SAS|" + init_u + "|" + init_d + "|" +
+                                 init_k + "|" + resp_u + "|" + resp_d + "|" + resp_k + "|" +
+                                 txn_id_;
+    sas_ = derive_sas(shared_secret_, sas_info);
+    phase_ = sas_phase::key_exchanged;
+    return local_pub_b64;
+  }
+
+  // Compute m.key.verification.mac tags for our Ed25519 device key.
+  [[nodiscard]] std::optional<sas_mac_pair> compute_local_mac(
+      std::string_view local_ed25519_b64) const {
+    if (phase_ != sas_phase::key_exchanged && phase_ != sas_phase::done)
+      return std::nullopt;
+    const std::string base_info = "MATRIX_KEY_VERIFICATION_MAC" + local_user_ + local_device_ +
+                                  peer_user_ + peer_device_ + txn_id_;
+    const std::string key_id = "ed25519:" + local_device_;
+    return sas_mac_pair{
+        compute_sas_mac_v2(shared_secret_, base_info + key_id, local_ed25519_b64),
+        compute_sas_mac_v2(shared_secret_, base_info + "KEY_IDS", key_id),
+    };
+  }
+
+  // Verify peer's m.key.verification.mac tags in constant time and finalize verification.
+  [[nodiscard]] bool verify_peer_mac(std::string_view peer_ed25519_b64,
+                                     const sas_mac_pair &peer_mac) {
+    if (phase_ != sas_phase::key_exchanged)
+      return false;
+    const std::string base_info = "MATRIX_KEY_VERIFICATION_MAC" + peer_user_ + peer_device_ +
+                                  local_user_ + local_device_ + txn_id_;
+    const std::string key_id = "ed25519:" + peer_device_;
+    const std::string exp_dev =
+        compute_sas_mac_v2(shared_secret_, base_info + key_id, peer_ed25519_b64);
+    const std::string exp_ids = compute_sas_mac_v2(shared_secret_, base_info + "KEY_IDS", key_id);
+
+    auto eq_str = [](std::string_view x, std::string_view y) {
+      return constant_time_equal(
+          std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(x.data()), x.size()),
+          std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(y.data()),
+                                        y.size()));
+    };
+    if (!eq_str(exp_dev, peer_mac.device_key_mac) || !eq_str(exp_ids, peer_mac.keys_mac)) {
+      phase_ = sas_phase::cancelled;
+      return false;
+    }
+    phase_ = sas_phase::done;
+    return true;
+  }
+
+  [[nodiscard]] sas_phase phase() const noexcept { return phase_; }
+  [[nodiscard]] const sas_result &sas() const noexcept { return sas_; }
+  [[nodiscard]] const std::string &transaction_id() const noexcept { return txn_id_; }
+
+ private:
+  [[nodiscard]] static std::string compute_commitment(std::string_view pub_b64,
+                                                      std::string_view start_json) {
+    std::string combined;
+    combined.reserve(pub_b64.size() + start_json.size());
+    combined.append(pub_b64);
+    combined.append(start_json);
+    const auto h = sha256(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(combined.data()), combined.size()));
+    return base64_encode(h, false);
+  }
+
+  std::string txn_id_;
+  std::string local_user_;
+  std::string local_device_;
+  std::string peer_user_;
+  std::string peer_device_;
+  std::string start_canonical_json_;
+  std::string commitment_b64_;
+  bool is_initiator_ = false;
+  x25519_keypair ephemeral_{};
+  key32 peer_pub_{};
+  key32 shared_secret_{};
+  sas_result sas_{};
+  sas_phase phase_ = sas_phase::idle;
+};
+
+// ---------------------------------------------------------------------------
 // Cross-Signing Bundle (MSK, SSK, USK) and Trust Chain Verification
 // ---------------------------------------------------------------------------
 

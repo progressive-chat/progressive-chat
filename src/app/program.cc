@@ -32,6 +32,7 @@ import pchat.agent.protocols;
 import pchat.agent.executor;
 import pchat.agent.remote;
 import pchat.agent.swarm;
+import pchat.agent.scheduler;
 import pchat.proto.matrix.client;
 import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
@@ -94,6 +95,11 @@ class program {
     drain_worker_events();
     drain_requests();
     const core::moment now = now_ms();
+    for (const auto &job : rt_.scheduler.tick(now)) {
+      append_system_notice(job.target_room,
+                           "Hermes cron [" + job.name + " #" + std::to_string(job.runs_completed) +
+                               "]: " + job.prompt);
+    }
     if (rt_.should_poll_autosync(now)) {
       rt_.autosync_in_flight = true;
       rt_.last_autosync_ms = now;
@@ -523,7 +529,8 @@ class program {
         worker_.enqueue(runtime::cmd_agent_prompt{
             msg.room, reply_id, rt_.provider, rt_.agent_cfg, std::move(turns), rt_.proxy,
             rt_.executor.workspace(), true,
-            (room && room->protocol != core::protocol_kind::agent), rt_.mcp_servers});
+            (room && room->protocol != core::protocol_kind::agent), rt_.mcp_servers,
+            rt_.lsp_servers});
       } else {
         meta.thinking_ms = 320;
         reply.body = "Queued under " + meta.harness_profile +

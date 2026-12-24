@@ -114,6 +114,54 @@ struct egress_audit_entry {
   return req;
 }
 
+// Local LLM auto-discovery (OpenAI /v1/models and Ollama /api/tags).
+[[nodiscard]] inline net::http_request build_openai_models_request(std::string_view base_url,
+                                                                   std::string_view api_key = {}) {
+  std::string base(base_url);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/v1/models";
+  req.timeout_ms = 5'000;
+  if (!api_key.empty())
+    req.headers.push_back({"Authorization", "Bearer " + std::string(api_key)});
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_ollama_tags_request(std::string_view base_url) {
+  std::string base(base_url);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/api/tags";
+  req.timeout_ms = 5'000;
+  return req;
+}
+
+[[nodiscard]] inline std::vector<std::string> parse_discovered_models(std::string_view raw_json) {
+  std::vector<std::string> out;
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  if (const json::value *data = doc->find("data"); data && data->is_array()) {
+    for (const auto &item : *data->as_array()) {
+      const auto id = item.string_at("id", "");
+      if (!id.empty())
+        out.emplace_back(id);
+    }
+  }
+  if (const json::value *models = doc->find("models"); models && models->is_array()) {
+    for (const auto &item : *models->as_array()) {
+      const auto name = item.string_at("name", item.string_at("model", ""));
+      if (!name.empty())
+        out.emplace_back(name);
+    }
+  }
+  return out;
+}
+
 struct assembled_tool_call {
   std::string id;
   std::string name;
