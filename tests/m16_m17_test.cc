@@ -211,6 +211,10 @@ extern "C++" int main() {
       (void)::send(c, banner.data(), static_cast<int>(banner.size()), 0);
       (void)::send(c, reinterpret_cast<const char *>(kex_pkt.data()),
                    static_cast<int>(kex_pkt.size()), 0);
+      // Drain remaining client bytes before close so BSD/macOS TCP does not emit RST.
+      char drain[256];
+      while (::recv(c, drain, sizeof(drain), 0) > 0) {
+      }
       close_native(c);
     });
 
