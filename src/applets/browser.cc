@@ -7,6 +7,7 @@ export module pchat.applets.browser;
 
 import std;
 import pchat.core.types;
+import pchat.core.json;
 import pchat.net.url;
 import pchat.net.http;
 
@@ -21,6 +22,7 @@ struct parsed_page {
   std::string url;
   std::string title;
   std::vector<std::string> paragraphs;
+  std::vector<std::uint8_t> paragraph_levels;  // 0=p, 1=h1, 2=h2, 3=h3, 4=li
   std::vector<page_link> links;
   std::size_t raw_bytes = 0;
   bool is_https = false;
@@ -122,6 +124,7 @@ namespace detail {
   page.is_https = url.starts_with("https://");
 
   std::string current_para;
+  std::uint8_t current_level = 0;
   std::string current_link_href;
   std::string current_link_text;
   bool in_title = false;
@@ -131,8 +134,11 @@ namespace detail {
   auto flush_para = [&] {
     std::string clean = detail::collapse_ws(detail::decode_html_entities(current_para));
     current_para.clear();
-    if (!clean.empty() && page.paragraphs.size() < 48)
+    if (!clean.empty() && page.paragraphs.size() < 48) {
       page.paragraphs.push_back(std::move(clean));
+      page.paragraph_levels.push_back(current_level);
+    }
+    current_level = 0;
   };
 
   std::size_t i = 0;
@@ -168,6 +174,16 @@ namespace detail {
       if (tag == "p" || tag == "div" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "li" ||
           tag == "br" || tag == "article" || tag == "section") {
         flush_para();
+        if (!closing) {
+          if (tag == "h1")
+            current_level = 1;
+          else if (tag == "h2")
+            current_level = 2;
+          else if (tag == "h3")
+            current_level = 3;
+          else if (tag == "li")
+            current_level = 4;
+        }
       }
       if (tag == "a") {
         if (!closing) {
@@ -214,6 +230,42 @@ namespace detail {
   if (page.title.empty())
     page.title = page.url;
   return page;
+}
+
+// Render a parsed_page into clean Markdown for Reader Mode without any JS engine.
+[[nodiscard]] inline std::string render_reader_markdown(const parsed_page &page,
+                                                        std::size_t max_chars = 4096) {
+  std::string out;
+  out += "# " + (page.title.empty() ? page.url : page.title) + "\n";
+  if (!page.url.empty())
+    out += "> Source: " + page.url + "\n\n";
+  for (std::size_t i = 0; i < page.paragraphs.size(); ++i) {
+    const std::uint8_t lvl = i < page.paragraph_levels.size() ? page.paragraph_levels[i] : 0u;
+    if (lvl == 1u)
+      out += "# " + page.paragraphs[i] + "\n\n";
+    else if (lvl == 2u)
+      out += "## " + page.paragraphs[i] + "\n\n";
+    else if (lvl == 3u)
+      out += "### " + page.paragraphs[i] + "\n\n";
+    else if (lvl == 4u)
+      out += "- " + page.paragraphs[i] + "\n";
+    else
+      out += page.paragraphs[i] + "\n\n";
+    if (out.size() >= max_chars)
+      break;
+  }
+  if (!page.links.empty() && out.size() < max_chars) {
+    out += "\n## Links\n";
+    for (std::size_t i = 0; i < page.links.size() && i < 16u; ++i) {
+      out += std::to_string(i + 1u) + ". [" + page.links[i].text + "](" + page.links[i].url +
+             ")\n";
+      if (out.size() >= max_chars)
+        break;
+    }
+  }
+  if (out.size() > max_chars && max_chars > 3u)
+    out = out.substr(0, max_chars - 3u) + "...";
+  return out;
 }
 
 struct browser_tab {
@@ -365,6 +417,95 @@ class browser_controller {
   [[nodiscard]] std::size_t active_tab_index() const noexcept { return active_tab_; }
   [[nodiscard]] const std::vector<std::string> &bookmarks() const noexcept { return bookmarks_; }
   void set_bookmarks(std::vector<std::string> bms) { bookmarks_ = std::move(bms); }
+
+  [[nodiscard]] std::string active_reader_markdown(std::size_t max_chars = 4096) const {
+    const auto *t = active_tab();
+    if (!t)
+      return {};
+    return render_reader_markdown(t->page, max_chars);
+  }
+
+  [[nodiscard]] std::string history_summary() const {
+    const auto *t = active_tab();
+    if (!t || t->history.empty())
+      return "Browser history: empty";
+    std::string out = "Browser history (" + std::to_string(t->history.size()) + " entries):";
+    for (std::size_t i = 0; i < t->history.size(); ++i) {
+      out += (i == t->history_index ? " [*" : " [") + std::to_string(i) + ":" + t->history[i] +
+             "]";
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::string tabs_summary() const {
+    std::string out = "Browser tabs (" + std::to_string(tabs_.size()) + "):";
+    for (std::size_t i = 0; i < tabs_.size(); ++i) {
+      out += (i == active_tab_ ? " [*" : " [") + std::to_string(i) + ":" + tabs_[i].url + "]";
+    }
+    return out;
+  }
+
+  // Persist multi-tab URLs, titles, and back/forward history stacks for PCV1 Vault v4.
+  [[nodiscard]] std::string serialize_tabs_json() const {
+    core::json::object root;
+    root.insert_or_assign("active_tab",
+                          core::json::value(static_cast<std::int64_t>(active_tab_)));
+    core::json::array tarr;
+    for (const auto &t : tabs_) {
+      core::json::object to;
+      to.insert_or_assign("url", core::json::value(t.url));
+      to.insert_or_assign("title", core::json::value(t.title));
+      to.insert_or_assign("history_index",
+                          core::json::value(static_cast<std::int64_t>(t.history_index)));
+      core::json::array harr;
+      for (const auto &h : t.history)
+        harr.emplace_back(h);
+      to.insert_or_assign("history", core::json::value(std::move(harr)));
+      tarr.emplace_back(std::move(to));
+    }
+    root.insert_or_assign("tabs", core::json::value(std::move(tarr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  bool restore_tabs_json(std::string_view raw) {
+    auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_object())
+      return false;
+    const auto *tarr = doc->find("tabs");
+    if (!tarr || !tarr->is_array() || tarr->as_array()->empty())
+      return false;
+    std::vector<browser_tab> loaded;
+    for (const auto &v : *tarr->as_array()) {
+      if (!v.is_object())
+        continue;
+      browser_tab tab;
+      tab.url = std::string(v.string_at("url", "about:progressive"));
+      tab.title = std::string(v.string_at("title", tab.url));
+      if (const auto *harr = v.find("history"); harr && harr->is_array()) {
+        for (const auto &h : *harr->as_array())
+          if (h.is_string() && !h.as_string().empty())
+            tab.history.emplace_back(h.as_string());
+      }
+      if (tab.history.empty())
+        tab.history.push_back(tab.url);
+      const auto hi = std::max<std::int64_t>(0, v.int_at("history_index", 0));
+      tab.history_index = std::min<std::size_t>(static_cast<std::size_t>(hi), tab.history.size() - 1);
+      if (tab.url == "about:progressive") {
+        populate_start_page(tab);
+      } else {
+        tab.page.url = tab.url;
+        tab.page.title = tab.title;
+        tab.page.is_https = tab.url.starts_with("https://");
+      }
+      loaded.push_back(std::move(tab));
+    }
+    if (loaded.empty())
+      return false;
+    tabs_ = std::move(loaded);
+    const auto ai = std::max<std::int64_t>(0, doc->int_at("active_tab", 0));
+    active_tab_ = std::min<std::size_t>(static_cast<std::size_t>(ai), tabs_.size() - 1);
+    return true;
+  }
 
  private:
   std::vector<browser_tab> tabs_;

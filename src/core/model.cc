@@ -233,6 +233,17 @@ struct pending_invite {
   bool is_direct = false;
 };
 
+struct thread_summary {
+  thread_id root_event_id;
+  std::string root_preview;
+  std::string root_sender;
+  std::string latest_reply_preview;
+  std::string latest_reply_sender;
+  moment latest_ts = 0;
+  std::size_t reply_count = 0;
+  std::set<std::string, std::less<>> participants;
+};
+
 struct chat_store {
   std::vector<account_profile> accounts;
   std::vector<space_node> spaces;
@@ -242,6 +253,7 @@ struct chat_store {
   std::map<std::string, std::string, std::less<>> drafts;
   std::vector<timeline_event> offline_outbox;
   std::optional<room_id> active_room;
+  std::optional<thread_id> active_thread;
   std::optional<space_id> active_space;
   std::optional<account_id> active_account_filter;
   moment last_list_refresh_ts = 0;
@@ -321,6 +333,89 @@ struct chat_store {
       std::string_view rid) const noexcept {
     auto it = timelines.find(rid);
     return it == timelines.end() ? nullptr : &it->second;
+  }
+
+  void set_draft(std::string_view rid, std::string text) {
+    if (rid.empty())
+      return;
+    if (text.empty())
+      drafts.erase(std::string(rid));
+    else
+      drafts.insert_or_assign(std::string(rid), std::move(text));
+    if (auto *r = find_room(rid))
+      r->has_draft = drafts.contains(rid);
+  }
+
+  [[nodiscard]] std::string_view draft_of(std::string_view rid) const noexcept {
+    if (auto it = drafts.find(rid); it != drafts.end())
+      return it->second;
+    return {};
+  }
+
+  // Index all MSC3440 threads in a room sorted by most recent activity.
+  [[nodiscard]] std::vector<thread_summary> list_threads(std::string_view rid) const {
+    const auto *tl = timeline_of(rid);
+    if (!tl)
+      return {};
+    std::map<std::string, const timeline_event *, std::less<>> by_id;
+    for (const auto &ev : *tl)
+      if (!ev.id.empty())
+        by_id.insert_or_assign(ev.id.value, &ev);
+
+    std::map<std::string, thread_summary, std::less<>> index;
+    for (const auto &ev : *tl) {
+      if (!ev.thread_root || ev.thread_root->empty())
+        continue;
+      const std::string &root_id = ev.thread_root->value;
+      auto &sum = index[root_id];
+      if (sum.root_event_id.empty()) {
+        sum.root_event_id = *ev.thread_root;
+        if (auto rit = by_id.find(root_id); rit != by_id.end()) {
+          sum.root_preview = rit->second->body;
+          sum.root_sender = rit->second->sender_display_name.empty()
+                                ? rit->second->sender.value
+                                : rit->second->sender_display_name;
+          sum.latest_ts = rit->second->origin_server_ts;
+          if (!rit->second->sender.empty())
+            sum.participants.insert(rit->second->sender.value);
+        }
+      }
+      ++sum.reply_count;
+      if (!ev.sender.empty())
+        sum.participants.insert(ev.sender.value);
+      if (ev.origin_server_ts >= sum.latest_ts) {
+        sum.latest_ts = ev.origin_server_ts;
+        sum.latest_reply_preview = ev.kind == message_kind::redacted ? "Message redacted" : ev.body;
+        sum.latest_reply_sender =
+            ev.sender_display_name.empty() ? ev.sender.value : ev.sender_display_name;
+      }
+    }
+    std::vector<thread_summary> out;
+    out.reserve(index.size());
+    for (auto &[_, ts] : index)
+      out.push_back(std::move(ts));
+    std::ranges::sort(out, [](const thread_summary &a, const thread_summary &b) {
+      if (a.latest_ts != b.latest_ts)
+        return a.latest_ts > b.latest_ts;
+      return a.root_event_id.value < b.root_event_id.value;
+    });
+    return out;
+  }
+
+  // Return root event (if present) + all replies belonging to an MSC3440 thread.
+  [[nodiscard]] std::vector<const timeline_event *> thread_events(
+      std::string_view rid, std::string_view root_event_id) const {
+    const auto *tl = timeline_of(rid);
+    if (!tl || root_event_id.empty())
+      return {};
+    std::vector<const timeline_event *> out;
+    for (const auto &ev : *tl) {
+      if (ev.id.value == root_event_id ||
+          (ev.thread_root && ev.thread_root->value == root_event_id)) {
+        out.push_back(&ev);
+      }
+    }
+    return out;
   }
 
   void append_event(timeline_event ev) {

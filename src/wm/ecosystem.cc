@@ -43,6 +43,46 @@ struct ipc_response {
   std::string error;
 };
 
+// Milestone 44: Bi-directional JSON-RPC 2.0 Ecosystem IPC notification envelope
+// (e.g. chat.open_url_in_browser, browser.share_to_room, radio.share_now_playing).
+struct ipc_event {
+  std::string source_applet;
+  std::string target_applet;
+  std::string method;
+  std::string params_json = "{}";
+};
+
+[[nodiscard]] inline std::string encode_ipc_event(const ipc_event &ev) {
+  json::object root;
+  root.insert_or_assign("jsonrpc", json::value("2.0"));
+  root.insert_or_assign("abi", json::value(static_cast<std::int64_t>(kExpectedAbiVersion)));
+  root.insert_or_assign("source", json::value(ev.source_applet));
+  root.insert_or_assign("target", json::value(ev.target_applet));
+  root.insert_or_assign("method", json::value(ev.method));
+  if (auto p = json::parse(ev.params_json.empty() ? "{}" : ev.params_json))
+    root.insert_or_assign("params", std::move(*p));
+  else
+    root.insert_or_assign("params", json::value(json::object{}));
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+[[nodiscard]] inline std::optional<ipc_event> decode_ipc_event(std::string_view raw) {
+  auto doc = json::parse(raw);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  if (doc->string_at("jsonrpc", "") != "2.0")
+    return std::nullopt;
+  ipc_event ev;
+  ev.source_applet = std::string(doc->string_at("source", ""));
+  ev.target_applet = std::string(doc->string_at("target", ""));
+  ev.method = std::string(doc->string_at("method", ""));
+  if (const auto *p = doc->find("params"))
+    ev.params_json = json::dump_canonical(*p);
+  if (ev.method.empty())
+    return std::nullopt;
+  return ev;
+}
+
 // Encode a JSON-RPC 2.0 ecosystem IPC message for standalone Progressive processes.
 [[nodiscard]] inline std::string encode_ipc_request(const ipc_request &req) {
   json::object root;
@@ -232,6 +272,33 @@ class ecosystem_host {
     return c_applets_.size() + ipc_applets_.size();
   }
 
+  // Bi-directional event bus connecting Progressive Chat, Radio, and Browser applets.
+  void post_event(ipc_event ev) {
+    event_log_.push_back(std::move(ev));
+    if (event_log_.size() > 128u)
+      event_log_.erase(event_log_.begin());
+  }
+
+  [[nodiscard]] std::vector<ipc_event> drain_events() {
+    std::vector<ipc_event> out;
+    out.swap(event_log_);
+    return out;
+  }
+
+  [[nodiscard]] const std::vector<ipc_event> &pending_events() const noexcept { return event_log_; }
+  [[nodiscard]] std::size_t pending_event_count() const noexcept { return event_log_.size(); }
+
+  [[nodiscard]] std::string events_summary() const {
+    if (event_log_.empty())
+      return "Ecosystem IPC event bus: 0 queued event(s).";
+    std::string out = "Ecosystem IPC events (" + std::to_string(event_log_.size()) + "):";
+    const std::size_t start = event_log_.size() > 6u ? event_log_.size() - 6u : 0u;
+    for (std::size_t i = start; i < event_log_.size(); ++i)
+      out += " " + event_log_[i].source_applet + "->" + event_log_[i].target_applet + ":" +
+             event_log_[i].method;
+    return out;
+  }
+
   [[nodiscard]] std::string list_summary() const {
     std::string out = "Ecosystem host (ABI v" + std::to_string(kExpectedAbiVersion) + ", " +
                       std::to_string(mounted_count()) + " applet(s)):";
@@ -257,6 +324,7 @@ class ecosystem_host {
   std::map<std::string, ipc_slot, std::less<>> ipc_applets_;
   theme_tokens last_theme_{};
   std::int64_t next_rpc_id_ = 1;
+  std::vector<ipc_event> event_log_;
 };
 
 }  // namespace pchat::wm::ecosystem

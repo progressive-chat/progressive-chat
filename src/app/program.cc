@@ -115,6 +115,10 @@ class program {
                            "Hermes cron [" + job.name + " #" + std::to_string(job.runs_completed) +
                                "]: " + job.prompt);
     }
+    if (rt_.outbox.size() > 0 &&
+        (rt_.matrix.connected || worker_.irc_live_connected() || worker_.xmpp_live_connected())) {
+      (void)rt_.flush_due_outbox(store_, worker_, now, false);
+    }
     if (rt_.should_poll_autosync(now)) {
       rt_.autosync_in_flight = true;
       rt_.last_autosync_ms = now;
@@ -228,6 +232,7 @@ class program {
                   rt_.notifications.set_self(lg.result.user.value);
                   rt_.auto_sync_enabled = true;
                   rt_.ensure_e2ee_identity();
+                  (void)rt_.flush_due_outbox(store_, worker_, now_ms(), false);
                   rt_.refresh_banner();
                   append_system_notice(lg.reply_room,
                                        "Logged in to Matrix as " + lg.result.user.value +
@@ -305,7 +310,7 @@ class program {
                         (void)rt_.outbox.acknowledge(sent.txn_id);
                       } else {
                         m.delivery = core::delivery_state::offline_queued;
-                        rt_.outbox.mark_retry(sent.txn_id, now_ms(), 5'000);
+                        (void)rt_.outbox.mark_retry_exponential(sent.txn_id, now_ms());
                       }
                       break;
                     }
@@ -731,9 +736,17 @@ class program {
     const auto *room = store_.find_room(msg.room.value);
 
     // Send live over Matrix when connected and targeting a Matrix room (Megolm E2EE if encrypted).
-    if (rt_.matrix.connected && room && room->protocol == core::protocol_kind::matrix) {
-      (void)rt_.outbox.enqueue({txn_id, msg.room, msg.text, ts, 0, ts});
+    if (room && room->protocol == core::protocol_kind::matrix && !(cmd && cmd->name == "agent")) {
+      (void)rt_.outbox.enqueue({txn_id, msg.room, msg.text, ts, 0, ts, core::protocol_kind::matrix,
+                                local_id, store_.active_thread});
       rt_.refresh_banner();
+      if (!rt_.matrix.connected) {
+        if (auto it = store_.timelines.find(msg.room.value);
+            it != store_.timelines.end() && !it->second.empty()) {
+          it->second.back().delivery = core::delivery_state::offline_queued;
+        }
+        return;
+      }
       runtime::cmd_matrix_send send_cmd{msg.room, local_id, txn_id, msg.text, rt_.matrix,
                                         rt_.proxy, false, {}};
       if (room->encryption != core::encryption_state::none && rt_.e2ee_account) {

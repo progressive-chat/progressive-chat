@@ -103,6 +103,9 @@ struct queued_outbound {
   core::moment created_local_ts = 0;
   std::uint32_t attempts = 0;
   core::moment next_retry_ts = 0;
+  core::protocol_kind protocol = core::protocol_kind::matrix;
+  std::string local_event_id;
+  std::optional<core::thread_id> thread_root;
 };
 
 class outbox_queue {
@@ -133,13 +136,79 @@ class outbox_queue {
     }
   }
 
+  // Exponential backoff retry schedule: base * 2^(attempts-1), capped at max_backoff_ms.
+  [[nodiscard]] std::int64_t mark_retry_exponential(std::string_view txn_id, core::moment now_ms,
+                                                    std::int64_t base_backoff_ms = 2'000,
+                                                    std::int64_t max_backoff_ms = 60'000) {
+    for (auto &it : items_) {
+      if (it.txn_id == txn_id) {
+        ++it.attempts;
+        const std::uint32_t shift = std::min<std::uint32_t>(it.attempts - 1u, 5u);
+        const std::int64_t delay = std::min(max_backoff_ms, base_backoff_ms << shift);
+        it.next_retry_ts = now_ms + delay;
+        return delay;
+      }
+    }
+    return 0;
+  }
+
   bool acknowledge(std::string_view txn_id) {
     const auto old_size = items_.size();
     std::erase_if(items_, [&](const queued_outbound &it) { return it.txn_id == txn_id; });
     return items_.size() < old_size;
   }
 
+  void clear() noexcept { items_.clear(); }
+
+  [[nodiscard]] const std::vector<queued_outbound> &items() const noexcept { return items_; }
   [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::array arr;
+    for (const auto &it : items_) {
+      core::json::object obj;
+      obj.insert_or_assign("txn_id", core::json::value(it.txn_id));
+      obj.insert_or_assign("room", core::json::value(it.room.value));
+      obj.insert_or_assign("body", core::json::value(it.body));
+      obj.insert_or_assign("created_local_ts", core::json::value(it.created_local_ts));
+      obj.insert_or_assign("attempts", core::json::value(static_cast<std::int64_t>(it.attempts)));
+      obj.insert_or_assign("next_retry_ts", core::json::value(it.next_retry_ts));
+      obj.insert_or_assign("protocol", core::json::value(static_cast<std::int64_t>(it.protocol)));
+      if (!it.local_event_id.empty())
+        obj.insert_or_assign("local_event_id", core::json::value(it.local_event_id));
+      if (it.thread_root && !it.thread_root->empty())
+        obj.insert_or_assign("thread_root", core::json::value(it.thread_root->value));
+      arr.emplace_back(std::move(obj));
+    }
+    return core::json::dump_canonical(core::json::value(std::move(arr)));
+  }
+
+  bool restore_json(std::string_view raw) {
+    auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_array())
+      return false;
+    items_.clear();
+    for (const auto &v : *doc->as_array()) {
+      if (!v.is_object())
+        continue;
+      queued_outbound q;
+      q.txn_id = std::string(v.string_at("txn_id", ""));
+      q.room = core::room_id{std::string(v.string_at("room", ""))};
+      q.body = std::string(v.string_at("body", ""));
+      if (q.txn_id.empty() || q.room.empty())
+        continue;
+      q.created_local_ts = v.int_at("created_local_ts", 0);
+      q.attempts = static_cast<std::uint32_t>(std::max<std::int64_t>(0, v.int_at("attempts", 0)));
+      q.next_retry_ts = v.int_at("next_retry_ts", 0);
+      q.protocol = static_cast<core::protocol_kind>(
+          std::clamp<std::int64_t>(v.int_at("protocol", 0), 0, 3));
+      q.local_event_id = std::string(v.string_at("local_event_id", ""));
+      if (const std::string_view tr = v.string_at("thread_root", ""); !tr.empty())
+        q.thread_root = core::thread_id{std::string(tr)};
+      (void)enqueue(std::move(q));
+    }
+    return true;
+  }
 
  private:
   std::vector<queued_outbound> items_;
@@ -311,6 +380,9 @@ struct workspace_snapshot {
   std::string active_room_id;
   bool session_autosave = false;
   std::string session_vault_path;
+  // Milestone 43 & 44 (Vault v4 extensions): persistent offline outbox & browser multi-tab history.
+  std::string outbox_json;
+  std::string browser_tabs_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -361,6 +433,8 @@ struct workspace_snapshot {
   root.insert_or_assign("active_room_id", core::json::value(s.active_room_id));
   root.insert_or_assign("session_autosave", core::json::value(s.session_autosave));
   root.insert_or_assign("session_vault_path", core::json::value(s.session_vault_path));
+  root.insert_or_assign("outbox_json", core::json::value(s.outbox_json));
+  root.insert_or_assign("browser_tabs_json", core::json::value(s.browser_tabs_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -417,6 +491,8 @@ struct workspace_snapshot {
   s.active_room_id = std::string(doc->string_at("active_room_id", ""));
   s.session_autosave = doc->bool_at("session_autosave", false);
   s.session_vault_path = std::string(doc->string_at("session_vault_path", ""));
+  s.outbox_json = std::string(doc->string_at("outbox_json", ""));
+  s.browser_tabs_json = std::string(doc->string_at("browser_tabs_json", ""));
   return s;
 }
 
@@ -637,7 +713,7 @@ class device_trust_store {
                                                         const core::chat_store &store,
                                                         std::string_view passphrase) {
   core::json::object root;
-  root.insert_or_assign("schema", core::json::value(1));
+  root.insert_or_assign("schema", core::json::value(2));
   core::json::array rooms_arr;
   for (const auto &r : store.rooms) {
     core::json::object ro;
@@ -660,13 +736,25 @@ class device_trust_store {
       eo.insert_or_assign("kind", core::json::value(static_cast<std::int64_t>(ev.kind)));
       eo.insert_or_assign("body", core::json::value(ev.body));
       eo.insert_or_assign("ts", core::json::value(ev.origin_server_ts));
+      eo.insert_or_assign("local_ts", core::json::value(ev.local_backdate_ts));
+      eo.insert_or_assign("delivery", core::json::value(static_cast<std::int64_t>(ev.delivery)));
       eo.insert_or_assign("outgoing", core::json::value(ev.outgoing));
       eo.insert_or_assign("encrypted", core::json::value(ev.encrypted));
+      if (ev.reply_to && !ev.reply_to->empty())
+        eo.insert_or_assign("reply_to", core::json::value(ev.reply_to->value));
+      if (ev.thread_root && !ev.thread_root->empty())
+        eo.insert_or_assign("thread_root", core::json::value(ev.thread_root->value));
       earr.emplace_back(std::move(eo));
     }
     tls.insert_or_assign(rid, core::json::value(std::move(earr)));
   }
   root.insert_or_assign("timelines", core::json::value(std::move(tls)));
+
+  core::json::object drafts_obj;
+  for (const auto &[rid, txt] : store.drafts)
+    if (!txt.empty())
+      drafts_obj.insert_or_assign(rid, core::json::value(txt));
+  root.insert_or_assign("drafts", core::json::value(std::move(drafts_obj)));
 
   const std::string plain = core::json::dump_canonical(core::json::value(std::move(root)));
   std::array<std::uint8_t, 16> salt{};
@@ -750,11 +838,24 @@ class device_trust_store {
             std::clamp<std::int64_t>(eo.int_at("kind", 0), 0, 10));
         ev.body = std::string(eo.string_at("body", ""));
         ev.origin_server_ts = eo.int_at("ts", 0);
+        ev.local_backdate_ts = eo.int_at("local_ts", 0);
+        ev.delivery = static_cast<core::delivery_state>(
+            std::clamp<std::int64_t>(eo.int_at("delivery", 0), 0, 4));
         ev.outgoing = eo.bool_at("outgoing", false);
         ev.encrypted = eo.bool_at("encrypted", false);
+        if (const std::string_view rp = eo.string_at("reply_to", ""); !rp.empty())
+          ev.reply_to = core::event_id{std::string(rp)};
+        if (const std::string_view tr = eo.string_at("thread_root", ""); !tr.empty())
+          ev.thread_root = core::thread_id{std::string(tr)};
         store.append_event(std::move(ev));
         ++restored;
       }
+    }
+  }
+  if (const auto *dr = doc->find("drafts"); dr && dr->is_object()) {
+    for (const auto &[rid, val] : *dr->as_object()) {
+      if (val.is_string() && !val.as_string().empty())
+        store.set_draft(rid, std::string(val.as_string()));
     }
   }
   return restored;
