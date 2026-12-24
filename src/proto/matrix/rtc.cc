@@ -12,6 +12,7 @@ import std;
 import pchat.core.types;
 import pchat.core.json;
 import pchat.crypto.primitives;
+import pchat.net.url;
 import pchat.net.http;
 
 export namespace pchat::proto::matrix::rtc {
@@ -143,6 +144,293 @@ struct media_encryption_key {
   json::object root;
   root.insert_or_assign("memberships", json::value(std::move(list)));
   return json::dump_canonical(json::value(std::move(root)));
+}
+
+// ---------------------------------------------------------------------------
+// SFrame E2EE Authenticated Media Frame Encryption (AES-256-CTR + HMAC-SHA256)
+// ---------------------------------------------------------------------------
+
+struct sframe_header {
+  std::uint32_t key_id = 0;
+  std::uint64_t counter = 0;
+  std::size_t header_bytes = 0;
+};
+
+namespace detail {
+
+inline std::size_t encode_be_min(std::uint64_t v, std::uint8_t out[8]) noexcept {
+  std::size_t len = 1;
+  std::uint64_t tmp = v;
+  while (tmp > 0xFFu && len < 8) {
+    tmp >>= 8;
+    ++len;
+  }
+  for (std::size_t i = 0; i < len; ++i)
+    out[len - 1 - i] = static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFu);
+  return len;
+}
+
+inline std::uint64_t decode_be(const std::uint8_t *p, std::size_t len) noexcept {
+  std::uint64_t v = 0;
+  for (std::size_t i = 0; i < len; ++i)
+    v = (v << 8) | p[i];
+  return v;
+}
+
+struct sframe_derived_keys {
+  std::array<std::uint8_t, 32> enc_key{};
+  std::array<std::uint8_t, 32> auth_key{};
+  std::array<std::uint8_t, 16> base_salt{};
+};
+
+inline sframe_derived_keys derive_sframe_keys(const media_encryption_key &mk) {
+  static constexpr std::array<std::uint8_t, 18> kEncInfo = {
+      'S', 'F', 'r', 'a', 'm', 'e', '_', 'A', 'E', 'S', '2', '5', '6', '_', 'E', 'N', 'C', '1'};
+  static constexpr std::array<std::uint8_t, 19> kAuthInfo = {
+      'S', 'F', 'r', 'a', 'm', 'e', '_', 'H', 'M', 'A', 'C', '2', '5', '6', '_', 'A', 'U', 'T', '1'};
+  static constexpr std::array<std::uint8_t, 16> kSaltInfo = {
+      'S', 'F', 'r', 'a', 'm', 'e', '_', 'I', 'V', '_', 'S', 'A', 'L', 'T', '_', '1'};
+  const auto ek = crypto::hkdf_sha256({}, mk.key, kEncInfo, 32);
+  const auto ak = crypto::hkdf_sha256({}, mk.key, kAuthInfo, 32);
+  const auto sl = crypto::hkdf_sha256({}, mk.key, kSaltInfo, 16);
+  sframe_derived_keys out;
+  std::copy_n(ek.begin(), 32, out.enc_key.begin());
+  std::copy_n(ak.begin(), 32, out.auth_key.begin());
+  std::copy_n(sl.begin(), 16, out.base_salt.begin());
+  return out;
+}
+
+inline std::array<std::uint8_t, 16> make_sframe_iv(const std::array<std::uint8_t, 16> &base_salt,
+                                                   std::uint64_t counter) noexcept {
+  auto iv = base_salt;
+  for (std::size_t i = 0; i < 8; ++i)
+    iv[15 - i] ^= static_cast<std::uint8_t>((counter >> (i * 8)) & 0xFFu);
+  return iv;
+}
+
+}  // namespace detail
+
+// Encrypt a media frame under MatrixRTC SFrame (Header || AES-256-CTR || 128-bit HMAC tag).
+[[nodiscard]] inline crypto::byte_vec sframe_encrypt_frame(
+    const media_encryption_key &mk, std::uint64_t frame_counter,
+    std::span<const std::uint8_t> plaintext) {
+  std::uint8_t kid_buf[8]{};
+  std::uint8_t ctr_buf[8]{};
+  const std::size_t kid_len = detail::encode_be_min(mk.index, kid_buf);
+  const std::size_t ctr_len = detail::encode_be_min(frame_counter, ctr_buf);
+  const std::uint8_t flags =
+      static_cast<std::uint8_t>((((kid_len - 1u) & 0x07u) << 4) | ((ctr_len - 1u) & 0x07u));
+
+  const auto dk = detail::derive_sframe_keys(mk);
+  const auto iv = detail::make_sframe_iv(dk.base_salt, frame_counter);
+  const auto ct = crypto::aes256_ctr_crypt(dk.enc_key, iv, plaintext);
+
+  crypto::byte_vec out;
+  out.reserve(1u + kid_len + ctr_len + ct.size() + 16u);
+  out.push_back(flags);
+  out.insert(out.end(), kid_buf, kid_buf + kid_len);
+  out.insert(out.end(), ctr_buf, ctr_buf + ctr_len);
+  out.insert(out.end(), ct.begin(), ct.end());
+
+  const auto full_mac = crypto::hmac_sha256(dk.auth_key, out);
+  out.insert(out.end(), full_mac.begin(), full_mac.begin() + 16);
+  return out;
+}
+
+[[nodiscard]] inline std::optional<sframe_header> parse_sframe_header(
+    std::span<const std::uint8_t> frame) noexcept {
+  if (frame.size() < 19u)
+    return std::nullopt;
+  const std::uint8_t flags = frame[0];
+  const std::size_t kid_len = static_cast<std::size_t>((flags >> 4) & 0x07u) + 1u;
+  const std::size_t ctr_len = static_cast<std::size_t>(flags & 0x07u) + 1u;
+  if (kid_len > 4u || 1u + kid_len + ctr_len + 16u > frame.size())
+    return std::nullopt;
+  sframe_header hdr;
+  hdr.key_id = static_cast<std::uint32_t>(detail::decode_be(frame.data() + 1, kid_len));
+  hdr.counter = detail::decode_be(frame.data() + 1 + kid_len, ctr_len);
+  hdr.header_bytes = 1u + kid_len + ctr_len;
+  return hdr;
+}
+
+[[nodiscard]] inline std::optional<crypto::byte_vec> sframe_decrypt_frame(
+    const media_encryption_key &mk, std::span<const std::uint8_t> frame) {
+  const auto hdr = parse_sframe_header(frame);
+  if (!hdr || hdr->key_id != mk.index)
+    return std::nullopt;
+  const std::size_t body_and_hdr = frame.size() - 16u;
+  const auto dk = detail::derive_sframe_keys(mk);
+  const auto expected_mac = crypto::hmac_sha256(dk.auth_key, frame.subspan(0, body_and_hdr));
+  if (!crypto::constant_time_equal(std::span<const std::uint8_t>(expected_mac.data(), 16),
+                                   frame.subspan(body_and_hdr, 16))) {
+    return std::nullopt;
+  }
+  const auto iv = detail::make_sframe_iv(dk.base_salt, hdr->counter);
+  const std::span<const std::uint8_t> ct =
+      frame.subspan(hdr->header_bytes, body_and_hdr - hdr->header_bytes);
+  return crypto::aes256_ctr_crypt(dk.enc_key, iv, ct);
+}
+
+// ---------------------------------------------------------------------------
+// WebRTC Unified Plan SDP Offer/Answer & ICE Candidate Codec (RFC 8866/8829)
+// ---------------------------------------------------------------------------
+
+struct ice_candidate {
+  std::string foundation = "1";
+  int component = 1;
+  std::string protocol = "udp";
+  std::uint32_t priority = 2122260223u;
+  std::string address;
+  std::uint16_t port = 0;
+  std::string type = "host";  // host, srflx, relay
+};
+
+struct sdp_session_desc {
+  std::string ice_ufrag;
+  std::string ice_pwd;
+  std::string dtls_fingerprint_sha256;
+  bool has_audio = false;
+  bool has_video = false;
+  std::vector<ice_candidate> candidates;
+};
+
+[[nodiscard]] inline std::string format_ice_candidate(const ice_candidate &c) {
+  return "candidate:" + c.foundation + " " + std::to_string(c.component) + " " + c.protocol + " " +
+         std::to_string(c.priority) + " " + c.address + " " + std::to_string(c.port) + " typ " +
+         c.type;
+}
+
+[[nodiscard]] inline std::optional<ice_candidate> parse_ice_candidate(std::string_view line) {
+  if (line.starts_with("a="))
+    line.remove_prefix(2);
+  if (!line.starts_with("candidate:"))
+    return std::nullopt;
+  line.remove_prefix(10);
+  std::vector<std::string_view> tok;
+  std::size_t pos = 0;
+  while (pos < line.size()) {
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\r' || line[pos] == '\n'))
+      ++pos;
+    if (pos >= line.size())
+      break;
+    const std::size_t start = pos;
+    while (pos < line.size() && line[pos] != ' ' && line[pos] != '\r' && line[pos] != '\n')
+      ++pos;
+    tok.push_back(line.substr(start, pos - start));
+  }
+  if (tok.size() < 8 || tok[6] != "typ")
+    return std::nullopt;
+  ice_candidate c;
+  c.foundation = std::string(tok[0]);
+  (void)std::from_chars(tok[1].data(), tok[1].data() + tok[1].size(), c.component);
+  c.protocol = std::string(tok[2]);
+  (void)std::from_chars(tok[3].data(), tok[3].data() + tok[3].size(), c.priority);
+  c.address = std::string(tok[4]);
+  unsigned int p = 0;
+  auto [ptr, ec] = std::from_chars(tok[5].data(), tok[5].data() + tok[5].size(), p);
+  if (ec != std::errc{} || p == 0 || p > 65535u)
+    return std::nullopt;
+  c.port = static_cast<std::uint16_t>(p);
+  c.type = std::string(tok[7]);
+  return c;
+}
+
+[[nodiscard]] inline std::string build_webrtc_sdp_offer(
+    std::string_view ice_ufrag, std::string_view ice_pwd, std::string_view dtls_fp_sha256,
+    bool audio = true, bool video = true, std::span<const ice_candidate> candidates = {}) {
+  std::string sdp;
+  sdp += "v=0\r\n";
+  sdp += "o=- 424242 2 IN IP4 127.0.0.1\r\n";
+  sdp += "s=ProgressiveChat-MatrixRTC\r\n";
+  sdp += "t=0 0\r\n";
+  if (audio && video)
+    sdp += "a=group:BUNDLE 0 1\r\n";
+  else if (audio || video)
+    sdp += "a=group:BUNDLE 0\r\n";
+  sdp += "a=extmap-allow-mixed\r\n";
+  int mid = 0;
+  auto append_common = [&](int m) {
+    sdp += "c=IN IP4 0.0.0.0\r\n";
+    sdp += "a=rtcp:9 IN IP4 0.0.0.0\r\n";
+    sdp += "a=ice-ufrag:" + std::string(ice_ufrag) + "\r\n";
+    sdp += "a=ice-pwd:" + std::string(ice_pwd) + "\r\n";
+    sdp += "a=fingerprint:sha-256 " + std::string(dtls_fp_sha256) + "\r\n";
+    sdp += "a=setup:actpass\r\n";
+    sdp += "a=mid:" + std::to_string(m) + "\r\n";
+    sdp += "a=rtcp-mux\r\n";
+    for (const auto &c : candidates)
+      sdp += "a=" + format_ice_candidate(c) + "\r\n";
+  };
+  if (audio) {
+    sdp += "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
+    append_common(mid++);
+    sdp += "a=sendrecv\r\n";
+    sdp += "a=rtpmap:111 opus/48000/2\r\n";
+  }
+  if (video) {
+    sdp += "m=video 9 UDP/TLS/RTP/SAVPF 96 98\r\n";
+    append_common(mid++);
+    sdp += "a=sendrecv\r\n";
+    sdp += "a=rtpmap:96 VP8/90000\r\n";
+    sdp += "a=rtpmap:98 H264/90000\r\n";
+  }
+  return sdp;
+}
+
+[[nodiscard]] inline sdp_session_desc parse_webrtc_sdp(std::string_view sdp) {
+  sdp_session_desc out;
+  std::size_t pos = 0;
+  while (pos < sdp.size()) {
+    const std::size_t nl = sdp.find('\n', pos);
+    std::string_view line =
+        nl == std::string_view::npos ? sdp.substr(pos) : sdp.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r')
+      line.remove_suffix(1);
+    if (line.starts_with("m=audio "))
+      out.has_audio = true;
+    else if (line.starts_with("m=video "))
+      out.has_video = true;
+    else if (line.starts_with("a=ice-ufrag:") && out.ice_ufrag.empty())
+      out.ice_ufrag = std::string(line.substr(12));
+    else if (line.starts_with("a=ice-pwd:") && out.ice_pwd.empty())
+      out.ice_pwd = std::string(line.substr(10));
+    else if (line.starts_with("a=fingerprint:sha-256 ") && out.dtls_fingerprint_sha256.empty())
+      out.dtls_fingerprint_sha256 = std::string(line.substr(22));
+    else if (line.starts_with("a=candidate:")) {
+      if (auto c = parse_ice_candidate(line))
+        out.candidates.push_back(std::move(*c));
+    }
+    if (nl == std::string_view::npos)
+      break;
+    pos = nl + 1;
+  }
+  return out;
+}
+
+// Matrix C-S PUT /_matrix/client/v3/rooms/{roomId}/state/org.matrix.msc3401.call.member/{stateKey}
+[[nodiscard]] inline net::http_request build_call_member_state_put_request(
+    std::string_view homeserver, std::string_view access_token, std::string_view room_id,
+    std::string_view state_key, const call_membership &membership) {
+  std::string base(homeserver);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/state/org.matrix.msc3401.call.member/" + net::url_encode(state_key);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = build_call_member_state_json(membership);
+  return req;
+}
+
+[[nodiscard]] inline std::string build_livekit_ws_url(const sfu_credentials &creds) {
+  if (!creds.valid)
+    return {};
+  std::string base = creds.websocket_url;
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  return base + "/rtc?access_token=" + net::url_encode(creds.jwt) + "&auto_subscribe=1&protocol=12";
 }
 
 // Parse MSC3401 state event (`m.call.member` or `org.matrix.msc3401.call.member`).

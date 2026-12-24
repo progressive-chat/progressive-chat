@@ -111,6 +111,12 @@ struct cmd_matrix_send {
   std::string prebuilt_encrypted_body;
 };
 
+struct mcp_server_binding {
+  std::string server_name;
+  std::vector<std::string> argv;
+  std::vector<agent::protocols::mcp_tool_info> tools;
+};
+
 struct cmd_agent_prompt {
   core::room_id room;
   std::string target_event_id;
@@ -121,6 +127,7 @@ struct cmd_agent_prompt {
   std::filesystem::path workspace_root{};
   bool enable_tool_loop = true;
   bool originates_from_human_room = false;
+  std::vector<mcp_server_binding> mcp_servers{};
 };
 
 struct cmd_matrix_oidc {
@@ -212,13 +219,21 @@ struct cmd_stdio_probe {
   std::string root_uri;
 };
 
+struct cmd_ssh_exec {
+  core::room_id reply_room;
+  agent::remote::ssh_config config;
+  crypto::ed25519_keypair client_kp;
+  std::string command;
+  net::proxy_config proxy;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
                                     cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
                                     cmd_codeserver_probe, cmd_radio_stream_probe,
                                     cmd_matrix_sliding_sync, cmd_matrix_media_upload,
-                                    cmd_stdio_probe>;
+                                    cmd_stdio_probe, cmd_ssh_exec>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -493,8 +508,29 @@ class live_worker {
             [this](const cmd_matrix_sliding_sync &c) { do_matrix_sliding_sync(c); },
             [this](const cmd_matrix_media_upload &c) { do_matrix_media_upload(c); },
             [this](const cmd_stdio_probe &c) { do_stdio_probe(c); },
+            [this](const cmd_ssh_exec &c) { do_ssh_exec(c); },
         },
         cmd);
+  }
+
+  void do_ssh_exec(const cmd_ssh_exec &c) {
+    agent::remote::ssh_client_session ssh;
+    if (!ssh.connect_and_authenticate(c.config, c.client_kp, nullptr, c.proxy)) {
+      push_event(ev_notice{c.reply_room,
+                           "SSH exec auth failed (" + c.config.host + "): " + ssh.last_error(),
+                           true});
+      return;
+    }
+    const auto res = ssh.exec_command(c.command);
+    ssh.close();
+    if (!res.ok) {
+      push_event(ev_notice{c.reply_room, "SSH exec failed: " + res.error, true});
+      return;
+    }
+    push_event(ev_notice{c.reply_room,
+                         "SSH [" + c.config.username + "@" + c.config.host + " " +
+                             res.host_fingerprint.substr(0, 22) + "...]: " + res.stdout_text,
+                         false});
   }
 
   void do_stdio_probe(const cmd_stdio_probe &c) {
@@ -888,8 +924,18 @@ class live_worker {
   void do_agent_prompt(const cmd_agent_prompt &c) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::string preamble = agent::build_harness_preamble(c.harness);
-    const auto tools = c.enable_tool_loop ? agent::wire::default_sandbox_tool_definitions()
-                                          : std::vector<agent::wire::tool_definition>{};
+    auto tools = c.enable_tool_loop ? agent::wire::default_sandbox_tool_definitions()
+                                    : std::vector<agent::wire::tool_definition>{};
+    if (c.enable_tool_loop) {
+      for (const auto &srv : c.mcp_servers) {
+        for (const auto &mt : srv.tools) {
+          tools.push_back({"mcp__" + srv.server_name + "__" + mt.name,
+                           mt.description.empty() ? ("MCP tool " + mt.name) : mt.description,
+                           mt.input_schema_json.empty() ? R"({"type":"object"})"
+                                                        : mt.input_schema_json});
+        }
+      }
+    }
 
     std::vector<agent::wire::chat_turn> conversation = c.turns;
     agent::exec::tool_executor exec(c.workspace_root.empty() ? std::filesystem::path(".")
@@ -997,6 +1043,49 @@ class live_worker {
         tr.tool_name = tc.name;
         tr.arguments_json = tc.arguments_json.empty() ? "{}" : tc.arguments_json;
         tr.originates_from_human_room = c.originates_from_human_room;
+
+        // Dispatch external MCP tools (`mcp__<server>__<tool>`) under Cordis governance.
+        if (tc.name.starts_with("mcp__")) {
+          tr.risk = agent::tool_risk::network_egress;
+          const auto verdict = agent::evaluate_permission(c.harness, tr);
+          if (verdict == agent::permission_verdict::require_user_confirmation) {
+            push_event(ev_tool_approval_needed{c.room, tr, tr.arguments_json});
+            halted = true;
+            break;
+          }
+          if (verdict == agent::permission_verdict::deny) {
+            push_event(ev_agent_tool_event{c.room, tr.tool_name, false,
+                                           "Denied by Cordis policy", {}, {}});
+            halted = true;
+            break;
+          }
+          const std::string_view rest = std::string_view(tc.name).substr(5);
+          const std::size_t sep = rest.find("__");
+          const std::string srv_name =
+              sep == std::string_view::npos ? std::string{} : std::string(rest.substr(0, sep));
+          const std::string mcp_tool =
+              sep == std::string_view::npos ? std::string{} : std::string(rest.substr(sep + 2));
+          const mcp_server_binding *bound = nullptr;
+          for (const auto &s : c.mcp_servers) {
+            if (s.server_name == srv_name) {
+              bound = &s;
+              break;
+            }
+          }
+          if (!bound || mcp_tool.empty()) {
+            const std::string err = "ERROR: MCP server not bound: " + srv_name;
+            push_event(ev_agent_tool_event{c.room, tr.tool_name, false, err, {}, {}});
+            conversation.push_back({"tool", err, tr.call_id, tr.tool_name});
+            continue;
+          }
+          const auto mres =
+              agent::stdio_bridge::invoke_mcp_tool(bound->argv, mcp_tool, tr.arguments_json);
+          push_event(ev_agent_tool_event{c.room, tr.tool_name, mres.ok, mres.text, {}, {}});
+          conversation.push_back(
+              {"tool", mres.ok ? mres.text : ("ERROR: " + mres.text), tr.call_id, tr.tool_name});
+          continue;
+        }
+
         if (tc.name == "apply_patch" || tc.name == "delete_file")
           tr.risk = agent::tool_risk::workspace_write;
         else if (tc.name == "run_command")
@@ -1066,6 +1155,9 @@ struct runtime_state {
   agent::protocols::hermes_memory_store memory{};
   agent::swarm::swarm_orchestrator swarm{};
   wm::ecosystem::ecosystem_host ecosystem{};
+  std::vector<mcp_server_binding> mcp_servers{};
+  agent::remote::ssh_known_hosts ssh_hosts{};
+  std::optional<crypto::ed25519_keypair> ssh_client_key{};
   applets::radio::radio_controller radio{};
   applets::browser::browser_controller browser{};
   core::i18n::catalog i18n{};
@@ -1336,7 +1428,24 @@ struct command_reply {
       worker.enqueue(cmd_stdio_probe{room, false, std::move(argv), {}});
       return {true, "Probing MCP stdio server: " + args[1] + "..."};
     }
-    return {true, "Usage: /mcp ping <executable> [args...]"};
+    if (args.size() >= 3 && args[0] == "attach") {
+      const std::string name = args[1];
+      std::vector<std::string> argv(args.begin() + 2, args.end());
+      auto tools = agent::stdio_bridge::discover_mcp_tools(argv);
+      const std::size_t count = tools.size();
+      std::erase_if(rt.mcp_servers, [&](const mcp_server_binding &b) { return b.server_name == name; });
+      rt.mcp_servers.push_back({name, std::move(argv), std::move(tools)});
+      return {true, "Attached MCP server '" + name + "' (" + std::to_string(count) + " tool(s))"};
+    }
+    if (!args.empty() && args[0] == "list") {
+      if (rt.mcp_servers.empty())
+        return {true, "No MCP servers attached. Run /mcp attach <name> <executable> [args...]"};
+      std::string out = "Attached MCP servers:";
+      for (const auto &s : rt.mcp_servers)
+        out += " " + s.server_name + "(" + std::to_string(s.tools.size()) + ")";
+      return {true, out};
+    }
+    return {true, "Usage: /mcp ping <exe> [args...] | /mcp attach <name> <exe> [args...] | /mcp list"};
   }
 
   if (cmd == "lsp") {
@@ -1463,7 +1572,24 @@ struct command_reply {
       return {true, "Probing SSH v2 (curve25519-sha256) on " + cfg.host + ":" +
                         std::to_string(cfg.port) + "..."};
     }
-    return {true, "Usage: /ssh probe <host> [port]"};
+    if (args.size() >= 5 && args[0] == "exec") {
+      agent::remote::ssh_config cfg;
+      cfg.host = args[1];
+      cfg.port = parse_port_or(args[2], 22);
+      cfg.username = args[3];
+      std::string command;
+      for (std::size_t i = 4; i < args.size(); ++i) {
+        if (i > 4)
+          command.push_back(' ');
+        command += args[i];
+      }
+      if (!rt.ssh_client_key)
+        rt.ssh_client_key = crypto::generate_ed25519_keypair();
+      worker.enqueue(cmd_ssh_exec{room, cfg, *rt.ssh_client_key, command, rt.proxy});
+      return {true, "Executing encrypted SSH command on " + cfg.username + "@" + cfg.host + ":" +
+                        std::to_string(cfg.port) + "..."};
+    }
+    return {true, "Usage: /ssh probe <host> [port] | /ssh exec <host> <port> <user> <cmd>"};
   }
 
   if (cmd == "codeserver") {

@@ -356,4 +356,54 @@ class stdio_jsonrpc_client {
   }
 };
 
+// Discover available tools from a live MCP stdio server (initialize + tools/list).
+[[nodiscard]] inline std::vector<protocols::mcp_tool_info> discover_mcp_tools(
+    const std::vector<std::string> &argv, int timeout_ms = 4000) {
+  stdio_jsonrpc_client cli(framing_mode::ndjson);
+  if (!cli.spawn(argv))
+    return {};
+  if (!cli.send_json(protocols::build_mcp_initialize(1)))
+    return {};
+  if (!cli.read_json(timeout_ms))
+    return {};
+  if (!cli.send_json(protocols::build_mcp_tools_list(2)))
+    return {};
+  const auto reply = cli.read_json(timeout_ms);
+  cli.close();
+  if (!reply)
+    return {};
+  return protocols::parse_mcp_tools_list_response(*reply);
+}
+
+// Invoke a single tool on a live MCP stdio server (initialize + tools/call).
+[[nodiscard]] inline protocols::mcp_call_result invoke_mcp_tool(
+    const std::vector<std::string> &argv, std::string_view tool_name,
+    std::string_view arguments_json = "{}", int timeout_ms = 5000) {
+  protocols::mcp_call_result out;
+  stdio_jsonrpc_client cli(framing_mode::ndjson);
+  if (!cli.spawn(argv)) {
+    out.is_error = true;
+    out.text = "MCP spawn failed: " + cli.last_error();
+    return out;
+  }
+  if (!cli.send_json(protocols::build_mcp_initialize(1)) || !cli.read_json(timeout_ms)) {
+    out.is_error = true;
+    out.text = "MCP initialize handshake failed";
+    return out;
+  }
+  if (!cli.send_json(protocols::build_mcp_tools_call(2, tool_name, arguments_json))) {
+    out.is_error = true;
+    out.text = "MCP tools/call write failed";
+    return out;
+  }
+  const auto reply = cli.read_json(timeout_ms);
+  cli.close();
+  if (!reply) {
+    out.is_error = true;
+    out.text = "MCP tools/call timed out";
+    return out;
+  }
+  return protocols::parse_mcp_tool_call_result(*reply);
+}
+
 }  // namespace pchat::agent::stdio_bridge
