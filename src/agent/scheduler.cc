@@ -170,6 +170,7 @@ struct scheduled_job {
   std::uint32_t runs_completed = 0;
   core::moment last_run_minute = -1;
   bool enabled = true;
+  bool send_as_chat_message = false;
 };
 
 class hermes_scheduler {
@@ -201,6 +202,21 @@ class hermes_scheduler {
     job.target_room = std::move(target_room);
     job.one_shot_due_ms = due_ms;
     job.max_runs = 1;
+    const std::string id = job.id;
+    jobs_.push_back({std::move(job), std::nullopt});
+    return id;
+  }
+
+  [[nodiscard]] std::string add_scheduled_message(core::moment due_ms, std::string message,
+                                                  core::room_id target_room) {
+    scheduled_job job;
+    job.id = "sched-" + std::to_string(next_id_++);
+    job.name = "scheduled-msg";
+    job.prompt = std::move(message);
+    job.target_room = std::move(target_room);
+    job.one_shot_due_ms = due_ms;
+    job.max_runs = 1;
+    job.send_as_chat_message = true;
     const std::string id = job.id;
     jobs_.push_back({std::move(job), std::nullopt});
     return id;
@@ -254,6 +270,7 @@ class hermes_scheduler {
       o.insert_or_assign("runs_completed",
                          json::value(static_cast<std::int64_t>(e.job.runs_completed)));
       o.insert_or_assign("enabled", json::value(e.job.enabled));
+      o.insert_or_assign("send_as_chat_message", json::value(e.job.send_as_chat_message));
       arr.emplace_back(std::move(o));
     }
     return json::dump_canonical(json::value(std::move(arr)));
@@ -279,6 +296,7 @@ class hermes_scheduler {
       j.runs_completed =
           static_cast<std::uint32_t>(std::max<std::int64_t>(0, item.int_at("runs_completed", 0)));
       j.enabled = item.bool_at("enabled", true);
+      j.send_as_chat_message = item.bool_at("send_as_chat_message", false);
       std::optional<cron_schedule> parsed;
       if (!j.cron_expr.empty()) {
         parsed = cron_schedule::parse(j.cron_expr);

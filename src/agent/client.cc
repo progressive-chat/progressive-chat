@@ -114,6 +114,29 @@ struct egress_audit_entry {
   return req;
 }
 
+// Build Google Gemini API SSE HTTP request (`:streamGenerateContent?alt=sse` + x-goog-api-key).
+[[nodiscard]] inline net::http_request build_gemini_http(
+    std::string_view base_url, std::string_view api_key, std::string_view model,
+    std::string_view system_prompt, std::span<const wire::chat_turn> turns,
+    std::span<const wire::tool_definition> tools = {}, std::int32_t thinking_budget = 0) {
+  std::string base = (base_url.empty() || base_url == "default")
+                         ? std::string("https://generativelanguage.googleapis.com")
+                         : std::string(base_url);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  std::string_view m = model.empty() ? std::string_view("gemini-2.5-flash") : model;
+  if (m.starts_with("models/"))
+    m.remove_prefix(7);
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/v1beta/models/" + std::string(m) + ":streamGenerateContent?alt=sse";
+  req.headers.push_back({"Content-Type", "application/json"});
+  if (!api_key.empty())
+    req.headers.push_back({"x-goog-api-key", std::string(api_key)});
+  req.body = wire::encode_gemini_generate_request(system_prompt, turns, tools, thinking_budget);
+  return req;
+}
+
 // Local LLM auto-discovery (OpenAI /v1/models and Ollama /api/tags).
 [[nodiscard]] inline net::http_request build_openai_models_request(std::string_view base_url,
                                                                    std::string_view api_key = {}) {
@@ -195,6 +218,9 @@ class stream_accumulator {
         }
         if (delta->done)
           finished_ = true;
+        input_tokens_ = std::max(input_tokens_, delta->input_tokens);
+        output_tokens_ = std::max(output_tokens_, delta->output_tokens);
+        cached_tokens_ = std::max(cached_tokens_, delta->cached_tokens);
       }
     }
   }
@@ -206,6 +232,9 @@ class stream_accumulator {
     return tool_calls_;
   }
   [[nodiscard]] bool finished() const noexcept { return finished_; }
+  [[nodiscard]] std::uint32_t input_tokens() const noexcept { return input_tokens_; }
+  [[nodiscard]] std::uint32_t output_tokens() const noexcept { return output_tokens_; }
+  [[nodiscard]] std::uint32_t cached_tokens() const noexcept { return cached_tokens_; }
 
  private:
   net::sse_parser sse_;
@@ -214,6 +243,77 @@ class stream_accumulator {
   std::string tool_args_;
   std::vector<assembled_tool_call> tool_calls_;
   bool finished_ = false;
+  std::uint32_t input_tokens_ = 0;
+  std::uint32_t output_tokens_ = 0;
+  std::uint32_t cached_tokens_ = 0;
+};
+
+// Milestone 52: Cross-provider token & cost usage accounting ledger.
+struct token_usage_ledger {
+  std::uint64_t requests = 0;
+  std::uint64_t input_tokens = 0;
+  std::uint64_t output_tokens = 0;
+  std::uint64_t cached_tokens = 0;
+
+  void record(std::uint64_t in_tok, std::uint64_t out_tok, std::uint64_t cached_tok = 0) noexcept {
+    ++requests;
+    input_tokens += in_tok;
+    output_tokens += out_tok;
+    cached_tokens += std::min(cached_tok, in_tok);
+  }
+
+  void reset() noexcept {
+    requests = 0;
+    input_tokens = 0;
+    output_tokens = 0;
+    cached_tokens = 0;
+  }
+
+  [[nodiscard]] std::uint64_t total_tokens() const noexcept { return input_tokens + output_tokens; }
+
+  [[nodiscard]] double estimated_cost_usd(std::string_view model_id) const noexcept {
+    double in_per_m = 2.50;
+    double out_per_m = 10.00;
+    if (model_id.find("flash") != std::string_view::npos) {
+      in_per_m = 0.30;
+      out_per_m = 2.50;
+    } else if (model_id.find("gemini") != std::string_view::npos) {
+      in_per_m = 1.25;
+      out_per_m = 10.00;
+    } else if (model_id.find("deepseek") != std::string_view::npos) {
+      in_per_m = 0.27;
+      out_per_m = 1.10;
+    } else if (model_id.find("opus") != std::string_view::npos) {
+      in_per_m = 15.00;
+      out_per_m = 75.00;
+    } else if (model_id.find("sonnet") != std::string_view::npos) {
+      in_per_m = 3.00;
+      out_per_m = 15.00;
+    } else if (model_id.find("haiku") != std::string_view::npos ||
+               model_id.find("mini") != std::string_view::npos) {
+      in_per_m = 0.80;
+      out_per_m = 4.00;
+    }
+    const std::uint64_t uncached = input_tokens > cached_tokens ? (input_tokens - cached_tokens) : 0u;
+    return (static_cast<double>(uncached) * in_per_m +
+            static_cast<double>(cached_tokens) * (in_per_m * 0.25) +
+            static_cast<double>(output_tokens) * out_per_m) /
+           1'000'000.0;
+  }
+
+  [[nodiscard]] std::string summary(std::string_view model_id) const {
+    const double cost = estimated_cost_usd(model_id);
+    const std::uint64_t micro = static_cast<std::uint64_t>(cost * 10000.0 + 0.5);
+    const std::uint64_t whole = micro / 10000u;
+    const std::uint64_t frac = micro % 10000u;
+    std::string frac_str = std::to_string(frac);
+    while (frac_str.size() < 4u)
+      frac_str.insert(frac_str.begin(), '0');
+    return "Usage [model=" + std::string(model_id) + ", reqs=" + std::to_string(requests) +
+           ", in=" + std::to_string(input_tokens) + ", out=" + std::to_string(output_tokens) +
+           ", cached=" + std::to_string(cached_tokens) + ", est=$" + std::to_string(whole) + "." +
+           frac_str + "]";
+  }
 };
 
 }  // namespace pchat::agent::client

@@ -34,6 +34,7 @@ import pchat.agent.client;
 import pchat.agent.protocols;
 import pchat.agent.executor;
 import pchat.agent.remote;
+import pchat.agent.scheduler;
 import pchat.agent.workspace;
 import pchat.runtime.worker;
 import pchat.wm.layout;
@@ -76,6 +77,7 @@ struct ios_engine {
   std::string folders_json_cache;
   std::string doctor_json_cache;
   std::string presence_cache;
+  std::string usage_cache;
 
   void init() {
     if (initialized)
@@ -121,7 +123,7 @@ struct ios_engine {
     add_room("agent:pchat-core", "matrix-main", core::protocol_kind::agent,
              core::room_kind::agent_session, "Agent Workspace",
              "8 Harnesses (DeepSeek-Hardened + Ultra)",
-             "Configure a live AI backend with /provider openai|anthropic|agyremote <url> <key> "
+             "Configure a live AI backend with /provider openai|anthropic|gemini|agyremote <url> <key> "
              "[model] or switch harness via /harness deepseek|ultra|claude|freehand.");
     add_room("irc:irc.libera.chat/#progressive", "irc-libera", core::protocol_kind::irc,
              core::room_kind::irc_channel, "#progressive", "IRCv3 CAP 302 + SASL + CHATHISTORY",
@@ -149,8 +151,14 @@ struct ios_engine {
   }
 
   int drain_worker() {
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    const auto sched_tick = rt.tick_scheduled_messages(store, worker, now);
+    for (const auto &job : sched_tick.cron_jobs)
+      append_notice(job.target_room, "Hermes cron [" + job.name + "]: " + job.prompt);
     auto events = worker.drain_events();
-    if (events.empty())
+    if (events.empty() && sched_tick.messages_sent == 0 && sched_tick.cron_jobs.empty())
       return 0;
     for (const auto &ev : events) {
       std::visit(
@@ -163,6 +171,8 @@ struct ios_engine {
                     rs->member_count = static_cast<std::uint32_t>(rs->members.size());
                   }
                 }
+                if (!n.context_events.empty())
+                  (void)store.prepend_events_dedup(n.room, n.context_events);
                 append_notice(n.room, n.text);
               },
               [this](const runtime::ev_matrix_logged_in &lg) {
@@ -225,6 +235,8 @@ struct ios_engine {
                 }
               },
               [this](const runtime::ev_agent_done &done) {
+                if (done.error.empty())
+                  rt.usage.record(done.input_tokens, done.output_tokens, done.cached_tokens);
                 if (!done.error.empty())
                   append_notice(done.room, "Agent error: " + done.error);
               },
@@ -1086,6 +1098,12 @@ const char *pchat_ios_presence_summary(void) {
   e.presence_cache = "Presence: " + std::to_string(online) + " online / " +
                      std::to_string(e.store.presences.size()) + " tracked";
   return e.presence_cache.c_str();
+}
+
+const char *pchat_ios_usage_summary(void) {
+  auto &e = eng();
+  e.usage_cache = e.rt.usage.summary(e.rt.provider.model_id);
+  return e.usage_cache.c_str();
 }
 
 }  // extern "C"
