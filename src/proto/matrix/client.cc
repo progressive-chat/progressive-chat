@@ -1928,6 +1928,8 @@ struct claimed_one_time_key {
       const auto edit = device_ed25519_by_user_device.find(uid + "|" + did);
       const std::string_view ed_pub =
           edit == device_ed25519_by_user_device.end() ? std::string_view{} : edit->second;
+      bool emitted_valid = false;
+      std::optional<claimed_one_time_key> invalid_fallback;
       for (const auto &[full_kid, kobj] : *kmap.as_object()) {
         if (!full_kid.starts_with("signed_curve25519:") || !kobj.is_object())
           continue;
@@ -1950,8 +1952,16 @@ struct claimed_one_time_key {
             }
           }
         }
-        out.push_back(std::move(item));
+        if (item.signature_valid) {
+          out.push_back(std::move(item));
+          emitted_valid = true;
+          break;  // At most one claimed one-time key per (user_id, device_id).
+        }
+        if (!invalid_fallback)
+          invalid_fallback = std::move(item);
       }
+      if (!emitted_valid && invalid_fallback)
+        out.push_back(std::move(*invalid_fallback));
     }
   }
   return out;
