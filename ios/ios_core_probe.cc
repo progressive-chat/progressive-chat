@@ -271,6 +271,12 @@ struct ios_engine {
                 append_notice(ap.room, "Tool awaiting approval: " + ap.request.tool_name +
                                            " (run /approve or /deny)");
               },
+              [this](const runtime::ev_matrix_media_uploaded &mu) {
+                if (!mu.error.empty())
+                  append_notice(mu.reply_room, "Upload error: " + mu.error);
+                else
+                  append_notice(mu.reply_room, "Uploaded " + mu.filename + " -> " + mu.mxc_uri);
+              },
           },
           ev);
     }

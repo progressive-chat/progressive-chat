@@ -1,49 +1,59 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-name: iOS & iPadOS 15+ (arm64 Pure C++26 IPA)
+# Unified single-slot Apple CI building both native macOS 14+ ProgressiveChat.app
+# (with all headless C++26 CTest suites) and iOS/iPadOS 15+ arm64 IPA sequentially
+# on one macos-15 runner to avoid parallel macOS runner queue contention.
+name: Apple (macOS 14+ App & iOS/iPadOS 15+ IPA)
 
 on:
   push:
     branches: [main]
     paths:
       - 'src/**'
+      - 'tests/**'
+      - 'macos/**'
       - 'ios/**'
+      - 'l10n/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
-      - '.github/workflows/ios.yml'
+      - '.github/workflows/apple.yml'
   pull_request:
     paths:
       - 'src/**'
+      - 'tests/**'
+      - 'macos/**'
       - 'ios/**'
+      - 'l10n/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
-      - '.github/workflows/ios.yml'
+      - '.github/workflows/apple.yml'
   workflow_dispatch:
 
 concurrency:
-  group: ios-${{ github.ref }}
+  group: apple-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  ios-arm64:
-    name: iOS / iPadOS 15+ arm64 IPA
+  apple-arm64:
+    name: macOS 14+ App (CTest) & iOS/iPadOS 15+ arm64 IPA
     runs-on: macos-15
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
-      - name: Cached toolchain downloads
+      - name: Cached Apple toolchain (CMake 4.4.4, iOS libc++ & OpenSSL 3.5.8)
         uses: actions/cache@v4
         with:
           path: ~/.cache/pchat-ios-toolchain
           key: toolchain-ios15-${{ runner.arch }}-cmake-4.4.4-libcxx-openssl-3.5.8-v1
-      - name: Install LLVM 23, CMake 4.4.4, and Ninja
+      - name: Install LLVM 23, Ninja, OpenSSL 3, and CMake 4.4.4
         shell: bash
         run: |
           set -euo pipefail
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm ninja || true
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm ninja openssl@3 || true
           llvm="$(brew --prefix llvm)"
+          ssl="$(brew --prefix openssl@3)"
           mkdir -p "$HOME/.cache/pchat-ios-toolchain"
           cmake_dir="$HOME/.cache/pchat-ios-toolchain/cmake-4.4.4-macos-universal"
           if [ ! -x "$cmake_dir/CMake.app/Contents/bin/cmake" ]; then
@@ -58,8 +68,132 @@ jobs:
           llvm_ver="$("$llvm/bin/clang++" --version | sed -n 's/.*clang version \([0-9.]*\).*/\1/p' | head -n 1)"
           echo "PCHAT_LLVM_PREFIX=$llvm" >> "$GITHUB_ENV"
           echo "PCHAT_LLVM_VER=$llvm_ver" >> "$GITHUB_ENV"
+          echo "PCHAT_SSL_PREFIX=$ssl" >> "$GITHUB_ENV"
           "$llvm/bin/clang++" --version
-      - name: Build static LLVM 23 libc++ and OpenSSL 3.5.8 for iOS 15 arm64
+
+      # ---------------------------------------------------------------------
+      # Part 1: Native macOS 14+ arm64 CTest suites + ProgressiveChat.app
+      # ---------------------------------------------------------------------
+      - name: Build macOS arm64 C++26 core, run all CTest suites, and package ProgressiveChat.app
+        id: mac_pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$PCHAT_LLVM_PREFIX"
+          ssl="$PCHAT_SSL_PREFIX"
+          sdk="$(xcrun --show-sdk-path)"
+          json="$(find -L "$llvm" -name 'libc++.modules.json' -print -quit)"
+          ssl_args=(-DOPENSSL_ROOT_DIR="$ssl" -DCMAKE_PREFIX_PATH="$ssl")
+          if [ -f "$ssl/lib/libssl.a" ] && [ -f "$ssl/lib/libcrypto.a" ]; then
+            ssl_args=(-DCME_SYSTEM=NEVER -DPKG_CONFIG_EXECUTABLE=/usr/bin/false -DPCHAT_PREBUILT_OPENSSL_ROOT="$ssl")
+          fi
+          cmake -S . -B build-macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_SYSROOT="$sdk" \
+            -DCMAKE_C_COMPILER="$llvm/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY" \
+            -DCMAKE_EXE_LINKER_FLAGS="-L$llvm/lib/c++ -Wl,-rpath,$llvm/lib/c++" \
+            -DCMAKE_CXX_STDLIB_MODULES_JSON="$json" \
+            "${ssl_args[@]}" \
+            -DPCHAT_OPENSSL=ON \
+            -DPCHAT_UI=OFF \
+            -DPCHAT_TESTS=ON \
+            -DPCHAT_REVISION="$(git rev-parse --short=12 HEAD)"
+          cmake --build build-macos --target pchat-tests pchat_macos_core --parallel 4
+          ctest --test-dir build-macos --output-on-failure
+
+          version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-macos/CMakeCache.txt)"
+          commit="$(git rev-parse --short=12 HEAD)"
+          name="progressive-chat-${version}-${commit}-macos-arm64"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          staging="build-macos/${name}"
+          app="${staging}/ProgressiveChat.app"
+          rm -rf "$staging"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/l10n" "$app/Contents/Frameworks"
+
+          xcrun clang -arch arm64 -mmacosx-version-min=14.0 -isysroot "$sdk" \
+            -fobjc-arc -O2 -Iios -c macos/macos_app.m -o "$staging/macos_app.o"
+
+          std_objs=()
+          seen_std_names=""
+          while IFS= read -r -d '' f; do
+            base="$(basename "$f")"
+            case " $seen_std_names " in
+              *" $base "*) continue ;;
+            esac
+            seen_std_names="$seen_std_names $base"
+            std_objs+=("$f")
+          done < <(find build-macos/CMakeFiles \( -path '*@cmake_cxx_std*.dir/*.o' -o -path '*__cmake_cxx*.dir/*.o' \) -print0 2>/dev/null | sort -z)
+
+          ssl_link=()
+          if [ -f "$ssl/lib/libssl.a" ] && [ -f "$ssl/lib/libcrypto.a" ]; then
+            ssl_link=("$ssl/lib/libssl.a" "$ssl/lib/libcrypto.a")
+          else
+            ssl_link=("-L$ssl/lib" "-lssl" "-lcrypto")
+          fi
+
+          cxx_link=()
+          if [ -f "$llvm/lib/c++/libc++.a" ] && [ -f "$llvm/lib/c++/libc++abi.a" ]; then
+            cxx_link=("$llvm/lib/c++/libc++.a" "$llvm/lib/c++/libc++abi.a")
+          else
+            for dylib in libc++.1.dylib libc++abi.1.dylib libunwind.1.dylib; do
+              if [ -f "$llvm/lib/c++/$dylib" ]; then
+                cp -L "$llvm/lib/c++/$dylib" "$app/Contents/Frameworks/$dylib"
+              elif [ -f "$llvm/lib/unwind/$dylib" ]; then
+                cp -L "$llvm/lib/unwind/$dylib" "$app/Contents/Frameworks/$dylib"
+              fi
+            done
+            cxx_link=("-L$llvm/lib/c++" "-lc++" "-Wl,-rpath,@executable_path/../Frameworks" "-Wl,-rpath,$llvm/lib/c++")
+          fi
+
+          xcrun clang -arch arm64 -mmacosx-version-min=14.0 -isysroot "$sdk" \
+            -fobjc-arc -nostdlib++ \
+            -o "$app/Contents/MacOS/progressive-chat" \
+            "$staging/macos_app.o" \
+            build-macos/libpchat_macos_core.a \
+            build-macos/libpchat_runtime.a \
+            build-macos/libpchat_applets.a \
+            build-macos/libpchat_agent.a \
+            build-macos/libpchat_proto.a \
+            build-macos/libpchat_store.a \
+            build-macos/libpchat_net.a \
+            build-macos/libpchat_wm.a \
+            build-macos/libpchat_theme.a \
+            build-macos/libpchat_crypto.a \
+            build-macos/libpchat_core.a \
+            "${ssl_link[@]}" \
+            "${std_objs[@]}" \
+            "${cxx_link[@]}" \
+            -lobjc \
+            -framework AppKit \
+            -framework Foundation \
+            -framework AVFoundation \
+            -framework CoreMedia \
+            -framework QuartzCore \
+            -framework Security \
+            -lz
+
+          cp build-macos/macos/Info.plist "$app/Contents/Info.plist"
+          cp -r l10n/* "$app/Contents/Resources/l10n/"
+          cp LICENSE "$app/Contents/Resources/LICENSE"
+          rm -f "$staging/macos_app.o"
+
+          lipo -info "$app/Contents/MacOS/progressive-chat"
+          otool -L "$app/Contents/MacOS/progressive-chat"
+          tar -czf "${staging}.tar.gz" -C build-macos "${name}"
+
+      - name: Upload macOS arm64 ProgressiveChat.app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.mac_pkg.outputs.name }}
+          path: build-macos/progressive-chat-*-macos-arm64.tar.gz
+          if-no-files-found: error
+
+      # ---------------------------------------------------------------------
+      # Part 2: iOS / iPadOS 15+ arm64 IPA (static LLVM 23 libc++ & OpenSSL 3)
+      # ---------------------------------------------------------------------
+      - name: Ensure static LLVM 23 libc++ and OpenSSL 3.5.8 for iOS 15 arm64
         shell: bash
         run: |
           set -euo pipefail
@@ -124,9 +258,9 @@ jobs:
             )
             rm -rf /tmp/openssl-src /tmp/openssl-3.5.8.tar.gz
           fi
-          lipo -info "$libcxx_prefix/lib/libc++.a" "$openssl_prefix/lib/libssl.a" "$openssl_prefix/lib/libcrypto.a"
           echo "PCHAT_LIBCXX_IOS=$libcxx_prefix" >> "$GITHUB_ENV"
           echo "PCHAT_OPENSSL_IOS=$openssl_prefix" >> "$GITHUB_ENV"
+
       - name: Build pure C++26 modules and package iOS/iPadOS 15+ IPA
         shell: bash
         run: |
@@ -168,7 +302,6 @@ jobs:
           rm -rf "$root"
           mkdir -p "$app/assets"
 
-          # Compile pure Objective-C UIKit host with Apple Clang (zero Apple libc++ mixing).
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
             -isysroot "$sdk" -fobjc-arc -O2 -Iios -c ios/ios_bridge.m -o "$root/ios_bridge.o"
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
@@ -177,7 +310,7 @@ jobs:
           std_objs=()
           while IFS= read -r -d '' f; do
             std_objs+=("$f")
-          done < <(find build-ios/CMakeFiles -path '*@cmake_cxx_std*.dir/*.o' -print0 2>/dev/null | sort -z)
+          done < <(find build-ios/CMakeFiles \( -path '*@cmake_cxx_std*.dir/*.o' -o -path '*__cmake_cxx*.dir/*.o' \) -print0 2>/dev/null | sort -z)
 
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
             -isysroot "$sdk" -fobjc-arc -nostdlib++ \
@@ -220,7 +353,6 @@ jobs:
           cp LICENSE "$app/assets/LICENSE"
           cp fonts/OFL fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf "$app/assets/" 2>/dev/null || true
 
-          # Verify arm64 slice, iOS 15.0 deployment target, and zero Homebrew dylib leakage.
           lipo -info "$app/progressive-chat"
           otool -l "$app/progressive-chat" | grep -A4 LC_BUILD_VERSION
           if ! otool -l "$app/progressive-chat" | grep -A4 LC_BUILD_VERSION | grep -q "minos 15.0"; then
