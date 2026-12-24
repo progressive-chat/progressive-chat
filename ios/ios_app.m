@@ -598,6 +598,10 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 - (void)onShowWorkspaceHub {
   const char *notif = pchat_ios_notifications_summary();
   const char *outbox = pchat_ios_outbox_summary();
+  const char *usage = pchat_ios_usage_summary();
+  const char *budget = pchat_ios_budget_status();
+  const char *presets = pchat_ios_presets_json();
+  const char *devices = pchat_ios_devices_json();
   const char *threads = pchat_ios_threads_json();
   const char *pins = pchat_ios_pinned_events_json();
   const char *invites = pchat_ios_invites_json();
@@ -606,13 +610,14 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
       invData ? [NSJSONSerialization JSONObjectWithData:invData options:0 error:nil] : nil;
   NSArray *invList = [invDoc isKindOfClass:[NSDictionary class]] ? invDoc[@"invites"] : @[];
   NSString *summary = [NSString
-      stringWithFormat:@"%s\n%s\n\nThreads: %s\nPins: %s\nInvites: %lu", notif ? notif : "",
-                       outbox ? outbox : "", threads ? threads : "{}", pins ? pins : "{}",
-                       (unsigned long)invList.count];
-  if (summary.length > 750)
-    summary = [[summary substringToIndex:747] stringByAppendingString:@"..."];
+      stringWithFormat:@"%s\n%s\n%s | %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
+                       notif ? notif : "", outbox ? outbox : "", usage ? usage : "",
+                       budget ? budget : "", presets ? presets : "{}", devices ? devices : "{}",
+                       threads ? threads : "{}", pins ? pins : "{}", (unsigned long)invList.count];
+  if (summary.length > 820)
+    summary = [[summary substringToIndex:817] stringByAppendingString:@"..."];
   UIAlertController *hub =
-      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M46)"
+      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M56)"
                                           message:summary
                                    preferredStyle:UIAlertControllerStyleAlert];
   if (invList.count > 0 && [invList.firstObject isKindOfClass:[NSDictionary class]]) {

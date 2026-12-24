@@ -194,7 +194,8 @@ struct room_summary {
   std::vector<std::string> tags;  // Matrix m.tag keys (m.favourite, m.lowpriority, u.<folder>)
   std::vector<event_id> pinned_events;
   std::vector<std::string> typing_users;
-  std::map<std::string, std::string, std::less<>> members;  // user_id -> display_name
+  std::map<std::string, std::string, std::less<>> members;         // user_id -> display_name
+  std::map<std::string, std::string, std::less<>> pending_knocks;  // MSC2403 user_id -> reason
   power_levels powers;
   // Agentic room metadata when protocol == protocol_kind::agent.
   std::string active_model;
@@ -364,6 +365,15 @@ struct chat_store {
     if (auto it = presences.find(user_id); it != presences.end())
       return &it->second;
     return nullptr;
+  }
+
+  [[nodiscard]] std::vector<std::string> shared_rooms_with(std::string_view user_id) const {
+    std::vector<std::string> out;
+    for (const auto &r : rooms) {
+      if (r.members.contains(user_id))
+        out.push_back(r.name.empty() ? r.id.value : r.name);
+    }
+    return out;
   }
 
   [[nodiscard]] std::uint32_t unread_for_account(std::string_view acct_id) const noexcept {

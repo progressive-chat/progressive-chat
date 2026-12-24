@@ -460,20 +460,21 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *notif = pchat_ios_notifications_summary();
   const char *outbox = pchat_ios_outbox_summary();
   const char *pres = pchat_ios_presence_summary();
+  const char *usage = pchat_ios_usage_summary();
+  const char *budget = pchat_ios_budget_status();
+  const char *presets = pchat_ios_presets_json();
+  const char *devices = pchat_ios_devices_json();
   const char *folders = pchat_ios_folders_json();
-  const char *threads = pchat_ios_threads_json();
-  const char *pins = pchat_ios_pinned_events_json();
-  const char *invites = pchat_ios_invites_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\nFolders: %s\nThreads: %s\nPins: %s\nInvites: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
-                       folders ? folders : "{}", threads ? threads : "{}", pins ? pins : "{}",
-                       invites ? invites : "{}", doctor ? doctor : "{}"];
+                       usage ? usage : "", budget ? budget : "", presets ? presets : "{}",
+                       devices ? devices : "{}", folders ? folders : "{}", doctor ? doctor : "{}"];
   if (info.length > 980)
     info = [[info substringToIndex:977] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M50 Doctor, Folders & Presence)";
+  alert.messageText = @"Workspace Hub (M40-M56 Doctor, AI & Devices)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Toggle DND"];
