@@ -322,7 +322,7 @@ void test_m41_vault_v4_session_autosave_and_c_abi() {
     rt.notifications.add_keyword("incident");
     rt.notifications.set_room_level(rid2.value, core::notification_level::mentions_only);
     rt.notifications.mute_sender("@noisy:example.org");
-    rt.notifications.add_vip("@oncall:progressive.chat");
+    rt.notifications.set_vip_sender("@oncall:progressive.chat");
     runtime::live_worker worker;
 
     const auto as_on = runtime::handle_slash_command(
@@ -369,14 +369,24 @@ void test_m41_vault_v4_session_autosave_and_c_abi() {
     PCHAT_EXPECT(rt2.notifications.dnd());
     PCHAT_EXPECT(rt2.notifications.keywords().size() == 1u);
     PCHAT_EXPECT(rt2.notifications.keywords().front() == "incident");
-    PCHAT_EXPECT(rt2.notifications.room_level(rid2.value) ==
+    PCHAT_EXPECT(rt2.notifications.room_level(*store2.find_room(rid2.value)) ==
                  core::notification_level::mentions_only);
-    PCHAT_EXPECT(rt2.notifications.is_sender_muted("@noisy:example.org"));
-    PCHAT_EXPECT(rt2.notifications.is_vip("@oncall:progressive.chat"));
+    PCHAT_EXPECT(rt2.notifications.summary().find("muted_senders=1") != std::string::npos);
+    PCHAT_EXPECT(rt2.notifications.summary().find("vip=1") != std::string::npos);
+    // Verify muted sender and VIP sender rules actually restored and behave correctly when DND off.
+    rt2.notifications.set_dnd(false);
+    core::timeline_event noisy_ev;
+    noisy_ev.sender = core::user_id{"@noisy:example.org"};
+    noisy_ev.body = "hello";
+    PCHAT_EXPECT(!rt2.notifications.evaluate(*store2.find_room(rid1.value), noisy_ev).notify);
+    core::timeline_event vip_ev;
+    vip_ev.sender = core::user_id{"@oncall:progressive.chat"};
+    vip_ev.body = "ping";
+    PCHAT_EXPECT(rt2.notifications.evaluate(*store2.find_room(rid1.value), vip_ev).highlight);
     PCHAT_EXPECT(store2.active_account_filter.has_value() &&
                  store2.active_account_filter->value == "mx-work");
     PCHAT_EXPECT(store2.active_room.has_value() && store2.active_room->value == rid2.value);
-    const auto &tl = store2.timeline(rid2);
+    const auto &tl = store2.timelines[rid2.value];
     PCHAT_EXPECT(tl.size() == 1u && tl[0].kind == core::message_kind::redacted);
   }
 
@@ -443,7 +453,7 @@ void test_m42_invites_knock_spaces_previews_and_voice() {
     }
   })";
   const auto sout = proto::matrix::ingest_sync_response(
-      sync_invite_json, store, core::account_id{"mx-main"}, core::user_id{"@anton:progressive.chat"});
+      store, core::account_id{"mx-main"}, "@anton:progressive.chat", sync_invite_json);
   PCHAT_EXPECT(sout.ok && sout.invites_received == 2u);
   PCHAT_EXPECT(store.pending_invites.size() == 2u);
 
@@ -575,8 +585,8 @@ void test_m42_invites_knock_spaces_previews_and_voice() {
       if (auto *up = std::get_if<runtime::ev_matrix_media_uploaded>(&ev)) {
         PCHAT_EXPECT(up->error.empty());
         PCHAT_EXPECT(up->encrypted);
-        PCHAT_EXPECT(up->mxc_url == "mxc://progressive.chat/voice42");
-        PCHAT_EXPECT(!up->sent_event_id.empty());
+        PCHAT_EXPECT(up->mxc_uri == "mxc://progressive.chat/voice42");
+        PCHAT_EXPECT(!up->event_id.empty());
         got_voice = true;
       }
     }
@@ -604,9 +614,10 @@ void test_m42_invites_knock_spaces_previews_and_voice() {
     ev_obj.insert_or_assign("event_id", core::json::value("$lp-rt"));
     ev_obj.insert_or_assign("sender", core::json::value("@anton:progressive.chat"));
     ev_obj.insert_or_assign("type", core::json::value("m.room.message"));
-    ev_obj.insert_or_assign("origin_server_ts", core::json::value(1760000200000LL));
+    ev_obj.insert_or_assign("origin_server_ts",
+                            core::json::value(static_cast<std::int64_t>(1760000200000LL)));
     ev_obj.insert_or_assign("content", *lp_content);
-    const auto parsed = proto::matrix::parse_message_event(core::json::value(std::move(ev_obj)), hq);
+    const auto parsed = proto::matrix::parse_message_event(hq, core::json::value(std::move(ev_obj)));
     PCHAT_EXPECT(parsed.has_value());
     PCHAT_EXPECT(parsed->body == "Check out C++26");
     PCHAT_EXPECT(parsed->previews.size() == 1u);
@@ -627,9 +638,10 @@ void test_m42_invites_knock_spaces_previews_and_voice() {
     ev_obj.insert_or_assign("event_id", core::json::value("$vox-rt"));
     ev_obj.insert_or_assign("sender", core::json::value("@anton:progressive.chat"));
     ev_obj.insert_or_assign("type", core::json::value("m.room.message"));
-    ev_obj.insert_or_assign("origin_server_ts", core::json::value(1760000300000LL));
+    ev_obj.insert_or_assign("origin_server_ts",
+                            core::json::value(static_cast<std::int64_t>(1760000300000LL)));
     ev_obj.insert_or_assign("content", *vox_content);
-    const auto parsed = proto::matrix::parse_message_event(core::json::value(std::move(ev_obj)), hq);
+    const auto parsed = proto::matrix::parse_message_event(hq, core::json::value(std::move(ev_obj)));
     PCHAT_EXPECT(parsed.has_value());
     PCHAT_EXPECT(parsed->kind == core::message_kind::media);
     PCHAT_EXPECT(parsed->attachment.has_value());
