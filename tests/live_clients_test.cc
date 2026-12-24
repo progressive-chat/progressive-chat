@@ -152,13 +152,13 @@ int main() {
   if (srv >= 0) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
     PCHAT_EXPECT(::bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
     PCHAT_EXPECT(::listen(srv, 1) == 0);
     socklen_t len = sizeof(addr);
     PCHAT_EXPECT(::getsockname(srv, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
-    const std::uint16_t port = ::ntohs(addr.sin_port);
+    const std::uint16_t port = ntohs(addr.sin_port);
 
     std::thread server_thread([srv] {
       int client_fd = ::accept(srv, nullptr, nullptr);
@@ -187,13 +187,13 @@ int main() {
   if (sse_srv >= 0) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
     PCHAT_EXPECT(::bind(sse_srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
     PCHAT_EXPECT(::listen(sse_srv, 1) == 0);
     socklen_t len = sizeof(addr);
     PCHAT_EXPECT(::getsockname(sse_srv, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
-    const std::uint16_t port = ::ntohs(addr.sin_port);
+    const std::uint16_t port = ntohs(addr.sin_port);
 
     std::thread sse_thread([sse_srv] {
       int client_fd = ::accept(sse_srv, nullptr, nullptr);
