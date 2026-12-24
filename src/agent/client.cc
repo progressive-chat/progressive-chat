@@ -314,6 +314,171 @@ struct token_usage_ledger {
            ", cached=" + std::to_string(cached_tokens) + ", est=$" + std::to_string(whole) + "." +
            frac_str + "]";
   }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object o;
+    o.insert_or_assign("requests", json::value(static_cast<std::int64_t>(requests)));
+    o.insert_or_assign("input_tokens", json::value(static_cast<std::int64_t>(input_tokens)));
+    o.insert_or_assign("output_tokens", json::value(static_cast<std::int64_t>(output_tokens)));
+    o.insert_or_assign("cached_tokens", json::value(static_cast<std::int64_t>(cached_tokens)));
+    return json::dump_canonical(json::value(std::move(o)));
+  }
+
+  bool restore_json(std::string_view raw) {
+    auto doc = json::parse(raw);
+    if (!doc || !doc->is_object())
+      return false;
+    requests = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("requests", 0)));
+    input_tokens =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("input_tokens", 0)));
+    output_tokens =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("output_tokens", 0)));
+    cached_tokens =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("cached_tokens", 0)));
+    return true;
+  }
+};
+
+// Milestone 54: Named AI provider presets & ordered failover chain.
+struct provider_preset {
+  std::string name;
+  std::string provider_kind;  // openai, anthropic, gemini, agyremote
+  std::string base_url;
+  std::string secret;
+  std::string model_id;
+};
+
+class provider_preset_registry {
+ public:
+  void upsert(provider_preset p) {
+    if (p.name.empty())
+      return;
+    const std::string key = p.name;
+    presets_.insert_or_assign(key, std::move(p));
+  }
+
+  bool remove(std::string_view name) {
+    const bool erased = presets_.erase(std::string(name)) > 0;
+    if (active_name_ == name)
+      active_name_.clear();
+    std::erase_if(failover_chain_, [&](const std::string &s) { return s == name; });
+    return erased;
+  }
+
+  [[nodiscard]] const provider_preset *find(std::string_view name) const noexcept {
+    if (auto it = presets_.find(name); it != presets_.end())
+      return &it->second;
+    return nullptr;
+  }
+
+  bool set_active(std::string_view name) {
+    if (!presets_.contains(name))
+      return false;
+    active_name_ = std::string(name);
+    return true;
+  }
+
+  void set_failover_chain(std::vector<std::string> chain) {
+    failover_chain_.clear();
+    for (auto &n : chain) {
+      if (presets_.contains(n) &&
+          std::ranges::find(failover_chain_, n) == failover_chain_.end()) {
+        failover_chain_.push_back(std::move(n));
+      }
+    }
+  }
+
+  [[nodiscard]] const std::map<std::string, provider_preset, std::less<>> &entries()
+      const noexcept {
+    return presets_;
+  }
+  [[nodiscard]] const std::vector<std::string> &failover_chain() const noexcept {
+    return failover_chain_;
+  }
+  [[nodiscard]] const std::string &active_name() const noexcept { return active_name_; }
+  [[nodiscard]] std::size_t size() const noexcept { return presets_.size(); }
+
+  [[nodiscard]] std::string summary() const {
+    if (presets_.empty())
+      return "AI presets: 0 saved. Use /preset save <name> | /preset use <name> | /preset failover <p1> [p2...]";
+    std::string out = "AI presets (" + std::to_string(presets_.size()) + "):";
+    for (const auto &[k, p] : presets_) {
+      out += " " + std::string(k == active_name_ ? "*" : "") + k + "[" + p.provider_kind + ":" +
+             p.model_id + "]";
+    }
+    if (!failover_chain_.empty()) {
+      out += " | failover=";
+      for (std::size_t i = 0; i < failover_chain_.size(); ++i) {
+        if (i > 0)
+          out += "->";
+        out += failover_chain_[i];
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("active", json::value(active_name_));
+    json::array farr;
+    for (const auto &f : failover_chain_)
+      farr.emplace_back(f);
+    root.insert_or_assign("failover", json::value(std::move(farr)));
+    json::array parr;
+    for (const auto &[_, p] : presets_) {
+      json::object o;
+      o.insert_or_assign("name", json::value(p.name));
+      o.insert_or_assign("kind", json::value(p.provider_kind));
+      o.insert_or_assign("base_url", json::value(p.base_url));
+      o.insert_or_assign("secret", json::value(p.secret));
+      o.insert_or_assign("model_id", json::value(p.model_id));
+      parr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("presets", json::value(std::move(parr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+  std::size_t restore_json(std::string_view raw) {
+    auto doc = json::parse(raw);
+    if (!doc || !doc->is_object())
+      return 0;
+    presets_.clear();
+    failover_chain_.clear();
+    active_name_.clear();
+    std::size_t count = 0;
+    if (const auto *parr = doc->find("presets"); parr && parr->is_array()) {
+      for (const auto &v : *parr->as_array()) {
+        if (!v.is_object())
+          continue;
+        provider_preset p;
+        p.name = std::string(v.string_at("name", ""));
+        p.provider_kind = std::string(v.string_at("kind", ""));
+        p.base_url = std::string(v.string_at("base_url", ""));
+        p.secret = std::string(v.string_at("secret", ""));
+        p.model_id = std::string(v.string_at("model_id", ""));
+        if (!p.name.empty() && !p.provider_kind.empty()) {
+          upsert(std::move(p));
+          ++count;
+        }
+      }
+    }
+    const auto act = doc->string_at("active", "");
+    if (!act.empty() && presets_.contains(act))
+      active_name_ = std::string(act);
+    if (const auto *farr = doc->find("failover"); farr && farr->is_array()) {
+      std::vector<std::string> chain;
+      for (const auto &v : *farr->as_array())
+        if (v.is_string() && !v.as_string().empty())
+          chain.emplace_back(v.as_string());
+      set_failover_chain(std::move(chain));
+    }
+    return count;
+  }
+
+ private:
+  std::map<std::string, provider_preset, std::less<>> presets_;
+  std::vector<std::string> failover_chain_;
+  std::string active_name_;
 };
 
 }  // namespace pchat::agent::client

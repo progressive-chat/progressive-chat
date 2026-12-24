@@ -253,6 +253,7 @@ struct message_row_node : scene::Node {
   nodes::Text meta_footer{"", 11.0f, 0u, false};
   label_button media_btn{};
   label_button react_btn{};
+  label_button spoiler_btn{};
 
   message_row_node() {
     media_thumb.keepBox(true);
@@ -324,8 +325,22 @@ struct message_row_node : scene::Node {
                       .width = 30.0f,
                       .height = 18.0f},
                      "+1", pal.surface_raised, pal.text_tertiary, 4.0f);
+      if (ev.spoiler) {
+        spoiler_btn.sync(q, app::toggle_spoiler_reveal{ev.room, ev.id},
+                         {.anchor = scene::anchor::kTopRight,
+                          .origin = scene::anchor::kTopRight,
+                          .x = -42.0f,
+                          .y = 4.0f,
+                          .width = 52.0f,
+                          .height = 18.0f},
+                         ev.spoiler_revealed ? "Hide" : "Reveal", pal.surface_raised, pal.accent,
+                         4.0f);
+      } else {
+        spoiler_btn.setVisible(false);
+      }
     } else {
       react_btn.setVisible(false);
+      spoiler_btn.setVisible(false);
     }
 
     const float body_x = is_quote ? 16.0f : 12.0f;
@@ -345,8 +360,18 @@ struct message_row_node : scene::Node {
       body_line.apply({.anchor = scene::anchor::kTopLeft, .x = body_x, .y = 26.0f});
     }
 
-    std::string text =
-        ev.kind == core::message_kind::redacted ? "Message redacted" : theme::sanitize_bidi_overrides(ev.body);
+    std::string text;
+    if (ev.kind == core::message_kind::redacted) {
+      text = "Message redacted";
+    } else if (ev.spoiler && !ev.spoiler_revealed) {
+      text = "[Spoiler" +
+             (ev.spoiler_reason.empty()
+                  ? std::string{}
+                  : (" (" + theme::sanitize_bidi_overrides(ev.spoiler_reason) + ")")) +
+             " - click Reveal]";
+    } else {
+      text = theme::sanitize_bidi_overrides(ev.body);
+    }
     std::string code_snippet;
     if (has_code && ev.kind != core::message_kind::redacted) {
       const std::size_t nl = text.find('\n', fence);
@@ -510,6 +535,7 @@ struct message_row_node : scene::Node {
     f(meta_footer);
     f(media_btn);
     f(react_btn);
+    f(spoiler_btn);
   }
 };
 

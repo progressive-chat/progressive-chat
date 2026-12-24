@@ -220,6 +220,8 @@ class program {
                 }
                 if (!n.context_events.empty())
                   (void)store_.prepend_events_dedup(n.room, n.context_events);
+                if (!n.devices.empty())
+                  rt_.matrix_devices = n.devices;
                 append_system_notice(n.room, n.text);
               },
               [this](const runtime::ev_matrix_logged_in &lg) {
@@ -805,7 +807,7 @@ class program {
             msg.room, reply_id, rt_.provider, rt_.agent_cfg, std::move(turns), rt_.proxy,
             rt_.executor.workspace(), true,
             (room && room->protocol != core::protocol_kind::agent), rt_.mcp_servers,
-            rt_.lsp_servers});
+            rt_.lsp_servers, rt_.build_failover_providers()});
       } else {
         meta.thinking_ms = 320;
         reply.body = "Queued under " + meta.harness_profile +
@@ -1278,6 +1280,9 @@ class program {
                                                  : (store_.active_room ? *store_.active_room
                                                                        : core::room_id{"!prog:matrix"});
                 append_system_notice(target, rt_.resolve_pending_approval(false, false));
+              },
+              [&](const toggle_spoiler_reveal &r) {
+                (void)store_.toggle_spoiler_reveal(r.room.value, r.event.value);
               },
               [&](const toggle_reaction &r) {
                 auto it = store_.timelines.find(r.room.value);

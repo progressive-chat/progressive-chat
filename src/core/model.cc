@@ -119,6 +119,7 @@ struct timeline_event {
   bool encrypted = false;
   bool spoiler = false;
   std::string spoiler_reason;
+  bool spoiler_revealed = false;
   std::optional<event_id> reply_to;
   std::optional<thread_id> thread_root;
   std::vector<user_id> intentional_mentions;  // MSC3952
@@ -416,6 +417,20 @@ struct chat_store {
       std::string_view rid) const noexcept {
     auto it = timelines.find(rid);
     return it == timelines.end() ? nullptr : &it->second;
+  }
+
+  bool toggle_spoiler_reveal(std::string_view rid, std::string_view eid,
+                             std::optional<bool> force_revealed = std::nullopt) {
+    auto it = timelines.find(rid);
+    if (it == timelines.end())
+      return false;
+    for (auto &ev : it->second) {
+      if (ev.id.value == eid && ev.spoiler) {
+        ev.spoiler_revealed = force_revealed ? *force_revealed : !ev.spoiler_revealed;
+        return true;
+      }
+    }
+    return false;
   }
 
   void set_draft(std::string_view rid, std::string text) {
