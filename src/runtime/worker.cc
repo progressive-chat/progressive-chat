@@ -1542,7 +1542,7 @@ class live_worker {
         } else if (!sasl_sent && !c.config.password.empty() &&
                    frame.find("urn:xmpp:sasl:2") != std::string::npos) {
           sasl_sent = true;
-          const std::string local = parsed_jid ? parsed_jid->localpart : c.config.bare_jid;
+          const std::string local = parsed_jid ? parsed_jid->local : c.config.bare_jid;
           (void)sock.write_text(
               proto::xmpp::build_sasl2_bind2_auth(local, c.config.password, c.config.resource));
         }
