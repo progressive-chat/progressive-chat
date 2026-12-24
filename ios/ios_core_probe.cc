@@ -78,6 +78,8 @@ struct ios_engine {
   std::string doctor_json_cache;
   std::string presence_cache;
   std::string usage_cache;
+  std::string devices_json_cache;
+  std::string presets_json_cache;
 
   void init() {
     if (initialized)
@@ -173,6 +175,8 @@ struct ios_engine {
                 }
                 if (!n.context_events.empty())
                   (void)store.prepend_events_dedup(n.room, n.context_events);
+                if (!n.devices.empty())
+                  rt.matrix_devices = n.devices;
                 append_notice(n.room, n.text);
               },
               [this](const runtime::ev_matrix_logged_in &lg) {
@@ -623,8 +627,10 @@ void pchat_ios_submit_input(const char *text) {
       reply.body = "Streaming response...";
       e.store.append_event(std::move(reply));
       std::vector<agent::wire::chat_turn> turns = {{"user", input, {}, {}}};
-      e.worker.enqueue(runtime::cmd_agent_prompt{room, rid, e.rt.provider, e.rt.agent_cfg,
-                                                 std::move(turns), e.rt.proxy});
+      e.worker.enqueue(runtime::cmd_agent_prompt{
+          room, rid, e.rt.provider, e.rt.agent_cfg, std::move(turns), e.rt.proxy,
+          e.rt.executor.workspace(), true, false, e.rt.mcp_servers, e.rt.lsp_servers,
+          e.rt.build_failover_providers()});
     } else {
       reply.body = "Offline preview under " +
                    std::string(agent::harness_name(e.rt.agent_cfg.profile)) +
@@ -1104,6 +1110,30 @@ const char *pchat_ios_usage_summary(void) {
   auto &e = eng();
   e.usage_cache = e.rt.usage.summary(e.rt.provider.model_id);
   return e.usage_cache.c_str();
+}
+
+const char *pchat_ios_devices_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::array arr;
+  for (const auto &d : e.rt.matrix_devices) {
+    core::json::object o;
+    o.insert_or_assign("device_id", core::json::value(d.device_id));
+    o.insert_or_assign("display_name", core::json::value(d.display_name));
+    o.insert_or_assign("last_seen_ip", core::json::value(d.last_seen_ip));
+    o.insert_or_assign("last_seen_ts", core::json::value(d.last_seen_ts));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(arr.size())));
+  root.insert_or_assign("devices", core::json::value(std::move(arr)));
+  e.devices_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.devices_json_cache.c_str();
+}
+
+const char *pchat_ios_presets_json(void) {
+  auto &e = eng();
+  e.presets_json_cache = e.rt.presets.serialize_json();
+  return e.presets_json_cache.c_str();
 }
 
 }  // extern "C"

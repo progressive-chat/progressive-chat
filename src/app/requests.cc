@@ -185,6 +185,10 @@ struct select_folder_req {
 struct jump_to_room_req {
   core::room_id room;
 };
+struct toggle_spoiler_reveal {
+  core::room_id room;
+  core::event_id event;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -209,7 +213,7 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              e2ee_xsign_upload, e2ee_ssss_upload, e2ee_ssss_restore,
                              toggle_search_panel, search_set_query, export_active_room,
                              accept_invite_req, reject_invite_req, clear_thread_filter,
-                             select_folder_req, jump_to_room_req>;
+                             select_folder_req, jump_to_room_req, toggle_spoiler_reveal>;
 
 class request_queue {
  public:

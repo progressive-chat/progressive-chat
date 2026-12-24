@@ -3621,4 +3621,122 @@ struct event_context_result {
   return req;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 53: Matrix Rich Replies (m.in_reply_to) & Device Management API
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_reply_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view reply_to_event_id, std::string_view reply_body,
+    std::string_view quoted_sender = {}, std::string_view quoted_body = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  std::string plain;
+  if (!quoted_body.empty()) {
+    plain = "> <" + std::string(quoted_sender.empty() ? "user" : quoted_sender) + "> " +
+            std::string(quoted_body) + "\n\n" + std::string(reply_body);
+  } else {
+    plain = std::string(reply_body);
+  }
+
+  std::string html = "<mx-reply><blockquote>In reply to ";
+  if (!quoted_sender.empty())
+    html += html_escape_minimal(quoted_sender) + ": ";
+  html += html_escape_minimal(quoted_body.empty() ? reply_to_event_id : quoted_body);
+  html += "</blockquote></mx-reply>" + html_escape_minimal(reply_body);
+
+  json::object content = build_message_content(plain, html);
+  json::object in_reply;
+  in_reply.insert_or_assign("event_id", json::value(std::string(reply_to_event_id)));
+  json::object rel;
+  rel.insert_or_assign("m.in_reply_to", json::value(std::move(in_reply)));
+  content.insert_or_assign("m.relates_to", json::value(std::move(rel)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.message/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(content)));
+  return req;
+}
+
+struct matrix_device_info {
+  std::string device_id;
+  std::string display_name;
+  std::string last_seen_ip;
+  std::int64_t last_seen_ts = 0;
+};
+
+[[nodiscard]] inline net::http_request build_list_devices_request(
+    std::string_view homeserver_base, std::string_view access_token) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/devices";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline std::vector<matrix_device_info> parse_list_devices_response(
+    const net::http_response &resp) {
+  std::vector<matrix_device_info> out;
+  if (!resp.ok())
+    return out;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return out;
+  const auto *devs = doc->find("devices");
+  if (!devs || !devs->is_array())
+    return out;
+  for (const auto &d : *devs->as_array()) {
+    if (!d.is_object())
+      continue;
+    matrix_device_info info;
+    info.device_id = std::string(d.string_at("device_id", ""));
+    info.display_name = std::string(d.string_at("display_name", ""));
+    info.last_seen_ip = std::string(d.string_at("last_seen_ip", ""));
+    info.last_seen_ts = d.int_at("last_seen_ts", 0);
+    if (!info.device_id.empty())
+      out.push_back(std::move(info));
+  }
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_rename_device_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view device_id,
+    std::string_view display_name) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("display_name", json::value(std::string(display_name)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/devices/" + net::url_encode(device_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_delete_device_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view device_id) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "DELETE";
+  req.url = base + "/_matrix/client/v3/devices/" + net::url_encode(device_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = "{}";
+  return req;
+}
+
 }  // namespace pchat::proto::matrix

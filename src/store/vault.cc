@@ -386,6 +386,10 @@ struct workspace_snapshot {
   // Milestone 47 (Vault v4 extensions): Matrix ignored users & Voyage custom room folders/tags.
   std::string ignored_users_json;
   std::string folders_json;
+  // Milestone 54 (Vault v4 extensions): AI provider config, named presets, and token usage ledger.
+  std::string ai_provider_json;
+  std::string ai_presets_json;
+  std::string usage_ledger_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -440,6 +444,9 @@ struct workspace_snapshot {
   root.insert_or_assign("browser_tabs_json", core::json::value(s.browser_tabs_json));
   root.insert_or_assign("ignored_users_json", core::json::value(s.ignored_users_json));
   root.insert_or_assign("folders_json", core::json::value(s.folders_json));
+  root.insert_or_assign("ai_provider_json", core::json::value(s.ai_provider_json));
+  root.insert_or_assign("ai_presets_json", core::json::value(s.ai_presets_json));
+  root.insert_or_assign("usage_ledger_json", core::json::value(s.usage_ledger_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -500,6 +507,9 @@ struct workspace_snapshot {
   s.browser_tabs_json = std::string(doc->string_at("browser_tabs_json", ""));
   s.ignored_users_json = std::string(doc->string_at("ignored_users_json", ""));
   s.folders_json = std::string(doc->string_at("folders_json", ""));
+  s.ai_provider_json = std::string(doc->string_at("ai_provider_json", ""));
+  s.ai_presets_json = std::string(doc->string_at("ai_presets_json", ""));
+  s.usage_ledger_json = std::string(doc->string_at("usage_ledger_json", ""));
   return s;
 }
 

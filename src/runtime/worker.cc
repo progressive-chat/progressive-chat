@@ -75,6 +75,18 @@ enum class ai_provider_kind : std::uint8_t {
   return "offline";
 }
 
+[[nodiscard]] inline ai_provider_kind parse_provider_kind(std::string_view name) noexcept {
+  if (name == "openai")
+    return ai_provider_kind::openai;
+  if (name == "anthropic")
+    return ai_provider_kind::anthropic;
+  if (name == "gemini")
+    return ai_provider_kind::gemini;
+  if (name == "agyremote")
+    return ai_provider_kind::agyremote;
+  return ai_provider_kind::none;
+}
+
 struct matrix_session {
   core::account_id account{"matrix-live"};
   std::string homeserver;
@@ -146,6 +158,7 @@ struct cmd_agent_prompt {
   bool originates_from_human_room = false;
   std::vector<mcp_server_binding> mcp_servers{};
   std::vector<lsp_server_binding> lsp_servers{};
+  std::vector<ai_provider_config> fallback_providers{};
 };
 
 struct cmd_matrix_oidc {
@@ -450,6 +463,10 @@ enum class matrix_room_op_kind : std::uint8_t {
   delete_alias = 38,
   fetch_event_context = 39,
   send_spoiler_message = 40,
+  send_reply = 41,
+  list_devices = 42,
+  rename_device = 43,
+  delete_device = 44,
 };
 
 struct cmd_matrix_room_op {
@@ -488,6 +505,7 @@ struct ev_notice {
   std::vector<proto::matrix::public_room_entry> public_rooms{};
   std::map<std::string, std::string, std::less<>> room_members{};
   std::vector<core::timeline_event> context_events{};
+  std::vector<proto::matrix::matrix_device_info> devices{};
 };
 
 struct ev_matrix_logged_in {
@@ -1123,6 +1141,22 @@ class live_worker {
           "spl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
       req = proto::matrix::build_formatted_message_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, txn, c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::send_reply) {
+      const std::string txn =
+          "rep-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      const std::string q_sender = c.extra_args.size() > 0 ? c.extra_args[0] : std::string{};
+      const std::string q_body = c.extra_args.size() > 1 ? c.extra_args[1] : std::string{};
+      req = proto::matrix::build_reply_message_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, txn, c.arg1, c.arg2,
+          q_sender, q_body);
+    } else if (c.op == matrix_room_op_kind::list_devices) {
+      req = proto::matrix::build_list_devices_request(c.session.homeserver, c.session.access_token);
+    } else if (c.op == matrix_room_op_kind::rename_device) {
+      req = proto::matrix::build_rename_device_request(
+          c.session.homeserver, c.session.access_token, c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::delete_device) {
+      req = proto::matrix::build_delete_device_request(
+          c.session.homeserver, c.session.access_token, c.arg1);
     }
 
     const net::http_response resp =
@@ -1278,6 +1312,25 @@ class live_worker {
       push_event(ev_notice{c.reply_room,
                            "Sent Matrix spoiler message" + (eid ? (" -> " + *eid) : std::string{}),
                            false});
+    } else if (c.op == matrix_room_op_kind::send_reply) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Sent Matrix reply to " + c.arg1 +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::list_devices) {
+      auto devs = proto::matrix::parse_list_devices_response(resp);
+      std::string out = "Matrix devices (" + std::to_string(devs.size()) + "):";
+      for (std::size_t i = 0; i < devs.size() && i < 8u; ++i) {
+        out += " " + devs[i].device_id +
+               (devs[i].display_name.empty() ? std::string{} : ("(" + devs[i].display_name + ")"));
+      }
+      push_event(ev_notice{c.reply_room, std::move(out), false, {}, {}, {}, std::move(devs)});
+    } else if (c.op == matrix_room_op_kind::rename_device) {
+      push_event(ev_notice{c.reply_room,
+                           "Renamed Matrix device " + c.arg1 + " to '" + c.arg2 + "'", false});
+    } else if (c.op == matrix_room_op_kind::delete_device) {
+      push_event(ev_notice{c.reply_room, "Deleted Matrix device " + c.arg1, false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -2651,6 +2704,44 @@ class live_worker {
     std::uint32_t total_out_tokens = 0;
     std::uint32_t total_cached_tokens = 0;
 
+    std::vector<ai_provider_config> provider_chain;
+    provider_chain.push_back(c.provider);
+    for (const auto &fb : c.fallback_providers) {
+      if (fb.kind != ai_provider_kind::none)
+        provider_chain.push_back(fb);
+    }
+    std::size_t active_prov_idx = 0;
+
+    auto build_provider_req = [&](const ai_provider_config &prov) -> std::optional<net::http_request> {
+      if (prov.kind == ai_provider_kind::openai) {
+        std::vector<agent::wire::chat_turn> turns;
+        turns.push_back({"system", preamble, {}, {}});
+        for (const auto &t : conversation)
+          turns.push_back(t);
+        return agent::client::build_openai_http(prov.base_url, prov.secret, prov.model_id, turns,
+                                                {}, tools);
+      }
+      if (prov.kind == ai_provider_kind::anthropic) {
+        return agent::client::build_anthropic_http(prov.base_url, prov.secret, prov.model_id,
+                                                   preamble, conversation, 8192, 0, tools);
+      }
+      if (prov.kind == ai_provider_kind::gemini) {
+        return agent::client::build_gemini_http(prov.base_url, prov.secret, prov.model_id, preamble,
+                                                conversation, tools, 0);
+      }
+      if (prov.kind == ai_provider_kind::agyremote) {
+        const std::string prompt = conversation.empty() ? "" : conversation.back().text;
+        core::json::object obj;
+        obj.insert_or_assign("prompt", core::json::value(prompt));
+        obj.insert_or_assign("model", core::json::value(prov.model_id));
+        const std::string body = core::json::dump_canonical(core::json::value(std::move(obj)));
+        return agent::client::build_agyremote_rpc(
+            prov.base_url, "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+            prov.secret, body);
+      }
+      return std::nullopt;
+    };
+
     for (int round = 0; round < kMaxToolRounds; ++round) {
       if (const auto comp = agent::wire::compact_conversation_turns(conversation, 32'000, 4);
           comp.did_compact) {
@@ -2661,36 +2752,6 @@ class live_worker {
                                  std::to_string(comp.chars_after) + " chars).",
                              false});
       }
-      net::http_request req;
-      if (c.provider.kind == ai_provider_kind::openai) {
-        std::vector<agent::wire::chat_turn> turns;
-        turns.push_back({"system", preamble, {}, {}});
-        for (const auto &t : conversation)
-          turns.push_back(t);
-        req = agent::client::build_openai_http(c.provider.base_url, c.provider.secret,
-                                               c.provider.model_id, turns, {}, tools);
-      } else if (c.provider.kind == ai_provider_kind::anthropic) {
-        req = agent::client::build_anthropic_http(c.provider.base_url, c.provider.secret,
-                                                  c.provider.model_id, preamble, conversation,
-                                                  8192, 0, tools);
-      } else if (c.provider.kind == ai_provider_kind::gemini) {
-        req = agent::client::build_gemini_http(c.provider.base_url, c.provider.secret,
-                                               c.provider.model_id, preamble, conversation, tools,
-                                               0);
-      } else if (c.provider.kind == ai_provider_kind::agyremote) {
-        const std::string prompt = conversation.empty() ? "" : conversation.back().text;
-        core::json::object obj;
-        obj.insert_or_assign("prompt", core::json::value(prompt));
-        obj.insert_or_assign("model", core::json::value(c.provider.model_id));
-        const std::string body = core::json::dump_canonical(core::json::value(std::move(obj)));
-        req = agent::client::build_agyremote_rpc(
-            c.provider.base_url,
-            "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
-            c.provider.secret, body);
-      } else {
-        push_event(ev_agent_done{c.room, c.target_event_id, 0, "no live AI provider configured"});
-        return;
-      }
 
       struct sse_bridge final : net::http_stream_sink {
         live_worker *self = nullptr;
@@ -2700,6 +2761,12 @@ class live_worker {
         agent::client::stream_accumulator acc;
         bool saw_sse = false;
         std::string raw_fallback;
+
+        bool on_headers(
+            int status,
+            const std::map<std::string, std::string, std::less<>> &) override {
+          return status >= 200 && status < 300;
+        }
 
         bool on_body_chunk(std::string_view chunk) override {
           raw_fallback.append(chunk);
@@ -2717,18 +2784,47 @@ class live_worker {
         }
       };
 
-      sse_bridge bridge;
-      bridge.self = this;
-      bridge.room = c.room;
-      bridge.event_id = c.target_event_id;
+      std::optional<sse_bridge> bridge;
+      net::http_response resp;
+      bool executed_ok = false;
 
-      const net::http_response resp =
-          net::perform_http_stream(req, bridge, c.proxy, "agent-" + c.provider.model_id);
+      while (active_prov_idx < provider_chain.size()) {
+        const auto &cur_prov = provider_chain[active_prov_idx];
+        const auto maybe_req = build_provider_req(cur_prov);
+        if (!maybe_req) {
+          push_event(ev_agent_done{c.room, c.target_event_id, 0, "no live AI provider configured"});
+          return;
+        }
+        bridge.emplace();
+        bridge->self = this;
+        bridge->room = c.room;
+        bridge->event_id = c.target_event_id;
+        resp = net::perform_http_stream(*maybe_req, *bridge, c.proxy, "agent-" + cur_prov.model_id);
+        if (resp.ok()) {
+          executed_ok = true;
+          break;
+        }
+        const bool retryable = (resp.status == 0 || resp.status == 429 || resp.status >= 500);
+        if (retryable && active_prov_idx + 1 < provider_chain.size()) {
+          const auto &next_prov = provider_chain[active_prov_idx + 1];
+          push_event(ev_notice{
+              c.room,
+              "AI provider " + std::string(provider_name(cur_prov.kind)) + " (" +
+                  cur_prov.model_id + ") failed (HTTP " + std::to_string(resp.status) +
+                  "); failing over to " + std::string(provider_name(next_prov.kind)) + " (" +
+                  next_prov.model_id + ")...",
+              false});
+          ++active_prov_idx;
+          continue;
+        }
+        break;
+      }
+
       const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - t0)
                           .count();
 
-      if (!resp.ok()) {
+      if (!executed_ok) {
         push_event(ev_agent_done{
             c.room, c.target_event_id, dt,
             resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error,
@@ -2736,15 +2832,16 @@ class live_worker {
         return;
       }
 
-      total_in_tokens += bridge.acc.input_tokens();
-      total_out_tokens += bridge.acc.output_tokens();
-      total_cached_tokens += bridge.acc.cached_tokens();
+      total_in_tokens += bridge->acc.input_tokens();
+      total_out_tokens += bridge->acc.output_tokens();
+      total_cached_tokens += bridge->acc.cached_tokens();
 
-      const auto &calls = bridge.acc.tool_calls();
+      const auto active_kind = provider_chain[active_prov_idx].kind;
+      const auto &calls = bridge->acc.tool_calls();
       if (!c.enable_tool_loop || calls.empty() || round + 1 >= kMaxToolRounds ||
-          c.provider.kind == ai_provider_kind::agyremote) {
-        if (!bridge.saw_sse && !bridge.raw_fallback.empty()) {
-          push_event(ev_agent_delta{c.room, c.target_event_id, bridge.raw_fallback, {}});
+          active_kind == ai_provider_kind::agyremote) {
+        if (!bridge->saw_sse && !bridge->raw_fallback.empty()) {
+          push_event(ev_agent_delta{c.room, c.target_event_id, bridge->raw_fallback, {}});
         }
         push_event(ev_agent_done{c.room, c.target_event_id, dt, {}, total_in_tokens,
                                  total_out_tokens, total_cached_tokens});
@@ -2752,8 +2849,8 @@ class live_worker {
       }
 
       // Autonomous Cordis-governed tool execution loop (feeds tool results back to LLM).
-      if (!bridge.acc.text().empty())
-        conversation.push_back({"assistant", bridge.acc.text(), {}, {}});
+      if (!bridge->acc.text().empty())
+        conversation.push_back({"assistant", bridge->acc.text(), {}, {}});
 
       bool halted = false;
       for (const auto &tc : calls) {
@@ -3016,6 +3113,8 @@ struct runtime_state {
   ai_provider_config provider{};
   agent::agent_session_config agent_cfg{};
   agent::client::token_usage_ledger usage{};
+  agent::client::provider_preset_registry presets{};
+  std::vector<proto::matrix::matrix_device_info> matrix_devices{};
   store::outbox_queue outbox{};
   store::device_trust_store device_trust{};
   pending_tool_approval pending_approval{};
@@ -3084,6 +3183,22 @@ struct runtime_state {
                                           core::moment interval_ms = 5'000) const noexcept {
     return auto_sync_enabled && matrix.connected && !autosync_in_flight &&
            (now_ms - last_autosync_ms >= interval_ms);
+  }
+
+  [[nodiscard]] std::vector<ai_provider_config> build_failover_providers() const {
+    std::vector<ai_provider_config> out;
+    for (const auto &pname : presets.failover_chain()) {
+      const auto *p = presets.find(pname);
+      if (!p)
+        continue;
+      const auto k = parse_provider_kind(p->provider_kind);
+      if (k == ai_provider_kind::none)
+        continue;
+      if (k == provider.kind && p->base_url == provider.base_url && p->model_id == provider.model_id)
+        continue;
+      out.push_back({k, p->base_url, p->secret, p->model_id});
+    }
+    return out;
   }
 
   [[nodiscard]] store::workspace_snapshot capture_snapshot(
@@ -3162,6 +3277,16 @@ struct runtime_state {
     s.session_vault_path = session_vault_path;
     s.outbox_json = outbox.serialize_json();
     s.browser_tabs_json = browser.serialize_tabs_json();
+    {
+      core::json::object ap;
+      ap.insert_or_assign("kind", core::json::value(std::string(provider_name(provider.kind))));
+      ap.insert_or_assign("base_url", core::json::value(provider.base_url));
+      ap.insert_or_assign("secret", core::json::value(provider.secret));
+      ap.insert_or_assign("model_id", core::json::value(provider.model_id));
+      s.ai_provider_json = core::json::dump_canonical(core::json::value(std::move(ap)));
+    }
+    s.ai_presets_json = presets.serialize_json();
+    s.usage_ledger_json = usage.serialize_json();
     return s;
   }
 
@@ -3214,6 +3339,22 @@ struct runtime_state {
       (void)outbox.restore_json(s.outbox_json);
     if (!s.browser_tabs_json.empty())
       (void)browser.restore_tabs_json(s.browser_tabs_json);
+    if (!s.ai_provider_json.empty()) {
+      if (auto ap = core::json::parse(s.ai_provider_json); ap && ap->is_object()) {
+        provider.kind = parse_provider_kind(ap->string_at("kind", "offline"));
+        provider.base_url = std::string(ap->string_at("base_url", ""));
+        provider.secret = std::string(ap->string_at("secret", ""));
+        const auto mid = ap->string_at("model_id", "");
+        if (!mid.empty()) {
+          provider.model_id = std::string(mid);
+          agent_cfg.model_id = provider.model_id;
+        }
+      }
+    }
+    if (!s.ai_presets_json.empty())
+      (void)presets.restore_json(s.ai_presets_json);
+    if (!s.usage_ledger_json.empty())
+      (void)usage.restore_json(s.usage_ledger_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -3431,6 +3572,10 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(usage.requests)));
     root.insert_or_assign("usage_total_tokens",
                           core::json::value(static_cast<std::int64_t>(usage.total_tokens())));
+    root.insert_or_assign("ai_presets",
+                          core::json::value(static_cast<std::int64_t>(presets.size())));
+    root.insert_or_assign("matrix_devices",
+                          core::json::value(static_cast<std::int64_t>(matrix_devices.size())));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -3739,7 +3884,7 @@ struct command_reply {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
             "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss | /trust list|observe|verify|blacklist | "
-            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /model [id] | /usage [reset] | "
+            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
@@ -3757,7 +3902,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text> | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -4339,7 +4484,16 @@ struct command_reply {
 
   if (cmd == "spoiler") {
     if (args.empty())
-      return {true, "Usage: /spoiler <secret> | /spoiler <reason> | <secret> | /spoiler ||secret||"};
+      return {true, "Usage: /spoiler <secret> | <reason> | <secret> | reveal <ev_id> | hide <ev_id>"};
+    if (args.size() >= 2 && (args[0] == "reveal" || args[0] == "hide" || args[0] == "toggle")) {
+      const std::optional<bool> force =
+          (args[0] == "reveal") ? std::optional<bool>(true)
+                                : (args[0] == "hide" ? std::optional<bool>(false) : std::nullopt);
+      const bool ok = chat.toggle_spoiler_reveal(room.value, args[1], force);
+      if (!ok)
+        return {true, "Spoiler event not found in " + room.value + ": " + args[1]};
+      return {true, "Spoiler " + args[1] + (args[0] == "hide" ? " hidden." : " revealed.")};
+    }
     const std::string raw = parsed->args;
     const std::string md = (raw.find("||") != std::string::npos) ? raw : ("||" + raw + "||");
     const auto sp = proto::matrix::expand_markdown_spoilers(md);
@@ -4362,6 +4516,196 @@ struct command_reply {
     worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_spoiler_message, rt.matrix,
                                       sp.plain_body, sp.formatted_html, false, rt.proxy});
     return {true, "Sending Matrix spoiler message..."};
+  }
+
+  if (cmd == "reply") {
+    if (args.size() < 2)
+      return {true, "Usage: /reply <event_id> <message...>"};
+    std::string body;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        body.push_back(' ');
+      body += args[i];
+    }
+    std::string q_sender;
+    std::string q_body;
+    if (const auto *tl = chat.timeline_of(room.value)) {
+      for (const auto &ev : *tl) {
+        if (ev.id.value == args[0]) {
+          q_sender = ev.sender.value;
+          q_body = ev.body;
+          break;
+        }
+      }
+    }
+    if (!rt.matrix.connected) {
+      core::timeline_event ev;
+      ev.id = core::event_id{"$rep-" + std::to_string(rt.current_round++)};
+      ev.room = room;
+      ev.sender = core::user_id{"@local:progressive.chat"};
+      ev.sender_display_name = "You";
+      ev.body = body;
+      ev.reply_to = core::event_id{args[0]};
+      ev.outgoing = true;
+      chat.append_event(std::move(ev));
+      return {true, "Posted local reply to " + args[0] + ": " + body};
+    }
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_reply, rt.matrix, args[0],
+                                      std::move(body), false, rt.proxy, {}, {q_sender, q_body}});
+    return {true, "Sending Matrix reply to " + args[0] + "..."};
+  }
+
+  if (cmd == "forward") {
+    if (args.size() < 2)
+      return {true, "Usage: /forward <event_id> <target_room_id>"};
+    const core::timeline_event *src = nullptr;
+    if (const auto *tl = chat.timeline_of(room.value)) {
+      for (const auto &ev : *tl) {
+        if (ev.id.value == args[0]) {
+          src = &ev;
+          break;
+        }
+      }
+    }
+    if (!src) {
+      for (const auto &[_, tl] : chat.timelines) {
+        for (const auto &ev : tl) {
+          if (ev.id.value == args[0]) {
+            src = &ev;
+            break;
+          }
+        }
+        if (src)
+          break;
+      }
+    }
+    if (!src)
+      return {true, "Cannot forward: event not found: " + args[0]};
+    const core::room_id target_room{args[1]};
+    const std::string from_label =
+        src->sender_display_name.empty() ? src->sender.value : src->sender_display_name;
+    const std::string fwd_body = "[Forwarded from " + from_label + "] " + src->body;
+    if (!rt.matrix.connected) {
+      core::timeline_event copy;
+      copy.id = core::event_id{"$fwd-" + std::to_string(rt.current_round++)};
+      copy.room = target_room;
+      copy.sender = core::user_id{"@local:progressive.chat"};
+      copy.sender_display_name = "You";
+      copy.body = fwd_body;
+      copy.formatted_html = src->formatted_html;
+      copy.spoiler = src->spoiler;
+      copy.spoiler_reason = src->spoiler_reason;
+      copy.outgoing = true;
+      chat.append_event(std::move(copy));
+      return {true, "Forwarded " + args[0] + " locally to " + target_room.value};
+    }
+    if (src->spoiler && !src->formatted_html.empty()) {
+      worker.enqueue(cmd_matrix_room_op{target_room, matrix_room_op_kind::send_spoiler_message,
+                                        rt.matrix, fwd_body, src->formatted_html, false, rt.proxy});
+    } else {
+      const std::string txn =
+          "fwd-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      worker.enqueue(cmd_matrix_send{target_room, "$" + txn, txn, fwd_body, rt.matrix, rt.proxy,
+                                     false, {}});
+    }
+    return {true, "Forwarding " + args[0] + " to " + target_room.value + "..."};
+  }
+
+  if (cmd == "devices") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "list") {
+      if (!rt.matrix.connected) {
+        if (rt.matrix_devices.empty())
+          return {true, "Not logged in to Matrix and 0 cached devices."};
+        std::string out = "Cached Matrix devices (" + std::to_string(rt.matrix_devices.size()) + "):";
+        for (const auto &d : rt.matrix_devices)
+          out += " " + d.device_id + (d.display_name.empty() ? "" : ("(" + d.display_name + ")"));
+        return {true, out};
+      }
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::list_devices, rt.matrix, {}, {},
+                                        false, rt.proxy});
+      return {true, "Querying Matrix account devices..."};
+    }
+    if (sub == "rename" && args.size() >= 3) {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login first."};
+      std::string dname;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          dname.push_back(' ');
+        dname += args[i];
+      }
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::rename_device, rt.matrix,
+                                        args[1], std::move(dname), false, rt.proxy});
+      return {true, "Renaming Matrix device " + args[1] + "..."};
+    }
+    if ((sub == "delete" || sub == "remove") && args.size() >= 2) {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login first."};
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::delete_device, rt.matrix,
+                                        args[1], {}, false, rt.proxy});
+      return {true, "Deleting Matrix device " + args[1] + "..."};
+    }
+    return {true, "Usage: /devices list | /devices rename <id> <name...> | /devices delete <id>"};
+  }
+
+  if (cmd == "preset") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "save" && args.size() >= 2) {
+      agent::client::provider_preset p;
+      p.name = args[1];
+      if (args.size() >= 5) {
+        const auto k = parse_provider_kind(args[2]);
+        if (k == ai_provider_kind::none)
+          return {true, "Unknown provider kind for preset: " + args[2]};
+        p.provider_kind = std::string(provider_name(k));
+        p.base_url = (args[2] == "gemini" && args[3] == "default")
+                         ? std::string("https://generativelanguage.googleapis.com")
+                         : args[3];
+        p.secret = args[4];
+        p.model_id = args.size() >= 6 ? args[5]
+                                      : (k == ai_provider_kind::gemini ? std::string("gemini-2.5-flash")
+                                                                       : rt.provider.model_id);
+      } else {
+        if (rt.provider.kind == ai_provider_kind::none)
+          return {true, "Configure a provider first or pass /preset save <name> <kind> <url> <key> [model]"};
+        p.provider_kind = std::string(provider_name(rt.provider.kind));
+        p.base_url = rt.provider.base_url;
+        p.secret = rt.provider.secret;
+        p.model_id = rt.provider.model_id;
+      }
+      rt.presets.upsert(p);
+      return {true, "Saved AI preset '" + p.name + "' (" + p.provider_kind + ":" + p.model_id + ")"};
+    }
+    if (sub == "use" && args.size() >= 2) {
+      const auto *p = rt.presets.find(args[1]);
+      if (!p)
+        return {true, "AI preset not found: " + args[1]};
+      rt.provider.kind = parse_provider_kind(p->provider_kind);
+      rt.provider.base_url = p->base_url;
+      rt.provider.secret = p->secret;
+      rt.provider.model_id = p->model_id;
+      rt.agent_cfg.model_id = p->model_id;
+      (void)rt.presets.set_active(args[1]);
+      rt.refresh_banner();
+      return {true, "Activated AI preset '" + p->name + "' (" + p->provider_kind + ":" +
+                        p->model_id + ")"};
+    }
+    if ((sub == "delete" || sub == "remove") && args.size() >= 2) {
+      const bool ok = rt.presets.remove(args[1]);
+      return {true, ok ? ("Deleted AI preset '" + args[1] + "'")
+                       : ("AI preset not found: " + args[1])};
+    }
+    if (sub == "failover") {
+      if (args.size() < 2 || args[1] == "clear") {
+        rt.presets.set_failover_chain({});
+        return {true, "Cleared AI provider failover chain."};
+      }
+      std::vector<std::string> chain(args.begin() + 1, args.end());
+      rt.presets.set_failover_chain(std::move(chain));
+      return {true, rt.presets.summary()};
+    }
+    return {true, rt.presets.summary()};
   }
 
   if (cmd == "schedule") {
