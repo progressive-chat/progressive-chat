@@ -193,6 +193,26 @@ class ircv3_session {
     return serialize_line(m);
   }
 
+  // Milestone 62: Build IRCv3 draft/multiline BATCH wire frames.
+  [[nodiscard]] static std::vector<std::string> build_multiline_batch(
+      std::string_view target, std::span<const std::string> lines,
+      std::string_view batch_ref = "ml1") {
+    std::vector<std::string> out;
+    if (target.empty() || lines.empty())
+      return out;
+    const std::string ref = batch_ref.empty() ? std::string("ml1") : std::string(batch_ref);
+    out.push_back("BATCH +" + ref + " draft/multiline " + std::string(target) + "\r\n");
+    for (const auto &line : lines) {
+      message m;
+      m.tags.insert_or_assign("batch", ref);
+      m.command = "PRIVMSG";
+      m.params = {std::string(target), line};
+      out.push_back(serialize_line(m));
+    }
+    out.push_back("BATCH -" + ref + "\r\n");
+    return out;
+  }
+
   // Feed one incoming IRC line; returns any immediate protocol replies (PONG, CAP REQ, SASL, JOIN).
   [[nodiscard]] std::vector<std::string> on_line(std::string_view raw_line,
                                                  core::chat_store &store) {

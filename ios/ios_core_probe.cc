@@ -84,6 +84,7 @@ struct ios_engine {
   std::string room_info_json_cache;
   std::string templates_json_cache;
   std::string workspace_plan_json_cache;
+  std::string workflows_json_cache;
 
   void init() {
     if (initialized)
@@ -1211,6 +1212,12 @@ const char *pchat_ios_workspace_plan_json(void) {
   root.insert_or_assign("bot_commands", core::json::value(static_cast<std::int64_t>(bot_cmds)));
   e.workspace_plan_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.workspace_plan_json_cache.c_str();
+}
+
+const char *pchat_ios_workflows_json(void) {
+  auto &e = eng();
+  e.workflows_json_cache = e.rt.workflows.serialize_json();
+  return e.workflows_json_cache.c_str();
 }
 
 }  // extern "C"

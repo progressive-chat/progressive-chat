@@ -619,4 +619,94 @@ class prompt_template_registry {
   std::map<std::string, prompt_template, std::less<>> templates_;
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 62: Reusable Multi-Step Agent & Slash Command Workflows (/workflow)
+// ---------------------------------------------------------------------------
+
+struct workflow_macro {
+  std::string name;
+  std::vector<std::string> steps;
+};
+
+class workflow_registry {
+ public:
+  void upsert(std::string name, std::vector<std::string> steps) {
+    if (name.empty() || steps.empty())
+      return;
+    workflows_.insert_or_assign(name, workflow_macro{name, std::move(steps)});
+  }
+
+  bool remove(std::string_view name) {
+    return workflows_.erase(std::string(name)) > 0;
+  }
+
+  [[nodiscard]] const workflow_macro *find(std::string_view name) const noexcept {
+    if (auto it = workflows_.find(name); it != workflows_.end())
+      return &it->second;
+    return nullptr;
+  }
+
+  [[nodiscard]] const std::map<std::string, workflow_macro, std::less<>> &entries() const noexcept {
+    return workflows_;
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return workflows_.size(); }
+
+  [[nodiscard]] std::string summary() const {
+    if (workflows_.empty()) {
+      return "Workflows: 0 saved. Use /workflow save <name> <step1> ;; <step2> | "
+             "/workflow run <name> | /workflow delete <name>";
+    }
+    std::string out = "Workflows (" + std::to_string(workflows_.size()) + "):";
+    for (const auto &[k, w] : workflows_)
+      out += " " + k + "(" + std::to_string(w.steps.size()) + " step(s))";
+    return out;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    json::array arr;
+    for (const auto &[_, w] : workflows_) {
+      json::object o;
+      o.insert_or_assign("name", json::value(w.name));
+      json::array sarr;
+      for (const auto &st : w.steps)
+        sarr.emplace_back(st);
+      o.insert_or_assign("steps", json::value(std::move(sarr)));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("count", json::value(static_cast<std::int64_t>(workflows_.size())));
+    root.insert_or_assign("workflows", json::value(std::move(arr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+  std::size_t restore_json(std::string_view raw) {
+    auto doc = json::parse(raw);
+    if (!doc || !doc->is_object())
+      return 0;
+    workflows_.clear();
+    std::size_t count = 0;
+    if (const auto *arr = doc->find("workflows"); arr && arr->is_array()) {
+      for (const auto &v : *arr->as_array()) {
+        if (!v.is_object())
+          continue;
+        std::string name(v.string_at("name", ""));
+        std::vector<std::string> steps;
+        if (const auto *sarr = v.find("steps"); sarr && sarr->is_array()) {
+          for (const auto &sv : *sarr->as_array())
+            if (sv.is_string() && !sv.as_string().empty())
+              steps.emplace_back(sv.as_string());
+        }
+        if (!name.empty() && !steps.empty()) {
+          upsert(std::move(name), std::move(steps));
+          ++count;
+        }
+      }
+    }
+    return count;
+  }
+
+ private:
+  std::map<std::string, workflow_macro, std::less<>> workflows_;
+};
+
 }  // namespace pchat::agent::client
