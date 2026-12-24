@@ -43,6 +43,7 @@ import pchat.agent.remote;
 import pchat.agent.swarm;
 import pchat.agent.stdio_bridge;
 import pchat.agent.scheduler;
+import pchat.agent.workspace;
 
 export namespace pchat::runtime {
 
@@ -241,13 +242,32 @@ struct cmd_discover_local_models {
   net::proxy_config proxy;
 };
 
+enum class matrix_room_op_kind : std::uint8_t {
+  create_room = 0,
+  join_room = 1,
+  leave_room = 2,
+  list_public_rooms = 3,
+  send_thread_reply = 4,
+};
+
+struct cmd_matrix_room_op {
+  core::room_id reply_room;
+  matrix_room_op_kind op = matrix_room_op_kind::join_room;
+  matrix_session session;
+  std::string arg1;  // room name / room_or_alias / search query / thread root_event_id
+  std::string arg2;  // topic / thread body text
+  bool flag = false; // is_public (create_room)
+  net::proxy_config proxy;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
                                     cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
                                     cmd_codeserver_probe, cmd_radio_stream_probe,
                                     cmd_matrix_sliding_sync, cmd_matrix_media_upload,
-                                    cmd_stdio_probe, cmd_ssh_exec, cmd_discover_local_models>;
+                                    cmd_stdio_probe, cmd_ssh_exec, cmd_discover_local_models,
+                                    cmd_matrix_room_op>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -524,8 +544,65 @@ class live_worker {
             [this](const cmd_stdio_probe &c) { do_stdio_probe(c); },
             [this](const cmd_ssh_exec &c) { do_ssh_exec(c); },
             [this](const cmd_discover_local_models &c) { do_discover_local_models(c); },
+            [this](const cmd_matrix_room_op &c) { do_matrix_room_op(c); },
         },
         cmd);
+  }
+
+  void do_matrix_room_op(const cmd_matrix_room_op &c) {
+    net::http_request req;
+    if (c.op == matrix_room_op_kind::create_room) {
+      req = proto::matrix::build_create_room_request(
+          c.session.homeserver, c.session.access_token, c.arg1, c.arg2, c.flag, !c.flag);
+    } else if (c.op == matrix_room_op_kind::join_room) {
+      req = proto::matrix::build_join_room_request(c.session.homeserver, c.session.access_token,
+                                                   c.arg1);
+    } else if (c.op == matrix_room_op_kind::leave_room) {
+      req = proto::matrix::build_leave_room_request(c.session.homeserver, c.session.access_token,
+                                                    c.reply_room.value);
+    } else if (c.op == matrix_room_op_kind::list_public_rooms) {
+      req = proto::matrix::build_public_rooms_request(c.session.homeserver, c.session.access_token,
+                                                      c.arg1, 20);
+    } else if (c.op == matrix_room_op_kind::send_thread_reply) {
+      req = proto::matrix::build_thread_reply_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value,
+          "thr-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()),
+          c.arg1, c.arg2);
+    }
+
+    const net::http_response resp =
+        net::perform_http(req, c.proxy, c.session.account.value);
+    if (!resp.ok()) {
+      push_event(ev_notice{
+          c.reply_room,
+          "Matrix room operation failed: " +
+              (resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error),
+          true});
+      return;
+    }
+    if (c.op == matrix_room_op_kind::create_room || c.op == matrix_room_op_kind::join_room) {
+      const auto rid = proto::matrix::parse_room_id_response(resp);
+      push_event(ev_notice{
+          c.reply_room,
+          std::string(c.op == matrix_room_op_kind::create_room ? "Created room: " : "Joined room: ") +
+              (rid ? *rid : c.arg1),
+          false});
+    } else if (c.op == matrix_room_op_kind::leave_room) {
+      push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
+    } else if (c.op == matrix_room_op_kind::list_public_rooms) {
+      const auto rooms = proto::matrix::parse_public_rooms_response(resp.body);
+      std::string out = "Public rooms (" + std::to_string(rooms.size()) + "):";
+      for (std::size_t i = 0; i < rooms.size() && i < 6; ++i) {
+        out += " " + rooms[i].name + "(" + std::to_string(rooms[i].num_joined_members) + ")";
+      }
+      push_event(ev_notice{c.reply_room, std::move(out), false});
+    } else if (c.op == matrix_room_op_kind::send_thread_reply) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Sent MSC3440 thread reply to " + c.arg1 +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    }
   }
 
   void do_discover_local_models(const cmd_discover_local_models &c) {
@@ -965,7 +1042,12 @@ class live_worker {
 
   void do_agent_prompt(const cmd_agent_prompt &c) {
     const auto t0 = std::chrono::steady_clock::now();
-    const std::string preamble = agent::build_harness_preamble(c.harness);
+    std::string preamble = agent::build_harness_preamble(c.harness);
+    if (!c.workspace_root.empty()) {
+      const std::string overlay = agent::workspace::load_agent_context_overlay(c.workspace_root);
+      if (!overlay.empty())
+        preamble += "\n" + overlay;
+    }
     auto tools = c.enable_tool_loop ? agent::wire::default_sandbox_tool_definitions()
                                     : std::vector<agent::wire::tool_definition>{};
     if (c.enable_tool_loop) {
@@ -1262,6 +1344,59 @@ class multi_account_hub {
     return out;
   }
 
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("active", core::json::value(active_alias_));
+    core::json::array arr;
+    for (const auto &[_, a] : accounts_) {
+      core::json::object o;
+      o.insert_or_assign("alias", core::json::value(a.alias));
+      o.insert_or_assign("protocol", core::json::value(static_cast<std::int64_t>(a.protocol)));
+      o.insert_or_assign("endpoint", core::json::value(a.endpoint));
+      o.insert_or_assign("username", core::json::value(a.username));
+      o.insert_or_assign("proxy_kind", core::json::value(static_cast<std::int64_t>(a.proxy.kind)));
+      o.insert_or_assign("proxy_host", core::json::value(a.proxy.proxy_host));
+      o.insert_or_assign("proxy_port",
+                         core::json::value(static_cast<std::int64_t>(a.proxy.proxy_port)));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("accounts", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  std::size_t restore_json(std::string_view raw) {
+    auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_object())
+      return 0;
+    accounts_.clear();
+    std::size_t n = 0;
+    if (const auto *arr = doc->find("accounts"); arr && arr->is_array()) {
+      for (const auto &v : *arr->as_array()) {
+        if (!v.is_object())
+          continue;
+        account_profile p;
+        p.alias = std::string(v.string_at("alias", ""));
+        if (p.alias.empty())
+          continue;
+        p.protocol = static_cast<core::protocol_kind>(
+            std::clamp<std::int64_t>(v.int_at("protocol", 0), 0, 4));
+        p.endpoint = std::string(v.string_at("endpoint", ""));
+        p.username = std::string(v.string_at("username", ""));
+        p.proxy.kind = static_cast<core::transport_proxy_kind>(
+            std::clamp<std::int64_t>(v.int_at("proxy_kind", 0), 0, 5));
+        p.proxy.proxy_host = std::string(v.string_at("proxy_host", ""));
+        p.proxy.proxy_port = static_cast<std::uint16_t>(
+            std::clamp<std::int64_t>(v.int_at("proxy_port", 0), 0, 65535));
+        upsert(std::move(p));
+        ++n;
+      }
+    }
+    const auto act = doc->string_at("active", "");
+    if (!act.empty() && accounts_.contains(std::string(act)))
+      active_alias_ = std::string(act);
+    return n;
+  }
+
  private:
   std::map<std::string, account_profile, std::less<>> accounts_;
   std::string active_alias_;
@@ -1280,9 +1415,15 @@ struct runtime_state {
   pending_tool_approval pending_approval{};
   std::optional<crypto::olm::olm_account> e2ee_account{};
   std::optional<crypto::e2ee::cross_signing_bundle> cross_signing{};
+  std::optional<crypto::e2ee::sas_verification_session> active_sas{};
+  std::string active_sas_peer_user;
+  std::string active_sas_peer_device;
+  std::string active_sas_peer_ed25519;
   std::string ssss_recovery_key{};
   std::string last_sas_preview = "Not verified yet";
   std::string last_e2ee_self_test = "Ready";
+  bool agents_md_hint_dismissed = false;
+  std::map<std::string, agent::workspace::worktree_handle, std::less<>> active_worktrees{};
   bool auto_sync_enabled = false;
   bool autosync_in_flight = false;
   core::moment last_autosync_ms = 0;
@@ -1352,6 +1493,10 @@ struct runtime_state {
     if (const auto *bt = browser.active_tab())
       s.browser_last_url = bt->url;
     s.device_trust_json = device_trust.to_json();
+    s.scheduler_json = scheduler.serialize_json();
+    s.accounts_json = accounts.serialize_json();
+    s.swarm_json = swarm.to_json();
+    s.agent_workspace_root = executor.workspace().string();
     return s;
   }
 
@@ -1374,6 +1519,14 @@ struct runtime_state {
       browser.set_bookmarks(s.browser_bookmarks);
     if (!s.device_trust_json.empty())
       (void)device_trust.load_json(s.device_trust_json);
+    if (!s.scheduler_json.empty())
+      (void)scheduler.restore_json(s.scheduler_json);
+    if (!s.accounts_json.empty())
+      (void)accounts.restore_json(s.accounts_json);
+    if (!s.swarm_json.empty())
+      (void)swarm.restore_json(s.swarm_json);
+    if (!s.agent_workspace_root.empty())
+      executor.set_workspace(s.agent_workspace_root);
     refresh_banner();
   }
 
@@ -1540,12 +1693,130 @@ struct command_reply {
             "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec | /approve [always] | /deny | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|list | /lsp ping|attach|list | "
-            "/account add|switch|list | /cron add|list|remove | "
+            "/account add|switch|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|remove | "
+            "/join <room> | /leave | /create <name> [public] | /rooms [q] | /thread <root_id> <msg> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
+  }
+
+  if (cmd == "workspace") {
+    const std::string sub = args.empty() ? "inspect" : args[0];
+    if (sub == "init") {
+      const std::filesystem::path target =
+          args.size() >= 2 ? std::filesystem::path(args[1]) : rt.executor.workspace();
+      const std::string pname = args.size() >= 3 ? args[2] : target.filename().string();
+      const auto r = agent::workspace::scaffold_noninvasive_workspace(
+          target, pname.empty() ? "project" : pname);
+      if (!r.ok)
+        return {true, "Workspace init failed: " + r.error};
+      rt.executor.set_workspace(target);
+      rt.agents_md_hint_dismissed = true;
+      return {true, "Initialized non-invasive workspace at " + target.string() +
+                        " (repo/, agent-base/AGENTS.md, actions/, nuances.md, scope-plan.md, "
+                        "toolchain/, junk/, worktrees/; created " +
+                        std::to_string(r.files_created) + " file(s))"};
+    }
+    const auto insp = agent::workspace::inspect_workspace(rt.executor.workspace());
+    if (insp.has_agents_md) {
+      return {true, "Agent workspace ready: " + insp.agents_md_path.string() +
+                        (insp.is_noninvasive_envelope ? " [non-invasive envelope]" : "")};
+    }
+    return {true, insp.unobtrusive_hint};
+  }
+
+  if (cmd == "worktree") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    const auto env = agent::workspace::project_envelope::from_root(rt.executor.workspace());
+    std::error_code ec;
+    const std::filesystem::path repo =
+        std::filesystem::is_directory(env.repo_dir / ".git", ec) ? env.repo_dir
+                                                                 : rt.executor.workspace();
+    if (sub == "create" && args.size() >= 2) {
+      const auto wt =
+          agent::workspace::create_swarm_worktree(repo, env.worktrees_dir, args[1], "HEAD");
+      if (!wt.ok)
+        return {true, "Worktree create failed: " + wt.error};
+      const std::string k = wt.worker_name;
+      rt.active_worktrees.insert_or_assign(k, wt);
+      return {true, "Created isolated git worktree '" + k + "' (" + wt.branch_name + ") at " +
+                        wt.path.string()};
+    }
+    if (sub == "diff" && args.size() >= 2) {
+      auto it = rt.active_worktrees.find(args[1]);
+      if (it == rt.active_worktrees.end())
+        return {true, "No active worktree named: " + args[1]};
+      const std::string d = agent::workspace::diff_swarm_worktree(it->second.path);
+      return {true, d.empty() ? ("Worktree '" + args[1] + "' has no uncommitted changes.")
+                              : ("Worktree '" + args[1] + "' diff:\n" + d.substr(0, 300))};
+    }
+    if (sub == "remove" && args.size() >= 2) {
+      auto it = rt.active_worktrees.find(args[1]);
+      if (it == rt.active_worktrees.end())
+        return {true, "No active worktree named: " + args[1]};
+      const bool ok = agent::workspace::remove_swarm_worktree(repo, it->second);
+      rt.active_worktrees.erase(it);
+      return {true, ok ? ("Removed git worktree '" + args[1] + "'")
+                       : ("Failed to clean up worktree '" + args[1] + "'")};
+    }
+    return {true, "Active Swarm git worktrees: " + std::to_string(rt.active_worktrees.size())};
+  }
+
+  if (cmd == "join") {
+    if (args.empty())
+      return {true, "Usage: /join <#alias:server|!room_id:server>"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    worker.enqueue(
+        cmd_matrix_room_op{room, matrix_room_op_kind::join_room, rt.matrix, args[0], {}, false, rt.proxy});
+    return {true, "Joining Matrix room " + args[0] + "..."};
+  }
+
+  if (cmd == "leave") {
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    worker.enqueue(
+        cmd_matrix_room_op{room, matrix_room_op_kind::leave_room, rt.matrix, {}, {}, false, rt.proxy});
+    return {true, "Leaving Matrix room " + room.value + "..."};
+  }
+
+  if (cmd == "create") {
+    if (args.empty())
+      return {true, "Usage: /create <room_name> [public]"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    const bool is_pub = args.size() >= 2 && args[1] == "public";
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::create_room, rt.matrix, args[0],
+                                      {}, is_pub, rt.proxy});
+    return {true, "Creating " + std::string(is_pub ? "public" : "E2EE private") +
+                      " Matrix room '" + args[0] + "'..."};
+  }
+
+  if (cmd == "rooms") {
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    const std::string q = args.empty() ? std::string{} : args[0];
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::list_public_rooms, rt.matrix, q,
+                                      {}, false, rt.proxy});
+    return {true, "Querying Matrix public rooms directory..."};
+  }
+
+  if (cmd == "thread") {
+    if (args.size() < 2)
+      return {true, "Usage: /thread <root_event_id> <message>"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    std::string body;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        body.push_back(' ');
+      body += args[i];
+    }
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_thread_reply, rt.matrix,
+                                      args[0], std::move(body), false, rt.proxy});
+    return {true, "Sending MSC3440 thread reply to " + args[0] + "..."};
   }
 
   if (cmd == "ecosystem") {

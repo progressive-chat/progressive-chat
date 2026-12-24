@@ -295,11 +295,15 @@ struct workspace_snapshot {
   std::vector<std::string> browser_bookmarks;
   std::string browser_last_url;
   std::string device_trust_json;
+  std::string scheduler_json;
+  std::string accounts_json;
+  std::string swarm_json;
+  std::string agent_workspace_root;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
   core::json::object root;
-  root.insert_or_assign("schema", core::json::value(1));
+  root.insert_or_assign("schema", core::json::value(2));
   root.insert_or_assign("matrix_homeserver", core::json::value(s.matrix_homeserver));
   root.insert_or_assign("matrix_user", core::json::value(s.matrix_user));
   root.insert_or_assign("matrix_device_id", core::json::value(s.matrix_device_id));
@@ -329,6 +333,10 @@ struct workspace_snapshot {
   root.insert_or_assign("browser_bookmarks", core::json::value(std::move(bms)));
   root.insert_or_assign("browser_last_url", core::json::value(s.browser_last_url));
   root.insert_or_assign("device_trust_json", core::json::value(s.device_trust_json));
+  root.insert_or_assign("scheduler_json", core::json::value(s.scheduler_json));
+  root.insert_or_assign("accounts_json", core::json::value(s.accounts_json));
+  root.insert_or_assign("swarm_json", core::json::value(s.swarm_json));
+  root.insert_or_assign("agent_workspace_root", core::json::value(s.agent_workspace_root));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -370,6 +378,10 @@ struct workspace_snapshot {
   }
   s.browser_last_url = std::string(doc->string_at("browser_last_url", ""));
   s.device_trust_json = std::string(doc->string_at("device_trust_json", ""));
+  s.scheduler_json = std::string(doc->string_at("scheduler_json", ""));
+  s.accounts_json = std::string(doc->string_at("accounts_json", ""));
+  s.swarm_json = std::string(doc->string_at("swarm_json", ""));
+  s.agent_workspace_root = std::string(doc->string_at("agent_workspace_root", ""));
   return s;
 }
 

@@ -33,6 +33,7 @@ import pchat.agent.executor;
 import pchat.agent.remote;
 import pchat.agent.swarm;
 import pchat.agent.scheduler;
+import pchat.agent.workspace;
 import pchat.proto.matrix.client;
 import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
@@ -567,6 +568,70 @@ class program {
                 rt_.last_e2ee_self_test = "Keys rotated";
               },
               [&](const e2ee_run_self_test &) { (void)rt_.run_e2ee_self_test(); },
+              [&](const e2ee_start_sas &) {
+                rt_.ensure_e2ee_identity();
+                crypto::e2ee::sas_verification_session init_s;
+                crypto::e2ee::sas_verification_session resp_s;
+                const auto peer_acct = crypto::olm::olm_account::create();
+                const std::string self_u =
+                    rt_.matrix.connected ? rt_.matrix.user.value : "@anton:progressive.chat";
+                const std::string self_d =
+                    rt_.matrix.device_id.empty() ? "PCHAT26" : rt_.matrix.device_id;
+                const std::string st =
+                    init_s.start_as_initiator("sas-ui-1", self_u, self_d, "@peer:progressive.chat", "PEER1");
+                const std::string comm =
+                    resp_s.accept_as_responder("sas-ui-1", "@peer:progressive.chat", "PEER1", self_u, self_d, st);
+                if (const auto ipub = init_s.on_accept(comm)) {
+                  if (const auto rpub = resp_s.on_peer_key(*ipub)) {
+                    (void)init_s.on_peer_key(*rpub);
+                    std::string p;
+                    for (std::size_t i = 0; i < 7; ++i) {
+                      if (i > 0)
+                        p += " - ";
+                      p += init_s.sas().emojis[i].name;
+                    }
+                    p += " (" + std::to_string(init_s.sas().decimals[0]) + " " +
+                         std::to_string(init_s.sas().decimals[1]) + " " +
+                         std::to_string(init_s.sas().decimals[2]) + ")";
+                    rt_.last_sas_preview = std::move(p);
+                    rt_.active_sas = std::move(init_s);
+                    rt_.active_sas_peer_user = "@peer:progressive.chat";
+                    rt_.active_sas_peer_device = "PEER1";
+                    rt_.active_sas_peer_ed25519 = peer_acct.ed25519_b64();
+                    (void)rt_.device_trust.observe_device(
+                        rt_.active_sas_peer_user, rt_.active_sas_peer_device,
+                        rt_.active_sas_peer_ed25519, peer_acct.curve25519_b64(), now_ms());
+                  }
+                }
+              },
+              [&](const e2ee_confirm_sas &r) {
+                if (rt_.active_sas) {
+                  if (r.matched) {
+                    (void)rt_.device_trust.mark_verified(
+                        rt_.active_sas_peer_user, rt_.active_sas_peer_device, true, now_ms());
+                    rt_.last_e2ee_self_test = "SAS Verified & Cross-Signed (" +
+                                              rt_.active_sas_peer_device + ")";
+                  } else {
+                    (void)rt_.device_trust.mark_blacklisted(rt_.active_sas_peer_user,
+                                                            rt_.active_sas_peer_device);
+                    rt_.last_e2ee_self_test = "SAS Mismatch -> Device Blacklisted";
+                  }
+                  rt_.active_sas.reset();
+                }
+              },
+              [&](const init_noninvasive_workspace &) {
+                const auto res = agent::workspace::scaffold_noninvasive_workspace(
+                    rt_.executor.workspace(), "progressive-project");
+                rt_.agents_md_hint_dismissed = true;
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"agent:pchat-core"};
+                append_system_notice(
+                    target,
+                    res.ok ? ("Initialized non-invasive AGENTS.md workspace (" +
+                              res.envelope.agents_md_file.string() + ")")
+                           : ("Workspace init error: " + res.error));
+              },
+              [&](const dismiss_agents_md_hint &) { rt_.agents_md_hint_dismissed = true; },
               [&](const cycle_proxy_mode &) {
                 if (rt_.proxy.kind == core::transport_proxy_kind::direct) {
                   rt_.proxy.kind = core::transport_proxy_kind::tor;
@@ -812,6 +877,8 @@ class program {
         rt_.ssss_recovery_key.size() > 24 ? (rt_.ssss_recovery_key.substr(0, 24) + "...")
                                          : rt_.ssss_recovery_key;
     info.sas_preview = rt_.last_sas_preview;
+    info.sas_active = rt_.active_sas.has_value();
+    info.sas_status = info.sas_active ? ("Comparing with " + rt_.active_sas_peer_device) : "";
     switch (rt_.proxy.kind) {
       case core::transport_proxy_kind::direct: info.proxy_label = "Direct"; break;
       case core::transport_proxy_kind::http: info.proxy_label = "HTTP CONNECT"; break;
@@ -917,9 +984,18 @@ class program {
                                     ": " + board[i].body);
     }
 
+    std::string agents_hint_text;
+    if (!rt_.agents_md_hint_dismissed) {
+      const auto *ar = store_.active_room ? store_.find_room(store_.active_room->value) : nullptr;
+      if (ar && ar->protocol == core::protocol_kind::agent) {
+        const auto insp = agent::workspace::inspect_workspace(rt_.executor.workspace());
+        agents_hint_text = insp.unobtrusive_hint;
+      }
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
-                       tview, dview, aview, sview, rt_.i18n, drawer_open_, width_, height_,
-                       &requests_);
+                       tview, dview, aview, sview, agents_hint_text, rt_.i18n, drawer_open_,
+                       width_, height_, &requests_);
   }
 };
 

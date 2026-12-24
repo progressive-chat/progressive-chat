@@ -119,6 +119,13 @@ struct ecosystem_ping_applet {
   std::string applet_id;
 };
 
+struct e2ee_start_sas {};
+struct e2ee_confirm_sas {
+  bool matched = true;
+};
+struct init_noninvasive_workspace {};
+struct dismiss_agents_md_hint {};
+
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
                              cycle_proxy_mode, cycle_surface_mode, cycle_accent, cycle_harness,
@@ -131,7 +138,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              browser_open_url, call_toggle_join, call_toggle_mute,
                              call_toggle_video, approve_pending_tool, deny_pending_tool,
                              toggle_reaction, toggle_swarm_panel, swarm_spawn_demo,
-                             ecosystem_ping_applet>;
+                             ecosystem_ping_applet, e2ee_start_sas, e2ee_confirm_sas,
+                             init_noninvasive_workspace, dismiss_agents_md_hint>;
 
 class request_queue {
  public:
