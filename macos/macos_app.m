@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Native macOS arm64 AppKit + AVFoundation GUI shell hosting the full pure
+// C++26 Progressive Chat engine (Matrix/MatrixRTC, IRCv3, XMPP/OMEMO 2,
+// 8 Agent Harnesses + SSH/Code-Server/AgyRemote, Voyage theme, and real
+// hardware-decoded AVPlayer Progressive Radio with live ICY StreamTitle).
+#import <AVFoundation/AVFoundation.h>
+#import <AppKit/AppKit.h>
+#include "ios_bridge.h"
+
+static NSColor *pchat_mac_color(uint32_t argb) {
+  CGFloat a = ((argb >> 24) & 0xFFu) / 255.0;
+  CGFloat r = ((argb >> 16) & 0xFFu) / 255.0;
+  CGFloat g = ((argb >> 8) & 0xFFu) / 255.0;
+  CGFloat b = (argb & 0xFFu) / 255.0;
+  return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+}
+
+@interface PChatMacAppDelegate
+    : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
+                NSTextFieldDelegate, AVPlayerItemMetadataOutputPushDelegate>
+@property(nonatomic, strong) NSWindow *window;
+@property(nonatomic, strong) NSView *topBar;
+@property(nonatomic, strong) NSTextField *brandLabel;
+@property(nonatomic, strong) NSTextField *statusLabel;
+@property(nonatomic, strong) NSView *radioBar;
+@property(nonatomic, strong) NSTextField *radioTitleLabel;
+@property(nonatomic, strong) NSButton *radioPlayButton;
+@property(nonatomic, strong) NSTableView *roomTable;
+@property(nonatomic, strong) NSTextView *timelineView;
+@property(nonatomic, strong) NSTextField *composerField;
+@property(nonatomic, strong) NSTimer *pollTimer;
+@property(nonatomic, strong) AVPlayer *radioPlayer;
+@property(nonatomic, strong) AVPlayerItemMetadataOutput *metadataOutput;
+@property(nonatomic, copy) NSString *loadedStreamUrl;
+@end
+
+@implementation PChatMacAppDelegate
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+  (void)notification;
+  pchat_ios_engine_init();
+
+  NSRect frame = NSMakeRect(120, 120, 1140, 740);
+  self.window = [[NSWindow alloc]
+      initWithContentRect:frame
+                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                           NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
+                  backing:NSBackingStoreBuffered
+                    defer:NO];
+  self.window.title = @"Progressive Chat (Pure C++26 | macOS arm64)";
+  self.window.minSize = NSMakeSize(820, 520);
+
+  NSView *root = self.window.contentView;
+  root.wantsLayer = YES;
+
+  // Top Voyage chrome bar
+  self.topBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 692, 1140, 48)];
+  self.topBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  self.topBar.wantsLayer = YES;
+  [root addSubview:self.topBar];
+
+  self.brandLabel = [NSTextField labelWithString:@"Progressive Chat"];
+  self.brandLabel.font = [NSFont boldSystemFontOfSize:15.0];
+  self.brandLabel.frame = NSMakeRect(14, 14, 150, 22);
+  [self.topBar addSubview:self.brandLabel];
+
+  self.statusLabel = [NSTextField labelWithString:@""];
+  self.statusLabel.font = [NSFont systemFontOfSize:12.0];
+  self.statusLabel.frame = NSMakeRect(172, 15, 560, 20);
+  self.statusLabel.autoresizingMask = NSViewWidthSizable;
+  [self.topBar addSubview:self.statusLabel];
+
+  NSButton *e2eeBtn = [NSButton buttonWithTitle:@"E2EE" target:self action:@selector(onE2EE:)];
+  e2eeBtn.frame = NSMakeRect(760, 10, 66, 28);
+  e2eeBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:e2eeBtn];
+
+  NSButton *sshBtn = [NSButton buttonWithTitle:@"SSH" target:self action:@selector(onSSHHelp:)];
+  sshBtn.frame = NSMakeRect(832, 10, 58, 28);
+  sshBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:sshBtn];
+
+  NSButton *accentBtn = [NSButton buttonWithTitle:@"Accent" target:self action:@selector(onAccent:)];
+  accentBtn.frame = NSMakeRect(896, 10, 74, 28);
+  accentBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:accentBtn];
+
+  NSButton *themeBtn = [NSButton buttonWithTitle:@"Theme" target:self action:@selector(onTheme:)];
+  themeBtn.frame = NSMakeRect(976, 10, 72, 28);
+  themeBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:themeBtn];
+
+  NSButton *langBtn = [NSButton buttonWithTitle:@"RU/EN" target:self action:@selector(onToggleLang:)];
+  langBtn.frame = NSMakeRect(1054, 10, 72, 28);
+  langBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:langBtn];
+
+  // Progressive Radio live AVFoundation bar
+  self.radioBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 650, 1140, 42)];
+  self.radioBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  self.radioBar.wantsLayer = YES;
+  [root addSubview:self.radioBar];
+
+  NSButton *prevBtn = [NSButton buttonWithTitle:@"Prev" target:self action:@selector(onRadioPrev:)];
+  prevBtn.frame = NSMakeRect(14, 7, 56, 28);
+  [self.radioBar addSubview:prevBtn];
+
+  self.radioPlayButton = [NSButton buttonWithTitle:@"Play" target:self action:@selector(onRadioPlay:)];
+  self.radioPlayButton.frame = NSMakeRect(76, 7, 64, 28);
+  [self.radioBar addSubview:self.radioPlayButton];
+
+  NSButton *nextBtn = [NSButton buttonWithTitle:@"Next" target:self action:@selector(onRadioNext:)];
+  nextBtn.frame = NSMakeRect(146, 7, 56, 28);
+  [self.radioBar addSubview:nextBtn];
+
+  self.radioTitleLabel = [NSTextField labelWithString:@"Progressive Radio"];
+  self.radioTitleLabel.font = [NSFont systemFontOfSize:12.5];
+  self.radioTitleLabel.frame = NSMakeRect(216, 11, 908, 20);
+  self.radioTitleLabel.autoresizingMask = NSViewWidthSizable;
+  [self.radioBar addSubview:self.radioTitleLabel];
+
+  // Sidebar room list (left)
+  NSScrollView *sideScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 52, 260, 598)];
+  sideScroll.autoresizingMask = NSViewHeightSizable;
+  sideScroll.hasVerticalScroller = YES;
+  self.roomTable = [[NSTableView alloc] initWithFrame:sideScroll.bounds];
+  NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"room"];
+  col.title = @"All Chats & Agents";
+  col.width = 240;
+  [self.roomTable addTableColumn:col];
+  self.roomTable.dataSource = self;
+  self.roomTable.delegate = self;
+  self.roomTable.rowHeight = 32.0;
+  sideScroll.documentView = self.roomTable;
+  [root addSubview:sideScroll];
+
+  // Timeline view (right)
+  NSScrollView *tlScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(262, 52, 878, 598)];
+  tlScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  tlScroll.hasVerticalScroller = YES;
+  self.timelineView = [[NSTextView alloc] initWithFrame:tlScroll.bounds];
+  self.timelineView.editable = NO;
+  self.timelineView.font = [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular];
+  self.timelineView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  tlScroll.documentView = self.timelineView;
+  [root addSubview:tlScroll];
+
+  // Voyage classic flat composer (bottom)
+  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(14, 10, 1020, 32)];
+  self.composerField.placeholderString = @"Message or /help (/login, /provider, /ssh probe, /tool, /radio)...";
+  self.composerField.autoresizingMask = NSViewWidthSizable;
+  self.composerField.delegate = self;
+  [root addSubview:self.composerField];
+
+  NSButton *sendBtn = [NSButton buttonWithTitle:@"Send" target:self action:@selector(onSend:)];
+  sendBtn.frame = NSMakeRect(1042, 10, 84, 32);
+  sendBtn.autoresizingMask = NSViewMinXMargin;
+  [root addSubview:sendBtn];
+
+  self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
+                                                    target:self
+                                                  selector:@selector(onPollTick:)
+                                                  userInfo:nil
+                                                   repeats:YES];
+
+  [self refreshUI];
+  [self.window makeKeyAndOrderFront:nil];
+  [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)refreshUI {
+  pchat_ios_palette pal = pchat_ios_current_palette();
+  self.window.contentView.layer.backgroundColor = pchat_mac_color(pal.canvas).CGColor;
+  self.topBar.layer.backgroundColor = pchat_mac_color(pal.toolbar).CGColor;
+  self.radioBar.layer.backgroundColor = pchat_mac_color(pal.surface_raised).CGColor;
+
+  self.brandLabel.textColor = pchat_mac_color(pal.text_primary);
+  self.statusLabel.stringValue = [NSString stringWithUTF8String:pchat_ios_status_banner()];
+  self.statusLabel.textColor = pchat_mac_color(pal.text_secondary);
+
+  self.timelineView.backgroundColor = pchat_mac_color(pal.canvas);
+  self.timelineView.textColor = pchat_mac_color(pal.text_primary);
+  self.timelineView.string = [NSString stringWithUTF8String:pchat_ios_active_timeline_text()];
+
+  NSString *station = [NSString stringWithUTF8String:pchat_ios_radio_station_name()];
+  NSString *nowPlaying = [NSString stringWithUTF8String:pchat_ios_radio_now_playing()];
+  self.radioTitleLabel.stringValue =
+      [NSString stringWithFormat:@"%@  |  %@ (%d%%)", station, nowPlaying,
+                                 pchat_ios_radio_volume_pct()];
+  self.radioTitleLabel.textColor = pchat_mac_color(pal.accent);
+  self.radioPlayButton.title = pchat_ios_radio_is_playing() ? @"Stop" : @"Play";
+
+  [self.roomTable reloadData];
+  NSInteger activeIdx = (NSInteger)pchat_ios_active_room_index();
+  if (activeIdx >= 0 && activeIdx < (NSInteger)pchat_ios_room_count()) {
+    [self.roomTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)activeIdx]
+                byExtendingSelection:NO];
+  }
+}
+
+- (void)syncRadioAudio {
+  if (!pchat_ios_radio_is_playing()) {
+    [self.radioPlayer pause];
+    return;
+  }
+  NSString *urlStr = [NSString stringWithUTF8String:pchat_ios_radio_stream_url()];
+  if (urlStr.length == 0)
+    return;
+  if (!self.radioPlayer || ![self.loadedStreamUrl isEqualToString:urlStr]) {
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url)
+      return;
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
+    self.metadataOutput = [[AVPlayerItemMetadataOutput alloc] initWithIdentifiers:nil];
+    [self.metadataOutput setDelegate:self queue:dispatch_get_main_queue()];
+    [item addOutput:self.metadataOutput];
+    self.radioPlayer = [AVPlayer playerWithPlayerItem:item];
+    self.loadedStreamUrl = urlStr;
+  }
+  self.radioPlayer.volume = (float)pchat_ios_radio_volume_pct() / 100.0f;
+  [self.radioPlayer play];
+}
+
+- (void)metadataOutput:(AVPlayerItemMetadataOutput *)output
+    didOutputTimedMetadataGroups:(NSArray<AVTimedMetadataGroup *> *)groups
+             fromPlayerItemTrack:(AVPlayerItemTrack *)track {
+  (void)output;
+  (void)track;
+  for (AVTimedMetadataGroup *g in groups) {
+    for (AVMetadataItem *item in g.items) {
+      NSString *val = item.stringValue;
+      if (val.length > 0) {
+        NSString *icy = [NSString stringWithFormat:@"StreamTitle='%@';", val];
+        pchat_ios_radio_apply_icy(icy.UTF8String);
+        [self refreshUI];
+      }
+    }
+  }
+}
+
+- (void)onPollTick:(NSTimer *)timer {
+  (void)timer;
+  if (pchat_ios_poll_worker())
+    [self refreshUI];
+}
+
+- (void)onSend:(id)sender {
+  (void)sender;
+  NSString *text = self.composerField.stringValue;
+  if (text.length == 0)
+    return;
+  pchat_ios_submit_input(text.UTF8String);
+  self.composerField.stringValue = @"";
+  [self refreshUI];
+}
+
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)sel {
+  (void)control;
+  (void)textView;
+  if (sel == @selector(insertNewline:)) {
+    [self onSend:nil];
+    return YES;
+  }
+  return NO;
+}
+
+- (void)onE2EE:(id)sender {
+  (void)sender;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"E2EE & Transport Security (0% Rust)";
+  alert.informativeText = [NSString stringWithUTF8String:pchat_ios_run_e2ee_diagnostics()];
+  [alert runModal];
+  [self refreshUI];
+}
+
+- (void)onSSHHelp:(id)sender {
+  (void)sender;
+  pchat_ios_submit_input("/backend ssh");
+  [self refreshUI];
+}
+
+- (void)onTheme:(id)sender {
+  (void)sender;
+  pchat_ios_cycle_theme();
+  [self refreshUI];
+}
+
+- (void)onAccent:(id)sender {
+  (void)sender;
+  pchat_ios_cycle_accent();
+  [self refreshUI];
+}
+
+- (void)onToggleLang:(id)sender {
+  (void)sender;
+  static BOOL useRu = NO;
+  useRu = !useRu;
+  pchat_ios_submit_input(useRu ? "/lang ru" : "/lang en");
+  [self refreshUI];
+}
+
+- (void)onRadioPlay:(id)sender {
+  (void)sender;
+  pchat_ios_radio_toggle_play();
+  [self syncRadioAudio];
+  [self refreshUI];
+}
+
+- (void)onRadioNext:(id)sender {
+  (void)sender;
+  pchat_ios_radio_next();
+  [self syncRadioAudio];
+  [self refreshUI];
+}
+
+- (void)onRadioPrev:(id)sender {
+  (void)sender;
+  pchat_ios_radio_prev();
+  [self syncRadioAudio];
+  [self refreshUI];
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+  (void)tableView;
+  return (NSInteger)pchat_ios_room_count();
+}
+
+- (id)tableView:(NSTableView *)tableView
+    objectValueForTableColumn:(NSTableColumn *)tableColumn
+                          row:(NSInteger)row {
+  (void)tableView;
+  (void)tableColumn;
+  return [NSString stringWithUTF8String:pchat_ios_room_label((size_t)row)];
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification *)notification {
+  (void)notification;
+  NSInteger row = self.roomTable.selectedRow;
+  if (row >= 0) {
+    pchat_ios_select_room((size_t)row);
+    [self refreshUI];
+  }
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+  (void)sender;
+  return YES;
+}
+
+@end
+
+int main(int argc, const char *argv[]) {
+  (void)argc;
+  (void)argv;
+  @autoreleasepool {
+    NSApplication *app = [NSApplication sharedApplication];
+    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    PChatMacAppDelegate *delegate = [[PChatMacAppDelegate alloc] init];
+    app.delegate = delegate;
+    [app run];
+  }
+  return 0;
+}

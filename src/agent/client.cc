@@ -75,12 +75,11 @@ struct egress_audit_entry {
   return out;
 }
 
-// Build OpenAI-compatible HTTP request with Bearer token.
-[[nodiscard]] inline net::http_request build_openai_http(std::string_view base_url,
-                                                         std::string_view api_key,
-                                                         std::string_view model,
-                                                         std::span<const wire::chat_turn> turns,
-                                                         std::string_view reasoning_effort = {}) {
+// Build OpenAI-compatible HTTP request with Bearer token and optional tools schema.
+[[nodiscard]] inline net::http_request build_openai_http(
+    std::string_view base_url, std::string_view api_key, std::string_view model,
+    std::span<const wire::chat_turn> turns, std::string_view reasoning_effort = {},
+    std::span<const wire::tool_definition> tools = {}) {
   std::string base(base_url);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
@@ -90,15 +89,16 @@ struct egress_audit_entry {
   req.headers.push_back({"Content-Type", "application/json"});
   if (!api_key.empty())
     req.headers.push_back({"Authorization", "Bearer " + std::string(api_key)});
-  req.body = wire::encode_openai_chat_request(model, turns, true, reasoning_effort);
+  req.body = wire::encode_openai_chat_request(model, turns, true, reasoning_effort, tools);
   return req;
 }
 
-// Build Anthropic Messages HTTP request with x-api-key and anthropic-version header.
+// Build Anthropic Messages HTTP request with x-api-key, anthropic-version, and optional tools.
 [[nodiscard]] inline net::http_request build_anthropic_http(
     std::string_view base_url, std::string_view api_key, std::string_view model,
     std::string_view system_prompt, std::span<const wire::chat_turn> turns,
-    std::int64_t max_tokens = 8192, std::int64_t thinking_budget = 0) {
+    std::int64_t max_tokens = 8192, std::int64_t thinking_budget = 0,
+    std::span<const wire::tool_definition> tools = {}) {
   std::string base(base_url);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
@@ -110,11 +110,17 @@ struct egress_audit_entry {
   if (!api_key.empty())
     req.headers.push_back({"x-api-key", std::string(api_key)});
   req.body = wire::encode_anthropic_messages_request(model, system_prompt, turns, max_tokens,
-                                                     thinking_budget, true);
+                                                     thinking_budget, true, tools);
   return req;
 }
 
-// Incremental SSE stream accumulator merging raw SSE chunks into a live timeline event.
+struct assembled_tool_call {
+  std::string id;
+  std::string name;
+  std::string arguments_json;
+};
+
+// Incremental SSE stream accumulator merging raw SSE chunks into text, thinking, and tool calls.
 class stream_accumulator {
  public:
   void feed_bytes(std::string_view chunk) {
@@ -122,8 +128,23 @@ class stream_accumulator {
       if (const auto delta = wire::parse_sse_data_line(ev.data)) {
         text_ += delta->text_delta;
         thinking_ += delta->thinking_delta;
-        if (!delta->tool_args_delta.empty())
+        if (!delta->tool_call_id.empty() || !delta->tool_name.empty()) {
+          if (tool_calls_.empty() ||
+              (!delta->tool_call_id.empty() && tool_calls_.back().id != delta->tool_call_id)) {
+            tool_calls_.push_back({delta->tool_call_id, delta->tool_name, {}});
+          } else {
+            if (tool_calls_.back().id.empty())
+              tool_calls_.back().id = delta->tool_call_id;
+            if (tool_calls_.back().name.empty())
+              tool_calls_.back().name = delta->tool_name;
+          }
+        }
+        if (!delta->tool_args_delta.empty()) {
           tool_args_ += delta->tool_args_delta;
+          if (tool_calls_.empty())
+            tool_calls_.push_back({"call_0", "", {}});
+          tool_calls_.back().arguments_json += delta->tool_args_delta;
+        }
         if (delta->done)
           finished_ = true;
       }
@@ -133,6 +154,9 @@ class stream_accumulator {
   [[nodiscard]] const std::string &text() const noexcept { return text_; }
   [[nodiscard]] const std::string &thinking() const noexcept { return thinking_; }
   [[nodiscard]] const std::string &tool_args() const noexcept { return tool_args_; }
+  [[nodiscard]] const std::vector<assembled_tool_call> &tool_calls() const noexcept {
+    return tool_calls_;
+  }
   [[nodiscard]] bool finished() const noexcept { return finished_; }
 
  private:
@@ -140,6 +164,7 @@ class stream_accumulator {
   std::string text_;
   std::string thinking_;
   std::string tool_args_;
+  std::vector<assembled_tool_call> tool_calls_;
   bool finished_ = false;
 };
 

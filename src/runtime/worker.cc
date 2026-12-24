@@ -29,6 +29,7 @@ import pchat.proto.xmpp;
 import pchat.proto.xmpp.client;
 import pchat.wm.layout;
 import pchat.applets.radio;
+import pchat.applets.radio.stream;
 import pchat.applets.browser;
 import pchat.agent.harness;
 import pchat.agent.wire;
@@ -36,6 +37,7 @@ import pchat.agent.client;
 import pchat.agent.cordis;
 import pchat.agent.protocols;
 import pchat.agent.executor;
+import pchat.agent.remote;
 
 export namespace pchat::runtime {
 
@@ -112,6 +114,9 @@ struct cmd_agent_prompt {
   agent::agent_session_config harness;
   std::vector<agent::wire::chat_turn> turns;
   net::proxy_config proxy;
+  std::filesystem::path workspace_root{};
+  bool enable_tool_loop = true;
+  bool originates_from_human_room = false;
 };
 
 struct cmd_matrix_oidc {
@@ -161,10 +166,29 @@ struct cmd_browser_fetch {
   net::proxy_config proxy;
 };
 
+struct cmd_ssh_probe {
+  core::room_id reply_room;
+  agent::remote::ssh_config config;
+  net::proxy_config proxy;
+};
+
+struct cmd_codeserver_probe {
+  core::room_id reply_room;
+  agent::remote::code_server_config config;
+  net::proxy_config proxy;
+};
+
+struct cmd_radio_stream_probe {
+  core::room_id reply_room;
+  std::string stream_url;
+  net::proxy_config proxy;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
-                                    cmd_matrix_rtc_join, cmd_browser_fetch>;
+                                    cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
+                                    cmd_codeserver_probe, cmd_radio_stream_probe>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -253,10 +277,38 @@ struct ev_browser_loaded {
   std::string error;
 };
 
+struct ev_ssh_probed {
+  core::room_id reply_room;
+  std::string host;
+  agent::remote::ssh_probe_result result;
+};
+
+struct ev_codeserver_probed {
+  core::room_id reply_room;
+  std::string base_url;
+  agent::remote::code_server_health health;
+};
+
+struct ev_radio_stream_probed {
+  core::room_id reply_room;
+  std::string stream_url;
+  applets::radio::stream::radio_stream_probe probe;
+};
+
+struct ev_agent_tool_event {
+  core::room_id room;
+  std::string tool_name;
+  bool ok = false;
+  std::string output;
+  std::string diff_path;
+  std::string diff_text;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
                                   ev_agent_delta, ev_agent_done, ev_matrix_history,
                                   ev_radio_results, ev_irc_lines, ev_xmpp_stanzas, ev_rtc_focus,
-                                  ev_browser_loaded>;
+                                  ev_browser_loaded, ev_ssh_probed, ev_codeserver_probed,
+                                  ev_radio_stream_probed, ev_agent_tool_event>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -379,8 +431,72 @@ class live_worker {
             [this](const cmd_xmpp_connect &c) { do_xmpp_connect(c); },
             [this](const cmd_matrix_rtc_join &c) { do_matrix_rtc_join(c); },
             [this](const cmd_browser_fetch &c) { do_browser_fetch(c); },
+            [this](const cmd_ssh_probe &c) { do_ssh_probe(c); },
+            [this](const cmd_codeserver_probe &c) { do_codeserver_probe(c); },
+            [this](const cmd_radio_stream_probe &c) { do_radio_stream_probe(c); },
         },
         cmd);
+  }
+
+  void do_ssh_probe(const cmd_ssh_probe &c) {
+    auto res = agent::remote::probe_ssh_server(c.config, c.proxy);
+    push_event(ev_ssh_probed{c.reply_room, c.config.host, std::move(res)});
+  }
+
+  void do_codeserver_probe(const cmd_codeserver_probe &c) {
+    const net::http_request req = agent::remote::build_code_server_health_request(c.config);
+    const net::http_response resp = net::perform_http(req, c.proxy, "code-server");
+    auto health = agent::remote::parse_code_server_health(resp);
+    push_event(ev_codeserver_probed{c.reply_room, c.config.base_url, std::move(health)});
+  }
+
+  void do_radio_stream_probe(const cmd_radio_stream_probe &c) {
+    struct radio_sink final : net::http_stream_sink {
+      applets::radio::stream::icy_stream_demuxer demux{};
+      applets::radio::stream::radio_stream_probe probe{};
+      std::vector<std::uint8_t> audio_accum;
+      std::size_t raw_bytes = 0;
+
+      bool on_headers(
+          int status,
+          const std::map<std::string, std::string, std::less<>> &headers_lower) override {
+        probe.ok = (status >= 200 && status < 300);
+        probe.metaint = applets::radio::stream::parse_icy_metaint(headers_lower);
+        demux.set_metaint(probe.metaint);
+        if (auto it = headers_lower.find("icy-name"); it != headers_lower.end())
+          probe.icy_name = it->second;
+        return probe.ok;
+      }
+
+      bool on_body_chunk(std::string_view chunk) override {
+        raw_bytes += chunk.size();
+        const std::span<const std::uint8_t> bytes(
+            reinterpret_cast<const std::uint8_t *>(chunk.data()), chunk.size());
+        auto demuxed = demux.feed(bytes);
+        if (!demuxed.metadata_updates.empty())
+          probe.stream_title = demuxed.metadata_updates.back().raw_stream_title;
+        if (!demuxed.audio_bytes.empty()) {
+          audio_accum.insert(audio_accum.end(), demuxed.audio_bytes.begin(),
+                             demuxed.audio_bytes.end());
+        }
+        // Stop cleanly once we have captured an initial audio + ICY probe window (max 64 KiB).
+        return raw_bytes < 65536u &&
+               (audio_accum.size() < 4096u || (probe.metaint > 0 && probe.stream_title.empty()));
+      }
+    };
+
+    radio_sink sink;
+    const net::http_request req = applets::radio::stream::build_icecast_stream_request(c.stream_url);
+    const net::http_response resp = net::perform_http_stream(req, sink, c.proxy, "radio-stream");
+    if (!sink.audio_accum.empty())
+      applets::radio::stream::inspect_audio_payload(sink.audio_accum, sink.probe);
+    if (!sink.probe.ok && !resp.ok()) {
+      sink.probe.error =
+          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
+    } else if (sink.probe.audio_bytes > 0) {
+      sink.probe.ok = true;
+    }
+    push_event(ev_radio_stream_probed{c.reply_room, c.stream_url, std::move(sink.probe)});
   }
 
   void do_browser_fetch(const cmd_browser_fetch &c) {
@@ -628,77 +744,142 @@ class live_worker {
 
   void do_agent_prompt(const cmd_agent_prompt &c) {
     const auto t0 = std::chrono::steady_clock::now();
-    net::http_request req;
     const std::string preamble = agent::build_harness_preamble(c.harness);
+    const auto tools = c.enable_tool_loop ? agent::wire::default_sandbox_tool_definitions()
+                                          : std::vector<agent::wire::tool_definition>{};
 
-    if (c.provider.kind == ai_provider_kind::openai) {
-      std::vector<agent::wire::chat_turn> turns;
-      turns.push_back({"system", preamble});
-      for (const auto &t : c.turns)
-        turns.push_back(t);
-      req = agent::client::build_openai_http(c.provider.base_url, c.provider.secret,
-                                             c.provider.model_id, turns);
-    } else if (c.provider.kind == ai_provider_kind::anthropic) {
-      req = agent::client::build_anthropic_http(c.provider.base_url, c.provider.secret,
-                                                c.provider.model_id, preamble, c.turns);
-    } else if (c.provider.kind == ai_provider_kind::agyremote) {
-      const std::string prompt = c.turns.empty() ? "" : c.turns.back().text;
-      core::json::object obj;
-      obj.insert_or_assign("prompt", core::json::value(prompt));
-      obj.insert_or_assign("model", core::json::value(c.provider.model_id));
-      const std::string body = core::json::dump_canonical(core::json::value(std::move(obj)));
-      req = agent::client::build_agyremote_rpc(
-          c.provider.base_url, "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
-          c.provider.secret, body);
-    } else {
-      push_event(ev_agent_done{c.room, c.target_event_id, 0, "no live AI provider configured"});
-      return;
-    }
+    std::vector<agent::wire::chat_turn> conversation = c.turns;
+    agent::exec::tool_executor exec(c.workspace_root.empty() ? std::filesystem::path(".")
+                                                             : c.workspace_root);
+    agent::doom_loop_guard doom;
+    constexpr int kMaxToolRounds = 4;
 
-    struct sse_bridge final : net::http_stream_sink {
-      live_worker *self = nullptr;
-      core::room_id room;
-      std::string event_id;
-      net::sse_parser sse;
-      bool saw_sse = false;
-      std::string raw_fallback;
+    for (int round = 0; round < kMaxToolRounds; ++round) {
+      net::http_request req;
+      if (c.provider.kind == ai_provider_kind::openai) {
+        std::vector<agent::wire::chat_turn> turns;
+        turns.push_back({"system", preamble, {}, {}});
+        for (const auto &t : conversation)
+          turns.push_back(t);
+        req = agent::client::build_openai_http(c.provider.base_url, c.provider.secret,
+                                               c.provider.model_id, turns, {}, tools);
+      } else if (c.provider.kind == ai_provider_kind::anthropic) {
+        req = agent::client::build_anthropic_http(c.provider.base_url, c.provider.secret,
+                                                  c.provider.model_id, preamble, conversation,
+                                                  8192, 0, tools);
+      } else if (c.provider.kind == ai_provider_kind::agyremote) {
+        const std::string prompt = conversation.empty() ? "" : conversation.back().text;
+        core::json::object obj;
+        obj.insert_or_assign("prompt", core::json::value(prompt));
+        obj.insert_or_assign("model", core::json::value(c.provider.model_id));
+        const std::string body = core::json::dump_canonical(core::json::value(std::move(obj)));
+        req = agent::client::build_agyremote_rpc(
+            c.provider.base_url,
+            "exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+            c.provider.secret, body);
+      } else {
+        push_event(ev_agent_done{c.room, c.target_event_id, 0, "no live AI provider configured"});
+        return;
+      }
 
-      bool on_body_chunk(std::string_view chunk) override {
-        raw_fallback.append(chunk);
-        for (const auto &ev : sse.feed(chunk)) {
-          if (const auto delta = agent::wire::parse_sse_data_line(ev.data)) {
-            saw_sse = true;
-            if (!delta->text_delta.empty() || !delta->thinking_delta.empty()) {
-              self->push_event(
-                  ev_agent_delta{room, event_id, delta->text_delta, delta->thinking_delta});
+      struct sse_bridge final : net::http_stream_sink {
+        live_worker *self = nullptr;
+        core::room_id room;
+        std::string event_id;
+        net::sse_parser sse;
+        agent::client::stream_accumulator acc;
+        bool saw_sse = false;
+        std::string raw_fallback;
+
+        bool on_body_chunk(std::string_view chunk) override {
+          raw_fallback.append(chunk);
+          acc.feed_bytes(chunk);
+          for (const auto &ev : sse.feed(chunk)) {
+            if (const auto delta = agent::wire::parse_sse_data_line(ev.data)) {
+              saw_sse = true;
+              if (!delta->text_delta.empty() || !delta->thinking_delta.empty()) {
+                self->push_event(
+                    ev_agent_delta{room, event_id, delta->text_delta, delta->thinking_delta});
+              }
             }
           }
+          return true;
         }
-        return true;
+      };
+
+      sse_bridge bridge;
+      bridge.self = this;
+      bridge.room = c.room;
+      bridge.event_id = c.target_event_id;
+
+      const net::http_response resp =
+          net::perform_http_stream(req, bridge, c.proxy, "agent-" + c.provider.model_id);
+      const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+
+      if (!resp.ok()) {
+        push_event(ev_agent_done{
+            c.room, c.target_event_id, dt,
+            resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+        return;
       }
-    };
 
-    sse_bridge bridge;
-    bridge.self = this;
-    bridge.room = c.room;
-    bridge.event_id = c.target_event_id;
+      const auto &calls = bridge.acc.tool_calls();
+      if (!c.enable_tool_loop || calls.empty() || round + 1 >= kMaxToolRounds ||
+          c.provider.kind == ai_provider_kind::agyremote) {
+        if (!bridge.saw_sse && !bridge.raw_fallback.empty()) {
+          push_event(ev_agent_delta{c.room, c.target_event_id, bridge.raw_fallback, {}});
+        }
+        push_event(ev_agent_done{c.room, c.target_event_id, dt, {}});
+        return;
+      }
 
-    const net::http_response resp =
-        net::perform_http_stream(req, bridge, c.proxy, "agent-" + c.provider.model_id);
-    const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - t0)
-                        .count();
+      // Autonomous Cordis-governed tool execution loop (feeds tool results back to LLM).
+      if (!bridge.acc.text().empty())
+        conversation.push_back({"assistant", bridge.acc.text(), {}, {}});
 
-    if (!resp.ok()) {
-      push_event(ev_agent_done{
-          c.room, c.target_event_id, dt,
-          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
-      return;
+      bool halted = false;
+      for (const auto &tc : calls) {
+        if (tc.name.empty())
+          continue;
+        if (doom.record_and_check_loop(tc.name, tc.arguments_json)) {
+          push_event(ev_agent_tool_event{c.room, tc.name, false,
+                                         "Halted by Cordis doom_loop_guard", {}, {}});
+          halted = true;
+          break;
+        }
+        agent::tool_request tr;
+        tr.call_id = tc.id.empty() ? ("tc_" + std::to_string(round)) : tc.id;
+        tr.tool_name = tc.name;
+        tr.arguments_json = tc.arguments_json.empty() ? "{}" : tc.arguments_json;
+        tr.originates_from_human_room = c.originates_from_human_room;
+        if (tc.name == "apply_patch" || tc.name == "delete_file")
+          tr.risk = agent::tool_risk::workspace_write;
+        else if (tc.name == "run_command")
+          tr.risk = agent::tool_risk::shell_exec;
+        else
+          tr.risk = agent::tool_risk::read_only;
+
+        const auto res = exec.execute(c.harness, tr);
+        push_event(ev_agent_tool_event{
+            c.room, tr.tool_name, res.ok, res.ok ? res.output : ("ERROR: " + res.error),
+            res.diff_text.empty() ? std::string{} : exec.last_diff_path(), res.diff_text});
+        conversation.push_back(
+            {"tool", res.ok ? res.output : ("ERROR: " + res.error), tr.call_id, tr.tool_name});
+        if (res.verdict != agent::permission_verdict::allow) {
+          halted = true;
+          break;
+        }
+      }
+      if (halted) {
+        const auto dt_end = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+        push_event(ev_agent_done{c.room, c.target_event_id, dt_end, {}});
+        return;
+      }
     }
-    if (!bridge.saw_sse && !bridge.raw_fallback.empty()) {
-      push_event(ev_agent_delta{c.room, c.target_event_id, bridge.raw_fallback, {}});
-    }
-    push_event(ev_agent_done{c.room, c.target_event_id, dt, {}});
   }
 };
 
@@ -924,13 +1105,57 @@ struct command_reply {
             "/history | /watch <room> | /e2ee init|test|sas|qr | /proxy direct|socks5|tor|http|i2p "
             "| /provider openai|anthropic|agyremote <url> <key> [model] | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
-            "/radio play|stop|next|prev|fav|mute|vol <n>|search <q> | /irc demo|join <#ch>|connect <host> | "
+            "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec|diff | "
+            "/ssh probe <host> [port] | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|seal <args> | "
             "/status"};
+  }
+
+  if (cmd == "ssh") {
+    if (args.size() >= 2 && args[0] == "probe") {
+      agent::remote::ssh_config cfg;
+      cfg.host = args[1];
+      cfg.port = args.size() >= 3 ? parse_port_or(args[2], 22) : 22;
+      worker.enqueue(cmd_ssh_probe{room, cfg, rt.proxy});
+      return {true, "Probing SSH v2 (curve25519-sha256) on " + cfg.host + ":" +
+                        std::to_string(cfg.port) + "..."};
+    }
+    return {true, "Usage: /ssh probe <host> [port]"};
+  }
+
+  if (cmd == "codeserver") {
+    if (args.size() >= 2 && args[0] == "connect") {
+      agent::remote::code_server_config cfg;
+      cfg.base_url = args[1];
+      if (args.size() >= 3)
+        cfg.token = args[2];
+      worker.enqueue(cmd_codeserver_probe{room, cfg, rt.proxy});
+      return {true, "Checking remote code-server health at " + cfg.base_url + "/healthz..."};
+    }
+    return {true, "Usage: /codeserver connect <base_url> [token]"};
+  }
+
+  if (cmd == "backend") {
+    if (args.empty())
+      return {true, "Usage: /backend local|agyremote|ssh|codeserver|api"};
+    const std::string &b = args[0];
+    if (b == "local")
+      rt.agent_cfg.backend = agent::execution_backend::local_pty;
+    else if (b == "agyremote")
+      rt.agent_cfg.backend = agent::execution_backend::agyremote;
+    else if (b == "ssh")
+      rt.agent_cfg.backend = agent::execution_backend::ssh_pty;
+    else if (b == "codeserver")
+      rt.agent_cfg.backend = agent::execution_backend::code_server;
+    else if (b == "api")
+      rt.agent_cfg.backend = agent::execution_backend::api_only;
+    else
+      return {true, "Unknown execution backend: " + b};
+    return {true, "Agent execution backend switched to: " + b};
   }
 
   if (cmd == "lang") {
@@ -1070,6 +1295,16 @@ struct command_reply {
       const std::string q = sp == std::string::npos ? args[1] : parsed->args.substr(sp + 1);
       worker.enqueue(cmd_radio_search{room, q, rt.proxy});
       return {true, "Searching radio-browser.info for: " + q + "..."};
+    } else if (sub == "stream") {
+      std::string url = args.size() >= 2 ? args[1] : std::string{};
+      if (url.empty()) {
+        if (const auto *st = rt.radio.current_station())
+          url = st->stream_url;
+      }
+      if (url.empty())
+        return {true, "No station stream URL available."};
+      worker.enqueue(cmd_radio_stream_probe{room, url, rt.proxy});
+      return {true, "Streaming Icecast/ICY probe from " + url + "..."};
     }
     const auto *st = rt.radio.current_station();
     const std::string sname = st ? st->name : "None";

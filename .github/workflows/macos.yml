@@ -7,6 +7,8 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'macos/**'
+      - 'ios/**'
       - 'l10n/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
@@ -15,6 +17,8 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'macos/**'
+      - 'ios/**'
       - 'l10n/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
@@ -86,23 +90,95 @@ jobs:
             -DPCHAT_UI=OFF \
             -DPCHAT_TESTS=ON \
             -DPCHAT_REVISION="$(git rev-parse --short=12 HEAD)"
-          cmake --build build-macos --target pchat-tests --parallel 4
+          cmake --build build-macos --target pchat-tests pchat_macos_core --parallel 4
           ctest --test-dir build-macos --output-on-failure
-      - name: Package macOS arm64 core & C++26 test bundle
+      - name: Build native macOS arm64 ProgressiveChat.app GUI bundle
         id: pkg
         shell: bash
         run: |
           set -euo pipefail
+          llvm="$PCHAT_LLVM_PREFIX"
+          ssl="$PCHAT_SSL_PREFIX"
+          sdk="$(xcrun --show-sdk-path)"
           version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-macos/CMakeCache.txt)"
           commit="$(git rev-parse --short=12 HEAD)"
           name="progressive-chat-${version}-${commit}-macos-arm64"
           echo "name=${name}" >> "$GITHUB_OUTPUT"
           staging="build-macos/${name}"
+          app="${staging}/ProgressiveChat.app"
           rm -rf "$staging"
-          mkdir -p "$staging/lib" "$staging/l10n"
-          cp build-macos/libpchat_*.a "$staging/lib/"
-          cp -r l10n/* "$staging/l10n/"
-          cp LICENSE "$staging/LICENSE"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/l10n" "$app/Contents/Frameworks"
+
+          # Compile pure Objective-C AppKit + AVFoundation macOS shell with Apple Clang.
+          xcrun clang -arch arm64 -mmacosx-version-min=15.0 -isysroot "$sdk" \
+            -fobjc-arc -O2 -Iios -c macos/macos_app.m -o "$staging/macos_app.o"
+
+          std_objs=()
+          seen_std_names=""
+          while IFS= read -r -d '' f; do
+            base="$(basename "$f")"
+            case " $seen_std_names " in
+              *" $base "*) continue ;;
+            esac
+            seen_std_names="$seen_std_names $base"
+            std_objs+=("$f")
+          done < <(find build-macos/CMakeFiles \( -path '*@cmake_cxx_std*.dir/*.o' -o -path '*__cmake_cxx*.dir/*.o' \) -print0 2>/dev/null | sort -z)
+
+          ssl_link=()
+          if [ -f "$ssl/lib/libssl.a" ] && [ -f "$ssl/lib/libcrypto.a" ]; then
+            ssl_link=("$ssl/lib/libssl.a" "$ssl/lib/libcrypto.a")
+          else
+            ssl_link=("-L$ssl/lib" "-lssl" "-lcrypto")
+          fi
+
+          cxx_link=()
+          if [ -f "$llvm/lib/c++/libc++.a" ] && [ -f "$llvm/lib/c++/libc++abi.a" ]; then
+            cxx_link=("$llvm/lib/c++/libc++.a" "$llvm/lib/c++/libc++abi.a")
+          else
+            for dylib in libc++.1.dylib libc++abi.1.dylib libunwind.1.dylib; do
+              if [ -f "$llvm/lib/c++/$dylib" ]; then
+                cp -L "$llvm/lib/c++/$dylib" "$app/Contents/Frameworks/$dylib"
+              elif [ -f "$llvm/lib/unwind/$dylib" ]; then
+                cp -L "$llvm/lib/unwind/$dylib" "$app/Contents/Frameworks/$dylib"
+              fi
+            done
+            cxx_link=("-L$llvm/lib/c++" "-lc++" "-Wl,-rpath,@executable_path/../Frameworks" "-Wl,-rpath,$llvm/lib/c++")
+          fi
+
+          xcrun clang -arch arm64 -mmacosx-version-min=15.0 -isysroot "$sdk" \
+            -fobjc-arc -nostdlib++ \
+            -o "$app/Contents/MacOS/progressive-chat" \
+            "$staging/macos_app.o" \
+            build-macos/libpchat_macos_core.a \
+            build-macos/libpchat_runtime.a \
+            build-macos/libpchat_applets.a \
+            build-macos/libpchat_agent.a \
+            build-macos/libpchat_proto.a \
+            build-macos/libpchat_store.a \
+            build-macos/libpchat_net.a \
+            build-macos/libpchat_wm.a \
+            build-macos/libpchat_theme.a \
+            build-macos/libpchat_crypto.a \
+            build-macos/libpchat_core.a \
+            "${ssl_link[@]}" \
+            "${std_objs[@]}" \
+            "${cxx_link[@]}" \
+            -lobjc \
+            -framework AppKit \
+            -framework Foundation \
+            -framework AVFoundation \
+            -framework CoreMedia \
+            -framework QuartzCore \
+            -framework Security \
+            -lz
+
+          cp build-macos/macos/Info.plist "$app/Contents/Info.plist"
+          cp -r l10n/* "$app/Contents/Resources/l10n/"
+          cp LICENSE "$app/Contents/Resources/LICENSE"
+          rm -f "$staging/macos_app.o"
+
+          lipo -info "$app/Contents/MacOS/progressive-chat"
+          otool -L "$app/Contents/MacOS/progressive-chat"
           tar -czf "${staging}.tar.gz" -C build-macos "${name}"
       - name: Upload macOS arm64 bundle
         uses: actions/upload-artifact@v4

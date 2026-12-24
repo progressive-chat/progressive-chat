@@ -57,7 +57,23 @@ class sdl_radio_audio {
   }
 
   bool push_pcm_f32(std::span<const float> interleaved_stereo) {
-    if (!playing_ || interleaved_stereo.empty())
+    if (interleaved_stereo.empty())
+      return false;
+    double sum_l = 0.0;
+    double sum_r = 0.0;
+    const std::size_t frames = interleaved_stereo.size() / 2u;
+    for (std::size_t i = 0; i < frames; ++i) {
+      const double l = interleaved_stereo[i * 2];
+      const double r = interleaved_stereo[i * 2 + 1];
+      sum_l += l * l;
+      sum_r += r * r;
+    }
+    if (frames > 0) {
+      rms_left_ = static_cast<float>(std::sqrt(sum_l / static_cast<double>(frames)));
+      rms_right_ = static_cast<float>(std::sqrt(sum_r / static_cast<double>(frames)));
+      total_frames_queued_ += frames;
+    }
+    if (!playing_)
       return false;
     if (!ensure_open())
       return false;
@@ -74,10 +90,16 @@ class sdl_radio_audio {
   }
 
   [[nodiscard]] bool is_device_open() const noexcept { return stream_ != nullptr; }
+  [[nodiscard]] float rms_left() const noexcept { return rms_left_; }
+  [[nodiscard]] float rms_right() const noexcept { return rms_right_; }
+  [[nodiscard]] std::uint64_t total_frames_queued() const noexcept { return total_frames_queued_; }
 
  private:
   SDL_AudioStream *stream_ = nullptr;
   float volume_ = 0.75f;
+  float rms_left_ = 0.0f;
+  float rms_right_ = 0.0f;
+  std::uint64_t total_frames_queued_ = 0;
   bool muted_ = false;
   bool playing_ = false;
 

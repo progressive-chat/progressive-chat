@@ -204,7 +204,8 @@ target_sources(pchat_agent PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
         src/agent/client.cc
         src/agent/cordis.cc
         src/agent/protocols.cc
-        src/agent/executor.cc)
+        src/agent/executor.cc
+        src/agent/remote.cc)
 target_compile_features(pchat_agent PUBLIC cxx_std_26)
 target_compile_options(pchat_agent PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_agent PUBLIC pchat_core pchat_crypto pchat_net)
@@ -220,6 +221,7 @@ target_link_libraries(pchat_wm PUBLIC pchat_core)
 add_library(pchat_applets STATIC)
 target_sources(pchat_applets PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/applets/radio.cc
+        src/applets/radio_stream.cc
         src/applets/browser.cc)
 target_compile_features(pchat_applets PUBLIC cxx_std_26)
 target_compile_options(pchat_applets PUBLIC ${pchat_std_flags})
@@ -241,6 +243,15 @@ if(IOS)
   target_compile_options(pchat_ios_core PUBLIC ${pchat_std_flags})
   target_include_directories(pchat_ios_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ios")
   target_link_libraries(pchat_ios_core PUBLIC
+    pchat_runtime pchat_applets pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
+elseif(APPLE)
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/macos/Info.plist.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/macos/Info.plist" @ONLY)
+  add_library(pchat_macos_core STATIC ios/ios_core_probe.cc)
+  target_compile_features(pchat_macos_core PUBLIC cxx_std_26)
+  target_compile_options(pchat_macos_core PUBLIC ${pchat_std_flags})
+  target_include_directories(pchat_macos_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ios")
+  target_link_libraries(pchat_macos_core PUBLIC
     pchat_runtime pchat_applets pchat_core pchat_crypto pchat_net pchat_store pchat_proto pchat_agent pchat_wm pchat_theme)
 endif()
 
