@@ -75,6 +75,8 @@ const char *pchat_ios_pinned_events_json(void);
 const char *pchat_ios_autocomplete_json(const char *partial_input);
 const char *pchat_ios_folders_json(void);
 int pchat_ios_select_folder(const char *folder_name);
+const char *pchat_ios_doctor_json(void);
+const char *pchat_ios_presence_summary(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

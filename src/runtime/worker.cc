@@ -441,6 +441,11 @@ enum class matrix_room_op_kind : std::uint8_t {
   put_room_tag = 31,
   delete_room_tag = 32,
   put_ignored_users = 33,
+  remote_search = 34,
+  set_presence = 35,
+  resolve_alias = 36,
+  put_alias = 37,
+  delete_alias = 38,
 };
 
 struct cmd_matrix_room_op {
@@ -1083,6 +1088,22 @@ class live_worker {
       std::set<std::string, std::less<>> iu(c.extra_args.begin(), c.extra_args.end());
       req = proto::matrix::build_put_ignored_users_request(
           c.session.homeserver, c.session.access_token, c.session.user.value, iu);
+    } else if (c.op == matrix_room_op_kind::remote_search) {
+      req = proto::matrix::build_remote_search_request(
+          c.session.homeserver, c.session.access_token, c.arg1, c.flag ? c.reply_room.value : "",
+          15);
+    } else if (c.op == matrix_room_op_kind::set_presence) {
+      req = proto::matrix::build_set_presence_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::resolve_alias) {
+      req = proto::matrix::build_resolve_alias_request(
+          c.session.homeserver, c.session.access_token, c.arg1);
+    } else if (c.op == matrix_room_op_kind::put_alias) {
+      req = proto::matrix::build_put_alias_request(
+          c.session.homeserver, c.session.access_token, c.arg1, c.reply_room.value);
+    } else if (c.op == matrix_room_op_kind::delete_alias) {
+      req = proto::matrix::build_delete_alias_request(
+          c.session.homeserver, c.session.access_token, c.arg1);
     }
 
     const net::http_response resp =
@@ -1202,6 +1223,30 @@ class live_worker {
                            "Synced m.ignored_user_list (" + std::to_string(c.extra_args.size()) +
                                " user(s))",
                            false});
+    } else if (c.op == matrix_room_op_kind::remote_search) {
+      const auto hits = proto::matrix::parse_remote_search_response(resp);
+      std::string out = "Remote search '" + c.arg1 + "' (" + std::to_string(hits.size()) +
+                        " hit(s)):";
+      for (std::size_t i = 0; i < hits.size() && i < 5u; ++i) {
+        std::string b = hits[i].body.size() > 40u ? (hits[i].body.substr(0, 37u) + "...")
+                                                  : hits[i].body;
+        out += " [" + hits[i].sender + "] " + b;
+      }
+      push_event(ev_notice{c.reply_room, std::move(out), false});
+    } else if (c.op == matrix_room_op_kind::set_presence) {
+      push_event(ev_notice{c.reply_room,
+                           "Updated Matrix presence: " + c.arg1 +
+                               (c.arg2.empty() ? std::string{} : (" (" + c.arg2 + ")")),
+                           false});
+    } else if (c.op == matrix_room_op_kind::resolve_alias) {
+      const auto rid = proto::matrix::parse_alias_resolution(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Resolved alias " + c.arg1 + " -> " + (rid ? *rid : "unknown"), false});
+    } else if (c.op == matrix_room_op_kind::put_alias) {
+      push_event(ev_notice{c.reply_room,
+                           "Published room alias " + c.arg1 + " -> " + c.reply_room.value, false});
+    } else if (c.op == matrix_room_op_kind::delete_alias) {
+      push_event(ev_notice{c.reply_room, "Deleted room alias " + c.arg1, false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3237,6 +3282,50 @@ struct runtime_state {
     return dispatched;
   }
 
+  // Milestone 50: Comprehensive pure C++26 subsystem self-diagnostics JSON report.
+  [[nodiscard]] std::string run_doctor_diagnostics(
+      const core::chat_store &chat, const wm::workspace_manager *wm_mgr = nullptr) const {
+    core::json::object root;
+    root.insert_or_assign("status", core::json::value("ok"));
+    root.insert_or_assign("rust_percent", core::json::value(0));
+    root.insert_or_assign("tls_native", core::json::value(net::tls_supported()));
+    root.insert_or_assign("e2ee_olm_ready", core::json::value(e2ee_account.has_value()));
+    root.insert_or_assign("e2ee_megolm_inbound",
+                          core::json::value(static_cast<std::int64_t>(megolm.inbound_count())));
+    root.insert_or_assign("vault_autosave", core::json::value(session_autosave));
+    root.insert_or_assign("matrix_connected", core::json::value(matrix.connected));
+    root.insert_or_assign("irc_caps",
+                          core::json::value(static_cast<std::int64_t>(irc_sess.enabled_caps().size())));
+    root.insert_or_assign("harnesses_supported", core::json::value(8));
+    root.insert_or_assign("active_harness",
+                          core::json::value(std::string(agent::harness_name(agent_cfg.profile))));
+    root.insert_or_assign("cordis_log_entries",
+                          core::json::value(static_cast<std::int64_t>(agent_log.entries().size())));
+    root.insert_or_assign(
+        "ecosystem_abi",
+        core::json::value(static_cast<std::int64_t>(wm::ecosystem::kExpectedAbiVersion)));
+    root.insert_or_assign(
+        "ecosystem_applets",
+        core::json::value(static_cast<std::int64_t>(ecosystem.mounted_count())));
+    root.insert_or_assign("push_rules_dnd", core::json::value(notifications.dnd()));
+    root.insert_or_assign("rooms", core::json::value(static_cast<std::int64_t>(chat.rooms.size())));
+    root.insert_or_assign("pending_invites",
+                          core::json::value(static_cast<std::int64_t>(chat.pending_invites.size())));
+    root.insert_or_assign("outbox_pending",
+                          core::json::value(static_cast<std::int64_t>(outbox.size())));
+    root.insert_or_assign("presences_tracked",
+                          core::json::value(static_cast<std::int64_t>(chat.presences.size())));
+    root.insert_or_assign("folders_custom",
+                          core::json::value(static_cast<std::int64_t>(chat.custom_folders.size())));
+    root.insert_or_assign("ignored_users",
+                          core::json::value(static_cast<std::int64_t>(chat.ignored_users.size())));
+    root.insert_or_assign("browser_tabs",
+                          core::json::value(static_cast<std::int64_t>(browser.tabs().size())));
+    root.insert_or_assign("wm_panes",
+                          core::json::value(static_cast<std::int64_t>(wm_mgr ? wm_mgr->leaf_count() : 0u)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
   // Human-UI-only HITL approval execution (honors Cordis monotonic anti-escalation rule).
   [[nodiscard]] std::string resolve_pending_approval(bool approved, bool always_allow = false) {
     if (!pending_approval.active)
@@ -3559,7 +3648,8 @@ struct command_reply {
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
-            "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | /emoji add|list | /complete <text> | "
+            "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -4031,6 +4121,101 @@ struct command_reply {
     for (const auto &f : chat.custom_folders)
       out += " " + f;
     return {true, out};
+  }
+
+  if (cmd == "search-remote") {
+    if (args.empty())
+      return {true, "Usage: /search-remote <query>"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first (use /search for local cache)."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::remote_search, rt.matrix,
+                                      parsed->args, {}, false, rt.proxy});
+    return {true, "Searching Matrix homeserver for '" + parsed->args + "'..."};
+  }
+
+  if (cmd == "presence") {
+    if (args.empty() || args[0] == "who") {
+      if (chat.presences.empty())
+        return {true, "No Matrix presence states tracked yet."};
+      auto plbl = [](core::presence_kind k) -> const char * {
+        switch (k) {
+          case core::presence_kind::online: return "online";
+          case core::presence_kind::away: return "unavailable";
+          case core::presence_kind::busy: return "busy";
+          case core::presence_kind::invisible: return "invisible";
+          case core::presence_kind::offline: return "offline";
+        }
+        return "offline";
+      };
+      if (args.size() >= 2) {
+        const auto *p = chat.presence_of(args[1]);
+        if (!p)
+          return {true, "No presence tracked for " + args[1]};
+        return {true, args[1] + ": " + plbl(p->status) +
+                          (p->status_msg.empty() ? std::string{} : (" (" + p->status_msg + ")"))};
+      }
+      std::string out = "Presence (" + std::to_string(chat.presences.size()) + "):";
+      std::size_t shown = 0;
+      for (const auto &[uid, p] : chat.presences) {
+        if (shown++ >= 8u)
+          break;
+        out += " " + uid + "[" + plbl(p.status) + "]";
+      }
+      return {true, out};
+    }
+    const std::string mode = args[0];
+    if (mode != "online" && mode != "unavailable" && mode != "offline")
+      return {true, "Usage: /presence online|unavailable|offline [status_msg] | /presence who [@user]"};
+    std::string smsg;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        smsg.push_back(' ');
+      smsg += args[i];
+    }
+    core::user_presence self_p;
+    self_p.status = (mode == "online")
+                        ? core::presence_kind::online
+                        : (mode == "unavailable" ? core::presence_kind::away
+                                                 : core::presence_kind::offline);
+    self_p.status_msg = smsg;
+    self_p.currently_active = (mode == "online");
+    const std::string self_uid =
+        rt.matrix.user.empty() ? std::string("@local:progressive.chat") : rt.matrix.user.value;
+    chat.set_presence(self_uid, self_p);
+    if (!rt.matrix.connected)
+      return {true, "Set local presence: " + mode + (smsg.empty() ? "" : (" (" + smsg + ")"))};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_presence, rt.matrix, mode,
+                                      std::move(smsg), false, rt.proxy});
+    return {true, "Updating Matrix presence to " + mode + "..."};
+  }
+
+  if (cmd == "alias") {
+    if (args.size() < 2)
+      return {true, "Usage: /alias resolve|add|remove <#alias:server>"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    const std::string &sub = args[0];
+    if (sub == "resolve") {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::resolve_alias, rt.matrix,
+                                        args[1], {}, false, rt.proxy});
+      return {true, "Resolving Matrix room alias " + args[1] + "..."};
+    }
+    if (sub == "add") {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::put_alias, rt.matrix, args[1],
+                                        {}, false, rt.proxy});
+      return {true, "Publishing Matrix room alias " + args[1] + " -> " + room.value + "..."};
+    }
+    if (sub == "remove" || sub == "delete") {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::delete_alias, rt.matrix, args[1],
+                                        {}, false, rt.proxy});
+      return {true, "Deleting Matrix room alias " + args[1] + "..."};
+    }
+    return {true, "Usage: /alias resolve|add|remove <#alias:server>"};
+  }
+
+  if (cmd == "doctor") {
+    rt.ensure_e2ee_identity();
+    return {true, "Doctor OK: " + rt.run_doctor_diagnostics(chat, wm_mgr)};
   }
 
   if (cmd == "emoji") {

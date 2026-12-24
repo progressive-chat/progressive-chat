@@ -364,13 +364,15 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const std::wstring wmsg = utf8_to_wide(preview.c_str());
         ::MessageBoxW(hwnd, wmsg.c_str(), L"Timeline Search & Room Export", MB_OK);
       } else if (id == kIdHubBtn) {
-        std::string info = std::string(pchat_ios_notifications_summary()) + "\n" +
-                           pchat_ios_outbox_summary() + "\n\nThreads: " +
-                           pchat_ios_threads_json() + "\nPins: " + pchat_ios_pinned_events_json() +
-                           "\nInvites: " + pchat_ios_invites_json() + "\n\nBrowser Reader:\n" +
-                           std::string(pchat_ios_browser_reader_markdown()).substr(0, 420);
+        std::string info = std::string(pchat_ios_notifications_summary()) + " | " +
+                           pchat_ios_outbox_summary() + "\n" + pchat_ios_presence_summary() +
+                           "\nFolders: " + pchat_ios_folders_json() +
+                           "\nThreads: " + pchat_ios_threads_json() +
+                           "\nPins: " + pchat_ios_pinned_events_json() +
+                           "\nInvites: " + pchat_ios_invites_json() +
+                           "\n\nDoctor: " + std::string(pchat_ios_doctor_json()).substr(0, 360);
         const std::wstring wmsg = utf8_to_wide(info.c_str());
-        ::MessageBoxW(hwnd, wmsg.c_str(), L"Workspace Hub (Threads, Pins, Invites & Reader)",
+        ::MessageBoxW(hwnd, wmsg.c_str(), L"Workspace Hub (M40-M50 Doctor, Folders & Presence)",
                       MB_OK);
         refresh_ui(hwnd);
       }

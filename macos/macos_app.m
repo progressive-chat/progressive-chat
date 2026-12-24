@@ -459,30 +459,33 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   (void)sender;
   const char *notif = pchat_ios_notifications_summary();
   const char *outbox = pchat_ios_outbox_summary();
+  const char *pres = pchat_ios_presence_summary();
+  const char *folders = pchat_ios_folders_json();
   const char *threads = pchat_ios_threads_json();
   const char *pins = pchat_ios_pinned_events_json();
   const char *invites = pchat_ios_invites_json();
-  const char *reader = pchat_ios_browser_reader_markdown();
+  const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s\n%s\n\nThreads: %s\nPins: %s\nInvites: %s\n\nBrowser Reader:\n%s",
-                       notif ? notif : "", outbox ? outbox : "", threads ? threads : "{}",
-                       pins ? pins : "{}", invites ? invites : "{}", reader ? reader : ""];
-  if (info.length > 950)
-    info = [[info substringToIndex:947] stringByAppendingString:@"..."];
+      stringWithFormat:@"%s | %s\n%s\nFolders: %s\nThreads: %s\nPins: %s\nInvites: %s\n\nDoctor: %s",
+                       notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
+                       folders ? folders : "{}", threads ? threads : "{}", pins ? pins : "{}",
+                       invites ? invites : "{}", doctor ? doctor : "{}"];
+  if (info.length > 980)
+    info = [[info substringToIndex:977] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (Threads, Pins, Invites & Reader)";
+  alert.messageText = @"Workspace Hub (M40-M50 Doctor, Folders & Presence)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Toggle DND"];
   [alert addButtonWithTitle:@"Flush Outbox"];
-  [alert addButtonWithTitle:@"Share Browser Tab"];
+  [alert addButtonWithTitle:@"All Folders"];
   NSModalResponse resp = [alert runModal];
   if (resp == NSAlertSecondButtonReturn)
     pchat_ios_submit_input("/notify dnd");
   else if (resp == NSAlertThirdButtonReturn)
     pchat_ios_submit_input("/outbox flush");
   else if (resp == NSAlertThirdButtonReturn + 1)
-    pchat_ios_submit_input("/browser share");
+    pchat_ios_select_folder("all");
   [self refreshUI];
 }
 

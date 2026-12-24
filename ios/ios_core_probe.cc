@@ -74,6 +74,8 @@ struct ios_engine {
   std::string pins_json_cache;
   std::string autocomplete_json_cache;
   std::string folders_json_cache;
+  std::string doctor_json_cache;
+  std::string presence_cache;
 
   void init() {
     if (initialized)
@@ -1062,6 +1064,28 @@ void pchat_ios_radio_vol_delta(int delta) { eng().rt.radio.adjust_volume(delta);
 void pchat_ios_radio_apply_icy(const char *raw_icy) {
   if (raw_icy)
     eng().rt.radio.apply_icy_metadata(raw_icy);
+}
+
+const char *pchat_ios_doctor_json(void) {
+  auto &e = eng();
+  e.rt.ensure_e2ee_identity();
+  e.doctor_json_cache = e.rt.run_doctor_diagnostics(e.store, &e.wm);
+  return e.doctor_json_cache.c_str();
+}
+
+const char *pchat_ios_presence_summary(void) {
+  auto &e = eng();
+  if (e.store.presences.empty()) {
+    e.presence_cache = "Presence: 0 tracked";
+    return e.presence_cache.c_str();
+  }
+  std::size_t online = 0;
+  for (const auto &[_, p] : e.store.presences)
+    if (p.status == core::presence_kind::online)
+      ++online;
+  e.presence_cache = "Presence: " + std::to_string(online) + " online / " +
+                     std::to_string(e.store.presences.size()) + " tracked";
+  return e.presence_cache.c_str();
 }
 
 }  // extern "C"
