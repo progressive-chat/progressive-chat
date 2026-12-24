@@ -256,6 +256,21 @@ struct ios_engine {
               [this](const runtime::ev_agent_tool_event &te) {
                 append_notice(te.room, "Tool " + te.tool_name + (te.ok ? " OK" : " ERR"));
               },
+              [this](const runtime::ev_matrix_sliding_synced &ss) {
+                if (!ss.error.empty()) {
+                  append_notice(ss.reply_room, "Sliding Sync error: " + ss.error);
+                  return;
+                }
+                const auto res = rt.sliding_sync.ingest(store, ss.account, ss.self_user_id,
+                                                        ss.raw_json, &rt.sync_stats, &rt.megolm);
+                append_notice(ss.reply_room, "Sliding Sync pos=" + res.pos + " rooms=" +
+                                                 std::to_string(res.rooms_updated));
+              },
+              [this](const runtime::ev_tool_approval_needed &ap) {
+                rt.pending_approval = {true, ap.room, ap.request, ap.preview_detail};
+                append_notice(ap.room, "Tool awaiting approval: " + ap.request.tool_name +
+                                           " (run /approve or /deny)");
+              },
           },
           ev);
     }

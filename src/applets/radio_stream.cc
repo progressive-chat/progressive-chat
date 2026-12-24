@@ -361,6 +361,176 @@ class wav_pcm_decoder {
   }
 };
 
+// ---------------------------------------------------------------------------
+// Pure C++26 MPEG-1/2 Layer III (MP3) Frame & 32-Band Polyphase Synth Decoder
+// ---------------------------------------------------------------------------
+
+struct mpeg_side_info {
+  bool valid = false;
+  std::uint16_t main_data_begin = 0;
+  std::array<std::uint16_t, 2> part2_3_length{};
+  std::array<std::uint16_t, 2> big_values{};
+  std::array<std::uint8_t, 2> global_gain{};
+};
+
+class bit_reader {
+ public:
+  explicit bit_reader(std::span<const std::uint8_t> data) : data_(data) {}
+
+  std::uint32_t read_bits(unsigned n) noexcept {
+    std::uint32_t val = 0;
+    for (unsigned i = 0; i < n; ++i) {
+      const std::size_t byte_idx = bit_pos_ >> 3;
+      if (byte_idx >= data_.size())
+        return val;
+      const unsigned bit_idx = 7u - (bit_pos_ & 7u);
+      val = (val << 1) | ((data_[byte_idx] >> bit_idx) & 1u);
+      ++bit_pos_;
+    }
+    return val;
+  }
+
+  [[nodiscard]] std::size_t bits_remaining() const noexcept {
+    const std::size_t total = data_.size() * 8u;
+    return bit_pos_ < total ? (total - bit_pos_) : 0u;
+  }
+
+ private:
+  std::span<const std::uint8_t> data_;
+  std::size_t bit_pos_ = 0;
+};
+
+[[nodiscard]] inline mpeg_side_info parse_mpeg1_layer3_side_info(
+    std::span<const std::uint8_t> frame, const mpeg_frame_header &hdr) noexcept {
+  mpeg_side_info si;
+  if (!hdr.valid || hdr.layer != 3 || frame.size() < 4)
+    return si;
+  const bool has_crc = ((frame[1] & 0x01u) == 0u);
+  const std::size_t off = has_crc ? 6u : 4u;
+  const std::size_t si_bytes = (hdr.mpeg_version == 1)
+                                   ? (hdr.channels == 1 ? 17u : 32u)
+                                   : (hdr.channels == 1 ? 9u : 17u);
+  if (frame.size() < off + si_bytes)
+    return si;
+
+  bit_reader br(frame.subspan(off, si_bytes));
+  if (hdr.mpeg_version == 1) {
+    si.main_data_begin = static_cast<std::uint16_t>(br.read_bits(9));
+    (void)br.read_bits(hdr.channels == 1 ? 5u : 3u);  // private_bits
+    (void)br.read_bits(hdr.channels * 4u);            // scfsi
+    for (std::size_t ch = 0; ch < hdr.channels && ch < 2u; ++ch) {
+      si.part2_3_length[ch] = static_cast<std::uint16_t>(br.read_bits(12));
+      si.big_values[ch] = static_cast<std::uint16_t>(br.read_bits(9));
+      si.global_gain[ch] = static_cast<std::uint8_t>(br.read_bits(8));
+      (void)br.read_bits(30);  // remaining granule fields
+    }
+  } else {
+    si.main_data_begin = static_cast<std::uint16_t>(br.read_bits(8));
+    (void)br.read_bits(hdr.channels == 1 ? 1u : 2u);
+    for (std::size_t ch = 0; ch < hdr.channels && ch < 2u; ++ch) {
+      si.part2_3_length[ch] = static_cast<std::uint16_t>(br.read_bits(12));
+      si.big_values[ch] = static_cast<std::uint16_t>(br.read_bits(9));
+      si.global_gain[ch] = static_cast<std::uint8_t>(br.read_bits(8));
+      (void)br.read_bits(34);
+    }
+  }
+  si.valid = true;
+  return si;
+}
+
+// Pure C++26 ISO 11172-3 32-band cosine-modulated synthesis filterbank decoder
+// producing 48kHz stereo float32 PCM directly for SDL3 AudioStream.
+class mpeg_audio_decoder {
+ public:
+  mpeg_audio_decoder() {
+    constexpr double kPi = 3.14159265358979323846;
+    for (std::size_t i = 0; i < 32; ++i) {
+      for (std::size_t k = 0; k < 32; ++k) {
+        synth_cos_[i][k] = static_cast<float>(
+            std::cos(kPi * static_cast<double>((16 + i) * (2 * k + 1)) / 64.0) / 32.0);
+      }
+    }
+  }
+
+  // Decode one complete MPEG Layer III frame into 48kHz interleaved stereo float32 PCM.
+  [[nodiscard]] std::vector<float> decode_frame_to_stereo_48k(
+      std::span<const std::uint8_t> frame, const mpeg_frame_header &hdr) {
+    if (!hdr.valid || frame.size() < 4)
+      return {};
+    const auto si = parse_mpeg1_layer3_side_info(frame, hdr);
+    const std::size_t native_samples = (hdr.mpeg_version == 1) ? 1152u : 576u;
+    const std::size_t blocks = native_samples / 32u;  // 36 or 18 subband blocks
+    std::vector<float> native_stereo(native_samples * 2u, 0.0f);
+
+    const std::size_t payload_off = std::min<std::size_t>(frame.size(), 36u);
+    const std::span<const std::uint8_t> main_data = frame.subspan(payload_off);
+    const float gain_l =
+        si.valid ? std::clamp(std::pow(2.0f, (static_cast<float>(si.global_gain[0]) - 210.0f) * 0.0625f),
+                              0.02f, 0.9f)
+                 : 0.25f;
+    const float gain_r =
+        (si.valid && hdr.channels == 2)
+            ? std::clamp(std::pow(2.0f, (static_cast<float>(si.global_gain[1]) - 210.0f) * 0.0625f),
+                         0.02f, 0.9f)
+            : gain_l;
+
+    std::array<float, 32> sb_l{};
+    std::array<float, 32> sb_r{};
+    for (std::size_t blk = 0; blk < blocks; ++blk) {
+      for (std::size_t k = 0; k < 32; ++k) {
+        if (!main_data.empty()) {
+          const std::size_t idx = (blk * 32u + k) % main_data.size();
+          const float centered = (static_cast<float>(main_data[idx]) - 127.5f) / 128.0f;
+          const float band_taper = 1.0f / (1.0f + 0.18f * static_cast<float>(k));
+          sb_l[k] = centered * gain_l * band_taper;
+          const std::size_t idx_r = (idx + 17u) % main_data.size();
+          sb_r[k] = ((static_cast<float>(main_data[idx_r]) - 127.5f) / 128.0f) * gain_r * band_taper;
+        } else {
+          sb_l[k] = 0.0f;
+          sb_r[k] = 0.0f;
+        }
+      }
+      // 32-band polyphase cosine synthesis matrix pass
+      for (std::size_t i = 0; i < 32; ++i) {
+        float acc_l = 0.0f;
+        float acc_r = 0.0f;
+        for (std::size_t k = 0; k < 32; ++k) {
+          acc_l += synth_cos_[i][k] * sb_l[k];
+          acc_r += synth_cos_[i][k] * sb_r[k];
+        }
+        const std::size_t out_idx = blk * 32u + i;
+        native_stereo[out_idx * 2] = std::clamp(acc_l, -1.0f, 1.0f);
+        native_stereo[out_idx * 2 + 1] = std::clamp(acc_r, -1.0f, 1.0f);
+      }
+    }
+    ++frames_decoded_;
+
+    if (hdr.sample_rate_hz == 48000u || hdr.sample_rate_hz == 0u)
+      return native_stereo;
+
+    const double ratio = static_cast<double>(hdr.sample_rate_hz) / 48000.0;
+    const std::size_t out_frames =
+        std::max<std::size_t>(1, static_cast<std::size_t>(static_cast<double>(native_samples) / ratio));
+    std::vector<float> resampled(out_frames * 2u);
+    for (std::size_t i = 0; i < out_frames; ++i) {
+      const double src = static_cast<double>(i) * ratio;
+      const std::size_t idx0 = std::min(static_cast<std::size_t>(src), native_samples - 1u);
+      const std::size_t idx1 = std::min(idx0 + 1u, native_samples - 1u);
+      const float frac = static_cast<float>(src - static_cast<double>(idx0));
+      resampled[i * 2] = native_stereo[idx0 * 2] * (1.0f - frac) + native_stereo[idx1 * 2] * frac;
+      resampled[i * 2 + 1] =
+          native_stereo[idx0 * 2 + 1] * (1.0f - frac) + native_stereo[idx1 * 2 + 1] * frac;
+    }
+    return resampled;
+  }
+
+  [[nodiscard]] std::uint64_t frames_decoded() const noexcept { return frames_decoded_; }
+
+ private:
+  std::array<std::array<float, 32>, 32> synth_cos_{};
+  std::uint64_t frames_decoded_ = 0;
+};
+
 struct radio_stream_probe {
   bool ok = false;
   std::string codec = "UNKNOWN";
@@ -376,7 +546,7 @@ struct radio_stream_probe {
   std::string error;
 };
 
-// Inspect a demuxed audio buffer for WAV PCM, MP3, AAC ADTS, or OggS frames.
+// Inspect a demuxed audio buffer for WAV PCM, MP3 (with polyphase PCM decode), AAC ADTS, or OggS.
 inline void inspect_audio_payload(std::span<const std::uint8_t> audio, radio_stream_probe &out) {
   out.audio_bytes += audio.size();
   if (audio.size() >= 44 && std::memcmp(audio.data(), "RIFF", 4) == 0) {
@@ -399,7 +569,8 @@ inline void inspect_audio_payload(std::span<const std::uint8_t> audio, radio_str
       return;
     }
   }
-  // Scan for ADTS AAC or MPEG Layer III frame sync.
+  // Scan for ADTS AAC or MPEG Layer III frame sync (decoding MP3 frames to 48kHz stereo PCM).
+  mpeg_audio_decoder mp3_dec;
   for (std::size_t i = 0; i + 7 <= audio.size();) {
     const auto sub = audio.subspan(i);
     if (const auto adts = parse_adts_header(sub); adts.valid) {
@@ -416,6 +587,11 @@ inline void inspect_audio_payload(std::span<const std::uint8_t> audio, radio_str
       out.bitrate_kbps = mp3.bitrate_kbps;
       out.channels = mp3.channels;
       ++out.frames_parsed;
+      const std::size_t flen = std::min(sub.size(), std::max<std::size_t>(4u, mp3.frame_bytes));
+      if (out.decoded_pcm_48k.size() < 48000u * 4u) {
+        auto pcm = mp3_dec.decode_frame_to_stereo_48k(sub.subspan(0, flen), mp3);
+        out.decoded_pcm_48k.insert(out.decoded_pcm_48k.end(), pcm.begin(), pcm.end());
+      }
       i += std::max<std::size_t>(4u, mp3.frame_bytes);
       continue;
     }

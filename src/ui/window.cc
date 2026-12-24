@@ -1173,6 +1173,96 @@ struct e2ee_inspector_overlay : scene::Node {
   }
 };
 
+// Snapshot for Human-in-the-Loop (HITL) agent tool approval card.
+struct tool_approval_view {
+  bool visible = false;
+  std::string tool_name;
+  std::string risk_label;
+  std::string preview_detail;
+};
+
+struct tool_approval_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> warn_bar{0u};
+  nodes::Text heading{"Agent Tool Approval Required (Cordis Guard)", 13.5f, 0u, true};
+  nodes::Text line_tool{"", 12.5f, 0u, true};
+  nodes::Text line_detail{"", 11.5f, 0u, false};
+  label_button btn_approve{};
+  label_button btn_always{};
+  label_button btn_deny{};
+
+  tool_approval_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    warn_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 4.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    line_tool.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 40.0f});
+    line_detail.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 62.0f});
+  }
+
+  void sync(const theme::palette &pal, const tool_approval_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float card_w = std::min(460.0f, std::max(300.0f, win_w - 32.0f));
+    this->apply({.anchor = scene::anchor::kBottomRight,
+                 .origin = scene::anchor::kBottomRight,
+                 .x = -16.0f,
+                 .y = -158.0f,
+                 .width = card_w,
+                 .height = 134.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    warn_bar.setColour(pal.highlight_bg);
+    heading.setColour(pal.text_primary);
+    line_tool.setText(info.tool_name + "  [" + info.risk_label + "]");
+    line_tool.setColour(pal.accent);
+    std::string det = info.preview_detail;
+    if (det.size() > 64)
+      det = det.substr(0, 61) + "...";
+    line_detail.setText(det);
+    line_detail.setColour(pal.text_secondary);
+
+    btn_approve.sync(q, app::approve_pending_tool{false},
+                     {.anchor = scene::anchor::kBottomLeft,
+                      .origin = scene::anchor::kBottomLeft,
+                      .x = 16.0f,
+                      .y = -14.0f,
+                      .width = 106.0f,
+                      .height = 30.0f},
+                     "Approve Once", pal.thought_green, 0xFF000000u);
+    btn_always.sync(q, app::approve_pending_tool{true},
+                    {.anchor = scene::anchor::kBottomLeft,
+                     .origin = scene::anchor::kBottomLeft,
+                     .x = 130.0f,
+                     .y = -14.0f,
+                     .width = 104.0f,
+                     .height = 30.0f},
+                    "Always Allow", pal.accent_fill, pal.on_accent);
+    btn_deny.sync(q, app::deny_pending_tool{},
+                  {.anchor = scene::anchor::kBottomRight,
+                   .origin = scene::anchor::kBottomRight,
+                   .x = -16.0f,
+                   .y = -14.0f,
+                   .width = 72.0f,
+                   .height = 30.0f},
+                  "Deny", pal.highlight_bg, 0xFFFFFFFFu);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(warn_bar);
+    f(heading);
+    f(line_tool);
+    f(line_detail);
+    f(btn_approve);
+    f(btn_always);
+    f(btn_deny);
+  }
+};
+
 // Complete Voyage + Quasi-WM application window.
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
@@ -1202,6 +1292,7 @@ struct voyage_window : scene::Node {
   classic_composer composer{};
   call_status_bar call_bar{};
   floating_pip_card pip_card{};
+  tool_approval_overlay approval_overlay{};
   e2ee_inspector_overlay e2ee_overlay{};
 
   voyage_window() {
@@ -1218,8 +1309,8 @@ struct voyage_window : scene::Node {
             const e2ee_panel_view &e2ee_info, const radio_view &radio_info,
             const browser_view &browser_info, const call_view &call_info,
             const terminal_view &term_info, const diff_view &diff_info,
-            const core::i18n::catalog &i18n, bool drawer_open, float width, float height,
-            app::request_queue *q) {
+            const tool_approval_view &approval_info, const core::i18n::catalog &i18n,
+            bool drawer_open, float width, float height, app::request_queue *q) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -1423,6 +1514,7 @@ struct voyage_window : scene::Node {
 
     composer.sync(pal, active_room, composer_rect.x, composer_rect.y, composer_rect.w, q);
     pip_card.sync(pal, wm_mgr, radio_info, q);
+    approval_overlay.sync(pal, approval_info, w, q);
     e2ee_overlay.sync(pal, e2ee_info, w, q);
   }
 
@@ -1455,6 +1547,7 @@ struct voyage_window : scene::Node {
     f(accent_btn);
     f(theme_btn);
     f(pip_card);
+    f(approval_overlay);
     f(e2ee_overlay);
   }
 };

@@ -203,40 +203,358 @@ class megolm_keyring {
   return req;
 }
 
-// Build MSC4186 Simplified Sliding Sync POST request.
-[[nodiscard]] inline net::http_request build_sliding_sync_request(
+// Full MSC4186 Simplified Sliding Sync configuration & viewport state.
+struct sliding_sync_config {
+  std::string conn_id = "pchat";
+  std::string pos;
+  std::int32_t timeout_ms = 20'000;
+  std::vector<std::pair<std::size_t, std::size_t>> ranges = {{0, 19}};
+  std::int32_t timeline_limit = 20;
+  std::vector<std::string> subscribed_rooms;
+  bool enable_e2ee_ext = true;
+  bool enable_to_device_ext = true;
+  bool enable_typing_ext = true;
+  bool enable_receipts_ext = true;
+};
+
+struct sliding_sync_outcome {
+  std::string pos;
+  std::size_t total_room_count = 0;
+  std::size_t rooms_updated = 0;
+  std::size_t events_added = 0;
+  std::size_t decrypted_events = 0;
+  std::size_t room_keys_imported = 0;
+  std::size_t ops_applied = 0;
+  bool ok = false;
+  std::string error;
+};
+
+// Build full MSC4186 Simplified Sliding Sync POST request with viewport ranges,
+// active-pane room subscriptions, and E2EE/to_device/typing/receipts extensions.
+[[nodiscard]] inline net::http_request build_msc4186_sliding_sync_request(
     std::string_view homeserver_base, std::string_view access_token,
-    std::string_view pos_token = {}, std::int32_t timeline_limit = 20) {
+    const sliding_sync_config &cfg) {
   std::string base(homeserver_base);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
   std::string url = base + "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
-  if (!pos_token.empty())
-    url += "?pos=" + net::url_encode(pos_token);
+  std::string sep = "?";
+  if (!cfg.pos.empty()) {
+    url += sep + "pos=" + net::url_encode(cfg.pos);
+    sep = "&";
+  }
+  if (cfg.timeout_ms > 0)
+    url += sep + "timeout=" + std::to_string(cfg.timeout_ms);
 
-  json::object list_all;
-  json::array ranges;
-  json::array first_range;
-  first_range.emplace_back(0);
-  first_range.emplace_back(49);
-  ranges.emplace_back(std::move(first_range));
-  list_all.insert_or_assign("ranges", json::value(std::move(ranges)));
-  list_all.insert_or_assign("timeline_limit", json::value(timeline_limit));
+  json::object list_vis;
+  json::array ranges_arr;
+  for (const auto &[lo, hi] : cfg.ranges) {
+    json::array pair;
+    pair.emplace_back(static_cast<std::int64_t>(lo));
+    pair.emplace_back(static_cast<std::int64_t>(hi));
+    ranges_arr.emplace_back(std::move(pair));
+  }
+  list_vis.insert_or_assign("ranges", json::value(std::move(ranges_arr)));
+  list_vis.insert_or_assign("timeline_limit", json::value(cfg.timeline_limit));
+
+  json::array req_state;
+  for (const char *st : {"m.room.name", "m.room.encryption", "m.room.avatar", "m.room.topic"}) {
+    json::array pair;
+    pair.emplace_back(st);
+    pair.emplace_back("");
+    req_state.emplace_back(std::move(pair));
+  }
+  list_vis.insert_or_assign("required_state", json::value(std::move(req_state)));
 
   json::object lists;
-  lists.insert_or_assign("all_rooms", json::value(std::move(list_all)));
+  lists.insert_or_assign("visible_rooms", json::value(std::move(list_vis)));
 
   json::object body;
+  if (!cfg.conn_id.empty())
+    body.insert_or_assign("conn_id", json::value(cfg.conn_id));
   body.insert_or_assign("lists", json::value(std::move(lists)));
+
+  if (!cfg.subscribed_rooms.empty()) {
+    json::object subs;
+    for (const auto &rid : cfg.subscribed_rooms) {
+      json::object sub;
+      sub.insert_or_assign("timeline_limit", json::value(cfg.timeline_limit));
+      subs.insert_or_assign(rid, json::value(std::move(sub)));
+    }
+    body.insert_or_assign("room_subscriptions", json::value(std::move(subs)));
+  }
+
+  json::object exts;
+  auto add_ext = [&](const char *name, bool enabled) {
+    if (!enabled)
+      return;
+    json::object ex;
+    ex.insert_or_assign("enabled", json::value(true));
+    exts.insert_or_assign(name, json::value(std::move(ex)));
+  };
+  add_ext("e2ee", cfg.enable_e2ee_ext);
+  add_ext("to_device", cfg.enable_to_device_ext);
+  add_ext("typing", cfg.enable_typing_ext);
+  add_ext("receipts", cfg.enable_receipts_ext);
+  if (!exts.empty())
+    body.insert_or_assign("extensions", json::value(std::move(exts)));
 
   net::http_request req;
   req.method = "POST";
   req.url = std::move(url);
+  req.timeout_ms = cfg.timeout_ms + 15'000;
   req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = json::dump_canonical(json::value(std::move(body)));
   return req;
 }
+
+// Backwards-compatible wrapper for MSC4186 Simplified Sliding Sync POST request.
+[[nodiscard]] inline net::http_request build_sliding_sync_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view pos_token = {}, std::int32_t timeline_limit = 20) {
+  sliding_sync_config cfg;
+  cfg.pos = std::string(pos_token);
+  cfg.timeline_limit = timeline_limit;
+  cfg.ranges = {{0, 49}};
+  cfg.timeout_ms = 0;
+  return build_msc4186_sliding_sync_request(homeserver_base, access_token, cfg);
+}
+
+// Stateful MSC4186 Simplified Sliding Sync viewport & delta-ops controller.
+class sliding_sync_session {
+ public:
+  void set_viewport(std::size_t start_idx, std::size_t end_idx) {
+    if (end_idx < start_idx)
+      std::swap(start_idx, end_idx);
+    cfg_.ranges = {{start_idx, end_idx}};
+  }
+
+  void subscribe_room(std::string room_id) {
+    if (room_id.empty())
+      return;
+    for (const auto &r : cfg_.subscribed_rooms)
+      if (r == room_id)
+        return;
+    cfg_.subscribed_rooms.push_back(std::move(room_id));
+  }
+
+  [[nodiscard]] const sliding_sync_config &config() const noexcept { return cfg_; }
+  [[nodiscard]] const std::string &pos() const noexcept { return cfg_.pos; }
+  [[nodiscard]] std::size_t total_rooms() const noexcept { return total_rooms_; }
+  [[nodiscard]] const std::vector<std::string> &ordered_rooms() const noexcept {
+    return ordered_rooms_;
+  }
+
+  [[nodiscard]] sliding_sync_outcome ingest(core::chat_store &store, const core::account_id &account,
+                                            std::string_view self_user_id,
+                                            std::string_view raw_json,
+                                            sync_metrics *metrics = nullptr,
+                                            megolm_keyring *keyring = nullptr) {
+    sliding_sync_outcome out;
+    auto doc = json::parse(raw_json);
+    if (!doc || !doc->is_object()) {
+      out.error = "invalid MSC4186 sliding sync JSON";
+      return out;
+    }
+    out.pos = std::string(doc->string_at("pos", ""));
+    if (!out.pos.empty())
+      cfg_.pos = out.pos;
+
+    // 1. Apply differential list operations (SYNC / INSERT / DELETE / INVALIDATE).
+    if (const auto *lists = doc->find("lists"); lists && lists->is_object()) {
+      const json::value *list_obj = lists->find("visible_rooms");
+      if (!list_obj && !lists->as_object()->empty())
+        list_obj = &lists->as_object()->begin()->second;
+      if (list_obj && list_obj->is_object()) {
+        out.total_room_count = static_cast<std::size_t>(std::max<std::int64_t>(
+            0, list_obj->int_at("count", static_cast<std::int64_t>(total_rooms_))));
+        total_rooms_ = out.total_room_count;
+        if (const auto *ops = list_obj->find("ops"); ops && ops->is_array()) {
+          for (const auto &op : *ops->as_array()) {
+            if (!op.is_object())
+              continue;
+            const std::string_view kind = op.string_at("op", "");
+            if (kind == "SYNC") {
+              if (const auto *rng = op.find("range");
+                  rng && rng->is_array() && rng->as_array()->size() >= 2) {
+                const std::size_t lo = static_cast<std::size_t>(
+                    std::max<std::int64_t>(0, (*rng->as_array())[0].as_int(0)));
+                if (const auto *rids = op.find("room_ids"); rids && rids->is_array()) {
+                  const std::size_t need = lo + rids->as_array()->size();
+                  if (ordered_rooms_.size() < need)
+                    ordered_rooms_.resize(need);
+                  for (std::size_t i = 0; i < rids->as_array()->size(); ++i) {
+                    if ((*rids->as_array())[i].is_string())
+                      ordered_rooms_[lo + i] = std::string((*rids->as_array())[i].as_string());
+                  }
+                  ++out.ops_applied;
+                }
+              }
+            } else if (kind == "INSERT") {
+              const std::size_t idx =
+                  static_cast<std::size_t>(std::max<std::int64_t>(0, op.int_at("index", 0)));
+              const std::string rid(op.string_at("room_id", ""));
+              if (!rid.empty()) {
+                if (idx >= ordered_rooms_.size())
+                  ordered_rooms_.push_back(rid);
+                else
+                  ordered_rooms_.insert(ordered_rooms_.begin() + static_cast<std::ptrdiff_t>(idx),
+                                        rid);
+                ++out.ops_applied;
+              }
+            } else if (kind == "DELETE") {
+              const std::size_t idx =
+                  static_cast<std::size_t>(std::max<std::int64_t>(0, op.int_at("index", 0)));
+              if (idx < ordered_rooms_.size()) {
+                ordered_rooms_.erase(ordered_rooms_.begin() + static_cast<std::ptrdiff_t>(idx));
+                ++out.ops_applied;
+              }
+            } else if (kind == "INVALIDATE") {
+              if (const auto *rng = op.find("range");
+                  rng && rng->is_array() && rng->as_array()->size() >= 2) {
+                const std::size_t lo = static_cast<std::size_t>(
+                    std::max<std::int64_t>(0, (*rng->as_array())[0].as_int(0)));
+                const std::size_t hi = static_cast<std::size_t>(
+                    std::max<std::int64_t>(0, (*rng->as_array())[1].as_int(0)));
+                for (std::size_t i = lo; i <= hi && i < ordered_rooms_.size(); ++i)
+                  ordered_rooms_[i].clear();
+                ++out.ops_applied;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Extensions: to_device Megolm m.room_key auto-import & live typing indicators.
+    if (const auto *exts = doc->find("extensions"); exts && exts->is_object()) {
+      if (keyring) {
+        if (const auto *td = exts->find("to_device"); td && td->is_object()) {
+          if (const auto *evs = td->find("events"); evs && evs->is_array()) {
+            for (const auto &ev : *evs->as_array()) {
+              if (!ev.is_object() || ev.string_at("type", "") != "m.room_key")
+                continue;
+              if (const auto *c = ev.find("content"); c && c->is_object()) {
+                const std::string_view rid = c->string_at("room_id", "");
+                const std::string_view sk = c->string_at("session_key", "");
+                if (!rid.empty() && !sk.empty() && keyring->import_inbound_key(rid, sk))
+                  ++out.room_keys_imported;
+              }
+            }
+          }
+        }
+      }
+      if (const auto *typ = exts->find("typing"); typ && typ->is_object()) {
+        if (const auto *trooms = typ->find("rooms"); trooms && trooms->is_object()) {
+          for (const auto &[rid, tev] : *trooms->as_object()) {
+            if (auto *rs = store.find_room(rid)) {
+              rs->typing_users.clear();
+              if (const auto *c = tev.find("content"); c && c->is_object()) {
+                if (const auto *uids = c->find("user_ids"); uids && uids->is_array()) {
+                  for (const auto &u : *uids->as_array())
+                    if (u.is_string() && u.as_string() != self_user_id)
+                      rs->typing_users.emplace_back(u.as_string());
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Ingest per-room metadata, required_state, unread counters, and timeline events.
+    if (const auto *rooms = doc->find("rooms"); rooms && rooms->is_object()) {
+      for (const auto &[rid, rdata] : *rooms->as_object()) {
+        if (!rdata.is_object())
+          continue;
+        core::room_summary *rs = store.find_room(rid);
+        if (!rs) {
+          core::room_summary created;
+          created.id = core::room_id{rid};
+          created.account = account;
+          created.protocol = core::protocol_kind::matrix;
+          created.name = rid;
+          store.rooms.push_back(std::move(created));
+          rs = &store.rooms.back();
+        }
+        if (const std::string_view rname = rdata.string_at("name", ""); !rname.empty())
+          rs->name = std::string(rname);
+        rs->unread_count = static_cast<std::uint32_t>(
+            std::max<std::int64_t>(0, rdata.int_at("notification_count", rs->unread_count)));
+        rs->highlight_count = static_cast<std::uint32_t>(
+            std::max<std::int64_t>(0, rdata.int_at("highlight_count", rs->highlight_count)));
+        if (rdata.bool_at("limited", false) && metrics)
+          ++metrics->limited_gaps_seen;
+
+        if (const auto *req_st = rdata.find("required_state"); req_st && req_st->is_array()) {
+          for (const auto &se : *req_st->as_array()) {
+            if (!se.is_object())
+              continue;
+            const std::string_view t = se.string_at("type", "");
+            const auto *c = se.find("content");
+            if (!c || !c->is_object())
+              continue;
+            if (t == "m.room.name") {
+              if (const std::string_view n = c->string_at("name", ""); !n.empty())
+                rs->name = std::string(n);
+            } else if (t == "m.room.topic") {
+              rs->topic_plain = std::string(c->string_at("topic", ""));
+            } else if (t == "m.room.encryption") {
+              rs->encryption = core::encryption_state::unverified;
+            }
+          }
+        }
+
+        if (const auto *tl = rdata.find("timeline"); tl && tl->is_array()) {
+          for (const auto &ev : *tl->as_array()) {
+            if (!ev.is_object())
+              continue;
+            const std::string_view etype = ev.string_at("type", "");
+            if (etype == "m.room.encrypted" && keyring) {
+              if (const auto *c = ev.find("content"); c && c->is_object()) {
+                const std::string_view sid = c->string_at("session_id", "");
+                if (const auto *inb = keyring->find_inbound(sid)) {
+                  if (auto dec = decrypt_megolm_event(core::room_id{rid}, ev, self_user_id, *inb)) {
+                    store.append_event(std::move(*dec));
+                    ++out.decrypted_events;
+                    ++out.events_added;
+                    continue;
+                  }
+                }
+              }
+            }
+            if (etype == "m.room.message") {
+              const auto *c = ev.find("content");
+              if (!c || !c->is_object())
+                continue;
+              core::timeline_event te;
+              te.id = core::event_id{std::string(ev.string_at("event_id", ""))};
+              te.room = core::room_id{rid};
+              te.sender = core::user_id{std::string(ev.string_at("sender", ""))};
+              te.sender_display_name = te.sender.value;
+              te.body = std::string(c->string_at("body", ""));
+              te.origin_server_ts = ev.int_at("origin_server_ts", 0);
+              te.outgoing = (te.sender.value == self_user_id);
+              te.delivery = core::delivery_state::synced;
+              store.append_event(std::move(te));
+              ++out.events_added;
+            }
+          }
+        }
+        ++out.rooms_updated;
+      }
+    }
+
+    out.ok = true;
+    return out;
+  }
+
+ private:
+  sliding_sync_config cfg_{};
+  std::size_t total_rooms_ = 0;
+  std::vector<std::string> ordered_rooms_;
+};
 
 // Ingest a Matrix /sync JSON response directly into core::chat_store (with
 // optional live Megolm to_device key import and automatic m.room.encrypted decryption).
