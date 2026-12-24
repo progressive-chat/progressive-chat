@@ -116,13 +116,13 @@ void test_rfc8439_chacha20_and_poly1305() {
   const std::array<std::uint8_t, 16> exp_head = {0x6e, 0x2e, 0x35, 0x9a, 0x25, 0x68, 0xf9, 0x80,
                                                  0x41, 0xba, 0x07, 0x28, 0xdd, 0x0d, 0x69, 0x81};
   const std::array<std::uint8_t, 4> exp_tail = {0x5e, 0x42, 0x87, 0x4d};
-  PCHAT_CHECK(buf.size() == 114u);
-  PCHAT_CHECK(std::equal(exp_head.begin(), exp_head.end(), buf.begin()));
-  PCHAT_CHECK(std::equal(exp_tail.begin(), exp_tail.end(), buf.end() - 4));
+  PCHAT_EXPECT(buf.size() == 114u);
+  PCHAT_EXPECT(std::equal(exp_head.begin(), exp_head.end(), buf.begin()));
+  PCHAT_EXPECT(std::equal(exp_tail.begin(), exp_tail.end(), buf.end() - 4));
 
   // XOR again recovers exact plaintext.
   agent::remote::chacha20_ietf_xor(key, nonce, 1u, buf);
-  PCHAT_CHECK(std::string_view(reinterpret_cast<const char *>(buf.data()), buf.size()) == pt);
+  PCHAT_EXPECT(std::string_view(reinterpret_cast<const char *>(buf.data()), buf.size()) == pt);
 
   // 2. RFC 8439 §2.5.2 Poly1305 test vector.
   const std::array<std::uint8_t, 32> otk = {
@@ -135,7 +135,7 @@ void test_rfc8439_chacha20_and_poly1305() {
                                          msg.size()));
   const std::array<std::uint8_t, 16> exp_tag = {0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6,
                                                 0xc2, 0x2b, 0x8b, 0xaf, 0x0c, 0x01, 0x27, 0xa9};
-  PCHAT_CHECK(tag == exp_tag);
+  PCHAT_EXPECT(tag == exp_tag);
 }
 
 void test_ssh_encrypted_transport_and_ed25519_auth() {
@@ -146,14 +146,14 @@ void test_ssh_encrypted_transport_and_ed25519_auth() {
   const auto srv_eph = crypto::generate_x25519_keypair();
   const auto shared_c = crypto::x25519_ecdh(cli_eph.secret, srv_eph.public_key);
   const auto shared_s = crypto::x25519_ecdh(srv_eph.secret, cli_eph.public_key);
-  PCHAT_CHECK(shared_c.has_value() && shared_s.has_value());
-  PCHAT_CHECK(*shared_c == *shared_s);
+  PCHAT_EXPECT(shared_c.has_value() && shared_s.has_value());
+  PCHAT_EXPECT(*shared_c == *shared_s);
 
   const auto host_kp = crypto::generate_ed25519_keypair();
   const auto client_kp = crypto::generate_ed25519_keypair();
   const auto host_pub_blob = rem::encode_ssh_ed25519_pubkey(host_kp.public_key);
   const auto parsed_host_pk = rem::parse_ssh_ed25519_pubkey(host_pub_blob);
-  PCHAT_CHECK(parsed_host_pk.has_value() && *parsed_host_pk == host_kp.public_key);
+  PCHAT_EXPECT(parsed_host_pk.has_value() && *parsed_host_pk == host_kp.public_key);
 
   const auto cli_kex = rem::build_kexinit_payload();
   const auto srv_kex = rem::build_kexinit_payload();
@@ -163,14 +163,14 @@ void test_ssh_encrypted_transport_and_ed25519_auth() {
 
   // RFC 8709 host signature verification + tamper rejection.
   const auto host_sig = rem::sign_ssh_ed25519_exchange_hash(host_kp, H);
-  PCHAT_CHECK(rem::verify_ssh_ed25519_host_signature(host_pub_blob, H, host_sig));
+  PCHAT_EXPECT(rem::verify_ssh_ed25519_host_signature(host_pub_blob, H, host_sig));
   auto tampered_H = H;
   tampered_H[0] ^= 0x01u;
-  PCHAT_CHECK(!rem::verify_ssh_ed25519_host_signature(host_pub_blob, tampered_H, host_sig));
+  PCHAT_EXPECT(!rem::verify_ssh_ed25519_host_signature(host_pub_blob, tampered_H, host_sig));
 
   // RFC 4253 §7.2 session key derivation + NEWKEYS transition to ChaCha20-Poly1305.
   const auto keys = rem::derive_ssh_session_keys(*shared_c, H, H);
-  PCHAT_CHECK(keys.c2s_enc_key != keys.s2c_enc_key);
+  PCHAT_EXPECT(keys.c2s_enc_key != keys.s2c_enc_key);
 
   rem::ssh_transport_session cli_tx;
   rem::ssh_transport_session srv_tx;
@@ -178,32 +178,32 @@ void test_ssh_encrypted_transport_and_ed25519_auth() {
   // Cleartext NEWKEYS packet advances seq 0 -> 1.
   const auto nk_wire = cli_tx.seal_packet(rem::build_newkeys());
   const auto nk_open = srv_tx.open_packet(nk_wire);
-  PCHAT_CHECK(nk_open.has_value() && nk_open->first.size() == 1u &&
+  PCHAT_EXPECT(nk_open.has_value() && nk_open->first.size() == 1u &&
               nk_open->first[0] == rem::kSshMsgNewKeys);
-  PCHAT_CHECK(cli_tx.tx_seq() == 1u && srv_tx.rx_seq() == 1u);
+  PCHAT_EXPECT(cli_tx.tx_seq() == 1u && srv_tx.rx_seq() == 1u);
 
   // Activate encrypted OpenSSH chacha20-poly1305@openssh.com transport.
   cli_tx.activate_chacha20_poly1305(keys.c2s_enc_key, keys.s2c_enc_key, true);
   srv_tx.activate_chacha20_poly1305(keys.c2s_enc_key, keys.s2c_enc_key, false);
-  PCHAT_CHECK(cli_tx.is_encrypted() && srv_tx.is_encrypted());
+  PCHAT_EXPECT(cli_tx.is_encrypted() && srv_tx.is_encrypted());
 
   // Encrypted SSH_MSG_SERVICE_REQUEST ("ssh-userauth").
   const auto svc_plain = rem::build_service_request("ssh-userauth");
   const auto svc_wire = cli_tx.seal_packet(svc_plain);
   const auto svc_open = srv_tx.open_packet(svc_wire);
-  PCHAT_CHECK(svc_open.has_value() && svc_open->first == svc_plain);
-  PCHAT_CHECK(srv_tx.rx_seq() == 2u);
+  PCHAT_EXPECT(svc_open.has_value() && svc_open->first == svc_plain);
+  PCHAT_EXPECT(srv_tx.rx_seq() == 2u);
 
   // Encrypted RFC 4252 ssh-ed25519 publickey userauth.
   const auto auth_plain = rem::build_userauth_publickey_ed25519(H, "anton", client_kp);
   const auto auth_wire = cli_tx.seal_packet(auth_plain);
   const auto auth_open = srv_tx.open_packet(auth_wire);
-  PCHAT_CHECK(auth_open.has_value() && auth_open->first == auth_plain);
+  PCHAT_EXPECT(auth_open.has_value() && auth_open->first == auth_plain);
   const auto authed_user =
       rem::verify_userauth_publickey_ed25519(H, auth_open->first, client_kp.public_key);
-  PCHAT_CHECK(authed_user.has_value() && *authed_user == "anton");
+  PCHAT_EXPECT(authed_user.has_value() && *authed_user == "anton");
   // Wrong session ID must reject userauth signature!
-  PCHAT_CHECK(!rem::verify_userauth_publickey_ed25519(tampered_H, auth_open->first,
+  PCHAT_EXPECT(!rem::verify_userauth_publickey_ed25519(tampered_H, auth_open->first,
                                                       client_kp.public_key)
                    .has_value());
 
@@ -211,7 +211,7 @@ void test_ssh_encrypted_transport_and_ed25519_auth() {
   const auto ch_plain = rem::build_channel_open_session(7);
   const auto ch_wire = srv_tx.seal_packet(ch_plain);
   const auto ch_open = cli_tx.open_packet(ch_wire);
-  PCHAT_CHECK(ch_open.has_value() && ch_open->first == ch_plain);
+  PCHAT_EXPECT(ch_open.has_value() && ch_open->first == ch_plain);
 
   // Tamper tests: 1-bit flip in length, ciphertext body, and Poly1305 tag must ALL fail
   // without advancing rx_seq.
@@ -221,24 +221,24 @@ void test_ssh_encrypted_transport_and_ed25519_auth() {
 
   auto bad_len = exec_wire;
   bad_len[3] ^= 0x01u;
-  PCHAT_CHECK(!srv_tx.open_packet(bad_len).has_value());
-  PCHAT_CHECK(srv_tx.rx_seq() == seq_before);
+  PCHAT_EXPECT(!srv_tx.open_packet(bad_len).has_value());
+  PCHAT_EXPECT(srv_tx.rx_seq() == seq_before);
 
   auto bad_body = exec_wire;
   bad_body[8] ^= 0x80u;
-  PCHAT_CHECK(!srv_tx.open_packet(bad_body).has_value());
-  PCHAT_CHECK(srv_tx.rx_seq() == seq_before);
+  PCHAT_EXPECT(!srv_tx.open_packet(bad_body).has_value());
+  PCHAT_EXPECT(srv_tx.rx_seq() == seq_before);
 
   auto bad_tag = exec_wire;
   bad_tag.back() ^= 0x04u;
-  PCHAT_CHECK(!srv_tx.open_packet(bad_tag).has_value());
-  PCHAT_CHECK(srv_tx.rx_seq() == seq_before);
+  PCHAT_EXPECT(!srv_tx.open_packet(bad_tag).has_value());
+  PCHAT_EXPECT(srv_tx.rx_seq() == seq_before);
 
   // Untampered packet still decrypts cleanly after rejected tamper attempts!
   const auto exec_open = srv_tx.open_packet(exec_wire);
-  PCHAT_CHECK(exec_open.has_value() && exec_open->first == exec_plain);
+  PCHAT_EXPECT(exec_open.has_value() && exec_open->first == exec_plain);
   // Replay of same packet must fail because rx_seq moved forward.
-  PCHAT_CHECK(!srv_tx.open_packet(exec_wire).has_value());
+  PCHAT_EXPECT(!srv_tx.open_packet(exec_wire).has_value());
 }
 
 void test_live_stdio_mcp_and_lsp_bridge() {
@@ -289,17 +289,17 @@ void test_live_stdio_mcp_and_lsp_bridge() {
   // 1. Live MCP NDJSON subprocess roundtrip.
   {
     agent::stdio_bridge::stdio_jsonrpc_client mcp(agent::stdio_bridge::framing_mode::ndjson);
-    PCHAT_CHECK(mcp.spawn({py, "-u", mcp_script.string()}));
-    PCHAT_CHECK(mcp.send_json(agent::protocols::build_mcp_initialize(1)));
+    PCHAT_EXPECT(mcp.spawn({py, "-u", mcp_script.string()}));
+    PCHAT_EXPECT(mcp.send_json(agent::protocols::build_mcp_initialize(1)));
     const auto init_reply = mcp.read_json(5000);
-    PCHAT_CHECK(init_reply.has_value());
-    PCHAT_CHECK(init_reply->find("mock-mcp") != std::string::npos);
+    PCHAT_EXPECT(init_reply.has_value());
+    PCHAT_EXPECT(init_reply->find("mock-mcp") != std::string::npos);
 
-    PCHAT_CHECK(mcp.send_json(agent::protocols::build_mcp_tools_list(2)));
+    PCHAT_EXPECT(mcp.send_json(agent::protocols::build_mcp_tools_list(2)));
     const auto tools_reply = mcp.read_json(5000);
-    PCHAT_CHECK(tools_reply.has_value());
+    PCHAT_EXPECT(tools_reply.has_value());
     const auto tools = agent::protocols::parse_mcp_tools_list_response(*tools_reply);
-    PCHAT_CHECK(tools.size() == 1u && tools[0].name == "echo_tool");
+    PCHAT_EXPECT(tools.size() == 1u && tools[0].name == "echo_tool");
     mcp.close();
   }
 
@@ -307,13 +307,13 @@ void test_live_stdio_mcp_and_lsp_bridge() {
   {
     agent::stdio_bridge::stdio_jsonrpc_client lsp(
         agent::stdio_bridge::framing_mode::content_length);
-    PCHAT_CHECK(lsp.spawn({py, "-u", lsp_script.string()}));
-    PCHAT_CHECK(lsp.send_raw(agent::protocols::build_lsp_initialize(7, "file:///workspace")));
+    PCHAT_EXPECT(lsp.spawn({py, "-u", lsp_script.string()}));
+    PCHAT_EXPECT(lsp.send_raw(agent::protocols::build_lsp_initialize(7, "file:///workspace")));
     const auto init_reply = lsp.read_json(5000);
-    PCHAT_CHECK(init_reply.has_value());
+    PCHAT_EXPECT(init_reply.has_value());
     const auto doc = core::json::parse(*init_reply);
-    PCHAT_CHECK(doc && doc->int_at("id", 0) == 7);
-    PCHAT_CHECK(init_reply->find("hoverProvider") != std::string::npos);
+    PCHAT_EXPECT(doc && doc->int_at("id", 0) == 7);
+    PCHAT_EXPECT(init_reply->find("hoverProvider") != std::string::npos);
     lsp.close();
   }
 
@@ -324,10 +324,10 @@ void test_live_stdio_mcp_and_lsp_bridge() {
         runtime::cmd_stdio_probe{core::room_id{"!agent:pchat"}, false,
                                  {py, "-u", mcp_script.string()}, {}});
     const auto evs = worker.drain_events();
-    PCHAT_CHECK(evs.size() == 1u);
+    PCHAT_EXPECT(evs.size() == 1u);
     const auto *notice = std::get_if<runtime::ev_notice>(&evs[0]);
-    PCHAT_CHECK(notice != nullptr && !notice->is_error);
-    PCHAT_CHECK(notice->text.find("mock-mcp") != std::string::npos);
+    PCHAT_EXPECT(notice != nullptr && !notice->is_error);
+    PCHAT_EXPECT(notice->text.find("mock-mcp") != std::string::npos);
   }
 
   std::error_code ec;
@@ -345,8 +345,8 @@ void test_ecosystem_c_abi_and_ipc_host() {
   bad_vt.describe = &mock_bad_abi_describe;
   bad_vt.create = &mock_browser_create;
   bad_vt.destroy = &mock_browser_destroy;
-  PCHAT_CHECK(!host.mount_c_abi(bad_vt));
-  PCHAT_CHECK(host.mounted_count() == 0u);
+  PCHAT_EXPECT(!host.mount_c_abi(bad_vt));
+  PCHAT_EXPECT(host.mounted_count() == 0u);
 
   // Mount valid ABI v1 plugin.
   pchat_eco_vtable good_vt{};
@@ -356,39 +356,39 @@ void test_ecosystem_c_abi_and_ipc_host() {
   good_vt.on_theme_changed = &mock_browser_on_theme;
   good_vt.on_command_json = &mock_browser_on_cmd;
   good_vt.snapshot_json = &mock_browser_snapshot;
-  PCHAT_CHECK(host.mount_c_abi(good_vt));
-  PCHAT_CHECK(!host.mount_c_abi(good_vt));  // Duplicate mount rejected.
-  PCHAT_CHECK(host.mounted_count() == 1u);
+  PCHAT_EXPECT(host.mount_c_abi(good_vt));
+  PCHAT_EXPECT(!host.mount_c_abi(good_vt));  // Duplicate mount rejected.
+  PCHAT_EXPECT(host.mounted_count() == 1u);
 
   // Broadcast Voyage theme tokens -> verify plugin received exact colors.
   host.broadcast_theme({0xFF000000u, 0xFF0E0E0Eu, 0xFF1A1A1Au, 0xFF00BCD4u, 0xFFFFFFFFu,
                         0xB3FFFFFFu});
   const auto nav_resp =
       host.dispatch("progressive.browser.cabi", "navigate", R"({"url":"https://progressive.chat"})");
-  PCHAT_CHECK(nav_resp.ok);
-  PCHAT_CHECK(nav_resp.result_json.find("https://progressive.chat") != std::string::npos);
+  PCHAT_EXPECT(nav_resp.ok);
+  PCHAT_EXPECT(nav_resp.result_json.find("https://progressive.chat") != std::string::npos);
 
   const std::string snap = host.snapshot_of("progressive.browser.cabi");
   const auto snap_doc = core::json::parse(snap);
-  PCHAT_CHECK(snap_doc && snap_doc->is_object());
-  PCHAT_CHECK(snap_doc->string_at("url", "") == "https://progressive.chat");
-  PCHAT_CHECK(snap_doc->int_at("accent", 0) == static_cast<std::int64_t>(0xFF00BCD4u));
-  PCHAT_CHECK(snap_doc->int_at("cmds", 0) == 1);
+  PCHAT_EXPECT(snap_doc && snap_doc->is_object());
+  PCHAT_EXPECT(snap_doc->string_at("url", "") == "https://progressive.chat");
+  PCHAT_EXPECT(snap_doc->int_at("accent", 0) == static_cast<std::int64_t>(0xFF00BCD4u));
+  PCHAT_EXPECT(snap_doc->int_at("cmds", 0) == 1);
 
   // JSON-RPC 2.0 IPC envelope roundtrip (request + success/error responses).
   const std::string req_wire =
       eco::encode_ipc_request({42, "progressive.browser", "open_tab", R"({"url":"https://a.test"})"});
   const auto req_dec = eco::decode_ipc_request(req_wire);
-  PCHAT_CHECK(req_dec.has_value() && req_dec->id == 42 &&
+  PCHAT_EXPECT(req_dec.has_value() && req_dec->id == 42 &&
               req_dec->target_applet == "progressive.browser" && req_dec->method == "open_tab");
 
   const std::string ok_wire = eco::encode_ipc_response({42, true, R"({"tab":1})", {}});
   const auto ok_dec = eco::decode_ipc_response(ok_wire);
-  PCHAT_CHECK(ok_dec.has_value() && ok_dec->ok && ok_dec->id == 42);
+  PCHAT_EXPECT(ok_dec.has_value() && ok_dec->ok && ok_dec->id == 42);
 
   const std::string err_wire = eco::encode_ipc_response({43, false, {}, "tab limit reached"});
   const auto err_dec = eco::decode_ipc_response(err_wire);
-  PCHAT_CHECK(err_dec.has_value() && !err_dec->ok && err_dec->error == "tab limit reached");
+  PCHAT_EXPECT(err_dec.has_value() && !err_dec->ok && err_dec->error == "tab limit reached");
 
   // Slash commands /ecosystem list, ping, theme.
   core::chat_store chat;
@@ -396,24 +396,24 @@ void test_ecosystem_c_abi_and_ipc_host() {
   runtime::live_worker worker;
   const auto r1 =
       runtime::handle_slash_command("/ecosystem list", core::room_id{"!prog:matrix"}, chat, rt, worker);
-  PCHAT_CHECK(r1.handled && r1.message.find("progressive.browser") != std::string::npos &&
+  PCHAT_EXPECT(r1.handled && r1.message.find("progressive.browser") != std::string::npos &&
               r1.message.find("progressive.radio") != std::string::npos);
 
   const auto r2 = runtime::handle_slash_command("/ecosystem ping progressive.browser",
                                                 core::room_id{"!prog:matrix"}, chat, rt, worker);
-  PCHAT_CHECK(r2.handled && r2.message.find("\"method\":\"ping\"") != std::string::npos);
+  PCHAT_EXPECT(r2.handled && r2.message.find("\"method\":\"ping\"") != std::string::npos);
 
   const auto r3 = runtime::handle_slash_command("/ecosystem theme", core::room_id{"!prog:matrix"},
                                                 chat, rt, worker);
-  PCHAT_CHECK(r3.handled && r3.message.find("ABI v1") != std::string::npos);
+  PCHAT_EXPECT(r3.handled && r3.message.find("ABI v1") != std::string::npos);
 }
 
 }  // namespace
 
-int main() {
+extern "C++" int main() {
   test_rfc8439_chacha20_and_poly1305();
   test_ssh_encrypted_transport_and_ed25519_auth();
   test_live_stdio_mcp_and_lsp_bridge();
   test_ecosystem_c_abi_and_ipc_host();
-  return 0;
+  return ::pchat::test::finish("m22_m23");
 }
