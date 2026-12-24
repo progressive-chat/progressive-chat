@@ -323,7 +323,6 @@ extern "C++" int main() {
   rt.matrix.device_id = "PCHAT51";
 
   runtime::live_worker worker;
-  worker.start();
 
   auto wait_events = [&](std::size_t min_count) {
     std::vector<runtime::worker_event> collected;
