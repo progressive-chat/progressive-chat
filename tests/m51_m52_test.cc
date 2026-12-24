@@ -255,26 +255,26 @@ extern "C++" int main() {
   {
     const auto sp1 = proto::matrix::expand_markdown_spoilers(
         "Watch out: ||Plot twist|Darth is Luke's father||!");
-    PCHAT_CHECK(sp1.has_spoiler);
-    PCHAT_CHECK_EQ(sp1.reason, "Plot twist");
-    PCHAT_CHECK(sp1.formatted_html.find("<span data-mx-spoiler=\"Plot twist\">Darth is Luke's father</span>") !=
-                std::string::npos);
-    PCHAT_CHECK(sp1.plain_body.find("[Spoiler (Plot twist): Darth is Luke's father]") !=
-                std::string::npos);
+    PCHAT_EXPECT(sp1.has_spoiler);
+    PCHAT_EXPECT(sp1.reason == "Plot twist");
+    PCHAT_EXPECT(sp1.formatted_html.find("<span data-mx-spoiler=\"Plot twist\">Darth is Luke's father</span>") !=
+                 std::string::npos);
+    PCHAT_EXPECT(sp1.plain_body.find("[Spoiler (Plot twist): Darth is Luke's father]") !=
+                 std::string::npos);
 
     const auto sp2 = proto::matrix::expand_markdown_spoilers("Plain ||hidden||");
-    PCHAT_CHECK(sp2.has_spoiler);
-    PCHAT_CHECK(sp2.reason.empty());
-    PCHAT_CHECK(sp2.formatted_html.find("<span data-mx-spoiler>hidden</span>") != std::string::npos);
+    PCHAT_EXPECT(sp2.has_spoiler);
+    PCHAT_EXPECT(sp2.reason.empty());
+    PCHAT_EXPECT(sp2.formatted_html.find("<span data-mx-spoiler>hidden</span>") != std::string::npos);
 
     auto ev_json = core::json::parse(
         R"({"type":"m.room.message","event_id":"$sp1","sender":"@alice:progressive.chat","origin_server_ts":1735000001000,"content":{"msgtype":"m.text","body":"Bruce is a ghost","format":"org.matrix.custom.html","formatted_body":"<span data-mx-spoiler=\"Ending\">Bruce is a ghost</span>"}})");
-    PCHAT_CHECK(ev_json.has_value());
+    PCHAT_EXPECT(ev_json.has_value());
     const auto parsed_ev = proto::matrix::parse_message_event(core::room_id{"!hq:progressive.chat"},
                                                               *ev_json, "@anton:progressive.chat");
-    PCHAT_CHECK(parsed_ev.has_value());
-    PCHAT_CHECK(parsed_ev->spoiler);
-    PCHAT_CHECK_EQ(parsed_ev->spoiler_reason, "Ending");
+    PCHAT_EXPECT(parsed_ev.has_value());
+    PCHAT_EXPECT(parsed_ev->spoiler);
+    PCHAT_EXPECT(parsed_ev->spoiler_reason == "Ending");
   }
 
   // 2. M52 OpenAI & Anthropic SSE usage tracking unit check.
@@ -284,11 +284,11 @@ extern "C++" int main() {
         "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n"
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n"
         "data: [DONE]\n\n");
-    PCHAT_CHECK_EQ(oa.text(), "Hi");
-    PCHAT_CHECK_EQ(oa.input_tokens(), 50u);
-    PCHAT_CHECK_EQ(oa.output_tokens(), 12u);
-    PCHAT_CHECK_EQ(oa.cached_tokens(), 20u);
-    PCHAT_CHECK(oa.finished());
+    PCHAT_EXPECT(oa.text() == "Hi");
+    PCHAT_EXPECT(oa.input_tokens() == 50u);
+    PCHAT_EXPECT(oa.output_tokens() == 12u);
+    PCHAT_EXPECT(oa.cached_tokens() == 20u);
+    PCHAT_EXPECT(oa.finished());
 
     agent::client::stream_accumulator an;
     an.feed_bytes(
@@ -296,16 +296,16 @@ extern "C++" int main() {
         "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n"
         "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":33}}\n\n"
         "data: {\"type\":\"message_stop\"}\n\n");
-    PCHAT_CHECK_EQ(an.text(), "Hello");
-    PCHAT_CHECK_EQ(an.input_tokens(), 200u);
-    PCHAT_CHECK_EQ(an.output_tokens(), 33u);
-    PCHAT_CHECK_EQ(an.cached_tokens(), 90u);
-    PCHAT_CHECK(an.finished());
+    PCHAT_EXPECT(an.text() == "Hello");
+    PCHAT_EXPECT(an.input_tokens() == 200u);
+    PCHAT_EXPECT(an.output_tokens() == 33u);
+    PCHAT_EXPECT(an.cached_tokens() == 90u);
+    PCHAT_EXPECT(an.finished());
   }
 
   // 3. Start loopback HTTP/SSE server for M51 (/context, /spoiler, /schedule) & M52 (Gemini SSE).
   mock_m51_m52_http_server srv;
-  PCHAT_CHECK(srv.start(5));
+  PCHAT_EXPECT(srv.start(5));
 
   core::chat_store store;
   core::room_summary hq;
@@ -341,21 +341,21 @@ extern "C++" int main() {
   // 3a. M51 /context $ev42 5
   {
     const auto r = runtime::handle_slash_command("/context $ev42 5", hq.id, store, rt, worker);
-    PCHAT_CHECK(r.handled);
-    PCHAT_CHECK(r.message.find("$ev42") != std::string::npos);
+    PCHAT_EXPECT(r.handled);
+    PCHAT_EXPECT(r.message.find("$ev42") != std::string::npos);
 
     const auto evs = wait_events(1);
-    PCHAT_CHECK_EQ(evs.size(), 1u);
+    PCHAT_EXPECT(evs.size() == 1u);
     const auto *notice = std::get_if<runtime::ev_notice>(&evs[0]);
-    PCHAT_CHECK(notice != nullptr);
-    PCHAT_CHECK(!notice->is_error);
-    PCHAT_CHECK_EQ(notice->context_events.size(), 4u);
-    PCHAT_CHECK_EQ(notice->context_events[0].id.value, "$ev40");
-    PCHAT_CHECK_EQ(notice->context_events[1].id.value, "$ev41");
-    PCHAT_CHECK_EQ(notice->context_events[2].id.value, "$ev42");
-    PCHAT_CHECK_EQ(notice->context_events[3].id.value, "$ev43");
-    PCHAT_CHECK(notice->context_events[2].spoiler);
-    PCHAT_CHECK_EQ(notice->context_events[2].spoiler_reason, "Boss");
+    PCHAT_EXPECT(notice != nullptr);
+    PCHAT_EXPECT(!notice->is_error);
+    PCHAT_EXPECT(notice->context_events.size() == 4u);
+    PCHAT_EXPECT(notice->context_events[0].id.value == "$ev40");
+    PCHAT_EXPECT(notice->context_events[1].id.value == "$ev41");
+    PCHAT_EXPECT(notice->context_events[2].id.value == "$ev42");
+    PCHAT_EXPECT(notice->context_events[3].id.value == "$ev43");
+    PCHAT_EXPECT(notice->context_events[2].spoiler);
+    PCHAT_EXPECT(notice->context_events[2].spoiler_reason == "Boss");
     (void)store.prepend_events_dedup(hq.id, notice->context_events);
   }
 
@@ -363,33 +363,33 @@ extern "C++" int main() {
   {
     const auto r =
         runtime::handle_slash_command("/spoiler Ending | Rosebud is a sled", hq.id, store, rt, worker);
-    PCHAT_CHECK(r.handled);
+    PCHAT_EXPECT(r.handled);
     const auto evs = wait_events(1);
-    PCHAT_CHECK_EQ(evs.size(), 1u);
+    PCHAT_EXPECT(evs.size() == 1u);
     const auto *notice = std::get_if<runtime::ev_notice>(&evs[0]);
-    PCHAT_CHECK(notice != nullptr);
-    PCHAT_CHECK(!notice->is_error);
-    PCHAT_CHECK(notice->text.find("$spl-remote-1") != std::string::npos);
+    PCHAT_EXPECT(notice != nullptr);
+    PCHAT_EXPECT(!notice->is_error);
+    PCHAT_EXPECT(notice->text.find("$spl-remote-1") != std::string::npos);
   }
 
   // 3c. M51 /schedule + Vault v4 persistence + live dispatch via tick_scheduled_messages
   {
     const auto r =
         runtime::handle_slash_command("/schedule 60 Deploy release v1", hq.id, store, rt, worker);
-    PCHAT_CHECK(r.handled);
-    PCHAT_CHECK(r.message.find("Scheduled message") != std::string::npos);
-    PCHAT_CHECK_EQ(rt.scheduler.size(), 1u);
+    PCHAT_EXPECT(r.handled);
+    PCHAT_EXPECT(r.message.find("Scheduled message") != std::string::npos);
+    PCHAT_EXPECT(rt.scheduler.size() == 1u);
 
     // Verify Vault v4 roundtrip preserves scheduled chat message flag.
     const auto tmp_vault =
         std::filesystem::temp_directory_path() / "pchat_m51_sched_vault.pcv1";
     const auto snap = rt.capture_snapshot(nullptr, &store);
-    PCHAT_CHECK(store::save_encrypted_vault_file(tmp_vault, snap, "m51-pass"));
+    PCHAT_EXPECT(store::save_encrypted_vault_file(tmp_vault, snap, "m51-pass"));
     const auto loaded = store::load_encrypted_vault_file(tmp_vault, "m51-pass");
-    PCHAT_CHECK(loaded.has_value());
+    PCHAT_EXPECT(loaded.has_value());
     runtime::runtime_state rt2;
     rt2.apply_snapshot(*loaded, nullptr, nullptr);
-    PCHAT_CHECK_EQ(rt2.scheduler.size(), 1u);
+    PCHAT_EXPECT(rt2.scheduler.size() == 1u);
     std::error_code ec;
     std::filesystem::remove(tmp_vault, ec);
 
@@ -400,38 +400,38 @@ extern "C++" int main() {
             .count() +
         120'000;
     const auto tick = rt.tick_scheduled_messages(store, worker, future_ms);
-    PCHAT_CHECK_EQ(tick.messages_sent, 1u);
-    PCHAT_CHECK(tick.cron_jobs.empty());
+    PCHAT_EXPECT(tick.messages_sent == 1u);
+    PCHAT_EXPECT(tick.cron_jobs.empty());
 
     const auto evs = wait_events(1);
-    PCHAT_CHECK_EQ(evs.size(), 1u);
+    PCHAT_EXPECT(evs.size() == 1u);
     const auto *sent = std::get_if<runtime::ev_matrix_sent>(&evs[0]);
-    PCHAT_CHECK(sent != nullptr);
-    PCHAT_CHECK(sent->error.empty());
-    PCHAT_CHECK_EQ(sent->remote_event_id, "$sched-remote-1");
+    PCHAT_EXPECT(sent != nullptr);
+    PCHAT_EXPECT(sent->error.empty());
+    PCHAT_EXPECT(sent->remote_event_id == "$sched-remote-1");
   }
 
   // 4. M52 Live Google Gemini API SSE Provider + Cordis Tool Loop + /model + /usage
   {
     const auto def_r = runtime::handle_slash_command("/provider gemini default k-def", hq.id, store,
                                                      rt, worker);
-    PCHAT_CHECK(def_r.handled);
-    PCHAT_CHECK(rt.provider.kind == runtime::ai_provider_kind::gemini);
-    PCHAT_CHECK_EQ(rt.provider.base_url, "https://generativelanguage.googleapis.com");
-    PCHAT_CHECK_EQ(rt.provider.model_id, "gemini-2.5-flash");
+    PCHAT_EXPECT(def_r.handled);
+    PCHAT_EXPECT(rt.provider.kind == runtime::ai_provider_kind::gemini);
+    PCHAT_EXPECT(rt.provider.base_url == "https://generativelanguage.googleapis.com");
+    PCHAT_EXPECT(rt.provider.model_id == "gemini-2.5-flash");
 
     const auto cfg_r = runtime::handle_slash_command(
         "/provider gemini " + srv.base_url() + " gemini-test-key gemini-2.5-pro", hq.id, store, rt,
         worker);
-    PCHAT_CHECK(cfg_r.handled);
-    PCHAT_CHECK_EQ(rt.provider.model_id, "gemini-2.5-pro");
+    PCHAT_EXPECT(cfg_r.handled);
+    PCHAT_EXPECT(rt.provider.model_id == "gemini-2.5-pro");
 
     const auto m1 = runtime::handle_slash_command("/model gemini-2.5-flash", hq.id, store, rt, worker);
-    PCHAT_CHECK(m1.handled);
-    PCHAT_CHECK_EQ(rt.provider.model_id, "gemini-2.5-flash");
+    PCHAT_EXPECT(m1.handled);
+    PCHAT_EXPECT(rt.provider.model_id == "gemini-2.5-flash");
     const auto m2 = runtime::handle_slash_command("/model gemini-2.5-pro", hq.id, store, rt, worker);
-    PCHAT_CHECK(m2.handled);
-    PCHAT_CHECK_EQ(rt.provider.model_id, "gemini-2.5-pro");
+    PCHAT_EXPECT(m2.handled);
+    PCHAT_EXPECT(rt.provider.model_id == "gemini-2.5-pro");
 
     // Prepare temporary workspace with hello.txt for Gemini functionCall -> list_dir.
     const auto ws_dir = std::filesystem::temp_directory_path() / "pchat_m52_gemini_ws";
@@ -477,30 +477,30 @@ extern "C++" int main() {
 
     std::filesystem::remove_all(ws_dir, ec);
 
-    PCHAT_CHECK(saw_done);
-    PCHAT_CHECK(done_ev.error.empty());
-    PCHAT_CHECK(saw_tool_ok);
-    PCHAT_CHECK(thinking_accum.find("Let me list the workspace.") != std::string::npos);
-    PCHAT_CHECK(text_accum.find("Found hello.txt in workspace.") != std::string::npos);
-    PCHAT_CHECK_EQ(done_ev.input_tokens, 300u);
-    PCHAT_CHECK_EQ(done_ev.output_tokens, 60u);
-    PCHAT_CHECK_EQ(done_ev.cached_tokens, 120u);
+    PCHAT_EXPECT(saw_done);
+    PCHAT_EXPECT(done_ev.error.empty());
+    PCHAT_EXPECT(saw_tool_ok);
+    PCHAT_EXPECT(thinking_accum.find("Let me list the workspace.") != std::string::npos);
+    PCHAT_EXPECT(text_accum.find("Found hello.txt in workspace.") != std::string::npos);
+    PCHAT_EXPECT(done_ev.input_tokens == 300u);
+    PCHAT_EXPECT(done_ev.output_tokens == 60u);
+    PCHAT_EXPECT(done_ev.cached_tokens == 120u);
 
     rt.usage.record(done_ev.input_tokens, done_ev.output_tokens, done_ev.cached_tokens);
     const auto urep = runtime::handle_slash_command("/usage", hq.id, store, rt, worker);
-    PCHAT_CHECK(urep.handled);
-    PCHAT_CHECK(urep.message.find("gemini-2.5-pro") != std::string::npos);
-    PCHAT_CHECK(urep.message.find("in=300") != std::string::npos);
-    PCHAT_CHECK(urep.message.find("out=60") != std::string::npos);
-    PCHAT_CHECK(urep.message.find("cached=120") != std::string::npos);
+    PCHAT_EXPECT(urep.handled);
+    PCHAT_EXPECT(urep.message.find("gemini-2.5-pro") != std::string::npos);
+    PCHAT_EXPECT(urep.message.find("in=300") != std::string::npos);
+    PCHAT_EXPECT(urep.message.find("out=60") != std::string::npos);
+    PCHAT_EXPECT(urep.message.find("cached=120") != std::string::npos);
 
     const auto doc_json = rt.run_doctor_diagnostics(store, nullptr);
-    PCHAT_CHECK(doc_json.find("\"provider\":\"gemini\"") != std::string::npos);
-    PCHAT_CHECK(doc_json.find("\"usage_total_tokens\":360") != std::string::npos);
+    PCHAT_EXPECT(doc_json.find("\"provider\":\"gemini\"") != std::string::npos);
+    PCHAT_EXPECT(doc_json.find("\"usage_total_tokens\":360") != std::string::npos);
 
     const auto ureset = runtime::handle_slash_command("/usage reset", hq.id, store, rt, worker);
-    PCHAT_CHECK(ureset.handled);
-    PCHAT_CHECK_EQ(rt.usage.total_tokens(), 0u);
+    PCHAT_EXPECT(ureset.handled);
+    PCHAT_EXPECT(rt.usage.total_tokens() == 0u);
   }
 
   worker.stop();
@@ -508,40 +508,40 @@ extern "C++" int main() {
 
   // 5. Inspect all 5 wire HTTP requests captured by mock loopback server.
   const auto reqs = srv.requests();
-  PCHAT_CHECK_EQ(reqs.size(), 5u);
-  PCHAT_CHECK_EQ(reqs[0].method, "GET");
-  PCHAT_CHECK(reqs[0].path.find("/context/%24ev42?limit=5") != std::string::npos);
-  PCHAT_CHECK_EQ(reqs[1].method, "PUT");
-  PCHAT_CHECK(reqs[1].body.find("org.matrix.custom.html") != std::string::npos);
-  PCHAT_CHECK(reqs[1].body.find("data-mx-spoiler=\\\"Ending\\\"") != std::string::npos);
-  PCHAT_CHECK_EQ(reqs[2].method, "PUT");
-  PCHAT_CHECK(reqs[2].body.find("Deploy release v1") != std::string::npos);
-  PCHAT_CHECK_EQ(reqs[3].method, "POST");
-  PCHAT_CHECK(reqs[3].path == "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
-  PCHAT_CHECK(reqs[3].headers_lower.find("x-goog-api-key: gemini-test-key") != std::string::npos);
-  PCHAT_CHECK(reqs[3].body.find("\"functionDeclarations\"") != std::string::npos);
-  PCHAT_CHECK_EQ(reqs[4].method, "POST");
-  PCHAT_CHECK(reqs[4].body.find("\"functionResponse\"") != std::string::npos);
-  PCHAT_CHECK(reqs[4].body.find("hello.txt") != std::string::npos);
+  PCHAT_EXPECT(reqs.size() == 5u);
+  PCHAT_EXPECT(reqs[0].method == "GET");
+  PCHAT_EXPECT(reqs[0].path.find("/context/%24ev42?limit=5") != std::string::npos);
+  PCHAT_EXPECT(reqs[1].method == "PUT");
+  PCHAT_EXPECT(reqs[1].body.find("org.matrix.custom.html") != std::string::npos);
+  PCHAT_EXPECT(reqs[1].body.find("data-mx-spoiler=\\\"Ending\\\"") != std::string::npos);
+  PCHAT_EXPECT(reqs[2].method == "PUT");
+  PCHAT_EXPECT(reqs[2].body.find("Deploy release v1") != std::string::npos);
+  PCHAT_EXPECT(reqs[3].method == "POST");
+  PCHAT_EXPECT(reqs[3].path == "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
+  PCHAT_EXPECT(reqs[3].headers_lower.find("x-goog-api-key: gemini-test-key") != std::string::npos);
+  PCHAT_EXPECT(reqs[3].body.find("\"functionDeclarations\"") != std::string::npos);
+  PCHAT_EXPECT(reqs[4].method == "POST");
+  PCHAT_EXPECT(reqs[4].body.find("\"functionResponse\"") != std::string::npos);
+  PCHAT_EXPECT(reqs[4].body.find("hello.txt") != std::string::npos);
 
   // 6. Autocomplete coverage & Native C ABI pchat_ios_usage_summary.
   {
     const auto ac_ctx = core::autocomplete::complete_composer_input("/cont", store, &hq.id);
-    PCHAT_CHECK(!ac_ctx.items.empty() && ac_ctx.items[0].insert_text == "/context");
+    PCHAT_EXPECT(!ac_ctx.items.empty() && ac_ctx.items[0].insert_text == "/context");
     const auto ac_spl = core::autocomplete::complete_composer_input("/spoil", store, &hq.id);
-    PCHAT_CHECK(!ac_spl.items.empty() && ac_spl.items[0].insert_text == "/spoiler");
+    PCHAT_EXPECT(!ac_spl.items.empty() && ac_spl.items[0].insert_text == "/spoiler");
     const auto ac_sch = core::autocomplete::complete_composer_input("/sched", store, &hq.id);
-    PCHAT_CHECK(!ac_sch.items.empty() && ac_sch.items[0].insert_text == "/schedule");
+    PCHAT_EXPECT(!ac_sch.items.empty() && ac_sch.items[0].insert_text == "/schedule");
     const auto ac_mod = core::autocomplete::complete_composer_input("/mod", store, &hq.id);
-    PCHAT_CHECK(!ac_mod.items.empty() && ac_mod.items[0].insert_text == "/model");
+    PCHAT_EXPECT(!ac_mod.items.empty() && ac_mod.items[0].insert_text == "/model");
     const auto ac_use = core::autocomplete::complete_composer_input("/usa", store, &hq.id);
-    PCHAT_CHECK(!ac_use.items.empty() && ac_use.items[0].insert_text == "/usage");
+    PCHAT_EXPECT(!ac_use.items.empty() && ac_use.items[0].insert_text == "/usage");
 
     pchat_ios_engine_init();
     pchat_ios_submit_input("/model gemini-2.5-flash");
     const char *us = pchat_ios_usage_summary();
-    PCHAT_CHECK(us != nullptr);
-    PCHAT_CHECK(std::string_view(us).find("gemini-2.5-flash") != std::string_view::npos);
+    PCHAT_EXPECT(us != nullptr);
+    PCHAT_EXPECT(std::string_view(us).find("gemini-2.5-flash") != std::string_view::npos);
   }
 
   return pchat::test::finish("m51_m52");
