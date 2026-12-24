@@ -213,6 +213,11 @@ struct cmd_irc_send {
   std::string text;
 };
 
+struct cmd_irc_raw_send {
+  core::room_id reply_room;
+  std::string raw_line;
+};
+
 struct cmd_irc_disconnect {
   core::room_id reply_room;
 };
@@ -409,15 +414,20 @@ enum class matrix_room_op_kind : std::uint8_t {
   set_topic = 9,
   set_name = 10,
   set_power_level = 11,
+  create_dm = 12,
+  fetch_members = 13,
+  send_typing = 14,
+  send_read_receipt = 15,
+  set_displayname = 16,
 };
 
 struct cmd_matrix_room_op {
   core::room_id reply_room;
   matrix_room_op_kind op = matrix_room_op_kind::join_room;
   matrix_session session;
-  std::string arg1;  // room name / room_or_alias / search query / thread root_event_id / target user
-  std::string arg2;  // topic / thread body text / reason
-  bool flag = false; // is_public (create_room)
+  std::string arg1;  // room name / room_or_alias / search query / thread root_event_id / target user / event_id
+  std::string arg2;  // topic / thread body text / reason / silent flag
+  bool flag = false; // is_public (create_room) / plain (create_dm) / typing (send_typing) / private (send_read_receipt)
   net::proxy_config proxy;
   core::power_levels power_levels{};
 };
@@ -426,13 +436,14 @@ using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matri
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_oidc_exchange,
                                     cmd_matrix_oidc_refresh, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_irc_send,
-                                    cmd_irc_disconnect, cmd_xmpp_connect, cmd_xmpp_send,
-                                    cmd_xmpp_raw_send, cmd_xmpp_disconnect, cmd_matrix_rtc_join,
-                                    cmd_browser_fetch, cmd_ssh_probe, cmd_codeserver_probe,
-                                    cmd_radio_stream_probe, cmd_matrix_sliding_sync,
-                                    cmd_matrix_media_upload, cmd_matrix_media_download,
-                                    cmd_stdio_probe, cmd_ssh_exec, cmd_discover_local_models,
-                                    cmd_matrix_room_op, cmd_workspace_run, cmd_matrix_keys_upload,
+                                    cmd_irc_raw_send, cmd_irc_disconnect, cmd_xmpp_connect,
+                                    cmd_xmpp_send, cmd_xmpp_raw_send, cmd_xmpp_disconnect,
+                                    cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
+                                    cmd_codeserver_probe, cmd_radio_stream_probe,
+                                    cmd_matrix_sliding_sync, cmd_matrix_media_upload,
+                                    cmd_matrix_media_download, cmd_stdio_probe, cmd_ssh_exec,
+                                    cmd_discover_local_models, cmd_matrix_room_op,
+                                    cmd_workspace_run, cmd_matrix_keys_upload,
                                     cmd_matrix_share_room_key, cmd_matrix_key_backup,
                                     cmd_matrix_cross_signing_upload, cmd_matrix_ssss_sync,
                                     cmd_matrix_send_to_device, cmd_matrix_attach_send>;
@@ -443,6 +454,7 @@ struct ev_notice {
   std::string text;
   bool is_error = false;
   std::vector<proto::matrix::public_room_entry> public_rooms{};
+  std::map<std::string, std::string, std::less<>> room_members{};
 };
 
 struct ev_matrix_logged_in {
@@ -830,6 +842,7 @@ class live_worker {
             [this](const cmd_radio_search &c) { do_radio_search(c); },
             [this](const cmd_irc_connect &c) { do_irc_connect(c); },
             [this](const cmd_irc_send &c) { do_irc_send(c); },
+            [this](const cmd_irc_raw_send &c) { do_irc_raw_send(c); },
             [this](const cmd_irc_disconnect &c) {
               stop_persistent_irc();
               push_event(ev_notice{c.reply_room, "Disconnected live IRCv3 session.", false});
@@ -911,11 +924,28 @@ class live_worker {
       req = proto::matrix::build_put_room_state_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, "m.room.power_levels",
           "", pl_obj);
+    } else if (c.op == matrix_room_op_kind::create_dm) {
+      req = proto::matrix::build_create_dm_request(c.session.homeserver, c.session.access_token,
+                                                   c.arg1, !c.flag);
+    } else if (c.op == matrix_room_op_kind::fetch_members) {
+      req = proto::matrix::build_joined_members_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value);
+    } else if (c.op == matrix_room_op_kind::send_typing) {
+      req = proto::matrix::build_typing_request(c.session.homeserver, c.session.access_token,
+                                                c.reply_room.value, c.session.user.value, c.flag);
+    } else if (c.op == matrix_room_op_kind::send_read_receipt) {
+      req = proto::matrix::build_read_receipt_request(c.session.homeserver, c.session.access_token,
+                                                      c.reply_room.value, c.arg1, c.flag);
+    } else if (c.op == matrix_room_op_kind::set_displayname) {
+      req = proto::matrix::build_set_displayname_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, c.arg1);
     }
 
     const net::http_response resp =
         net::perform_http(req, c.proxy, c.session.account.value);
     if (!resp.ok()) {
+      if (c.arg2 == "silent")
+        return;
       push_event(ev_notice{
           c.reply_room,
           "Matrix room operation failed: " +
@@ -923,13 +953,37 @@ class live_worker {
           true});
       return;
     }
-    if (c.op == matrix_room_op_kind::create_room || c.op == matrix_room_op_kind::join_room) {
+    if (c.op == matrix_room_op_kind::create_room || c.op == matrix_room_op_kind::join_room ||
+        c.op == matrix_room_op_kind::create_dm) {
       const auto rid = proto::matrix::parse_room_id_response(resp);
-      push_event(ev_notice{
-          c.reply_room,
-          std::string(c.op == matrix_room_op_kind::create_room ? "Created room: " : "Joined room: ") +
-              (rid ? *rid : c.arg1),
-          false});
+      const char *prefix = (c.op == matrix_room_op_kind::create_dm)
+                               ? "Created E2EE DM: "
+                               : (c.op == matrix_room_op_kind::create_room ? "Created room: "
+                                                                           : "Joined room: ");
+      push_event(ev_notice{c.reply_room, std::string(prefix) + (rid ? *rid : c.arg1), false});
+    } else if (c.op == matrix_room_op_kind::fetch_members) {
+      const auto members = proto::matrix::parse_joined_members_response(resp.body);
+      std::map<std::string, std::string, std::less<>> mmap;
+      std::string out = "Joined members (" + std::to_string(members.size()) + "):";
+      for (std::size_t i = 0; i < members.size(); ++i) {
+        mmap.insert_or_assign(members[i].user_id, members[i].display_name);
+        if (i < 8)
+          out += " " + members[i].display_name + "(" + members[i].user_id + ")";
+      }
+      push_event(ev_notice{c.reply_room, std::move(out), false, {}, std::move(mmap)});
+    } else if (c.op == matrix_room_op_kind::send_typing) {
+      if (c.arg2 != "silent")
+        push_event(ev_notice{c.reply_room,
+                             std::string("Matrix typing indicator: ") + (c.flag ? "ON" : "OFF"),
+                             false});
+    } else if (c.op == matrix_room_op_kind::send_read_receipt) {
+      if (c.arg2 != "silent")
+        push_event(ev_notice{c.reply_room,
+                             std::string("Sent ") + (c.flag ? "m.read.private (MSC2285)" : "m.read") +
+                                 " receipt for " + c.arg1,
+                             false});
+    } else if (c.op == matrix_room_op_kind::set_displayname) {
+      push_event(ev_notice{c.reply_room, "Updated Matrix profile displayname: " + c.arg1, false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -1792,6 +1846,20 @@ class live_worker {
     }
   }
 
+  void do_irc_raw_send(const cmd_irc_raw_send &c) {
+    if (!irc_connected_.load(std::memory_order_relaxed)) {
+      push_event(ev_notice{c.reply_room, "Not connected to a live IRCv3 server.", true});
+      return;
+    }
+    std::string wire = c.raw_line;
+    if (!wire.ends_with("\r\n"))
+      wire += "\r\n";
+    {
+      std::lock_guard<std::mutex> lk(irc_mu_);
+      irc_out_queue_.push(std::move(wire));
+    }
+  }
+
   void do_irc_connect(const cmd_irc_connect &c) {
     if (!c.persistent) {
       net::stream_socket sock;
@@ -2255,13 +2323,14 @@ class live_worker {
     }
     auto tools = c.enable_tool_loop ? agent::wire::default_sandbox_tool_definitions()
                                     : std::vector<agent::wire::tool_definition>{};
+    std::vector<mcp_server_binding> active_mcp_servers = c.mcp_servers;
     if (c.enable_tool_loop) {
-      for (const auto &srv : c.mcp_servers) {
+      for (auto &srv : active_mcp_servers) {
+        if (srv.tools.empty() && !srv.argv.empty())
+          srv.tools = agent::stdio_bridge::discover_mcp_tools(srv.argv);
         for (const auto &mt : srv.tools) {
-          tools.push_back({"mcp__" + srv.server_name + "__" + mt.name,
-                           mt.description.empty() ? ("MCP tool " + mt.name) : mt.description,
-                           mt.input_schema_json.empty() ? R"({"type":"object"})"
-                                                        : mt.input_schema_json});
+          (void)agent::wire::append_mcp_tool_definition(
+              tools, srv.server_name, mt.name, mt.description, mt.input_schema_json);
         }
       }
       if (!c.lsp_servers.empty()) {
@@ -2409,7 +2478,7 @@ class live_worker {
           const std::string mcp_tool =
               sep == std::string_view::npos ? std::string{} : std::string(rest.substr(sep + 2));
           const mcp_server_binding *bound = nullptr;
-          for (const auto &s : c.mcp_servers) {
+          for (const auto &s : active_mcp_servers) {
             if (s.server_name == srv_name) {
               bound = &s;
               break;
@@ -2468,7 +2537,8 @@ class live_worker {
           continue;
         }
 
-        if (tc.name == "apply_patch" || tc.name == "delete_file")
+        if (tc.name == "write_file" || tc.name == "edit_file" || tc.name == "apply_patch" ||
+            tc.name == "delete_file")
           tr.risk = agent::tool_risk::workspace_write;
         else if (tc.name == "run_command")
           tr.risk = agent::tool_risk::shell_exec;
@@ -3060,11 +3130,11 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec | /approve [always] | /deny | "
+            "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|write|edit|git-status|git-diff|exec | /agent tools|diff | /approve [always] | /deny | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|cache | "
-            "/ecosystem list|ping <id>|theme | /mcp ping|attach|list | /lsp ping|attach|list | "
-            "/account add|switch|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /run <exe> [args] | "
-            "/join <room> | /leave | /create <name> [public] | /rooms [q] | /thread <root_id> <msg> | "
+            "/ecosystem list|ping <id>|theme | /mcp ping|attach|refresh|list | /lsp ping|attach|list | "
+            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /run <exe> [args] | "
+            "/join <room> | /leave | /create <name> [public] | /dm <@user> [plain] | /members | /typing [on|off] | /read [private] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
@@ -3320,6 +3390,103 @@ struct command_reply {
     return {true, "Setting Matrix power level of " + args[0] + " to " + std::to_string(lvl) + "..."};
   }
 
+  if (cmd == "dm") {
+    if (args.empty())
+      return {true, "Usage: /dm <@user:server> [plain]"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    const bool plain = args.size() >= 2 && args[1] == "plain";
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::create_dm, rt.matrix, args[0], {},
+                                      plain, rt.proxy});
+    return {true, "Creating " + std::string(plain ? "plain" : "E2EE") + " Matrix DM with " +
+                      args[0] + "..."};
+  }
+
+  if (cmd == "members") {
+    if (rt.matrix.connected && !room.empty() && room.value.starts_with('!')) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_members, rt.matrix, {}, {},
+                                        false, rt.proxy});
+      return {true, "Fetching joined members for " + room.value + "..."};
+    }
+    if (const auto *rs = chat.find_room(room.value)) {
+      if (rs->members.empty())
+        return {true, "Room " + room.value + " has 0 cached members (member_count=" +
+                          std::to_string(rs->member_count) + ")."};
+      std::string out = "Members (" + std::to_string(rs->members.size()) + "):";
+      std::size_t shown = 0;
+      for (const auto &[uid, dname] : rs->members) {
+        if (shown++ >= 8)
+          break;
+        out += " " + dname + "(" + uid + ")";
+      }
+      return {true, out};
+    }
+    return {true, "Room not found: " + room.value};
+  }
+
+  if (cmd == "typing") {
+    const bool on = args.empty() || (args[0] != "off" && args[0] != "done" && args[0] != "0");
+    if (const auto *rs = chat.find_room(room.value)) {
+      if (rs->protocol == core::protocol_kind::irc && worker.irc_live_connected()) {
+        worker.enqueue(cmd_irc_raw_send{room, proto::irc::ircv3_session::build_typing_tagmsg(rs->name, on)});
+        return {true, std::string("Sent IRCv3 +draft/typing=") + (on ? "active" : "done") +
+                          " to " + rs->name};
+      }
+      if (rs->protocol == core::protocol_kind::xmpp && worker.xmpp_live_connected()) {
+        const std::string mtype = (rs->kind == core::room_kind::xmpp_muc) ? "groupchat" : "chat";
+        worker.enqueue(cmd_xmpp_raw_send{
+            room, proto::xmpp::build_chatstate_stanza(rs->name, on ? "composing" : "paused", mtype)});
+        return {true, std::string("Sent XEP-0085 chatstate ") + (on ? "composing" : "paused") +
+                          " to " + rs->name};
+      }
+    }
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_typing, rt.matrix, {}, {}, on,
+                                      rt.proxy});
+    return {true, std::string("Sending Matrix typing=") + (on ? "true" : "false") + "..."};
+  }
+
+  if (cmd == "read") {
+    const bool priv = !args.empty() && args[0] == "private";
+    std::string target_ev;
+    if (const auto *tl = chat.timeline_of(room.value); tl && !tl->empty())
+      target_ev = tl->back().id.value;
+    if (args.size() >= 2)
+      target_ev = args[1];
+    else if (!args.empty() && args[0] != "private" && args[0] != "public")
+      target_ev = args[0];
+    if (auto *rs = chat.find_room(room.value)) {
+      rs->unread_count = 0;
+      rs->highlight_count = 0;
+    }
+    if (!rt.matrix.connected)
+      return {true, "Marked " + room.value + " read locally."};
+    if (target_ev.empty())
+      return {true, "No event_id in " + room.value + " to send read receipt for."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_read_receipt, rt.matrix,
+                                      target_ev, {}, priv, rt.proxy});
+    return {true, std::string("Sending ") + (priv ? "m.read.private (MSC2285)" : "m.read") +
+                      " receipt for " + target_ev + "..."};
+  }
+
+  if (cmd == "nick") {
+    if (args.empty())
+      return {true, "Usage: /nick <display_name_or_irc_nick>"};
+    if (const auto *rs = chat.find_room(room.value); rs && rs->protocol == core::protocol_kind::irc) {
+      if (worker.irc_live_connected()) {
+        worker.enqueue(cmd_irc_raw_send{room, proto::irc::ircv3_session::build_nick(args[0])});
+        return {true, "Sent IRCv3 NICK " + args[0]};
+      }
+      return {true, "Built IRCv3 wire command: NICK " + args[0]};
+    }
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_displayname, rt.matrix,
+                                      parsed->args, {}, false, rt.proxy});
+    return {true, "Updating Matrix displayname to '" + parsed->args + "'..."};
+  }
+
   if (cmd == "ecosystem") {
     rt.ensure_cordis_defaults();
     const std::string sub = args.empty() ? "list" : args[0];
@@ -3352,6 +3519,21 @@ struct command_reply {
       rt.mcp_servers.push_back({name, std::move(argv), std::move(tools)});
       return {true, "Attached MCP server '" + name + "' (" + std::to_string(count) + " tool(s))"};
     }
+    if (!args.empty() && args[0] == "refresh") {
+      if (rt.mcp_servers.empty())
+        return {true, "No MCP servers attached to refresh."};
+      std::size_t refreshed_servers = 0;
+      std::size_t total_tools = 0;
+      for (auto &s : rt.mcp_servers) {
+        if (args.size() >= 2 && s.server_name != args[1])
+          continue;
+        s.tools = agent::stdio_bridge::discover_mcp_tools(s.argv);
+        total_tools += s.tools.size();
+        ++refreshed_servers;
+      }
+      return {true, "Refreshed " + std::to_string(refreshed_servers) + " MCP server(s) (" +
+                        std::to_string(total_tools) + " tool(s) loaded)."};
+    }
     if (!args.empty() && args[0] == "list") {
       if (rt.mcp_servers.empty())
         return {true, "No MCP servers attached. Run /mcp attach <name> <executable> [args...]"};
@@ -3360,7 +3542,7 @@ struct command_reply {
         out += " " + s.server_name + "(" + std::to_string(s.tools.size()) + ")";
       return {true, out};
     }
-    return {true, "Usage: /mcp ping <exe> [args...] | /mcp attach <name> <exe> [args...] | /mcp list"};
+    return {true, "Usage: /mcp ping <exe> [args...] | /mcp attach <name> <exe> [args...] | /mcp refresh [name] | /mcp list"};
   }
 
   if (cmd == "lsp") {
@@ -3420,9 +3602,22 @@ struct command_reply {
       rt.accounts.upsert(std::move(prof));
       return {true, "Saved account profile '" + args[1] + "' (" + rt.accounts.list_summary() + ")"};
     }
+    if (sub == "filter") {
+      if (args.size() < 2 || args[1] == "all" || args[1] == "*") {
+        chat.active_account_filter.reset();
+        return {true, "Account room filter cleared (showing all " +
+                          std::to_string(chat.rooms.size()) + " room(s))."};
+      }
+      chat.active_account_filter = core::account_id{args[1]};
+      return {true, "Filtering rooms to account '" + args[1] + "' (" +
+                        std::to_string(chat.room_count_for_account(args[1])) + " room(s), unread=" +
+                        std::to_string(chat.unread_for_account(args[1])) + ")."};
+    }
     if (sub == "switch" && args.size() >= 2) {
       if (!rt.accounts.switch_active(args[1]))
         return {true, "Unknown account alias: " + args[1]};
+      if (chat.active_account_filter.has_value())
+        chat.active_account_filter = core::account_id{args[1]};
       if (const auto *act = rt.accounts.active()) {
         rt.proxy = act->proxy;
         if (act->protocol == core::protocol_kind::matrix) {
@@ -3662,9 +3857,37 @@ struct command_reply {
                       std::to_string(rt.executor.last_diff().size()) + " bytes)"};
   }
 
+  if (cmd == "agent" && !args.empty()) {
+    if (args[0] == "tools") {
+      auto defs = agent::wire::default_sandbox_tool_definitions();
+      for (const auto &srv : rt.mcp_servers) {
+        for (const auto &mt : srv.tools)
+          (void)agent::wire::append_mcp_tool_definition(
+              defs, srv.server_name, mt.name, mt.description, mt.input_schema_json);
+      }
+      std::string out = "Agent tools (" + std::to_string(defs.size()) + "):";
+      for (const auto &d : defs)
+        out += " " + d.name;
+      if (!rt.lsp_servers.empty())
+        out += " lsp_definition";
+      return {true, out};
+    }
+    if (args[0] == "diff") {
+      if (rt.executor.last_diff().empty())
+        return {true, "No agent diff recorded yet. Run write_file, edit_file, apply_patch, or git_diff."};
+      std::string preview = rt.executor.last_diff();
+      if (preview.size() > 360)
+        preview = preview.substr(0, 357) + "...";
+      return {true, "Agent diff [" + rt.executor.last_diff_path() + "]:\n" + preview};
+    }
+    return {};  // Let regular `/agent <prompt>` fall through to LLM dispatch.
+  }
+
   if (cmd == "tool") {
     if (args.empty())
-      return {true, "Usage: /tool list [dir] | read <path> | search <query> | exec <cmd>"};
+      return {true,
+              "Usage: /tool list [dir] | read <path> | search <q> | write <path> <text> | "
+              "edit <path> <old>|<new> | git-status | git-diff [path] | exec <cmd>"};
     agent::tool_request tr;
     tr.call_id = "slash-" + std::to_string(rt.current_round++);
     core::json::object a;
@@ -3681,6 +3904,46 @@ struct command_reply {
       tr.tool_name = "search_files";
       tr.risk = agent::tool_risk::read_only;
       a.insert_or_assign("query", core::json::value(args[1]));
+    } else if (args[0] == "write" && args.size() >= 3) {
+      tr.tool_name = "write_file";
+      tr.risk = agent::tool_risk::workspace_write;
+      a.insert_or_assign("path", core::json::value(args[1]));
+      std::string content;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          content.push_back(' ');
+        content += args[i];
+      }
+      a.insert_or_assign("content", core::json::value(std::move(content)));
+    } else if (args[0] == "edit" && args.size() >= 3) {
+      tr.tool_name = "edit_file";
+      tr.risk = agent::tool_risk::workspace_write;
+      a.insert_or_assign("path", core::json::value(args[1]));
+      std::string spec;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          spec.push_back(' ');
+        spec += args[i];
+      }
+      const std::size_t bar = spec.find('|');
+      if (bar == std::string::npos || bar == 0)
+        return {true, "Usage: /tool edit <path> <old_text>|<new_text>"};
+      a.insert_or_assign("old_text", core::json::value(spec.substr(0, bar)));
+      a.insert_or_assign("new_text", core::json::value(spec.substr(bar + 1)));
+    } else if (args[0] == "git-status") {
+      tr.tool_name = "git_status";
+      tr.risk = agent::tool_risk::read_only;
+      if (args.size() >= 2)
+        a.insert_or_assign("path", core::json::value(args[1]));
+    } else if (args[0] == "git-diff") {
+      tr.tool_name = "git_diff";
+      tr.risk = agent::tool_risk::read_only;
+      if (args.size() >= 2) {
+        if (args[1] == "--staged")
+          a.insert_or_assign("staged", core::json::value(true));
+        else
+          a.insert_or_assign("path", core::json::value(args[1]));
+      }
     } else if (args[0] == "exec" && args.size() >= 2) {
       tr.tool_name = "run_command";
       tr.risk = agent::tool_risk::shell_exec;
@@ -3808,6 +4071,34 @@ struct command_reply {
       worker.enqueue(cmd_irc_send{room, args[1], std::move(msg)});
       return {true, "Sent IRCv3 PRIVMSG to " + args[1]};
     }
+    if (sub == "history" && args.size() >= 2) {
+      const std::uint32_t limit = args.size() >= 3 ? parse_port_or(args[2], 50) : 50u;
+      const std::string wire =
+          proto::irc::ircv3_session::build_chathistory_latest(args[1], limit);
+      if (worker.irc_live_connected()) {
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "Requested IRCv3 CHATHISTORY LATEST " + args[1] + " (" +
+                          std::to_string(limit) + ")"};
+      }
+      return {true, "Built IRCv3 request: " + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "typing" && args.size() >= 2) {
+      const bool active = args.size() < 3 || (args[2] != "off" && args[2] != "done");
+      const std::string wire =
+          proto::irc::ircv3_session::build_typing_tagmsg(args[1], active);
+      if (worker.irc_live_connected()) {
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "Sent IRCv3 typing " + std::string(active ? "active" : "done") + " to " +
+                          args[1]};
+      }
+      return {true, "Built IRCv3 typing frame for " + args[1]};
+    }
+    if (sub == "raw" && args.size() >= 2) {
+      const std::size_t sp = parsed->args.find(' ');
+      const std::string line = sp == std::string::npos ? args[1] : parsed->args.substr(sp + 1);
+      worker.enqueue(cmd_irc_raw_send{room, line});
+      return {true, "Queued raw IRCv3 line: " + line};
+    }
     if (sub == "connect" && args.size() >= 2) {
       proto::irc::irc_config cfg;
       cfg.server_host = args[1];
@@ -3817,9 +4108,17 @@ struct command_reply {
         cfg.nick = args[3];
       if (args.size() >= 5)
         cfg.auto_join_channels.push_back(args[4]);
+      if (args.size() >= 7) {
+        cfg.sasl = proto::irc::sasl_mechanism::plain;
+        cfg.sasl_account = args[5];
+        cfg.sasl_password = args[6];
+      } else {
+        cfg.sasl = proto::irc::sasl_mechanism::none;
+      }
       worker.enqueue(cmd_irc_connect{room, cfg, rt.proxy, true});
       return {true, "Connecting persistent live IRCv3 socket to " + cfg.server_host + ":" +
-                        std::to_string(cfg.port) + (cfg.use_tls ? " (TLS)..." : " (TCP)...")};
+                        std::to_string(cfg.port) + (cfg.use_tls ? " (TLS" : " (TCP") +
+                        (cfg.sasl == proto::irc::sasl_mechanism::plain ? "+SASL)..." : ")...")};
     }
     if (sub == "join" && args.size() >= 2) {
       const std::string &chan = args[1];
@@ -3873,6 +4172,40 @@ struct command_reply {
       }
       worker.enqueue(cmd_xmpp_send{room, args[1], std::move(msg), "chat"});
       return {true, "Sent XMPP message stanza to " + args[1]};
+    }
+    if (sub == "carbons") {
+      const std::string iq = proto::xmpp::build_carbons_enable_iq("carbons-1");
+      rt.xmpp_sess.set_carbons_enabled(true);
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, iq});
+        return {true, "Sent XEP-0280 Message Carbons enable IQ."};
+      }
+      return {true, "Prepared XEP-0280 Carbons IQ (" + std::to_string(iq.size()) + " bytes)."};
+    }
+    if (sub == "mam") {
+      const std::string with_jid =
+          (args.size() >= 2 && args[1] != "all" && args[1] != "more") ? args[1] : std::string{};
+      const std::string before_id =
+          (args.size() >= 2 && args[1] == "more") ? rt.xmpp_sess.last_mam_first_id() : std::string{};
+      const std::uint32_t limit = args.size() >= 3 ? parse_port_or(args[2], 50) : 50u;
+      const std::string iq = proto::xmpp::build_mam_query_before("mam-1", with_jid, before_id, limit);
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, iq});
+        return {true, "Requested XEP-0313 MAM archive (max=" + std::to_string(limit) +
+                          (with_jid.empty() ? "" : (", with=" + with_jid)) + ")."};
+      }
+      return {true, "Built XEP-0313 MAM IQ (" + std::to_string(iq.size()) + " bytes)."};
+    }
+    if (sub == "typing" && args.size() >= 2) {
+      const bool composing = args.size() < 3 || (args[2] != "off" && args[2] != "paused");
+      const std::string st =
+          proto::xmpp::build_chatstate_stanza(args[1], composing ? "composing" : "paused");
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, st});
+        return {true, "Sent XEP-0085 " + std::string(composing ? "composing" : "paused") +
+                          " to " + args[1]};
+      }
+      return {true, "Built XEP-0085 chatstate stanza for " + args[1]};
     }
     if (sub == "omemo-publish") {
       const std::array<std::uint32_t, 1> dev_ids = {rt.xmpp_sess.device_id()};

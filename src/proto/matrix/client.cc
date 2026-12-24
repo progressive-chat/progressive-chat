@@ -729,23 +729,54 @@ class sliding_sync_session {
             } else if (etype == "m.room.encryption") {
               if (room->encryption == core::encryption_state::none)
                 room->encryption = core::encryption_state::unverified;
+            } else if (etype == "m.room.member") {
+              const std::string_view uid = ev.string_at("state_key", "");
+              const std::string_view mem = content->string_at("membership", "");
+              if (!uid.empty()) {
+                if (mem == "join") {
+                  const std::string_view dname = content->string_at("displayname", uid);
+                  room->members.insert_or_assign(std::string(uid),
+                                                 dname.empty() ? std::string(uid) : std::string(dname));
+                } else if (mem == "leave" || mem == "ban") {
+                  room->members.erase(std::string(uid));
+                }
+                room->member_count = static_cast<std::uint32_t>(room->members.size());
+              }
             }
           }
         }
       }
 
-      // Ephemeral events (typing indicators)
+      // Ephemeral events (typing indicators & read receipts)
       if (const json::value *eph = rdata.find("ephemeral"); eph && eph->is_object()) {
         if (const json::value *evs = eph->find("events"); evs && evs->is_array()) {
           for (const auto &ev : *evs->as_array()) {
-            if (ev.string_at("type", "") == "m.typing") {
+            const std::string_view etype = ev.string_at("type", "");
+            if (etype == "m.typing") {
               room->typing_users.clear();
               const json::value *content = ev.find("content");
               const json::value *uids = content ? content->find("user_ids") : nullptr;
               if (uids && uids->is_array()) {
                 for (const auto &u : *uids->as_array())
-                  if (u.is_string())
+                  if (u.is_string() && u.as_string() != self_user_id)
                     room->typing_users.emplace_back(u.as_string());
+              }
+            } else if (etype == "m.receipt" && !self_user_id.empty()) {
+              const json::value *content = ev.find("content");
+              if (content && content->is_object()) {
+                for (const auto &[ev_id, types_obj] : *content->as_object()) {
+                  (void)ev_id;
+                  if (!types_obj.is_object())
+                    continue;
+                  for (const char *rk : {"m.read", "m.read.private"}) {
+                    if (const auto *users = types_obj.find(rk); users && users->is_object()) {
+                      if (users->find(self_user_id) != nullptr) {
+                        room->unread_count = 0;
+                        room->highlight_count = 0;
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -2574,6 +2605,103 @@ struct backup_restore_result {
   obj.insert_or_assign("users", json::value(std::move(users)));
   obj.insert_or_assign("users_default", json::value(static_cast<std::int64_t>(pl.users_default)));
   return obj;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 38: Direct Message Creation, Joined Members Roster & Profile API
+// ---------------------------------------------------------------------------
+
+struct room_member_info {
+  std::string user_id;
+  std::string display_name;
+  std::string avatar_url;
+};
+
+[[nodiscard]] inline net::http_request build_create_dm_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view peer_user_id,
+    bool enable_e2ee = true) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::array invites;
+  invites.emplace_back(std::string(peer_user_id));
+
+  json::object body;
+  body.insert_or_assign("invite", json::value(std::move(invites)));
+  body.insert_or_assign("is_direct", json::value(true));
+  body.insert_or_assign("preset", json::value("trusted_private_chat"));
+  body.insert_or_assign("visibility", json::value("private"));
+  if (enable_e2ee) {
+    json::object enc_content;
+    enc_content.insert_or_assign("algorithm", json::value("m.megolm.v1.aes-sha2"));
+    json::object enc_ev;
+    enc_ev.insert_or_assign("type", json::value("m.room.encryption"));
+    enc_ev.insert_or_assign("state_key", json::value(""));
+    enc_ev.insert_or_assign("content", json::value(std::move(enc_content)));
+    json::array init_state;
+    init_state.emplace_back(std::move(enc_ev));
+    body.insert_or_assign("initial_state", json::value(std::move(init_state)));
+  }
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/createRoom";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_joined_members_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/joined_members";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline std::vector<room_member_info> parse_joined_members_response(
+    std::string_view raw_json) {
+  std::vector<room_member_info> out;
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  const json::value *joined = doc->find("joined");
+  if (!joined || !joined->is_object())
+    return out;
+  for (const auto &[uid, info] : *joined->as_object()) {
+    if (!info.is_object())
+      continue;
+    room_member_info m;
+    m.user_id = uid;
+    const std::string_view dn = info.string_at("display_name", "");
+    m.display_name = dn.empty() ? uid : std::string(dn);
+    m.avatar_url = std::string(info.string_at("avatar_url", ""));
+    out.push_back(std::move(m));
+  }
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_set_displayname_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view displayname) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("displayname", json::value(std::string(displayname)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/profile/" + net::url_encode(user_id) + "/displayname";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
 }
 
 }  // namespace pchat::proto::matrix

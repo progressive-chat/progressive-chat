@@ -168,10 +168,18 @@ class tool_executor {
       return exec_read_file(*args_doc);
     if (req.tool_name == "search_files")
       return exec_search_files(*args_doc);
+    if (req.tool_name == "write_file")
+      return exec_write_file(*args_doc);
+    if (req.tool_name == "edit_file")
+      return exec_edit_file(*args_doc);
     if (req.tool_name == "apply_patch")
       return exec_apply_patch(*args_doc);
     if (req.tool_name == "delete_file")
       return exec_delete_file(*args_doc);
+    if (req.tool_name == "git_status")
+      return exec_git_status(*args_doc);
+    if (req.tool_name == "git_diff")
+      return exec_git_diff(*args_doc);
     if (req.tool_name == "run_command")
       return exec_run_command(*args_doc);
 
@@ -293,6 +301,205 @@ class tool_executor {
       }
     }
     res.ok = true;
+    return res;
+  }
+
+  static bool is_git_internal_path(std::string_view rel) noexcept {
+    return rel == ".git" || rel.starts_with(".git/") || rel.starts_with(".git\\") ||
+           rel.find("/.git/") != std::string_view::npos ||
+           rel.find("\\.git\\") != std::string_view::npos;
+  }
+
+  static bool has_shell_metachar(std::string_view s) noexcept {
+    for (char c : s) {
+      if (c == ';' || c == '&' || c == '|' || c == '`' || c == '$' || c == '(' || c == ')' ||
+          c == '<' || c == '>' || c == '\n' || c == '\r' || c == '\'' || c == '"') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  tool_execution_result exec_write_file(const json::value &args) {
+    tool_execution_result res;
+    const std::string_view rel = args.string_at("path", "");
+    const std::string_view content = args.string_at("content", "");
+    const bool create_dirs = args.bool_at("create_dirs", true);
+    if (is_git_internal_path(rel)) {
+      res.verdict = permission_verdict::deny;
+      res.error = "writing inside .git/ is blocked by sandbox policy";
+      return res;
+    }
+    const auto resolved = resolve_sandboxed_path(workspace_root_, rel);
+    if (!resolved) {
+      res.error = "path escapes workspace sandbox";
+      return res;
+    }
+    std::string before;
+    {
+      std::ifstream ifs(*resolved, std::ios::binary);
+      if (ifs)
+        before.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    }
+    std::error_code ec;
+    if (create_dirs && resolved->has_parent_path())
+      std::filesystem::create_directories(resolved->parent_path(), ec);
+    {
+      std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+      if (!ofs) {
+        res.error = "failed to write file: " + std::string(rel);
+        return res;
+      }
+      ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    res.diff_text = generate_unified_diff(rel, before, content);
+    last_diff_path_ = std::string(rel);
+    last_diff_ = res.diff_text;
+    res.output = "Wrote " + std::string(rel) + " (" + std::to_string(content.size()) + " bytes)";
+    res.ok = true;
+    return res;
+  }
+
+  tool_execution_result exec_edit_file(const json::value &args) {
+    tool_execution_result res;
+    const std::string_view rel = args.string_at("path", "");
+    const std::string_view old_text = args.string_at("old_text", "");
+    const std::string_view new_text = args.string_at("new_text", "");
+    const bool replace_all = args.bool_at("replace_all", false);
+    if (is_git_internal_path(rel)) {
+      res.verdict = permission_verdict::deny;
+      res.error = "editing inside .git/ is blocked by sandbox policy";
+      return res;
+    }
+    const auto resolved = resolve_sandboxed_path(workspace_root_, rel);
+    if (!resolved) {
+      res.error = "path escapes workspace sandbox";
+      return res;
+    }
+    if (old_text.empty()) {
+      res.error = "old_text must be non-empty";
+      return res;
+    }
+    std::string before;
+    {
+      std::ifstream ifs(*resolved, std::ios::binary);
+      if (!ifs) {
+        res.error = "file not found: " + std::string(rel);
+        return res;
+      }
+      before.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    }
+    std::size_t hits = 0;
+    std::size_t scan = 0;
+    while ((scan = before.find(old_text, scan)) != std::string::npos) {
+      ++hits;
+      scan += old_text.size();
+    }
+    if (hits == 0) {
+      res.error = "edit target text not found";
+      return res;
+    }
+    if (hits > 1 && !replace_all) {
+      res.error = "edit target text matches " + std::to_string(hits) +
+                  " locations; provide more context or set replace_all=true";
+      return res;
+    }
+    std::string after;
+    after.reserve(before.size() + new_text.size());
+    std::size_t pos = 0;
+    std::size_t replaced = 0;
+    while (pos < before.size()) {
+      const std::size_t found = before.find(old_text, pos);
+      if (found == std::string::npos) {
+        after.append(before.data() + pos, before.size() - pos);
+        break;
+      }
+      after.append(before.data() + pos, found - pos);
+      after.append(new_text.data(), new_text.size());
+      pos = found + old_text.size();
+      ++replaced;
+      if (!replace_all) {
+        after.append(before.data() + pos, before.size() - pos);
+        break;
+      }
+    }
+    {
+      std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+      if (!ofs) {
+        res.error = "failed to write edited file: " + std::string(rel);
+        return res;
+      }
+      ofs.write(after.data(), static_cast<std::streamsize>(after.size()));
+    }
+    res.diff_text = generate_unified_diff(rel, before, after);
+    last_diff_path_ = std::string(rel);
+    last_diff_ = res.diff_text;
+    res.output = "Edited " + std::string(rel) + " (" + std::to_string(replaced) + " replacement(s))";
+    res.ok = true;
+    return res;
+  }
+
+  tool_execution_result exec_git_readonly(std::string_view git_subcommand,
+                                          std::string_view rel_path) {
+    tool_execution_result res;
+    if (workspace_root_.empty()) {
+      res.error = "workspace root not configured";
+      return res;
+    }
+    const std::string ws = workspace_root_.string();
+    if (has_shell_metachar(ws)) {
+      res.error = "workspace path contains unsupported shell characters";
+      return res;
+    }
+    std::string safe_rel;
+    if (!rel_path.empty()) {
+      if (has_shell_metachar(rel_path) || !resolve_sandboxed_path(workspace_root_, rel_path)) {
+        res.error = "git path escapes workspace sandbox";
+        return res;
+      }
+      safe_rel = std::string(rel_path);
+    }
+#if defined(__EMSCRIPTEN__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+    res.error = "local git subprocess is disabled on mobile/WebAssembly; use AgyRemote or SSH";
+    return res;
+#else
+    std::string cmd = "git -C \"" + ws + "\" " + std::string(git_subcommand);
+    if (!safe_rel.empty())
+      cmd += " -- \"" + safe_rel + "\"";
+    cmd += " 2>&1";
+    std::FILE *pipe = PCHAT_POPEN(cmd.c_str(), "r");
+    if (!pipe) {
+      res.error = "failed to launch git subprocess";
+      return res;
+    }
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+      res.output.append(buf);
+      if (res.output.size() > 32 * 1024)
+        break;
+    }
+    res.exit_code = PCHAT_PCLOSE(pipe);
+    res.ok = (res.exit_code == 0);
+    if (!res.ok)
+      res.error = res.output.empty() ? ("git exited with code " + std::to_string(res.exit_code))
+                                     : res.output;
+    return res;
+#endif
+  }
+
+  tool_execution_result exec_git_status(const json::value &args) {
+    return exec_git_readonly("status --short --branch", args.string_at("path", ""));
+  }
+
+  tool_execution_result exec_git_diff(const json::value &args) {
+    const bool staged = args.bool_at("staged", false);
+    const std::string_view rel = args.string_at("path", "");
+    auto res = exec_git_readonly(staged ? "diff --staged" : "diff", rel);
+    if (res.ok && !res.output.empty()) {
+      res.diff_text = res.output;
+      last_diff_path_ = rel.empty() ? "git diff" : std::string(rel);
+      last_diff_ = res.output;
+    }
     return res;
   }
 

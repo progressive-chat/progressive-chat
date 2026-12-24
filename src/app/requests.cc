@@ -152,6 +152,7 @@ struct fetch_media_attachment {
   std::string encrypted_file_json;
 };
 struct toggle_accounts_panel {};
+struct toggle_account_room_filter {};
 struct switch_account_profile {
   std::string alias;
 };
@@ -189,7 +190,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              toggle_rooms_panel, directory_refresh, directory_join_room,
                              directory_create_e2ee_room, worktree_apply, worktree_discard,
                              term_run_toolchain_check, fetch_media_attachment,
-                             toggle_accounts_panel, switch_account_profile,
+                             toggle_accounts_panel, toggle_account_room_filter,
+                             switch_account_profile,
                              add_quick_account_profile, e2ee_backup_upload, e2ee_backup_restore,
                              e2ee_xsign_upload, e2ee_ssss_upload, e2ee_ssss_restore,
                              toggle_search_panel, search_set_query, export_active_room>;

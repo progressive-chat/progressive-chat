@@ -34,6 +34,8 @@ constexpr int kIdRadioLbl = 1012;
 constexpr int kIdProxyBtn = 1013;
 constexpr int kIdSasBtn = 1014;
 constexpr int kIdAgentsBtn = 1015;
+constexpr int kIdAcctsBtn = 1016;
+constexpr int kIdFindBtn = 1017;
 
 HWND g_rooms = nullptr;
 HWND g_timeline = nullptr;
@@ -49,6 +51,7 @@ COLORREF g_bg_col = RGB(14, 17, 23);
 COLORREF g_panel_col = RGB(22, 27, 34);
 COLORREF g_fg_col = RGB(230, 237, 243);
 bool g_use_ru = false;
+int g_account_cycle_idx = 0;
 
 std::wstring utf8_to_wide(const char *s) {
   if (!s || !*s)
@@ -101,7 +104,12 @@ void refresh_ui(HWND hwnd) {
   g_bg_brush = ::CreateSolidBrush(g_bg_col);
   g_panel_brush = ::CreateSolidBrush(g_panel_col);
 
-  ::SetWindowTextW(g_status, utf8_to_wide(pchat_ios_status_banner()).c_str());
+  const char *acct = pchat_ios_active_account_label();
+  const char *typing = pchat_ios_typing_summary();
+  const std::string status_line =
+      std::string("[") + (acct ? acct : "All") + "] " +
+      ((typing && typing[0] != '\0') ? std::string(typing) : std::string(pchat_ios_status_banner()));
+  ::SetWindowTextW(g_status, utf8_to_wide(status_line.c_str()).c_str());
 
   const std::string radio_line = std::string(pchat_ios_radio_station_name()) + " | " +
                                  pchat_ios_radio_now_playing() + " (" +
@@ -146,7 +154,9 @@ void layout_controls(HWND hwnd) {
   const int body_h = (h - top_h - bottom_h > 100) ? (h - top_h - bottom_h) : 100;
 
   ::MoveWindow(g_status, 12, 8, (w > 460 ? w - 450 : 120), 24, TRUE);
-  ::MoveWindow(g_radio_lbl, 160, 42, (w > 440 ? w - 428 : 100), 24, TRUE);
+  ::MoveWindow(g_radio_lbl, 160, 42, (w > 576 ? w - 564 : 100), 24, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdAcctsBtn), w - 392, 38, 62, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdFindBtn), w - 324, 38, 62, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdProxyBtn), w - 256, 38, 64, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdSasBtn), w - 186, 38, 54, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdAgentsBtn), w - 126, 38, 114, 26, TRUE);
@@ -190,8 +200,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
       g_radio_play = mk(L"BUTTON", L"Play", BS_PUSHBUTTON, 12, 38, 64, 26, kIdRadioPlayBtn, g_ui_font);
       mk(L"BUTTON", L"Next", BS_PUSHBUTTON, 82, 38, 64, 26, kIdRadioNextBtn, g_ui_font);
-      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 160, 42, 680, 24, kIdRadioLbl,
+      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 160, 42, 540, 24, kIdRadioLbl,
                        g_ui_font);
+      mk(L"BUTTON", L"Accts", BS_PUSHBUTTON, 728, 38, 62, 26, kIdAcctsBtn, g_ui_font);
+      mk(L"BUTTON", L"Find", BS_PUSHBUTTON, 796, 38, 62, 26, kIdFindBtn, g_ui_font);
       mk(L"BUTTON", L"Proxy", BS_PUSHBUTTON, 864, 38, 64, 26, kIdProxyBtn, g_ui_font);
       mk(L"BUTTON", L"SAS", BS_PUSHBUTTON, 934, 38, 54, 26, kIdSasBtn, g_ui_font);
       mk(L"BUTTON", L"AGENTS.md", BS_PUSHBUTTON, 994, 38, 114, 26, kIdAgentsBtn, g_ui_font);
@@ -281,6 +293,27 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == kIdAgentsBtn) {
         pchat_ios_init_agents_workspace();
         refresh_ui(hwnd);
+      } else if (id == kIdAcctsBtn) {
+        static constexpr const char *kAccts[] = {"all", "matrix-main", "irc-libera", "xmpp-main"};
+        g_account_cycle_idx = (g_account_cycle_idx + 1) % 4;
+        pchat_ios_select_account(kAccts[g_account_cycle_idx]);
+        refresh_ui(hwnd);
+      } else if (id == kIdFindBtn) {
+        const int len = ::GetWindowTextLengthW(g_composer);
+        std::string query;
+        if (len > 0) {
+          std::wstring buf(static_cast<std::size_t>(len) + 1u, L'\0');
+          ::GetWindowTextW(g_composer, buf.data(), len + 1);
+          buf.resize(static_cast<std::size_t>(len));
+          query = wide_to_utf8(buf);
+        }
+        const std::string res_json = pchat_ios_search_timeline_json(query.c_str());
+        const std::string exp_txt = pchat_ios_export_active_room(1);
+        std::string preview = "Query: '" + (query.empty() ? std::string("all") : query) +
+                              "'\n\nSearch JSON:\n" + res_json.substr(0, 420) +
+                              "\n\nExport TXT preview:\n" + exp_txt.substr(0, 360);
+        const std::wstring wmsg = utf8_to_wide(preview.c_str());
+        ::MessageBoxW(hwnd, wmsg.c_str(), L"Timeline Search & Room Export", MB_OK);
       }
       return 0;
     }
