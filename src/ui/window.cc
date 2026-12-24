@@ -727,6 +727,14 @@ struct accounts_panel_view {
   std::vector<account_item_view> accounts;
 };
 
+struct search_panel_view {
+  bool visible = false;
+  std::string active_query;
+  std::string summary_line;
+  std::vector<std::string> hit_lines;
+  std::string export_status;
+};
+
 inline constexpr std::size_t kMaxCodeLines = 6;
 
 // One tiled Quasi-WM leaf pane (header with tabs + Web + Split H/V/Max/Close + content).
@@ -1356,6 +1364,7 @@ struct e2ee_inspector_overlay : scene::Node {
   label_button btn_sas_cancel{};
   label_button btn_backup{};
   label_button btn_xsign{};
+  label_button btn_ssss{};
   label_button btn_test{};
   label_button btn_close{};
 
@@ -1449,6 +1458,7 @@ struct e2ee_inspector_overlay : scene::Node {
                           "Mismatch", pal.highlight_bg, 0xFFFFFFFFu);
       btn_backup.setVisible(false);
       btn_xsign.setVisible(false);
+      btn_ssss.setVisible(false);
     } else {
       btn_sas_primary.sync(q, app::e2ee_start_sas{},
                            {.anchor = scene::anchor::kBottomLeft,
@@ -1475,6 +1485,14 @@ struct e2ee_inspector_overlay : scene::Node {
                       .width = 94.0f,
                       .height = 28.0f},
                      "Cross-Sign", pal.toolbar, pal.text_primary);
+      btn_ssss.sync(q, app::e2ee_ssss_upload{},
+                    {.anchor = scene::anchor::kBottomLeft,
+                     .origin = scene::anchor::kBottomLeft,
+                     .x = 338.0f,
+                     .y = -50.0f,
+                     .width = 76.0f,
+                     .height = 28.0f},
+                    "SSSS Up", pal.toolbar, pal.accent);
     }
     btn_close.sync(q, app::toggle_e2ee_panel{},
                    {.anchor = scene::anchor::kBottomRight,
@@ -1502,6 +1520,7 @@ struct e2ee_inspector_overlay : scene::Node {
     f(btn_sas_cancel);
     f(btn_backup);
     f(btn_xsign);
+    f(btn_ssss);
     f(btn_test);
     f(btn_close);
   }
@@ -2011,6 +2030,139 @@ struct accounts_switcher_overlay : scene::Node {
   }
 };
 
+// Milestone 37: Structured Timeline Search (from:, has:link|code|media) & Room Exporter overlay.
+struct search_export_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"Timeline Search & Room Export", 13.5f, 0u, true};
+  nodes::Text summary_line{"", 11.5f, 0u, false};
+  label_button chip_all{};
+  label_button chip_link{};
+  label_button chip_code{};
+  label_button chip_media{};
+  std::array<nodes::Text, 4> hit_rows = {
+      nodes::Text{"", 11.0f, 0u, false},
+      nodes::Text{"", 11.0f, 0u, false},
+      nodes::Text{"", 11.0f, 0u, false},
+      nodes::Text{"", 11.0f, 0u, false},
+  };
+  nodes::Text export_line{"", 11.0f, 0u, false};
+  label_button btn_export_json{};
+  label_button btn_export_txt{};
+  label_button btn_close{};
+
+  search_export_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    summary_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 38.0f});
+    for (std::size_t i = 0; i < hit_rows.size(); ++i) {
+      hit_rows[i].apply(
+          {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 92.0f + static_cast<float>(i) * 20.0f});
+    }
+    export_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 176.0f});
+  }
+
+  void sync(const theme::palette &pal, const search_panel_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float panel_w = std::min(500.0f, std::max(320.0f, win_w - 32.0f));
+    this->apply({.anchor = scene::anchor::kTopRight,
+                 .origin = scene::anchor::kTopRight,
+                 .x = -16.0f,
+                 .y = 54.0f,
+                 .width = panel_w,
+                 .height = 248.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.accent);
+    heading.setColour(pal.text_primary);
+    summary_line.setText(info.summary_line);
+    summary_line.setColour(pal.accent);
+
+    auto chip_bg = [&](std::string_view key) {
+      return info.active_query == key ? pal.accent_fill : pal.toolbar;
+    };
+    auto chip_fg = [&](std::string_view key) {
+      return info.active_query == key ? pal.on_accent : pal.text_primary;
+    };
+    chip_all.sync(q, app::search_set_query{""},
+                  {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 60.0f, .width = 48.0f, .height = 22.0f},
+                  "All", chip_bg(""), chip_fg(""), 4.0f);
+    chip_link.sync(q, app::search_set_query{"has:link"},
+                   {.anchor = scene::anchor::kTopLeft, .x = 70.0f, .y = 60.0f, .width = 74.0f, .height = 22.0f},
+                   "has:link", chip_bg("has:link"), chip_fg("has:link"), 4.0f);
+    chip_code.sync(q, app::search_set_query{"has:code"},
+                   {.anchor = scene::anchor::kTopLeft, .x = 150.0f, .y = 60.0f, .width = 78.0f, .height = 22.0f},
+                   "has:code", chip_bg("has:code"), chip_fg("has:code"), 4.0f);
+    chip_media.sync(q, app::search_set_query{"has:media"},
+                    {.anchor = scene::anchor::kTopLeft, .x = 234.0f, .y = 60.0f, .width = 86.0f, .height = 22.0f},
+                    "has:media", chip_bg("has:media"), chip_fg("has:media"), 4.0f);
+
+    for (std::size_t i = 0; i < hit_rows.size(); ++i) {
+      if (i < info.hit_lines.size()) {
+        std::string ln = info.hit_lines[i];
+        if (ln.size() > 64)
+          ln = ln.substr(0, 61) + "...";
+        hit_rows[i].setText(ln);
+        hit_rows[i].setColour(pal.text_primary);
+        hit_rows[i].setVisible(true);
+      } else {
+        hit_rows[i].setVisible(false);
+      }
+    }
+    export_line.setText(info.export_status);
+    export_line.setColour(pal.thought_green);
+    export_line.setVisible(!info.export_status.empty());
+
+    btn_export_json.sync(q, app::export_active_room{false},
+                         {.anchor = scene::anchor::kBottomLeft,
+                          .origin = scene::anchor::kBottomLeft,
+                          .x = 16.0f,
+                          .y = -14.0f,
+                          .width = 104.0f,
+                          .height = 30.0f},
+                         "Export JSON", pal.accent_fill, pal.on_accent);
+    btn_export_txt.sync(q, app::export_active_room{true},
+                        {.anchor = scene::anchor::kBottomLeft,
+                         .origin = scene::anchor::kBottomLeft,
+                         .x = 128.0f,
+                         .y = -14.0f,
+                         .width = 96.0f,
+                         .height = 30.0f},
+                        "Export TXT", pal.toolbar, pal.text_primary);
+    btn_close.sync(q, app::toggle_search_panel{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -14.0f,
+                    .y = -14.0f,
+                    .width = 64.0f,
+                    .height = 30.0f},
+                   "Close", pal.toolbar, pal.text_secondary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(summary_line);
+    f(chip_all);
+    f(chip_link);
+    f(chip_code);
+    f(chip_media);
+    for (auto &hr : hit_rows)
+      f(hr);
+    f(export_line);
+    f(btn_export_json);
+    f(btn_export_txt);
+    f(btn_close);
+  }
+};
+
 // Complete Voyage + Quasi-WM application window.
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
@@ -2018,6 +2170,7 @@ struct voyage_window : scene::Node {
   icon_button menu_btn{icons::menu()};
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
   nodes::Text status_pill{"", 11.5f, 0u, false};
+  label_button search_btn{};
   label_button accounts_btn{};
   label_button rooms_btn{};
   label_button swarm_btn{};
@@ -2045,6 +2198,7 @@ struct voyage_window : scene::Node {
   agents_hint_bar agents_hint{};
   floating_pip_card pip_card{};
   tool_approval_overlay approval_overlay{};
+  search_export_overlay search_overlay{};
   accounts_switcher_overlay accounts_overlay{};
   room_directory_overlay rooms_overlay{};
   swarm_ecosystem_overlay swarm_overlay{};
@@ -2066,6 +2220,7 @@ struct voyage_window : scene::Node {
             const terminal_view &term_info, const diff_view &diff_info,
             const tool_approval_view &approval_info, const swarm_panel_view &swarm_info,
             const rooms_panel_view &rooms_info, const accounts_panel_view &accounts_info,
+            const search_panel_view &search_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             std::string_view agents_hint_text, const core::i18n::catalog &i18n, bool drawer_open,
@@ -2096,6 +2251,21 @@ struct voyage_window : scene::Node {
     menu_btn.sync(q, app::toggle_drawer{},
                   {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
                   0u, pal.accent);
+
+    if (w >= 880.0f) {
+      search_btn.sync(q, app::toggle_search_panel{},
+                      {.anchor = scene::anchor::kTopRight,
+                       .origin = scene::anchor::kTopRight,
+                       .x = -664.0f,
+                       .y = 8.0f,
+                       .width = 48.0f,
+                       .height = 28.0f},
+                      "Find",
+                      search_info.visible ? pal.accent_fill : pal.surface_raised,
+                      search_info.visible ? pal.on_accent : pal.text_primary);
+    } else {
+      search_btn.setVisible(false);
+    }
 
     if (w >= 820.0f) {
       accounts_btn.sync(q, app::toggle_accounts_panel{},
@@ -2317,6 +2487,7 @@ struct voyage_window : scene::Node {
     composer.sync(pal, active_room, composer_rect.x, composer_rect.y, composer_rect.w, q);
     pip_card.sync(pal, wm_mgr, radio_info, q);
     approval_overlay.sync(pal, approval_info, w, q);
+    search_overlay.sync(pal, search_info, w, q);
     accounts_overlay.sync(pal, accounts_info, w, q);
     rooms_overlay.sync(pal, rooms_info, w, q);
     swarm_overlay.sync(pal, swarm_info, w, q);
@@ -2344,6 +2515,7 @@ struct voyage_window : scene::Node {
     f(menu_btn);
     f(brand_title);
     f(status_pill);
+    f(search_btn);
     f(accounts_btn);
     f(rooms_btn);
     f(swarm_btn);
@@ -2357,6 +2529,7 @@ struct voyage_window : scene::Node {
     f(theme_btn);
     f(pip_card);
     f(approval_overlay);
+    f(search_overlay);
     f(accounts_overlay);
     f(rooms_overlay);
     f(swarm_overlay);

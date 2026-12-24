@@ -298,6 +298,25 @@ struct cross_signing_bundle {
     return b;
   }
 
+  // Reconstruct full cross-signing identity & master signatures from decrypted SSSS Ed25519 seeds.
+  [[nodiscard]] static cross_signing_bundle from_seeds(std::string_view user_id,
+                                                       const key32 &master_seed,
+                                                       const key32 &self_signing_seed,
+                                                       const key32 &user_signing_seed) {
+    cross_signing_bundle b;
+    b.master.seed = master_seed;
+    b.master.public_key = ed25519_public_from_seed(master_seed);
+    b.self_signing.seed = self_signing_seed;
+    b.self_signing.public_key = ed25519_public_from_seed(self_signing_seed);
+    b.user_signing.seed = user_signing_seed;
+    b.user_signing.public_key = ed25519_public_from_seed(user_signing_seed);
+    b.ssk_sig_by_master =
+        b.sign_with_master(b.canonical_subkey(user_id, "self_signing", b.self_signing.public_key));
+    b.usk_sig_by_master =
+        b.sign_with_master(b.canonical_subkey(user_id, "user_signing", b.user_signing.public_key));
+    return b;
+  }
+
   [[nodiscard]] std::string master_b64() const { return base64_encode(master.public_key, false); }
   [[nodiscard]] std::string self_signing_b64() const {
     return base64_encode(self_signing.public_key, false);

@@ -144,6 +144,9 @@ class program {
   bool swarm_panel_open_ = false;
   bool rooms_panel_open_ = false;
   bool accounts_panel_open_ = false;
+  bool search_panel_open_ = false;
+  std::string search_query_{};
+  std::string last_export_status_{};
   std::uint32_t demo_worker_seq_ = 1;
   std::uint32_t quick_acct_seq_ = 1;
   float width_ = 1200.0f;
@@ -262,6 +265,10 @@ class program {
                     msg += " (+" + std::to_string(outcome.room_keys_imported) + " room key(s))";
                   msg += " in " + std::to_string(sy.latency_ms) + "ms.";
                   append_system_notice(sy.reply_room, std::move(msg));
+                  for (const auto &smsg : runtime::handle_incoming_sas_events(
+                           outcome.sas_events, sy.reply_room, rt_, worker_)) {
+                    append_system_notice(sy.reply_room, smsg);
+                  }
                   // Milestone 32: Automatic Desync Gap Backfill on limited timeline responses.
                   for (const auto &gap : outcome.gaps) {
                     if (gap.limited_timeline && !gap.prev_batch_token.empty()) {
@@ -479,6 +486,10 @@ class program {
                     store_, ss.account, ss.self_user_id, ss.raw_json, &rt_.sync_stats, &rt_.megolm,
                     rt_.e2ee_account ? &(*rt_.e2ee_account) : nullptr);
                 if (res.ok) {
+                  for (const auto &smsg : runtime::handle_incoming_sas_events(
+                           res.sas_events, ss.reply_room, rt_, worker_)) {
+                    append_system_notice(ss.reply_room, smsg);
+                  }
                   if (store_.active_room)
                     auto_enqueue_room_media(*store_.active_room);
                   if (res.events_added > 0 || res.rooms_updated > 0) {
@@ -506,10 +517,11 @@ class program {
                                            mu.error);
                   return;
                 }
-                append_system_notice(mu.reply_room,
-                                     "Uploaded " + mu.filename +
-                                         (mu.encrypted ? " [E2EE AES-256-CTR] -> " : " -> ") +
-                                         mu.mxc_uri);
+                append_system_notice(
+                    mu.reply_room,
+                    (mu.event_id.empty() ? "Uploaded " : "Attached & sent ") + mu.filename +
+                        (mu.encrypted ? " [E2EE AES-256-CTR] -> " : " -> ") + mu.mxc_uri +
+                        (mu.event_id.empty() ? std::string{} : (" (" + mu.event_id + ")")));
               },
               [this](const runtime::ev_matrix_oidc_ready &oi) {
                 if (!oi.error.empty()) {
@@ -610,6 +622,21 @@ class program {
                                            " Megolm room key(s) from backup v" + kb.version +
                                            " (failed=" + std::to_string(kb.keys_failed) + ").");
                 }
+              },
+              [this](const runtime::ev_matrix_ssss_synced &ss) {
+                if (!ss.error.empty()) {
+                  append_system_notice(ss.reply_room, "Matrix SSSS sync error: " + ss.error);
+                  return;
+                }
+                if (ss.restored_xsign)
+                  rt_.cross_signing = *ss.restored_xsign;
+                append_system_notice(
+                    ss.reply_room,
+                    std::string(ss.op == runtime::ssss_sync_op::upload_secrets
+                                    ? "Uploaded "
+                                    : "Restored ") +
+                        std::to_string(ss.secrets_count) + " SSSS secret(s) under key " +
+                        ss.key_id + ".");
               },
           },
           ev);
@@ -891,6 +918,34 @@ class program {
                                                                  store_, rt_, worker_, &wm_);
                 if (reply.handled)
                   append_system_notice(target, reply.message);
+              },
+              [&](const e2ee_ssss_upload &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto reply = runtime::handle_slash_command("/e2ee ssss upload", target,
+                                                                 store_, rt_, worker_, &wm_);
+                if (reply.handled)
+                  append_system_notice(target, reply.message);
+              },
+              [&](const e2ee_ssss_restore &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto reply = runtime::handle_slash_command("/e2ee ssss restore", target,
+                                                                 store_, rt_, worker_, &wm_);
+                if (reply.handled)
+                  append_system_notice(target, reply.message);
+              },
+              [&](const toggle_search_panel &) { search_panel_open_ = !search_panel_open_; },
+              [&](const search_set_query &r) { search_query_ = r.query; },
+              [&](const export_active_room &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto reply = runtime::handle_slash_command(
+                    r.as_text ? "/export txt" : "/export json", target, store_, rt_, worker_, &wm_);
+                if (reply.handled) {
+                  last_export_status_ = reply.message;
+                  append_system_notice(target, reply.message);
+                }
               },
               [&](const toggle_rooms_panel &) { rooms_panel_open_ = !rooms_panel_open_; },
               [&](const directory_refresh &) {
@@ -1422,8 +1477,27 @@ class program {
       }
     }
 
+    ui::search_panel_view sbox_view;
+    sbox_view.visible = search_panel_open_;
+    if (sbox_view.visible) {
+      sbox_view.active_query = search_query_;
+      sbox_view.export_status = last_export_status_;
+      const std::string rid = store_.active_room ? store_.active_room->value : "!prog:matrix";
+      if (const auto *tl = store_.timeline_of(rid)) {
+        const auto parsed_q = store::parse_search_query(search_query_);
+        const auto hits = store::search_timeline(*tl, parsed_q);
+        sbox_view.summary_line = "Filter '" + (search_query_.empty() ? "all" : search_query_) +
+                                 "' -> " + std::to_string(hits.size()) + " match(es) in " + rid;
+        const std::size_t start = hits.size() > 4 ? (hits.size() - 4) : 0;
+        for (std::size_t i = start; i < hits.size(); ++i)
+          sbox_view.hit_lines.push_back(hits[i]->sender_display_name + ": " + hits[i]->body);
+      } else {
+        sbox_view.summary_line = "No timeline events in active room.";
+      }
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
-                       tview, dview, aview, sview, rdir, accts_view, media_badges,
+                       tview, dview, aview, sview, rdir, accts_view, sbox_view, media_badges,
                        decoded_media_images_, agents_hint_text, rt_.i18n, drawer_open_, width_,
                        height_, &requests_);
   }

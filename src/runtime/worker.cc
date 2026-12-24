@@ -9,6 +9,7 @@ import pchat.core.types;
 import pchat.core.json;
 import pchat.core.model;
 import pchat.core.markdown;
+import pchat.core.media;
 import pchat.core.rich_text;
 import pchat.core.i18n;
 import pchat.crypto.primitives;
@@ -233,6 +234,11 @@ struct cmd_xmpp_send {
   std::string msg_type = "chat";
 };
 
+struct cmd_xmpp_raw_send {
+  core::room_id reply_room;
+  std::string raw_stanza_xml;
+};
+
 struct cmd_xmpp_disconnect {
   core::room_id reply_room;
 };
@@ -283,6 +289,42 @@ struct cmd_matrix_cross_signing_upload {
   matrix_session session;
   crypto::e2ee::cross_signing_bundle bundle;
   crypto::olm::olm_account device_account;
+  net::proxy_config proxy;
+};
+
+enum class ssss_sync_op : std::uint8_t {
+  upload_secrets = 0,
+  restore_secrets = 1,
+};
+
+struct cmd_matrix_ssss_sync {
+  core::room_id reply_room;
+  ssss_sync_op op = ssss_sync_op::upload_secrets;
+  matrix_session session;
+  std::string recovery_key;
+  std::optional<crypto::e2ee::cross_signing_bundle> cross_signing;
+  net::proxy_config proxy;
+};
+
+struct cmd_matrix_send_to_device {
+  core::room_id reply_room;
+  matrix_session session;
+  std::string event_type;
+  std::string target_user;
+  std::string target_device;
+  core::json::object payload;
+  net::proxy_config proxy;
+};
+
+struct cmd_matrix_attach_send {
+  core::room_id reply_room;
+  core::room_id room;
+  matrix_session session;
+  std::string filename;
+  std::string content_type;
+  crypto::byte_vec payload;
+  bool encrypt_e2ee = true;
+  std::string blurhash;
   net::proxy_config proxy;
 };
 
@@ -360,16 +402,24 @@ enum class matrix_room_op_kind : std::uint8_t {
   leave_room = 2,
   list_public_rooms = 3,
   send_thread_reply = 4,
+  invite_user = 5,
+  kick_user = 6,
+  ban_user = 7,
+  unban_user = 8,
+  set_topic = 9,
+  set_name = 10,
+  set_power_level = 11,
 };
 
 struct cmd_matrix_room_op {
   core::room_id reply_room;
   matrix_room_op_kind op = matrix_room_op_kind::join_room;
   matrix_session session;
-  std::string arg1;  // room name / room_or_alias / search query / thread root_event_id
-  std::string arg2;  // topic / thread body text
+  std::string arg1;  // room name / room_or_alias / search query / thread root_event_id / target user
+  std::string arg2;  // topic / thread body text / reason
   bool flag = false; // is_public (create_room)
   net::proxy_config proxy;
+  core::power_levels power_levels{};
 };
 
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
@@ -377,14 +427,15 @@ using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matri
                                     cmd_matrix_oidc_refresh, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_irc_send,
                                     cmd_irc_disconnect, cmd_xmpp_connect, cmd_xmpp_send,
-                                    cmd_xmpp_disconnect, cmd_matrix_rtc_join, cmd_browser_fetch,
-                                    cmd_ssh_probe, cmd_codeserver_probe, cmd_radio_stream_probe,
-                                    cmd_matrix_sliding_sync, cmd_matrix_media_upload,
-                                    cmd_matrix_media_download, cmd_stdio_probe, cmd_ssh_exec,
-                                    cmd_discover_local_models, cmd_matrix_room_op,
-                                    cmd_workspace_run, cmd_matrix_keys_upload,
+                                    cmd_xmpp_raw_send, cmd_xmpp_disconnect, cmd_matrix_rtc_join,
+                                    cmd_browser_fetch, cmd_ssh_probe, cmd_codeserver_probe,
+                                    cmd_radio_stream_probe, cmd_matrix_sliding_sync,
+                                    cmd_matrix_media_upload, cmd_matrix_media_download,
+                                    cmd_stdio_probe, cmd_ssh_exec, cmd_discover_local_models,
+                                    cmd_matrix_room_op, cmd_workspace_run, cmd_matrix_keys_upload,
                                     cmd_matrix_share_room_key, cmd_matrix_key_backup,
-                                    cmd_matrix_cross_signing_upload>;
+                                    cmd_matrix_cross_signing_upload, cmd_matrix_ssss_sync,
+                                    cmd_matrix_send_to_device, cmd_matrix_attach_send>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -527,6 +578,7 @@ struct ev_matrix_media_uploaded {
   bool encrypted = false;
   std::string encrypted_file_json;
   std::string error;
+  std::string event_id{};
 };
 
 struct ev_matrix_oidc_ready {
@@ -597,6 +649,16 @@ struct ev_matrix_key_backup_done {
   std::string error;
 };
 
+struct ev_matrix_ssss_synced {
+  core::room_id reply_room;
+  ssss_sync_op op = ssss_sync_op::upload_secrets;
+  std::string key_id;
+  std::size_t secrets_count = 0;
+  std::optional<crypto::e2ee::cross_signing_bundle> restored_xsign;
+  std::string restored_backup_key_b64;
+  std::string error;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
                                   ev_agent_delta, ev_agent_done, ev_matrix_history,
                                   ev_radio_results, ev_irc_lines, ev_xmpp_stanzas, ev_rtc_focus,
@@ -606,7 +668,8 @@ using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_sync
                                   ev_matrix_media_uploaded, ev_matrix_oidc_ready,
                                   ev_matrix_token_refreshed, ev_matrix_media_downloaded,
                                   ev_workspace_run_chunk, ev_workspace_run_done,
-                                  ev_matrix_e2ee_key_shared, ev_matrix_key_backup_done>;
+                                  ev_matrix_e2ee_key_shared, ev_matrix_key_backup_done,
+                                  ev_matrix_ssss_synced>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -773,6 +836,7 @@ class live_worker {
             },
             [this](const cmd_xmpp_connect &c) { do_xmpp_connect(c); },
             [this](const cmd_xmpp_send &c) { do_xmpp_send(c); },
+            [this](const cmd_xmpp_raw_send &c) { do_xmpp_raw_send(c); },
             [this](const cmd_xmpp_disconnect &c) {
               stop_persistent_xmpp();
               push_event(ev_notice{c.reply_room, "Disconnected live XMPP session.", false});
@@ -794,6 +858,9 @@ class live_worker {
             [this](const cmd_matrix_share_room_key &c) { do_matrix_share_room_key(c); },
             [this](const cmd_matrix_key_backup &c) { do_matrix_key_backup(c); },
             [this](const cmd_matrix_cross_signing_upload &c) { do_matrix_cross_signing_upload(c); },
+            [this](const cmd_matrix_ssss_sync &c) { do_matrix_ssss_sync(c); },
+            [this](const cmd_matrix_send_to_device &c) { do_matrix_send_to_device(c); },
+            [this](const cmd_matrix_attach_send &c) { do_matrix_attach_send(c); },
         },
         cmd);
   }
@@ -817,6 +884,33 @@ class live_worker {
           c.session.homeserver, c.session.access_token, c.reply_room.value,
           "thr-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()),
           c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::invite_user) {
+      req = proto::matrix::build_room_membership_action_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, "invite", c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::kick_user) {
+      req = proto::matrix::build_room_membership_action_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, "kick", c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::ban_user) {
+      req = proto::matrix::build_room_membership_action_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, "ban", c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::unban_user) {
+      req = proto::matrix::build_room_membership_action_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, "unban", c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::set_topic) {
+      core::json::object st;
+      st.insert_or_assign("topic", core::json::value(c.arg1));
+      req = proto::matrix::build_put_room_state_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, "m.room.topic", "", st);
+    } else if (c.op == matrix_room_op_kind::set_name) {
+      core::json::object st;
+      st.insert_or_assign("name", core::json::value(c.arg1));
+      req = proto::matrix::build_put_room_state_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, "m.room.name", "", st);
+    } else if (c.op == matrix_room_op_kind::set_power_level) {
+      const auto pl_obj = proto::matrix::serialize_power_levels_content(c.power_levels);
+      req = proto::matrix::build_put_room_state_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, "m.room.power_levels",
+          "", pl_obj);
     }
 
     const net::http_response resp =
@@ -851,6 +945,20 @@ class live_worker {
                            "Sent MSC3440 thread reply to " + c.arg1 +
                                (eid ? (" -> " + *eid) : std::string{}),
                            false});
+    } else if (c.op == matrix_room_op_kind::invite_user) {
+      push_event(ev_notice{c.reply_room, "Invited " + c.arg1 + " to " + c.reply_room.value, false});
+    } else if (c.op == matrix_room_op_kind::kick_user) {
+      push_event(ev_notice{c.reply_room, "Kicked " + c.arg1 + " from " + c.reply_room.value, false});
+    } else if (c.op == matrix_room_op_kind::ban_user) {
+      push_event(ev_notice{c.reply_room, "Banned " + c.arg1 + " from " + c.reply_room.value, false});
+    } else if (c.op == matrix_room_op_kind::unban_user) {
+      push_event(ev_notice{c.reply_room, "Unbanned " + c.arg1 + " in " + c.reply_room.value, false});
+    } else if (c.op == matrix_room_op_kind::set_topic) {
+      push_event(ev_notice{c.reply_room, "Updated room topic: " + c.arg1, false});
+    } else if (c.op == matrix_room_op_kind::set_name) {
+      push_event(ev_notice{c.reply_room, "Renamed room to: " + c.arg1, false});
+    } else if (c.op == matrix_room_op_kind::set_power_level) {
+      push_event(ev_notice{c.reply_room, "Updated m.room.power_levels for " + c.arg1, false});
     }
   }
 
@@ -1385,6 +1493,216 @@ class live_worker {
                          false});
   }
 
+  void do_matrix_ssss_sync(const cmd_matrix_ssss_sync &c) {
+    const auto raw_key = crypto::parse_matrix_recovery_key(c.recovery_key);
+    if (!raw_key) {
+      push_event(ev_matrix_ssss_synced{c.reply_room, c.op, {}, 0, std::nullopt, {},
+                                       "invalid SSSS recovery key"});
+      return;
+    }
+
+    if (c.op == ssss_sync_op::upload_secrets) {
+      if (!c.cross_signing) {
+        push_event(ev_matrix_ssss_synced{c.reply_room, c.op, {}, 0, std::nullopt, {},
+                                         "missing local cross-signing bundle"});
+        return;
+      }
+      const std::string key_id = "pchat_" + crypto::to_hex(crypto::sha256(*raw_key)).substr(0, 12);
+      auto put_ad = [&](std::string_view type, const core::json::object &obj) -> std::string {
+        const auto req = proto::matrix::build_account_data_put_request(
+            c.session.homeserver, c.session.access_token, c.session.user.value, type, obj);
+        const auto resp = net::perform_http(req, c.proxy, c.session.account.value);
+        if (!resp.ok()) {
+          return "PUT account_data/" + std::string(type) + " failed: " +
+                 (resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error);
+        }
+        return {};
+      };
+
+      if (auto err = put_ad("m.secret_storage.key." + key_id,
+                            proto::matrix::build_ssss_key_metadata_content(*raw_key));
+          !err.empty()) {
+        push_event(ev_matrix_ssss_synced{c.reply_room, c.op, key_id, 0, std::nullopt, {}, err});
+        return;
+      }
+      core::json::object def_obj;
+      def_obj.insert_or_assign("key", core::json::value(key_id));
+      if (auto err = put_ad("m.secret_storage.default_key", def_obj); !err.empty()) {
+        push_event(ev_matrix_ssss_synced{c.reply_room, c.op, key_id, 0, std::nullopt, {}, err});
+        return;
+      }
+
+      const std::array<std::pair<std::string_view, std::string>, 4> secrets = {{
+          {"m.cross_signing.master", crypto::base64_encode(c.cross_signing->master.seed, false)},
+          {"m.cross_signing.self_signing",
+           crypto::base64_encode(c.cross_signing->self_signing.seed, false)},
+          {"m.cross_signing.user_signing",
+           crypto::base64_encode(c.cross_signing->user_signing.seed, false)},
+          {"m.megolm_backup.v1", crypto::base64_encode(*raw_key, false)},
+      }};
+      std::size_t uploaded = 0;
+      for (const auto &[sname, sval] : secrets) {
+        if (auto err = put_ad(sname,
+                              proto::matrix::build_ssss_secret_content(*raw_key, key_id, sname, sval));
+            !err.empty()) {
+          push_event(
+              ev_matrix_ssss_synced{c.reply_room, c.op, key_id, uploaded, std::nullopt, {}, err});
+          return;
+        }
+        ++uploaded;
+      }
+      push_event(ev_matrix_ssss_synced{c.reply_room, c.op, key_id, uploaded, std::nullopt, {}, {}});
+      return;
+    }
+
+    // restore_secrets: fetch default key, verify MAC, and reconstruct Cross-Signing + Backup key.
+    auto get_ad = [&](std::string_view type) -> net::http_response {
+      const auto req = proto::matrix::build_account_data_get_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, type);
+      return net::perform_http(req, c.proxy, c.session.account.value);
+    };
+
+    const auto def_resp = get_ad("m.secret_storage.default_key");
+    if (!def_resp.ok()) {
+      push_event(ev_matrix_ssss_synced{c.reply_room, c.op, {}, 0, std::nullopt, {},
+                                       "failed to fetch m.secret_storage.default_key"});
+      return;
+    }
+    const auto def_doc = core::json::parse(def_resp.body);
+    const std::string key_id =
+        (def_doc && def_doc->is_object()) ? std::string(def_doc->string_at("key", "")) : "";
+    if (key_id.empty()) {
+      push_event(ev_matrix_ssss_synced{c.reply_room, c.op, {}, 0, std::nullopt, {},
+                                       "missing default SSSS key_id"});
+      return;
+    }
+    const auto meta_resp = get_ad("m.secret_storage.key." + key_id);
+    if (!meta_resp.ok() || !proto::matrix::verify_ssss_key_metadata(*raw_key, meta_resp.body)) {
+      push_event(ev_matrix_ssss_synced{
+          c.reply_room, c.op, key_id, 0, std::nullopt, {},
+          "SSSS recovery key failed MAC verification against account_data"});
+      return;
+    }
+
+    auto fetch_secret_seed = [&](std::string_view name) -> std::optional<crypto::key32> {
+      const auto resp = get_ad(name);
+      if (!resp.ok())
+        return std::nullopt;
+      const auto b64 = proto::matrix::decrypt_ssss_secret_content(*raw_key, key_id, name, resp.body);
+      if (!b64)
+        return std::nullopt;
+      const auto raw = crypto::base64_decode(*b64);
+      if (!raw || raw->size() != 32u)
+        return std::nullopt;
+      crypto::key32 k{};
+      std::copy_n(raw->data(), 32, k.begin());
+      return k;
+    };
+
+    const auto m_seed = fetch_secret_seed("m.cross_signing.master");
+    const auto s_seed = fetch_secret_seed("m.cross_signing.self_signing");
+    const auto u_seed = fetch_secret_seed("m.cross_signing.user_signing");
+    std::size_t restored = 0;
+    std::optional<crypto::e2ee::cross_signing_bundle> xsign;
+    if (m_seed && s_seed && u_seed) {
+      xsign = crypto::e2ee::cross_signing_bundle::from_seeds(c.session.user.value, *m_seed, *s_seed,
+                                                             *u_seed);
+      restored += 3;
+    }
+    std::string backup_b64;
+    if (const auto bresp = get_ad("m.megolm_backup.v1"); bresp.ok()) {
+      if (const auto dec = proto::matrix::decrypt_ssss_secret_content(
+              *raw_key, key_id, "m.megolm_backup.v1", bresp.body)) {
+        backup_b64 = *dec;
+        ++restored;
+      }
+    }
+    push_event(ev_matrix_ssss_synced{c.reply_room, c.op, key_id, restored, std::move(xsign),
+                                     std::move(backup_b64),
+                                     restored == 0 ? "no SSSS secrets decrypted" : std::string{}});
+  }
+
+  void do_matrix_send_to_device(const cmd_matrix_send_to_device &c) {
+    const std::string txn =
+        "td-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto req = proto::matrix::build_send_to_device_request(
+        c.session.homeserver, c.session.access_token, c.event_type, txn, c.target_user,
+        c.target_device, c.payload);
+    const auto resp = net::perform_http(req, c.proxy, c.session.account.value);
+    if (!resp.ok()) {
+      push_event(ev_notice{
+          c.reply_room,
+          "sendToDevice " + c.event_type + " failed: " +
+              (resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error),
+          true});
+    }
+  }
+
+  void do_matrix_attach_send(const cmd_matrix_attach_send &c) {
+    // Strip privacy-leaking JPEG/PNG EXIF/text metadata before encryption & upload.
+    crypto::byte_vec clean_bytes = c.payload;
+    if (auto stripped = core::media::strip_jpeg_metadata(clean_bytes))
+      clean_bytes = std::move(*stripped);
+    else if (auto stripped = core::media::strip_png_metadata(clean_bytes))
+      clean_bytes = std::move(*stripped);
+
+    const auto dims = proto::matrix::media::inspect_image_dimensions(clean_bytes);
+    const std::string mime = c.content_type.empty()
+                                 ? proto::matrix::media::guess_mimetype_from_filename(c.filename)
+                                 : c.content_type;
+
+    crypto::byte_vec upload_bytes = clean_bytes;
+    std::string upload_ctype = mime;
+    std::optional<proto::matrix::media::encrypted_file_info> enc_info;
+    if (c.encrypt_e2ee) {
+      auto enc = proto::matrix::media::encrypt_matrix_attachment(clean_bytes, mime);
+      upload_bytes = std::move(enc.ciphertext);
+      enc_info = std::move(enc.info);
+      upload_ctype = "application/octet-stream";
+    }
+
+    const auto up_req = proto::matrix::media::build_media_upload_request(
+        c.session.homeserver, c.session.access_token, c.filename, upload_ctype, upload_bytes);
+    const auto up_resp = net::perform_http(up_req, c.proxy, c.session.account.value);
+    const auto mxc = proto::matrix::media::parse_media_upload_response(up_resp);
+    if (!mxc) {
+      push_event(ev_matrix_media_uploaded{
+          c.reply_room, c.filename, {}, c.encrypt_e2ee, {},
+          "attach upload failed: " +
+              (up_resp.error.empty() ? ("HTTP " + std::to_string(up_resp.status)) : up_resp.error),
+          {}});
+      return;
+    }
+
+    std::string enc_json;
+    if (enc_info) {
+      enc_info->url = *mxc;
+      enc_json = core::json::dump_canonical(
+          proto::matrix::media::serialize_encrypted_file_json(*enc_info));
+    }
+
+    const auto msg_content = proto::matrix::media::build_media_message_content(
+        c.filename, mime, *mxc, clean_bytes.size(), enc_info ? &(*enc_info) : nullptr, dims.width,
+        dims.height, c.blurhash);
+    const std::string txn =
+        "att-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto send_req = proto::matrix::media::build_send_media_message_request(
+        c.session.homeserver, c.session.access_token, c.room.value, txn, msg_content);
+    const auto send_resp = net::perform_http(send_req, c.proxy, c.session.account.value);
+    const auto eid = proto::matrix::parse_send_event_id(send_resp);
+    if (!eid) {
+      push_event(ev_matrix_media_uploaded{
+          c.reply_room, c.filename, *mxc, c.encrypt_e2ee, std::move(enc_json),
+          "attach send failed: " +
+              (send_resp.error.empty() ? ("HTTP " + std::to_string(send_resp.status))
+                                       : send_resp.error),
+          {}});
+      return;
+    }
+    push_event(ev_matrix_media_uploaded{c.reply_room, c.filename, *mxc, c.encrypt_e2ee,
+                                        std::move(enc_json), {}, *eid});
+  }
+
   void do_ssh_probe(const cmd_ssh_probe &c) {
     auto res = agent::remote::probe_ssh_server(c.config, c.proxy);
     push_event(ev_ssh_probed{c.reply_room, c.config.host, std::move(res)});
@@ -1607,6 +1925,17 @@ class live_worker {
     {
       std::lock_guard<std::mutex> lk(xmpp_mu_);
       xmpp_out_queue_.push(stanza);
+    }
+  }
+
+  void do_xmpp_raw_send(const cmd_xmpp_raw_send &c) {
+    if (!xmpp_connected_.load(std::memory_order_relaxed)) {
+      push_event(ev_notice{c.reply_room, "Not connected to a live XMPP server.", true});
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(xmpp_mu_);
+      xmpp_out_queue_.push(c.raw_stanza_xml);
     }
   }
 
@@ -2309,6 +2638,8 @@ struct runtime_state {
   std::string active_sas_peer_user;
   std::string active_sas_peer_device;
   std::string active_sas_peer_ed25519;
+  bool active_sas_remote = false;
+  bool active_sas_sent_key = false;
   std::string ssss_recovery_key{};
   std::string key_backup_version{};
   std::string last_sas_preview = "Not verified yet";
@@ -2588,6 +2919,126 @@ struct command_reply {
   std::string message;
 };
 
+// Process incoming remote Matrix SAS v1 to_device events from /sync or Sliding Sync.
+[[nodiscard]] inline std::vector<std::string> handle_incoming_sas_events(
+    std::span<const proto::matrix::incoming_sas_event> sas_events, const core::room_id &reply_room,
+    runtime_state &rt, live_worker &worker) {
+  std::vector<std::string> notices;
+  if (sas_events.empty())
+    return notices;
+  rt.ensure_e2ee_identity();
+  const std::string self_u =
+      rt.matrix.connected ? rt.matrix.user.value : std::string("@anton:progressive.chat");
+  const std::string self_d =
+      rt.matrix.device_id.empty() ? std::string("PCHAT26") : rt.matrix.device_id;
+
+  auto format_sas_result = [](const crypto::e2ee::sas_result &sr) {
+    std::string p;
+    for (std::size_t i = 0; i < 7; ++i) {
+      if (i > 0)
+        p += " - ";
+      p += sr.emojis[i].name;
+    }
+    p += " (" + std::to_string(sr.decimals[0]) + " " + std::to_string(sr.decimals[1]) + " " +
+         std::to_string(sr.decimals[2]) + ")";
+    return p;
+  };
+
+  for (const auto &sev : sas_events) {
+    if (sev.type == "m.key.verification.start") {
+      crypto::e2ee::sas_verification_session sess;
+      const std::string comm = sess.accept_as_responder(
+          sev.transaction_id, self_u, self_d, sev.sender, sev.from_device,
+          sev.raw_content_canonical);
+      rt.active_sas = std::move(sess);
+      rt.active_sas_peer_user = sev.sender;
+      rt.active_sas_peer_device = sev.from_device;
+      rt.active_sas_remote = true;
+      rt.active_sas_sent_key = false;
+      if (const auto *td = rt.device_trust.find(sev.sender, sev.from_device))
+        rt.active_sas_peer_ed25519 = td->ed25519_key;
+      if (rt.matrix.connected) {
+        worker.enqueue(cmd_matrix_send_to_device{
+            reply_room, rt.matrix, "m.key.verification.accept", sev.sender, sev.from_device,
+            proto::matrix::build_sas_accept_payload(sev.transaction_id, comm), rt.proxy});
+      }
+      notices.push_back("Remote SAS v1 request accepted from " + sev.sender + "/" +
+                        sev.from_device + " (txn=" + sev.transaction_id + ").");
+    } else if (sev.type == "m.key.verification.accept" && rt.active_sas &&
+               rt.active_sas->transaction_id() == sev.transaction_id) {
+      if (const auto our_pub = rt.active_sas->on_accept(sev.commitment)) {
+        rt.active_sas_sent_key = true;
+        if (rt.matrix.connected) {
+          worker.enqueue(cmd_matrix_send_to_device{
+              reply_room, rt.matrix, "m.key.verification.key", rt.active_sas_peer_user,
+              rt.active_sas_peer_device,
+              proto::matrix::build_sas_key_payload(sev.transaction_id, *our_pub), rt.proxy});
+        }
+        notices.push_back("Remote SAS v1 accepted by " + rt.active_sas_peer_device +
+                          "; sent ephemeral X25519 key.");
+      }
+    } else if (sev.type == "m.key.verification.key" && rt.active_sas &&
+               rt.active_sas->transaction_id() == sev.transaction_id) {
+      if (const auto our_pub = rt.active_sas->on_peer_key(sev.key)) {
+        rt.last_sas_preview = format_sas_result(rt.active_sas->sas());
+        if (!rt.active_sas_sent_key && rt.matrix.connected) {
+          rt.active_sas_sent_key = true;
+          worker.enqueue(cmd_matrix_send_to_device{
+              reply_room, rt.matrix, "m.key.verification.key", rt.active_sas_peer_user,
+              rt.active_sas_peer_device,
+              proto::matrix::build_sas_key_payload(sev.transaction_id, *our_pub), rt.proxy});
+        }
+        notices.push_back("Remote SAS v1 emojis ready (" + rt.active_sas_peer_device + "): " +
+                          rt.last_sas_preview + " — run /e2ee sas confirm or /e2ee sas cancel");
+      } else {
+        rt.active_sas.reset();
+        notices.push_back("Remote SAS v1 commitment mismatch — verification aborted!");
+      }
+    } else if (sev.type == "m.key.verification.mac" && rt.active_sas &&
+               rt.active_sas->transaction_id() == sev.transaction_id) {
+      std::string peer_ed = rt.active_sas_peer_ed25519;
+      if (peer_ed.empty()) {
+        if (const auto *td = rt.device_trust.find(rt.active_sas_peer_user, rt.active_sas_peer_device))
+          peer_ed = td->ed25519_key;
+      }
+      const bool ok = !peer_ed.empty() &&
+                      rt.active_sas->verify_peer_mac(peer_ed, {sev.device_mac, sev.keys_mac});
+      if (ok) {
+        (void)rt.device_trust.mark_verified(rt.active_sas_peer_user, rt.active_sas_peer_device,
+                                            true, 0);
+        rt.last_e2ee_self_test = "Remote SAS v1 Verified (" + rt.active_sas_peer_device + ")";
+        if (rt.matrix.connected) {
+          worker.enqueue(cmd_matrix_send_to_device{
+              reply_room, rt.matrix, "m.key.verification.done", rt.active_sas_peer_user,
+              rt.active_sas_peer_device, proto::matrix::build_sas_done_payload(sev.transaction_id),
+              rt.proxy});
+        }
+        notices.push_back("Remote SAS v1 MAC verified! Trusted device " +
+                          rt.active_sas_peer_user + "/" + rt.active_sas_peer_device);
+      } else {
+        (void)rt.device_trust.mark_blacklisted(rt.active_sas_peer_user, rt.active_sas_peer_device);
+        rt.last_e2ee_self_test = "Remote SAS v1 MAC Mismatch -> Blacklisted";
+        if (rt.matrix.connected) {
+          worker.enqueue(cmd_matrix_send_to_device{
+              reply_room, rt.matrix, "m.key.verification.cancel", rt.active_sas_peer_user,
+              rt.active_sas_peer_device,
+              proto::matrix::build_sas_cancel_payload(sev.transaction_id, "m.key_mismatch",
+                                                      "MAC verification failed"),
+              rt.proxy});
+        }
+        notices.push_back("Remote SAS v1 MAC verification FAILED — device blacklisted.");
+      }
+      rt.active_sas.reset();
+    } else if (sev.type == "m.key.verification.cancel") {
+      rt.active_sas.reset();
+      notices.push_back("Remote SAS v1 cancelled by peer (txn=" + sev.transaction_id + ").");
+    } else if (sev.type == "m.key.verification.done") {
+      notices.push_back("Remote SAS v1 completed with peer (txn=" + sev.transaction_id + ").");
+    }
+  }
+  return notices;
+}
+
 // Execute built-in power-user slash commands directly from the composer.
 [[nodiscard]] inline command_reply handle_slash_command(std::string_view text,
                                                         const core::room_id &room,
@@ -2604,16 +3055,17 @@ struct command_reply {
   if (cmd == "help") {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
-            "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign | /trust list|observe|verify|blacklist | "
+            "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss | /trust list|observe|verify|blacklist | "
             "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|agyremote <url> <key> [model] | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec | /approve [always] | /deny | "
-            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /media download <mxc>|cache | "
+            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|list | /lsp ping|attach|list | "
             "/account add|switch|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /run <exe> [args] | "
             "/join <room> | /leave | /create <name> [public] | /rooms [q] | /thread <root_id> <msg> | "
+            "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | "
@@ -2816,6 +3268,58 @@ struct command_reply {
     return {true, "Sending MSC3440 thread reply to " + args[0] + "..."};
   }
 
+  if (cmd == "invite" || cmd == "kick" || cmd == "ban" || cmd == "unban") {
+    if (args.empty())
+      return {true, "Usage: /" + cmd + " <@user:server> [reason]"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    std::string reason;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        reason.push_back(' ');
+      reason += args[i];
+    }
+    matrix_room_op_kind op = matrix_room_op_kind::invite_user;
+    if (cmd == "kick")
+      op = matrix_room_op_kind::kick_user;
+    else if (cmd == "ban")
+      op = matrix_room_op_kind::ban_user;
+    else if (cmd == "unban")
+      op = matrix_room_op_kind::unban_user;
+    worker.enqueue(cmd_matrix_room_op{room, op, rt.matrix, args[0], std::move(reason), false,
+                                      rt.proxy});
+    return {true, "Executing Matrix /" + cmd + " for " + args[0] + "..."};
+  }
+
+  if (cmd == "topic" || cmd == "rename") {
+    if (args.empty())
+      return {true, "Usage: /" + cmd + " <text>"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    const auto op =
+        (cmd == "topic") ? matrix_room_op_kind::set_topic : matrix_room_op_kind::set_name;
+    worker.enqueue(cmd_matrix_room_op{room, op, rt.matrix, parsed->args, {}, false, rt.proxy});
+    return {true, "Updating Matrix room " + cmd + "..."};
+  }
+
+  if (cmd == "power") {
+    if (args.size() < 2)
+      return {true, "Usage: /power <@user:server> <level>"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    std::int32_t lvl = 0;
+    auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), lvl);
+    if (ec != std::errc{})
+      return {true, "Invalid power level integer: " + args[1]};
+    core::power_levels pl;
+    if (const auto *rs = chat.find_room(room.value))
+      pl = rs->powers;
+    pl.users.insert_or_assign(args[0], lvl);
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_power_level, rt.matrix,
+                                      args[0], {}, false, rt.proxy, std::move(pl)});
+    return {true, "Setting Matrix power level of " + args[0] + " to " + std::to_string(lvl) + "..."};
+  }
+
   if (cmd == "ecosystem") {
     rt.ensure_cordis_defaults();
     const std::string sub = args.empty() ? "list" : args[0];
@@ -2993,9 +3497,9 @@ struct command_reply {
     return {true, rt.swarm.status_summary()};
   }
 
-  if (cmd == "upload") {
+  if (cmd == "upload" || cmd == "attach") {
     if (args.empty())
-      return {true, "Usage: /upload <workspace_rel_path> [plain]"};
+      return {true, "Usage: /" + cmd + " <workspace_rel_path> [plain]"};
     if (!rt.matrix.connected)
       return {true, "Not logged in to Matrix. Run /login first to upload media."};
     const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[0]);
@@ -3007,8 +3511,15 @@ struct command_reply {
     crypto::byte_vec bytes((std::istreambuf_iterator<char>(ifs)),
                            std::istreambuf_iterator<char>());
     const bool e2ee = !(args.size() >= 2 && args[1] == "plain");
-    worker.enqueue(cmd_matrix_media_upload{room, rt.matrix, resolved->filename().string(),
-                                           "application/octet-stream", std::move(bytes), e2ee,
+    const std::string fname = resolved->filename().string();
+    const std::string mime = proto::matrix::media::guess_mimetype_from_filename(fname);
+    if (cmd == "attach") {
+      worker.enqueue(cmd_matrix_attach_send{room, room, rt.matrix, fname, mime, std::move(bytes),
+                                            e2ee, {}, rt.proxy});
+      return {true, "Attaching & sending " + fname +
+                        (e2ee ? " (EXIF-stripped + E2EE AES-256-CTR)..." : " (plain)...")};
+    }
+    worker.enqueue(cmd_matrix_media_upload{room, rt.matrix, fname, mime, std::move(bytes), e2ee,
                                            rt.proxy});
     return {true, "Uploading " + args[0] + (e2ee ? " (E2EE AES-256-CTR)..." : " (plain)...")};
   }
@@ -3363,6 +3874,44 @@ struct command_reply {
       worker.enqueue(cmd_xmpp_send{room, args[1], std::move(msg), "chat"});
       return {true, "Sent XMPP message stanza to " + args[1]};
     }
+    if (sub == "omemo-publish") {
+      const std::array<std::uint32_t, 1> dev_ids = {rt.xmpp_sess.device_id()};
+      const std::string dl_iq = proto::xmpp::build_omemo_publish_devicelist_iq("om-dl-1", dev_ids);
+      const std::string pub_b64 =
+          crypto::base64_encode(rt.xmpp_sess.omemo_keypair().public_key, false);
+      const std::vector<std::pair<std::uint32_t, std::string>> pks = {{1u, pub_b64}};
+      const std::string b_iq = proto::xmpp::build_omemo_publish_bundle_iq(
+          "om-bd-1", rt.xmpp_sess.device_id(), pub_b64, 1u, pub_b64, "sig", pks);
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, dl_iq});
+        worker.enqueue(cmd_xmpp_raw_send{room, b_iq});
+        return {true, "Published XEP-0384 OMEMO 2 PEP device list & PreKey bundle (device=" +
+                          std::to_string(rt.xmpp_sess.device_id()) + ")."};
+      }
+      return {true, "Built OMEMO 2 PEP bundle IQ (" + std::to_string(dl_iq.size() + b_iq.size()) +
+                        " bytes; connect with /xmpp connect to publish)."};
+    }
+    if (sub == "omemo-send" && args.size() >= 3) {
+      std::string msg;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          msg.push_back(' ');
+        msg += args[i];
+      }
+      auto recs = rt.xmpp_sess.recipients_for_jid(args[1]);
+      if (recs.empty()) {
+        return {true, "No cached OMEMO 2 PEP bundles for " + args[1] +
+                          " (cached=" + std::to_string(rt.xmpp_sess.peer_bundle_count()) + ")."};
+      }
+      const auto stanza = proto::xmpp::build_omemo_multi_recipient_stanza(
+          args[1], "om-multi-1", rt.xmpp_sess.device_id(), recs, msg);
+      if (!stanza)
+        return {true, "Failed to build multi-recipient OMEMO 2 stanza."};
+      if (worker.xmpp_live_connected())
+        worker.enqueue(cmd_xmpp_raw_send{room, *stanza});
+      return {true, "Encrypted OMEMO 2 stanza for " + std::to_string(recs.size()) +
+                        " device(s) of " + args[1] + "."};
+    }
     if (sub == "connect" && args.size() >= 3) {
       proto::xmpp::xmpp_config cfg;
       cfg.bare_jid = args[2].find('@') != std::string::npos ? args[2] : (args[2] + "@" + args[1]);
@@ -3686,6 +4235,28 @@ struct command_reply {
                                                      *rt.e2ee_account, rt.proxy});
       return {true, "Uploading Matrix cross-signing keys (MSK/SSK/USK) and signing own device..."};
     }
+    if (sub == "ssss") {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login or /oidc first."};
+      rt.ensure_e2ee_identity();
+      const std::string action = args.size() >= 2 ? args[1] : "upload";
+      std::string rkey = rt.ssss_recovery_key;
+      if (args.size() >= 3) {
+        rkey.clear();
+        for (std::size_t i = 2; i < args.size(); ++i) {
+          if (i > 2)
+            rkey.push_back(' ');
+          rkey += args[i];
+        }
+      }
+      if (action != "upload" && action != "restore")
+        return {true, "Usage: /e2ee ssss upload|restore [recovery_key]"};
+      const auto sop =
+          (action == "restore") ? ssss_sync_op::restore_secrets : ssss_sync_op::upload_secrets;
+      worker.enqueue(
+          cmd_matrix_ssss_sync{room, sop, rt.matrix, std::move(rkey), rt.cross_signing, rt.proxy});
+      return {true, "Syncing Matrix SSSS account_data (" + action + ")..."};
+    }
     if (sub == "init") {
       rt.e2ee_account.reset();
       rt.cross_signing.reset();
@@ -3696,6 +4267,63 @@ struct command_reply {
     }
     if (sub == "sas") {
       rt.ensure_e2ee_identity();
+      if (args.size() >= 4 && args[1] == "remote") {
+        if (!rt.matrix.connected)
+          return {true, "Not logged in to Matrix. Run /login or /oidc first."};
+        const std::string self_d =
+            rt.matrix.device_id.empty() ? std::string("PCHAT26") : rt.matrix.device_id;
+        const std::string txn =
+            "sas-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        crypto::e2ee::sas_verification_session sess;
+        const std::string start_json =
+            sess.start_as_initiator(txn, rt.matrix.user.value, self_d, args[2], args[3]);
+        rt.active_sas = std::move(sess);
+        rt.active_sas_peer_user = args[2];
+        rt.active_sas_peer_device = args[3];
+        rt.active_sas_remote = true;
+        rt.active_sas_sent_key = false;
+        if (const auto *td = rt.device_trust.find(args[2], args[3]))
+          rt.active_sas_peer_ed25519 = td->ed25519_key;
+        if (auto doc = core::json::parse(start_json); doc && doc->is_object()) {
+          worker.enqueue(cmd_matrix_send_to_device{
+              room, rt.matrix, "m.key.verification.start", args[2], args[3], *doc->as_object(),
+              rt.proxy});
+        }
+        return {true, "Sent remote SAS v1 start to " + args[2] + "/" + args[3] + " (txn=" + txn +
+                          ")."};
+      }
+      if (args.size() >= 2 && args[1] == "confirm") {
+        if (!rt.active_sas)
+          return {true, "No active SAS v1 verification session."};
+        const std::string self_d =
+            rt.matrix.device_id.empty() ? std::string("PCHAT26") : rt.matrix.device_id;
+        if (const auto mac = rt.active_sas->compute_local_mac(rt.e2ee_account->ed25519_b64())) {
+          if (rt.active_sas_remote && rt.matrix.connected) {
+            worker.enqueue(cmd_matrix_send_to_device{
+                room, rt.matrix, "m.key.verification.mac", rt.active_sas_peer_user,
+                rt.active_sas_peer_device,
+                proto::matrix::build_sas_mac_payload(rt.active_sas->transaction_id(), self_d, *mac),
+                rt.proxy});
+          }
+          (void)rt.device_trust.mark_verified(rt.active_sas_peer_user, rt.active_sas_peer_device,
+                                              true, 0);
+          return {true, "Confirmed SAS v1 emojis and sent m.key.verification.mac to " +
+                            rt.active_sas_peer_device + "."};
+        }
+        return {true, "SAS v1 key exchange not complete yet."};
+      }
+      if (args.size() >= 2 && args[1] == "cancel") {
+        if (!rt.active_sas)
+          return {true, "No active SAS v1 verification session."};
+        if (rt.active_sas_remote && rt.matrix.connected) {
+          worker.enqueue(cmd_matrix_send_to_device{
+              room, rt.matrix, "m.key.verification.cancel", rt.active_sas_peer_user,
+              rt.active_sas_peer_device,
+              proto::matrix::build_sas_cancel_payload(rt.active_sas->transaction_id()), rt.proxy});
+        }
+        rt.active_sas.reset();
+        return {true, "Cancelled SAS v1 verification session."};
+      }
       return {true, "SAS v1 preview: " + rt.last_sas_preview};
     }
     if (sub == "qr") {

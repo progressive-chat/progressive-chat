@@ -164,6 +164,9 @@ struct ios_engine {
                               "Synced " + std::to_string(res.rooms_updated) + " room(s), " +
                                   std::to_string(res.events_added) + " event(s) in " +
                                   std::to_string(sy.latency_ms) + "ms.");
+                for (const auto &smsg :
+                     runtime::handle_incoming_sas_events(res.sas_events, sy.reply_room, rt, worker))
+                  append_notice(sy.reply_room, smsg);
               },
               [this](const runtime::ev_matrix_sent &sent) {
                 if (!sent.error.empty())
@@ -285,6 +288,9 @@ struct ios_engine {
                     rt.e2ee_account ? &(*rt.e2ee_account) : nullptr);
                 append_notice(ss.reply_room, "Sliding Sync pos=" + res.pos + " rooms=" +
                                                  std::to_string(res.rooms_updated));
+                for (const auto &smsg :
+                     runtime::handle_incoming_sas_events(res.sas_events, ss.reply_room, rt, worker))
+                  append_notice(ss.reply_room, smsg);
               },
               [this](const runtime::ev_tool_approval_needed &ap) {
                 rt.pending_approval = {true, ap.room, ap.request, ap.preview_detail};
@@ -366,6 +372,17 @@ struct ios_engine {
                 } else {
                   append_notice(kb.reply_room, "Restored " + std::to_string(kb.keys_restored) +
                                                    " Megolm key(s) from backup v" + kb.version);
+                }
+              },
+              [this](const runtime::ev_matrix_ssss_synced &ss) {
+                if (!ss.error.empty()) {
+                  append_notice(ss.reply_room, "SSSS sync error: " + ss.error);
+                } else {
+                  if (ss.restored_xsign)
+                    rt.cross_signing = *ss.restored_xsign;
+                  append_notice(ss.reply_room,
+                                "SSSS synced " + std::to_string(ss.secrets_count) +
+                                    " secret(s) (key=" + ss.key_id + ")");
                 }
               },
           },
