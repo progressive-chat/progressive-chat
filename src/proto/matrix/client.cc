@@ -675,6 +675,15 @@ class sliding_sync_session {
               rs->avatar_mxc = std::string(c->string_at("url", ""));
             } else if (t == "m.room.encryption") {
               rs->encryption = core::encryption_state::unverified;
+            } else if (t == "m.room.join_rules") {
+              if (const std::string_view jr = c->string_at("join_rule", ""); !jr.empty())
+                rs->join_rule = std::string(jr);
+            } else if (t == "m.room.history_visibility") {
+              if (const std::string_view hv = c->string_at("history_visibility", ""); !hv.empty())
+                rs->history_visibility = std::string(hv);
+            } else if (t == "m.room.guest_access") {
+              if (const std::string_view ga = c->string_at("guest_access", ""); !ga.empty())
+                rs->guest_access = std::string(ga);
             } else if (t == "m.room.member") {
               const std::string_view uid = se.string_at("state_key", "");
               const std::string_view mem = c->string_at("membership", "");
@@ -953,6 +962,15 @@ class sliding_sync_session {
             } else if (etype == "m.room.encryption") {
               if (room->encryption == core::encryption_state::none)
                 room->encryption = core::encryption_state::unverified;
+            } else if (etype == "m.room.join_rules") {
+              if (const std::string_view jr = content->string_at("join_rule", ""); !jr.empty())
+                room->join_rule = std::string(jr);
+            } else if (etype == "m.room.history_visibility") {
+              if (const std::string_view hv = content->string_at("history_visibility", ""); !hv.empty())
+                room->history_visibility = std::string(hv);
+            } else if (etype == "m.room.guest_access") {
+              if (const std::string_view ga = content->string_at("guest_access", ""); !ga.empty())
+                room->guest_access = std::string(ga);
             } else if (etype == "m.room.tombstone") {
               room->historical = true;
               room->tombstone_reason =
@@ -3956,6 +3974,129 @@ struct remote_push_rules {
   net::http_request req;
   req.method = "PUT";
   req.url = base + "/_matrix/client/v3/pushrules/global/content/" + net::url_encode(keyword);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 57: Room Security State, MSC2545 Stickers & MSC3488 Location Send
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_set_join_rule_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view join_rule) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("join_rule", json::value(std::string(join_rule)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/state/m.room.join_rules/";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_set_history_visibility_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view visibility) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("history_visibility", json::value(std::string(visibility)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/state/m.room.history_visibility/";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_set_guest_access_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view guest_access) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("guest_access", json::value(std::string(guest_access)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/state/m.room.guest_access/";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_sticker_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view body_desc, std::string_view mxc_url,
+    std::int32_t width = 256, std::int32_t height = 256,
+    std::string_view mimetype = "image/png") {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object info;
+  info.insert_or_assign("w", json::value(static_cast<std::int64_t>(width)));
+  info.insert_or_assign("h", json::value(static_cast<std::int64_t>(height)));
+  info.insert_or_assign("mimetype", json::value(std::string(mimetype)));
+  json::object body;
+  body.insert_or_assign("body", json::value(std::string(body_desc)));
+  body.insert_or_assign("url", json::value(std::string(mxc_url)));
+  body.insert_or_assign("info", json::value(std::move(info)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.sticker/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_location_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, double latitude, double longitude, std::string_view label = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  auto fmt_coord = [](double v) {
+    const bool neg = v < 0.0;
+    const double av = neg ? -v : v;
+    const std::uint64_t micro = static_cast<std::uint64_t>(av * 1'000'000.0 + 0.5);
+    std::string frac = std::to_string(micro % 1'000'000u);
+    while (frac.size() < 6u)
+      frac.insert(frac.begin(), '0');
+    return std::string(neg && micro > 0u ? "-" : "") + std::to_string(micro / 1'000'000u) + "." +
+           frac;
+  };
+  const std::string geo = "geo:" + fmt_coord(latitude) + "," + fmt_coord(longitude);
+  const std::string desc = label.empty() ? geo : std::string(label);
+  json::object mloc;
+  mloc.insert_or_assign("uri", json::value(geo));
+  mloc.insert_or_assign("description", json::value(desc));
+  json::object masset;
+  masset.insert_or_assign("type", json::value("m.self"));
+  json::object body;
+  body.insert_or_assign("msgtype", json::value("m.location"));
+  body.insert_or_assign("body", json::value(desc + " (" + geo + ")"));
+  body.insert_or_assign("geo_uri", json::value(geo));
+  body.insert_or_assign("m.location", json::value(std::move(mloc)));
+  body.insert_or_assign("m.asset", json::value(std::move(masset)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.message/" + net::url_encode(txn_id);
   req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = json::dump_canonical(json::value(std::move(body)));

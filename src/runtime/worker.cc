@@ -472,6 +472,11 @@ enum class matrix_room_op_kind : std::uint8_t {
   get_user_profile = 46,
   sync_push_rules_pull = 47,
   sync_push_rules_push = 48,
+  set_join_rule = 49,
+  set_history_visibility = 50,
+  set_guest_access = 51,
+  send_sticker = 52,
+  send_location = 53,
 };
 
 struct cmd_matrix_room_op {
@@ -1197,6 +1202,28 @@ class live_worker {
                                ", keywords=" + std::to_string(pushed_kw) + ")",
                            false});
       return;
+    } else if (c.op == matrix_room_op_kind::set_join_rule) {
+      req = proto::matrix::build_set_join_rule_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1);
+    } else if (c.op == matrix_room_op_kind::set_history_visibility) {
+      req = proto::matrix::build_set_history_visibility_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1);
+    } else if (c.op == matrix_room_op_kind::set_guest_access) {
+      req = proto::matrix::build_set_guest_access_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1);
+    } else if (c.op == matrix_room_op_kind::send_sticker) {
+      const std::string txn =
+          "stk-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      req = proto::matrix::build_sticker_message_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, txn, c.arg2, c.arg1);
+    } else if (c.op == matrix_room_op_kind::send_location) {
+      const std::string txn =
+          "loc-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      const double lat = std::strtod(c.arg1.c_str(), nullptr);
+      const double lon = std::strtod(c.arg2.c_str(), nullptr);
+      const std::string lbl = c.extra_args.empty() ? std::string{} : c.extra_args.front();
+      req = proto::matrix::build_location_message_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, txn, lat, lon, lbl);
     }
 
     const net::http_response resp =
@@ -1395,6 +1422,27 @@ class live_worker {
                         std::string(pr.dnd_master ? "ON" : "OFF") +
                         ", keywords=" + std::to_string(pr.keywords.size()) + ")";
       push_event(ev_notice{c.reply_room, std::move(out), false, {}, {}, {}, {}, std::move(pr)});
+    } else if (c.op == matrix_room_op_kind::set_join_rule) {
+      push_event(ev_notice{c.reply_room,
+                           "Updated m.room.join_rules to '" + c.arg1 + "'", false});
+    } else if (c.op == matrix_room_op_kind::set_history_visibility) {
+      push_event(ev_notice{c.reply_room,
+                           "Updated m.room.history_visibility to '" + c.arg1 + "'", false});
+    } else if (c.op == matrix_room_op_kind::set_guest_access) {
+      push_event(ev_notice{c.reply_room,
+                           "Updated m.room.guest_access to '" + c.arg1 + "'", false});
+    } else if (c.op == matrix_room_op_kind::send_sticker) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Sent MSC2545 sticker '" + c.arg2 + "'" +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::send_location) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Sent MSC3488 location geo:" + c.arg1 + "," + c.arg2 +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3180,6 +3228,7 @@ struct runtime_state {
   agent::agent_session_config agent_cfg{};
   agent::client::token_usage_ledger usage{};
   agent::client::provider_preset_registry presets{};
+  agent::client::prompt_template_registry templates{};
   std::string custom_system_prompt{};
   std::vector<proto::matrix::matrix_device_info> matrix_devices{};
   store::outbox_queue outbox{};
@@ -3364,6 +3413,7 @@ struct runtime_state {
     s.ai_presets_json = presets.serialize_json();
     s.usage_ledger_json = usage.serialize_json();
     s.custom_system_prompt = custom_system_prompt;
+    s.prompt_templates_json = templates.serialize_json();
     return s;
   }
 
@@ -3433,6 +3483,8 @@ struct runtime_state {
     if (!s.usage_ledger_json.empty())
       (void)usage.restore_json(s.usage_ledger_json);
     custom_system_prompt = s.custom_system_prompt;
+    if (!s.prompt_templates_json.empty())
+      (void)templates.restore_json(s.prompt_templates_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -3658,6 +3710,8 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(custom_system_prompt.size())));
     root.insert_or_assign("budget_exceeded",
                           core::json::value(usage.budget_exceeded(provider.model_id)));
+    root.insert_or_assign("prompt_templates",
+                          core::json::value(static_cast<std::int64_t>(templates.size())));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -3966,7 +4020,7 @@ struct command_reply {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
             "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss | /trust list|observe|verify|blacklist | "
-            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | "
+            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
@@ -3984,7 +4038,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /room-info | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -4971,6 +5025,263 @@ struct command_reply {
         rt.matrix, args[0], std::move(reason), false, rt.proxy});
     return {true, std::string(approve ? "Approving knock (inviting " : "Denying knock (kicking ") +
                       args[0] + ")..."};
+  }
+
+  if (cmd == "join-rule") {
+    if (args.empty()) {
+      const auto *rs = chat.find_room(room.value);
+      return {true, "Usage: /join-rule <public|invite|knock|restricted|knock_restricted> (current=" +
+                        (rs ? rs->join_rule : std::string("unknown")) + ")"};
+    }
+    const std::string &rule = args[0];
+    if (rule != "public" && rule != "invite" && rule != "knock" && rule != "restricted" &&
+        rule != "knock_restricted") {
+      return {true, "Invalid Matrix join_rule: " + rule +
+                        " (expected public|invite|knock|restricted|knock_restricted)"};
+    }
+    if (auto *rs = chat.find_room(room.value))
+      rs->join_rule = rule;
+    if (!rt.matrix.connected)
+      return {true, "Updated local m.room.join_rules to '" + rule + "'."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_join_rule, rt.matrix, rule, {},
+                                      false, rt.proxy});
+    return {true, "Updating Matrix m.room.join_rules to '" + rule + "'..."};
+  }
+
+  if (cmd == "history-vis") {
+    if (args.empty()) {
+      const auto *rs = chat.find_room(room.value);
+      return {true, "Usage: /history-vis <shared|invited|joined|world_readable> (current=" +
+                        (rs ? rs->history_visibility : std::string("unknown")) + ")"};
+    }
+    const std::string &vis = args[0];
+    if (vis != "shared" && vis != "invited" && vis != "joined" && vis != "world_readable") {
+      return {true, "Invalid Matrix history_visibility: " + vis +
+                        " (expected shared|invited|joined|world_readable)"};
+    }
+    if (auto *rs = chat.find_room(room.value))
+      rs->history_visibility = vis;
+    if (!rt.matrix.connected)
+      return {true, "Updated local m.room.history_visibility to '" + vis + "'."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_history_visibility, rt.matrix,
+                                      vis, {}, false, rt.proxy});
+    return {true, "Updating Matrix m.room.history_visibility to '" + vis + "'..."};
+  }
+
+  if (cmd == "room-info") {
+    const auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "Room not found: " + room.value};
+    const char *enc = (rs->encryption == core::encryption_state::none) ? "plain" : "E2EE";
+    return {true, "RoomInfo [" + rs->id.value + "] name='" + rs->name + "' enc=" + enc +
+                      " join_rule=" + rs->join_rule + " history=" + rs->history_visibility +
+                      " guest=" + rs->guest_access +
+                      " members=" + std::to_string(rs->members.size()) +
+                      " pins=" + std::to_string(rs->pinned_events.size()) +
+                      " knocks=" + std::to_string(rs->pending_knocks.size())};
+  }
+
+  if (cmd == "sticker") {
+    if (args.empty())
+      return {true, "Usage: /sticker <shortcode_or_mxc://...> [description...]"};
+    std::string mxc;
+    if (args[0].starts_with("mxc://")) {
+      mxc = args[0];
+    } else {
+      std::string key = args[0];
+      if (key.size() >= 2 && key.front() == ':' && key.back() == ':')
+        key = key.substr(1, key.size() - 2);
+      if (auto it = rt.custom_emoji_shortcodes.find(key); it != rt.custom_emoji_shortcodes.end())
+        mxc = it->second;
+      else
+        return {true, "Unknown MSC2545 sticker shortcode '" + args[0] +
+                          "'. Register with /emoji add <code> <mxc://...> or pass an mxc:// URI."};
+    }
+    std::string desc;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        desc.push_back(' ');
+      desc += args[i];
+    }
+    if (desc.empty())
+      desc = args[0];
+    core::timeline_event ev;
+    ev.id = core::event_id{"$stk-" + std::to_string(rt.current_round++)};
+    ev.room = room;
+    ev.sender = rt.matrix.connected ? rt.matrix.user : core::user_id{"@anton:progressive.chat"};
+    ev.sender_display_name = "You";
+    ev.kind = core::message_kind::media;
+    ev.body = "[Sticker] " + desc;
+    ev.outgoing = true;
+    ev.attachment = core::media_attachment{mxc, desc, "image/png", {}, 256u, 256u, 0u, 0u, {},
+                                           false, {}};
+    chat.append_event(std::move(ev));
+    if (!rt.matrix.connected)
+      return {true, "Sent local MSC2545 sticker '" + desc + "' (" + mxc + ")."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_sticker, rt.matrix, mxc, desc,
+                                      false, rt.proxy});
+    return {true, "Sending MSC2545 sticker '" + desc + "' (" + mxc + ")..."};
+  }
+
+  if (cmd == "location") {
+    if (args.size() < 2)
+      return {true, "Usage: /location <lat> <lon> [label...]"};
+    auto parse_deg = [](const std::string &s, double lo, double hi, double &out) -> bool {
+      if (s.empty())
+        return false;
+      char *endp = nullptr;
+      const double v = std::strtod(s.c_str(), &endp);
+      if (endp == s.c_str() || *endp != '\0' || !std::isfinite(v) || v < lo || v > hi)
+        return false;
+      out = v;
+      return true;
+    };
+    double lat = 0.0;
+    double lon = 0.0;
+    if (!parse_deg(args[0], -90.0, 90.0, lat) || !parse_deg(args[1], -180.0, 180.0, lon))
+      return {true, "Invalid coordinates (expected lat in [-90,90], lon in [-180,180])."};
+    auto fmt_deg = [](double v) {
+      const bool neg = v < 0.0;
+      const double av = neg ? -v : v;
+      const std::uint64_t micro = static_cast<std::uint64_t>(av * 1'000'000.0 + 0.5);
+      std::string frac = std::to_string(micro % 1'000'000u);
+      while (frac.size() < 6u)
+        frac.insert(frac.begin(), '0');
+      return std::string(neg && micro > 0u ? "-" : "") + std::to_string(micro / 1'000'000u) + "." +
+             frac;
+    };
+    const std::string lat_s = fmt_deg(lat);
+    const std::string lon_s = fmt_deg(lon);
+    std::string label;
+    for (std::size_t i = 2; i < args.size(); ++i) {
+      if (i > 2)
+        label.push_back(' ');
+      label += args[i];
+    }
+    const std::string geo = "geo:" + lat_s + "," + lon_s;
+    core::timeline_event ev;
+    ev.id = core::event_id{"$loc-" + std::to_string(rt.current_round++)};
+    ev.room = room;
+    ev.sender = rt.matrix.connected ? rt.matrix.user : core::user_id{"@anton:progressive.chat"};
+    ev.sender_display_name = "You";
+    ev.kind = core::message_kind::location;
+    ev.body = label.empty() ? geo : (label + " (" + geo + ")");
+    ev.outgoing = true;
+    chat.append_event(std::move(ev));
+    if (!rt.matrix.connected)
+      return {true, "Shared local MSC3488 location " + geo +
+                        (label.empty() ? std::string{} : (" [" + label + "]")) + "."};
+    std::vector<std::string> extras;
+    if (!label.empty())
+      extras.push_back(label);
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_location, rt.matrix, lat_s,
+                                      lon_s, false, rt.proxy, {}, std::move(extras)});
+    return {true, "Sending MSC3488 location " + geo + "..."};
+  }
+
+  if (cmd == "action") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "run" && args.size() >= 2) {
+      const auto act = agent::workspace::load_project_action(rt.executor.workspace(), args[1]);
+      if (!act)
+        return {true, "Project action not found in agent-base/actions/: " + args[1]};
+      std::string prompt = act->content;
+      if (args.size() >= 3) {
+        prompt += "\n\nAdditional input: ";
+        for (std::size_t i = 2; i < args.size(); ++i) {
+          if (i > 2)
+            prompt.push_back(' ');
+          prompt += args[i];
+        }
+      }
+      if (rt.provider.kind != ai_provider_kind::none) {
+        std::string blocked;
+        if (!rt.can_dispatch_agent_prompt(blocked))
+          return {true, std::move(blocked)};
+        const std::string rid = "$act-" + std::to_string(rt.current_round++);
+        core::timeline_event ev;
+        ev.id = core::event_id{rid};
+        ev.room = room;
+        ev.sender = core::user_id{"agent:" + rt.agent_cfg.model_id};
+        ev.sender_display_name = "Agent";
+        ev.kind = core::message_kind::agent_response;
+        ev.body = "Running action '" + act->name + "'...";
+        chat.append_event(std::move(ev));
+        std::vector<agent::wire::chat_turn> turns = {{"user", prompt, {}, {}}};
+        worker.enqueue(cmd_agent_prompt{
+            room, rid, rt.provider, rt.agent_cfg, std::move(turns), rt.proxy,
+            rt.executor.workspace(), true, false, rt.mcp_servers, rt.lsp_servers,
+            rt.build_failover_providers(), rt.custom_system_prompt});
+        return {true, "Dispatched project action '" + act->name + "' to " +
+                          std::string(provider_name(rt.provider.kind)) + "."};
+      }
+      const std::string preview =
+          prompt.size() > 360u ? (prompt.substr(0, 357u) + "...") : prompt;
+      return {true, "Loaded project action '" + act->name + "' (" +
+                        act->path.filename().string() + "):\n" + preview};
+    }
+    const auto actions = agent::workspace::list_project_actions(rt.executor.workspace());
+    if (actions.empty()) {
+      return {true, "No project actions found in agent-base/actions/ (run /workspace init first)."};
+    }
+    std::string out = "Project actions (" + std::to_string(actions.size()) + "):";
+    for (const auto &a : actions) {
+      out += " " + a.name + (a.summary.empty() ? std::string{} : ("(" + a.summary + ")"));
+    }
+    return {true, out};
+  }
+
+  if (cmd == "template") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "save" && args.size() >= 3) {
+      std::string body;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          body.push_back(' ');
+        body += args[i];
+      }
+      rt.templates.upsert(args[1], body);
+      return {true, "Saved prompt template '" + args[1] + "' (" + std::to_string(body.size()) +
+                        " chars)."};
+    }
+    if ((sub == "delete" || sub == "remove") && args.size() >= 2) {
+      const bool ok = rt.templates.remove(args[1]);
+      return {true, ok ? ("Deleted prompt template '" + args[1] + "'.")
+                       : ("Prompt template not found: " + args[1])};
+    }
+    if (sub == "run" && args.size() >= 2) {
+      std::string input;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          input.push_back(' ');
+        input += args[i];
+      }
+      const auto rendered = rt.templates.render(args[1], input);
+      if (!rendered)
+        return {true, "Prompt template not found: " + args[1]};
+      if (rt.provider.kind != ai_provider_kind::none) {
+        std::string blocked;
+        if (!rt.can_dispatch_agent_prompt(blocked))
+          return {true, std::move(blocked)};
+        const std::string rid = "$tpl-" + std::to_string(rt.current_round++);
+        core::timeline_event ev;
+        ev.id = core::event_id{rid};
+        ev.room = room;
+        ev.sender = core::user_id{"agent:" + rt.agent_cfg.model_id};
+        ev.sender_display_name = "Agent";
+        ev.kind = core::message_kind::agent_response;
+        ev.body = "Streaming response...";
+        chat.append_event(std::move(ev));
+        std::vector<agent::wire::chat_turn> turns = {{"user", *rendered, {}, {}}};
+        worker.enqueue(cmd_agent_prompt{
+            room, rid, rt.provider, rt.agent_cfg, std::move(turns), rt.proxy,
+            rt.executor.workspace(), true, false, rt.mcp_servers, rt.lsp_servers,
+            rt.build_failover_providers(), rt.custom_system_prompt});
+        return {true, "Dispatched prompt template '" + args[1] + "' -> " + *rendered};
+      }
+      return {true, "Rendered template '" + args[1] + "': " + *rendered};
+    }
+    return {true, rt.templates.summary()};
   }
 
   if (cmd == "emoji") {

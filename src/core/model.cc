@@ -188,6 +188,9 @@ struct room_summary {
   bool historical = false;          // Retained read-only room after kick/ban/leave/tombstone
   std::string tombstone_reason;     // Matrix m.room.tombstone body
   std::optional<room_id> replacement_room;  // Matrix m.room.tombstone replacement_room
+  std::string join_rule = "invite";           // Matrix m.room.join_rules
+  std::string history_visibility = "shared";  // Matrix m.room.history_visibility
+  std::string guest_access = "forbidden";     // Matrix m.room.guest_access
   encryption_state encryption = encryption_state::none;
   notification_level notifications = notification_level::all_messages;
   std::vector<space_id> parent_spaces;

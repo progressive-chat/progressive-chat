@@ -81,6 +81,8 @@ struct ios_engine {
   std::string devices_json_cache;
   std::string presets_json_cache;
   std::string budget_cache;
+  std::string room_info_json_cache;
+  std::string templates_json_cache;
 
   void init() {
     if (initialized)
@@ -1152,6 +1154,36 @@ const char *pchat_ios_budget_status(void) {
   auto &e = eng();
   e.budget_cache = e.rt.usage.budget_status(e.rt.provider.model_id);
   return e.budget_cache.c_str();
+}
+
+const char *pchat_ios_room_info_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  const core::room_summary *rs =
+      e.store.active_room ? e.store.find_room(e.store.active_room->value) : nullptr;
+  if (rs) {
+    root.insert_or_assign("room_id", core::json::value(rs->id.value));
+    root.insert_or_assign("name", core::json::value(rs->name));
+    root.insert_or_assign("join_rule", core::json::value(rs->join_rule));
+    root.insert_or_assign("history_visibility", core::json::value(rs->history_visibility));
+    root.insert_or_assign("guest_access", core::json::value(rs->guest_access));
+    root.insert_or_assign("encrypted",
+                          core::json::value(rs->encryption != core::encryption_state::none));
+    root.insert_or_assign("members",
+                          core::json::value(static_cast<std::int64_t>(rs->members.size())));
+    root.insert_or_assign("pins",
+                          core::json::value(static_cast<std::int64_t>(rs->pinned_events.size())));
+    root.insert_or_assign("knocks",
+                          core::json::value(static_cast<std::int64_t>(rs->pending_knocks.size())));
+  }
+  e.room_info_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.room_info_json_cache.c_str();
+}
+
+const char *pchat_ios_templates_json(void) {
+  auto &e = eng();
+  e.templates_json_cache = e.rt.templates.serialize_json();
+  return e.templates_json_cache.c_str();
 }
 
 }  // extern "C"
