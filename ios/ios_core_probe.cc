@@ -29,6 +29,8 @@ import pchat.applets.browser;
 import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.agent.client;
+import pchat.agent.protocols;
+import pchat.agent.executor;
 import pchat.agent.remote;
 import pchat.runtime.worker;
 import pchat.wm.layout;
@@ -147,8 +149,10 @@ struct ios_engine {
                   return;
                 }
                 rt.sync_stats.record_latency(sy.latency_ms);
+                rt.ensure_e2ee_identity();
                 const auto res = proto::matrix::ingest_sync_response(
-                    store, sy.account, sy.self_user_id, sy.raw_json, &rt.sync_stats, &rt.megolm);
+                    store, sy.account, sy.self_user_id, sy.raw_json, &rt.sync_stats, &rt.megolm,
+                    rt.e2ee_account ? &(*rt.e2ee_account) : nullptr);
                 if (res.ok && !res.next_batch.empty())
                   rt.matrix.since_token = res.next_batch;
                 rt.refresh_banner();
@@ -216,8 +220,14 @@ struct ios_engine {
                   append_notice(xs.reply_room, "XMPP connect error: " + xs.error);
                   return;
                 }
-                append_notice(xs.reply_room, "XMPP " + xs.domain + ": received " +
-                                                 std::to_string(xs.stanzas.size()) + " frame(s).");
+                std::size_t ingested = 0;
+                for (const auto &st : xs.stanzas)
+                  if (rt.xmpp_sess.ingest_xml(st, store, 0))
+                    ++ingested;
+                if (ingested == 0) {
+                  append_notice(xs.reply_room, "XMPP " + xs.domain + ": received " +
+                                                   std::to_string(xs.stanzas.size()) + " frame(s).");
+                }
               },
               [this](const runtime::ev_rtc_focus &rf) {
                 if (!rf.error.empty()) {
@@ -265,8 +275,10 @@ struct ios_engine {
                   append_notice(ss.reply_room, "Sliding Sync error: " + ss.error);
                   return;
                 }
-                const auto res = rt.sliding_sync.ingest(store, ss.account, ss.self_user_id,
-                                                        ss.raw_json, &rt.sync_stats, &rt.megolm);
+                rt.ensure_e2ee_identity();
+                const auto res = rt.sliding_sync.ingest(
+                    store, ss.account, ss.self_user_id, ss.raw_json, &rt.sync_stats, &rt.megolm,
+                    rt.e2ee_account ? &(*rt.e2ee_account) : nullptr);
                 append_notice(ss.reply_room, "Sliding Sync pos=" + res.pos + " rooms=" +
                                                  std::to_string(res.rooms_updated));
               },
@@ -317,9 +329,23 @@ struct ios_engine {
                                   std::to_string(md.width) + "x" + std::to_string(md.height) +
                                   ")");
               },
+              [this](const runtime::ev_workspace_run_chunk &ch) {
+                rt.executor.terminal().feed(ch.chunk);
+              },
               [this](const runtime::ev_workspace_run_done &wr) {
                 append_notice(wr.reply_room,
                               "Run '" + wr.command_line + "' exit=" + std::to_string(wr.exit_code));
+              },
+              [this](const runtime::ev_matrix_e2ee_key_shared &ks) {
+                if (!ks.updated_trust_json.empty())
+                  (void)rt.device_trust.load_json(ks.updated_trust_json);
+                if (!ks.error.empty())
+                  append_notice(ks.reply_room, "E2EE share error: " + ks.error);
+                else
+                  append_notice(ks.reply_room,
+                                "E2EE key shared to " + std::to_string(ks.shared_devices) +
+                                    " device(s) (mitm_blocked=" + std::to_string(ks.mitm_blocked) +
+                                    ")");
               },
           },
           ev);

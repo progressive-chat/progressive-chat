@@ -17,7 +17,9 @@ module;
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <signal.h>
 #include <stdlib.h>
+#include <sys/select.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -236,6 +238,7 @@ struct scaffold_result {
 struct process_output {
   int exit_code = -1;
   std::string output;
+  bool terminated = false;
 };
 
 // Build a PATH string with `<project>/toolchain/bin` prepended (deduplicated, OS-native separator).
@@ -257,17 +260,21 @@ struct process_output {
   return tc_bin + kSep + std::string(existing_path);
 }
 
-// Direct argv subprocess runner with optional working directory & prepended PATH entry
-// (zero shell interpolation / zero command injection; thread-safe child env mutation).
-[[nodiscard]] inline process_output run_argv_in_env(
-    const std::vector<std::string> &argv, const std::filesystem::path &cwd = {},
-    const std::filesystem::path &extra_path_prefix = {}) {
+// Streaming direct argv subprocess runner with live chunk callback and atomic cancellation
+// (zero shell interpolation; thread-safe child working directory & PATH prefix).
+[[nodiscard]] inline process_output run_argv_streaming(
+    const std::vector<std::string> &argv, const std::filesystem::path &cwd,
+    const std::filesystem::path &extra_path_prefix,
+    std::function<void(std::string_view)> on_chunk = {},
+    const std::atomic<bool> *cancel_flag = nullptr) {
   process_output res;
   if (argv.empty())
     return res;
 #if defined(__EMSCRIPTEN__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
   (void)cwd;
   (void)extra_path_prefix;
+  (void)on_chunk;
+  (void)cancel_flag;
   res.output = "subprocess disabled on iOS/WebAssembly";
   return res;
 #elif defined(_WIN32)
@@ -372,16 +379,47 @@ struct process_output {
     return res;
   }
   char buf[2048];
-  DWORD got = 0;
-  while (::ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got > 0)
-    res.output.append(buf, got);
+  for (;;) {
+    DWORD avail = 0;
+    const BOOL peek_ok = ::PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr);
+    if (peek_ok && avail > 0) {
+      DWORD got = 0;
+      const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+      if (::ReadFile(rd, buf, to_read, &got, nullptr) && got > 0) {
+        const std::string_view chunk(buf, got);
+        res.output.append(chunk);
+        if (on_chunk)
+          on_chunk(chunk);
+      }
+      continue;
+    }
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+      ::TerminateProcess(pi.hProcess, 137);
+      res.terminated = true;
+      break;
+    }
+    if (!peek_ok || ::WaitForSingleObject(pi.hProcess, 40) == WAIT_OBJECT_0) {
+      DWORD rem = 0;
+      while (::PeekNamedPipe(rd, nullptr, 0, nullptr, &rem, nullptr) && rem > 0) {
+        DWORD got = 0;
+        const DWORD to_read = std::min<DWORD>(rem, static_cast<DWORD>(sizeof(buf)));
+        if (!::ReadFile(rd, buf, to_read, &got, nullptr) || got == 0)
+          break;
+        const std::string_view chunk(buf, got);
+        res.output.append(chunk);
+        if (on_chunk)
+          on_chunk(chunk);
+      }
+      break;
+    }
+  }
   ::CloseHandle(rd);
-  ::WaitForSingleObject(pi.hProcess, 15000);
+  ::WaitForSingleObject(pi.hProcess, 2000);
   DWORD code = 1;
   ::GetExitCodeProcess(pi.hProcess, &code);
   ::CloseHandle(pi.hThread);
   ::CloseHandle(pi.hProcess);
-  res.exit_code = static_cast<int>(code);
+  res.exit_code = res.terminated ? -15 : static_cast<int>(code);
   return res;
 #else
   int fds[2]{-1, -1};
@@ -419,28 +457,71 @@ struct process_output {
   ::close(fds[1]);
   char buf[2048];
   for (;;) {
-    const ssize_t n = ::read(fds[0], buf, sizeof(buf));
-    if (n <= 0)
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+      (void)::kill(pid, SIGTERM);
+      res.terminated = true;
       break;
-    res.output.append(buf, static_cast<std::size_t>(n));
+    }
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fds[0], &rfds);
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 80'000;
+    const int ready = ::select(fds[0] + 1, &rfds, nullptr, nullptr, &tv);
+    if (ready > 0) {
+      const ssize_t n = ::read(fds[0], buf, sizeof(buf));
+      if (n <= 0)
+        break;
+      const std::string_view chunk(buf, static_cast<std::size_t>(n));
+      res.output.append(chunk);
+      if (on_chunk)
+        on_chunk(chunk);
+    } else if (ready < 0) {
+      break;
+    }
   }
   ::close(fds[0]);
   int status = 0;
+  if (res.terminated) {
+    bool reaped = false;
+    for (int i = 0; i < 10; ++i) {
+      if (::waitpid(pid, &status, WNOHANG) == pid) {
+        reaped = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!reaped) {
+      (void)::kill(pid, SIGKILL);
+      (void)::waitpid(pid, &status, 0);
+    }
+    res.exit_code = -15;
+    return res;
+  }
   (void)::waitpid(pid, &status, 0);
   res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   return res;
 #endif
 }
 
-// Direct argv subprocess runner (zero shell interpolation / zero command injection).
-[[nodiscard]] inline process_output run_argv_capture(const std::vector<std::string> &argv) {
-  return run_argv_in_env(argv);
+// Direct argv subprocess runner with optional working directory & prepended PATH entry.
+[[nodiscard]] inline process_output run_argv_in_env(
+    const std::vector<std::string> &argv, const std::filesystem::path &cwd = {},
+    const std::filesystem::path &extra_path_prefix = {}) {
+  return run_argv_streaming(argv, cwd, extra_path_prefix);
 }
 
-// Execute a command inside `<project>/repo/` with `<project>/toolchain/bin` prepended to PATH
-// (Issue #51: isolated per-project toolchains without polluting the host OS).
-[[nodiscard]] inline process_output run_in_project_toolchain(
-    const std::filesystem::path &project_root, const std::vector<std::string> &argv) {
+// Direct argv subprocess runner (zero shell interpolation / zero command injection).
+[[nodiscard]] inline process_output run_argv_capture(const std::vector<std::string> &argv) {
+  return run_argv_streaming(argv, {}, {});
+}
+
+// Streaming variant of `run_in_project_toolchain` with live output chunks & cancellation.
+[[nodiscard]] inline process_output run_in_project_toolchain_streaming(
+    const std::filesystem::path &project_root, const std::vector<std::string> &argv,
+    std::function<void(std::string_view)> on_chunk = {},
+    const std::atomic<bool> *cancel_flag = nullptr) {
   const auto env = project_envelope::from_root(project_root);
   std::error_code ec;
   const std::filesystem::path cwd =
@@ -448,7 +529,14 @@ struct process_output {
   const std::filesystem::path tc_bin = env.toolchain_dir / "bin";
   const std::filesystem::path prefix =
       std::filesystem::is_directory(tc_bin, ec) ? tc_bin : std::filesystem::path{};
-  return run_argv_in_env(argv, cwd, prefix);
+  return run_argv_streaming(argv, cwd, prefix, std::move(on_chunk), cancel_flag);
+}
+
+// Execute a command inside `<project>/repo/` with `<project>/toolchain/bin` prepended to PATH
+// (Issue #51: isolated per-project toolchains without polluting the host OS).
+[[nodiscard]] inline process_output run_in_project_toolchain(
+    const std::filesystem::path &project_root, const std::vector<std::string> &argv) {
+  return run_in_project_toolchain_streaming(project_root, argv);
 }
 
 struct worktree_handle {

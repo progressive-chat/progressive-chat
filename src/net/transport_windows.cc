@@ -289,6 +289,26 @@ class stream_socket {
     }
   }
 
+  [[nodiscard]] bool set_read_timeout(std::int32_t timeout_ms) noexcept {
+    if (!open_)
+      return false;
+    const DWORD tv = static_cast<DWORD>(std::max(timeout_ms, 1));
+    return ::setsockopt(static_cast<SOCKET>(sock_), SOL_SOCKET, SO_RCVTIMEO,
+                        reinterpret_cast<const char *>(&tv), sizeof(tv)) == 0;
+  }
+
+  [[nodiscard]] bool wait_readable(std::int32_t timeout_ms) noexcept {
+    if (!open_)
+      return false;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(static_cast<SOCKET>(sock_), &rfds);
+    timeval tv{};
+    tv.tv_sec = std::max(timeout_ms, 0) / 1000;
+    tv.tv_usec = (std::max(timeout_ms, 0) % 1000) * 1000;
+    return ::select(0, &rfds, nullptr, nullptr, &tv) > 0;
+  }
+
   [[nodiscard]] bool is_open() const noexcept { return open_; }
   [[nodiscard]] bool is_tls() const noexcept { return false; }
   [[nodiscard]] const std::string &last_error() const noexcept { return last_error_; }

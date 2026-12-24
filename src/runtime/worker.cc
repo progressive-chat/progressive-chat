@@ -203,6 +203,17 @@ struct cmd_irc_connect {
   core::room_id reply_room;
   proto::irc::irc_config config;
   net::proxy_config proxy;
+  bool persistent = false;
+};
+
+struct cmd_irc_send {
+  core::room_id reply_room;
+  std::string target;
+  std::string text;
+};
+
+struct cmd_irc_disconnect {
+  core::room_id reply_room;
 };
 
 struct cmd_xmpp_connect {
@@ -211,6 +222,40 @@ struct cmd_xmpp_connect {
   std::string host;
   std::uint16_t port = 5222;
   bool direct_tls = false;
+  net::proxy_config proxy;
+  bool persistent = false;
+};
+
+struct cmd_xmpp_send {
+  core::room_id reply_room;
+  std::string to_jid;
+  std::string body;
+  std::string msg_type = "chat";
+};
+
+struct cmd_xmpp_disconnect {
+  core::room_id reply_room;
+};
+
+struct cmd_matrix_keys_upload {
+  core::room_id reply_room;
+  matrix_session session;
+  std::string user_id;
+  std::string device_id;
+  crypto::olm::olm_account account;
+  std::map<std::string, std::string> one_time_keys;
+  net::proxy_config proxy;
+};
+
+struct cmd_matrix_share_room_key {
+  core::room_id reply_room;
+  core::room_id room;
+  matrix_session session;
+  crypto::olm::olm_account sender_account;
+  std::string room_session_key_b64;
+  std::vector<std::string> member_user_ids;
+  std::string existing_trust_json;
+  bool strict_verified_only = false;
   net::proxy_config proxy;
 };
 
@@ -303,13 +348,15 @@ struct cmd_matrix_room_op {
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_oidc_exchange,
                                     cmd_matrix_oidc_refresh, cmd_matrix_history,
-                                    cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
-                                    cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
-                                    cmd_codeserver_probe, cmd_radio_stream_probe,
+                                    cmd_radio_search, cmd_irc_connect, cmd_irc_send,
+                                    cmd_irc_disconnect, cmd_xmpp_connect, cmd_xmpp_send,
+                                    cmd_xmpp_disconnect, cmd_matrix_rtc_join, cmd_browser_fetch,
+                                    cmd_ssh_probe, cmd_codeserver_probe, cmd_radio_stream_probe,
                                     cmd_matrix_sliding_sync, cmd_matrix_media_upload,
                                     cmd_matrix_media_download, cmd_stdio_probe, cmd_ssh_exec,
                                     cmd_discover_local_models, cmd_matrix_room_op,
-                                    cmd_workspace_run>;
+                                    cmd_workspace_run, cmd_matrix_keys_upload,
+                                    cmd_matrix_share_room_key>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -488,11 +535,27 @@ struct ev_matrix_media_downloaded {
   std::string error;
 };
 
+struct ev_workspace_run_chunk {
+  core::room_id reply_room;
+  std::string chunk;
+};
+
 struct ev_workspace_run_done {
   core::room_id reply_room;
   std::string command_line;
   int exit_code = -1;
   std::string output;
+  bool terminated = false;
+};
+
+struct ev_matrix_e2ee_key_shared {
+  core::room_id reply_room;
+  core::room_id room;
+  std::size_t shared_devices = 0;
+  std::size_t blocked_devices = 0;
+  std::size_t mitm_blocked = 0;
+  std::string updated_trust_json;
+  std::string error;
 };
 
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
@@ -503,7 +566,8 @@ using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_sync
                                   ev_matrix_sliding_synced, ev_tool_approval_needed,
                                   ev_matrix_media_uploaded, ev_matrix_oidc_ready,
                                   ev_matrix_token_refreshed, ev_matrix_media_downloaded,
-                                  ev_workspace_run_done>;
+                                  ev_workspace_run_chunk, ev_workspace_run_done,
+                                  ev_matrix_e2ee_key_shared>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -540,6 +604,9 @@ class live_worker {
   live_worker &operator=(const live_worker &) = delete;
 
   void stop() {
+    run_cancel_.store(true, std::memory_order_relaxed);
+    stop_persistent_irc();
+    stop_persistent_xmpp();
     {
       std::lock_guard<std::mutex> lock(in_mu_);
       stopping_ = true;
@@ -547,6 +614,14 @@ class live_worker {
     cv_.notify_all();
     if (thread_.joinable())
       thread_.join();
+  }
+
+  void cancel_active_run() noexcept { run_cancel_.store(true, std::memory_order_relaxed); }
+  [[nodiscard]] bool irc_live_connected() const noexcept {
+    return irc_connected_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool xmpp_live_connected() const noexcept {
+    return xmpp_connected_.load(std::memory_order_relaxed);
   }
 
   void enqueue(worker_command cmd) {
@@ -591,6 +666,33 @@ class live_worker {
 
   std::mutex out_mu_;
   std::vector<worker_event> out_events_;
+  std::atomic<bool> run_cancel_{false};
+
+  std::mutex irc_mu_;
+  std::queue<std::string> irc_out_queue_;
+  std::atomic<bool> irc_stop_{false};
+  std::atomic<bool> irc_connected_{false};
+  std::thread irc_thread_;
+
+  std::mutex xmpp_mu_;
+  std::queue<std::string> xmpp_out_queue_;
+  std::atomic<bool> xmpp_stop_{false};
+  std::atomic<bool> xmpp_connected_{false};
+  std::thread xmpp_thread_;
+
+  void stop_persistent_irc() {
+    irc_stop_.store(true, std::memory_order_relaxed);
+    if (irc_thread_.joinable())
+      irc_thread_.join();
+    irc_connected_.store(false, std::memory_order_relaxed);
+  }
+
+  void stop_persistent_xmpp() {
+    xmpp_stop_.store(true, std::memory_order_relaxed);
+    if (xmpp_thread_.joinable())
+      xmpp_thread_.join();
+    xmpp_connected_.store(false, std::memory_order_relaxed);
+  }
 
   void push_event(worker_event ev) {
     std::lock_guard<std::mutex> lock(out_mu_);
@@ -625,7 +727,17 @@ class live_worker {
             [this](const cmd_matrix_history &c) { do_matrix_history(c); },
             [this](const cmd_radio_search &c) { do_radio_search(c); },
             [this](const cmd_irc_connect &c) { do_irc_connect(c); },
+            [this](const cmd_irc_send &c) { do_irc_send(c); },
+            [this](const cmd_irc_disconnect &c) {
+              stop_persistent_irc();
+              push_event(ev_notice{c.reply_room, "Disconnected live IRCv3 session.", false});
+            },
             [this](const cmd_xmpp_connect &c) { do_xmpp_connect(c); },
+            [this](const cmd_xmpp_send &c) { do_xmpp_send(c); },
+            [this](const cmd_xmpp_disconnect &c) {
+              stop_persistent_xmpp();
+              push_event(ev_notice{c.reply_room, "Disconnected live XMPP session.", false});
+            },
             [this](const cmd_matrix_rtc_join &c) { do_matrix_rtc_join(c); },
             [this](const cmd_browser_fetch &c) { do_browser_fetch(c); },
             [this](const cmd_ssh_probe &c) { do_ssh_probe(c); },
@@ -639,6 +751,8 @@ class live_worker {
             [this](const cmd_discover_local_models &c) { do_discover_local_models(c); },
             [this](const cmd_matrix_room_op &c) { do_matrix_room_op(c); },
             [this](const cmd_workspace_run &c) { do_workspace_run(c); },
+            [this](const cmd_matrix_keys_upload &c) { do_matrix_keys_upload(c); },
+            [this](const cmd_matrix_share_room_key &c) { do_matrix_share_room_key(c); },
         },
         cmd);
   }
@@ -885,8 +999,221 @@ class live_worker {
         cmdline.push_back(' ');
       cmdline += c.argv[i];
     }
-    const auto out = agent::workspace::run_in_project_toolchain(c.project_root, c.argv);
-    push_event(ev_workspace_run_done{c.reply_room, std::move(cmdline), out.exit_code, out.output});
+    run_cancel_.store(false, std::memory_order_relaxed);
+    const auto out = agent::workspace::run_in_project_toolchain_streaming(
+        c.project_root, c.argv,
+        [this, r = c.reply_room](std::string_view ch) {
+          push_event(ev_workspace_run_chunk{r, std::string(ch)});
+        },
+        &run_cancel_);
+    push_event(ev_workspace_run_done{c.reply_room, std::move(cmdline), out.exit_code, out.output,
+                                     out.terminated});
+  }
+
+  void do_matrix_keys_upload(const cmd_matrix_keys_upload &c) {
+    const net::http_request req = proto::matrix::build_keys_upload_request(
+        c.session.homeserver, c.session.access_token, c.user_id, c.device_id, c.account,
+        c.one_time_keys);
+    const net::http_response resp = net::perform_http(req, c.proxy, c.session.account.value);
+    if (!resp.ok()) {
+      push_event(ev_notice{
+          c.reply_room,
+          "Matrix /keys/upload failed: " +
+              (resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error),
+          true});
+      return;
+    }
+    push_event(ev_notice{c.reply_room,
+                         "Uploaded E2EE device keys + " + std::to_string(c.one_time_keys.size()) +
+                             " signed Curve25519 one-time key(s) for " + c.device_id,
+                         false});
+  }
+
+  void do_matrix_share_room_key(const cmd_matrix_share_room_key &c) {
+    store::device_trust_store trust;
+    if (!c.existing_trust_json.empty())
+      (void)trust.load_json(c.existing_trust_json);
+
+    // Step 1: POST /_matrix/client/v3/keys/query & verify Ed25519 device signatures + TOFU/MITM.
+    const auto qreq = proto::matrix::build_keys_query_request(
+        c.session.homeserver, c.session.access_token, c.member_user_ids);
+    const auto qresp = net::perform_http(qreq, c.proxy, c.session.account.value);
+    if (!qresp.ok()) {
+      push_event(ev_matrix_e2ee_key_shared{
+          c.reply_room, c.room, 0, 0, 0, trust.to_json(),
+          "keys/query failed: " +
+              (qresp.error.empty() ? ("HTTP " + std::to_string(qresp.status)) : qresp.error)});
+      return;
+    }
+
+    const auto devs = proto::matrix::parse_keys_query_response(qresp.body);
+    std::vector<std::pair<std::string, std::string>> to_claim;
+    std::map<std::string, proto::matrix::queried_device_keys, std::less<>> dev_by_key;
+    std::map<std::string, std::string, std::less<>> ed_by_key;
+    std::size_t blocked = 0;
+    std::size_t mitm_blocked = 0;
+
+    for (const auto &d : devs) {
+      if (!d.signature_valid) {
+        ++blocked;
+        continue;
+      }
+      const auto obs = trust.observe_device(d.user_id, d.device_id, d.ed25519_b64, d.curve25519_b64);
+      if (obs == store::observe_device_result::key_mismatch_blocked) {
+        ++mitm_blocked;
+        ++blocked;
+        continue;
+      }
+      if (!trust.should_encrypt_for(d.user_id, d.device_id, c.strict_verified_only)) {
+        ++blocked;
+        continue;
+      }
+      const std::string k = d.user_id + "|" + d.device_id;
+      dev_by_key.insert_or_assign(k, d);
+      ed_by_key.insert_or_assign(k, d.ed25519_b64);
+      to_claim.emplace_back(d.user_id, d.device_id);
+    }
+
+    if (to_claim.empty()) {
+      push_event(ev_matrix_e2ee_key_shared{c.reply_room, c.room, 0, blocked, mitm_blocked,
+                                           trust.to_json(), {}});
+      return;
+    }
+
+    // Step 2: POST /_matrix/client/v3/keys/claim & verify Ed25519 OTK signatures.
+    const auto creq = proto::matrix::build_keys_claim_request(
+        c.session.homeserver, c.session.access_token, to_claim);
+    const auto cresp = net::perform_http(creq, c.proxy, c.session.account.value);
+    if (!cresp.ok()) {
+      push_event(ev_matrix_e2ee_key_shared{
+          c.reply_room, c.room, 0, blocked, mitm_blocked, trust.to_json(),
+          "keys/claim failed: " +
+              (cresp.error.empty() ? ("HTTP " + std::to_string(cresp.status)) : cresp.error)});
+      return;
+    }
+
+    const auto claimed = proto::matrix::parse_keys_claim_response(cresp.body, ed_by_key);
+    std::vector<proto::matrix::key_share_recipient> recipients;
+    for (const auto &otk : claimed) {
+      if (!otk.signature_valid) {
+        ++blocked;
+        continue;
+      }
+      const auto dit = dev_by_key.find(otk.user_id + "|" + otk.device_id);
+      if (dit == dev_by_key.end())
+        continue;
+      const auto id_bytes = crypto::base64_decode(dit->second.curve25519_b64);
+      const auto otk_bytes = crypto::base64_decode(otk.curve25519_b64);
+      if (!id_bytes || id_bytes->size() != 32 || !otk_bytes || otk_bytes->size() != 32) {
+        ++blocked;
+        continue;
+      }
+      proto::matrix::key_share_recipient rec;
+      rec.user_id = otk.user_id;
+      rec.device_id = otk.device_id;
+      rec.ed25519_b64 = dit->second.ed25519_b64;
+      rec.curve25519_b64 = dit->second.curve25519_b64;
+      std::copy_n(id_bytes->begin(), 32, rec.curve25519_pub.begin());
+      std::copy_n(otk_bytes->begin(), 32, rec.one_time_key_pub.begin());
+      rec.allowed_by_trust = true;
+      recipients.push_back(std::move(rec));
+    }
+
+    if (recipients.empty()) {
+      push_event(ev_matrix_e2ee_key_shared{c.reply_room, c.room, 0, blocked, mitm_blocked,
+                                           trust.to_json(), {}});
+      return;
+    }
+
+    // Step 3: Encrypt Megolm m.room_key via Olm 3DH for every trusted device and PUT sendToDevice.
+    const auto inbound_check =
+        crypto::olm::megolm_inbound_session::import_session_key(c.room_session_key_b64);
+    if (!inbound_check) {
+      push_event(ev_matrix_e2ee_key_shared{c.reply_room, c.room, 0, blocked, mitm_blocked,
+                                           trust.to_json(), "invalid Megolm session_key"});
+      return;
+    }
+
+    // Build Olm-encrypted m.room_key directly from session_key_b64 for every recipient.
+    core::json::object messages_by_user;
+    std::size_t shared = 0;
+    const std::string sid = inbound_check->session_id();
+    const std::string sender_c25519 = c.sender_account.curve25519_b64();
+    const std::string sender_ed25519 = c.sender_account.ed25519_b64();
+    for (const auto &r : recipients) {
+      auto olm = crypto::olm::olm_session::create_outbound(c.sender_account, r.curve25519_pub,
+                                                           r.one_time_key_pub);
+      if (!olm) {
+        ++blocked;
+        continue;
+      }
+      core::json::object rk_content;
+      rk_content.insert_or_assign("algorithm", core::json::value("m.megolm.v1.aes-sha2"));
+      rk_content.insert_or_assign("room_id", core::json::value(c.room.value));
+      rk_content.insert_or_assign("session_id", core::json::value(sid));
+      rk_content.insert_or_assign("session_key", core::json::value(c.room_session_key_b64));
+
+      core::json::object sender_keys;
+      sender_keys.insert_or_assign("ed25519", core::json::value(sender_ed25519));
+      core::json::object recip_keys;
+      recip_keys.insert_or_assign("ed25519", core::json::value(r.ed25519_b64));
+
+      core::json::object inner;
+      inner.insert_or_assign("type", core::json::value("m.room_key"));
+      inner.insert_or_assign("sender", core::json::value(c.session.user.value));
+      inner.insert_or_assign("sender_device", core::json::value(c.session.device_id));
+      inner.insert_or_assign("keys", core::json::value(std::move(sender_keys)));
+      inner.insert_or_assign("recipient", core::json::value(r.user_id));
+      inner.insert_or_assign("recipient_keys", core::json::value(std::move(recip_keys)));
+      inner.insert_or_assign("content", core::json::value(std::move(rk_content)));
+
+      const auto ct = olm->encrypt_text(core::json::dump_canonical(core::json::value(std::move(inner))));
+      core::json::object ct_entry;
+      ct_entry.insert_or_assign("type", core::json::value(static_cast<std::int64_t>(ct.type)));
+      ct_entry.insert_or_assign("body", core::json::value(ct.body_b64));
+      core::json::object ct_map;
+      ct_map.insert_or_assign(r.curve25519_b64, core::json::value(std::move(ct_entry)));
+
+      core::json::object olm_payload;
+      olm_payload.insert_or_assign("algorithm", core::json::value("m.olm.v1.curve25519-aes-sha2"));
+      olm_payload.insert_or_assign("sender_key", core::json::value(sender_c25519));
+      olm_payload.insert_or_assign("ciphertext", core::json::value(std::move(ct_map)));
+
+      auto it = messages_by_user.find(r.user_id);
+      if (it == messages_by_user.end()) {
+        core::json::object dm;
+        dm.insert_or_assign(r.device_id, core::json::value(std::move(olm_payload)));
+        messages_by_user.insert_or_assign(r.user_id, core::json::value(std::move(dm)));
+      } else if (auto *dm = it->second.as_object()) {
+        dm->insert_or_assign(r.device_id, core::json::value(std::move(olm_payload)));
+      }
+      ++shared;
+    }
+
+    std::string base = c.session.homeserver;
+    while (!base.empty() && base.back() == '/')
+      base.pop_back();
+    const std::string txn =
+        "rk-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    core::json::object body;
+    body.insert_or_assign("messages", core::json::value(std::move(messages_by_user)));
+    net::http_request sreq;
+    sreq.method = "PUT";
+    sreq.url = base + "/_matrix/client/v3/sendToDevice/m.room.encrypted/" + net::url_encode(txn);
+    sreq.headers.push_back({"Authorization", "Bearer " + c.session.access_token});
+    sreq.headers.push_back({"Content-Type", "application/json"});
+    sreq.body = core::json::dump_canonical(core::json::value(std::move(body)));
+
+    const auto sresp = net::perform_http(sreq, c.proxy, c.session.account.value);
+    if (!sresp.ok()) {
+      push_event(ev_matrix_e2ee_key_shared{
+          c.reply_room, c.room, 0, blocked, mitm_blocked, trust.to_json(),
+          "sendToDevice failed: " +
+              (sresp.error.empty() ? ("HTTP " + std::to_string(sresp.status)) : sresp.error)});
+      return;
+    }
+    push_event(ev_matrix_e2ee_key_shared{c.reply_room, c.room, shared, blocked, mitm_blocked,
+                                         trust.to_json(), {}});
   }
 
   void do_ssh_probe(const cmd_ssh_probe &c) {
@@ -966,91 +1293,274 @@ class live_worker {
     push_event(ev_browser_loaded{c.reply_room, c.url, resp.status, resp.body, {}});
   }
 
-  void do_irc_connect(const cmd_irc_connect &c) {
-    net::stream_socket sock;
-    if (!sock.connect(c.config.server_host, c.config.port, c.config.use_tls, c.proxy, 8'000,
-                      "irc-" + c.config.server_host)) {
-      push_event(ev_irc_lines{c.reply_room, c.config.server_host, {}, sock.last_error()});
+  void do_irc_send(const cmd_irc_send &c) {
+    if (!irc_connected_.load(std::memory_order_relaxed)) {
+      push_event(ev_notice{c.reply_room, "Not connected to a live IRCv3 server.", true});
       return;
     }
-    proto::irc::ircv3_session sess(c.config);
-    for (const auto &line : sess.start_registration()) {
-      if (!sock.write_text(line)) {
+    const std::string line = proto::irc::ircv3_session::build_privmsg(c.target, c.text);
+    {
+      std::lock_guard<std::mutex> lk(irc_mu_);
+      irc_out_queue_.push(line);
+    }
+  }
+
+  void do_irc_connect(const cmd_irc_connect &c) {
+    if (!c.persistent) {
+      net::stream_socket sock;
+      if (!sock.connect(c.config.server_host, c.config.port, c.config.use_tls, c.proxy, 8'000,
+                        "irc-" + c.config.server_host)) {
         push_event(ev_irc_lines{c.reply_room, c.config.server_host, {}, sock.last_error()});
         return;
       }
-    }
-    std::vector<std::string> captured;
-    std::string pending;
-    std::array<std::uint8_t, 2048> buf{};
-    core::chat_store scratch;
-    for (int iter = 0; iter < 8 && captured.size() < 40; ++iter) {
-      const std::ptrdiff_t n = sock.read_some(buf);
-      if (n <= 0)
-        break;
-      pending.append(reinterpret_cast<const char *>(buf.data()), static_cast<std::size_t>(n));
-      std::size_t pos = 0;
-      while (true) {
-        const std::size_t nl = pending.find('\n', pos);
-        if (nl == std::string::npos)
-          break;
-        std::string line = pending.substr(pos, nl - pos);
-        if (!line.empty() && line.back() == '\r')
-          line.pop_back();
-        pos = nl + 1;
-        if (line.empty())
-          continue;
-        captured.push_back(line);
-        for (const auto &reply : sess.on_line(line, scratch))
-          (void)sock.write_text(reply);
+      proto::irc::ircv3_session sess(c.config);
+      for (const auto &line : sess.start_registration()) {
+        if (!sock.write_text(line)) {
+          push_event(ev_irc_lines{c.reply_room, c.config.server_host, {}, sock.last_error()});
+          return;
+        }
       }
-      pending.erase(0, pos);
-      if (sess.is_registered())
-        break;
+      std::vector<std::string> captured;
+      std::string pending;
+      std::array<std::uint8_t, 2048> buf{};
+      core::chat_store scratch;
+      for (int iter = 0; iter < 8 && captured.size() < 40; ++iter) {
+        const std::ptrdiff_t n = sock.read_some(buf);
+        if (n <= 0)
+          break;
+        pending.append(reinterpret_cast<const char *>(buf.data()), static_cast<std::size_t>(n));
+        std::size_t pos = 0;
+        while (true) {
+          const std::size_t nl = pending.find('\n', pos);
+          if (nl == std::string::npos)
+            break;
+          std::string line = pending.substr(pos, nl - pos);
+          if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+          pos = nl + 1;
+          if (line.empty())
+            continue;
+          captured.push_back(line);
+          for (const auto &reply : sess.on_line(line, scratch))
+            (void)sock.write_text(reply);
+        }
+        pending.erase(0, pos);
+        if (sess.is_registered())
+          break;
+      }
+      sock.close();
+      push_event(ev_irc_lines{c.reply_room, c.config.server_host, std::move(captured), {}});
+      return;
     }
-    sock.close();
-    push_event(ev_irc_lines{c.reply_room, c.config.server_host, std::move(captured), {}});
+
+    // Milestone 33: Persistent bidirectional background IRCv3 session with keepalive & outbound sends.
+    stop_persistent_irc();
+    {
+      std::lock_guard<std::mutex> lk(irc_mu_);
+      std::queue<std::string> empty;
+      irc_out_queue_.swap(empty);
+    }
+    irc_stop_.store(false, std::memory_order_relaxed);
+    irc_thread_ = std::thread([this, c] {
+      net::stream_socket sock;
+      if (!sock.connect(c.config.server_host, c.config.port, c.config.use_tls, c.proxy, 8'000,
+                        "irc-" + c.config.server_host)) {
+        push_event(ev_irc_lines{c.reply_room, c.config.server_host, {}, sock.last_error()});
+        return;
+      }
+      (void)sock.set_read_timeout(200);
+      proto::irc::ircv3_session sess(c.config);
+      for (const auto &line : sess.start_registration()) {
+        if (!sock.write_text(line)) {
+          push_event(ev_irc_lines{c.reply_room, c.config.server_host, {}, sock.last_error()});
+          return;
+        }
+      }
+      irc_connected_.store(true, std::memory_order_relaxed);
+      std::string pending;
+      std::array<std::uint8_t, 2048> buf{};
+      core::chat_store scratch;
+      while (!irc_stop_.load(std::memory_order_relaxed)) {
+        // Flush any queued outbound PRIVMSG / JOIN / raw IRC lines.
+        {
+          std::lock_guard<std::mutex> lk(irc_mu_);
+          while (!irc_out_queue_.empty()) {
+            const std::string out_line = std::move(irc_out_queue_.front());
+            irc_out_queue_.pop();
+            if (!sock.write_text(out_line)) {
+              irc_stop_.store(true, std::memory_order_relaxed);
+              break;
+            }
+          }
+        }
+        if (irc_stop_.load(std::memory_order_relaxed))
+          break;
+        if (!sock.wait_readable(80))
+          continue;
+        const std::ptrdiff_t n = sock.read_some(buf);
+        if (n <= 0)
+          break;
+        pending.append(reinterpret_cast<const char *>(buf.data()), static_cast<std::size_t>(n));
+        std::vector<std::string> batch;
+        std::size_t pos = 0;
+        while (true) {
+          const std::size_t nl = pending.find('\n', pos);
+          if (nl == std::string::npos)
+            break;
+          std::string line = pending.substr(pos, nl - pos);
+          if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+          pos = nl + 1;
+          if (line.empty())
+            continue;
+          batch.push_back(line);
+          for (const auto &reply : sess.on_line(line, scratch))
+            (void)sock.write_text(reply);
+        }
+        pending.erase(0, pos);
+        if (!batch.empty())
+          push_event(ev_irc_lines{c.reply_room, c.config.server_host, std::move(batch), {}});
+      }
+      irc_connected_.store(false, std::memory_order_relaxed);
+      sock.close();
+    });
+  }
+
+  void do_xmpp_send(const cmd_xmpp_send &c) {
+    if (!xmpp_connected_.load(std::memory_order_relaxed)) {
+      push_event(ev_notice{c.reply_room, "Not connected to a live XMPP server.", true});
+      return;
+    }
+    const std::string mid =
+        "xm-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string stanza =
+        proto::xmpp::build_chat_message_stanza(c.to_jid, mid, c.body, c.msg_type);
+    {
+      std::lock_guard<std::mutex> lk(xmpp_mu_);
+      xmpp_out_queue_.push(stanza);
+    }
   }
 
   void do_xmpp_connect(const cmd_xmpp_connect &c) {
     const auto parsed_jid = proto::xmpp::jid::parse(c.config.bare_jid);
     const std::string domain = parsed_jid ? parsed_jid->domain : c.host;
     const std::string host = c.host.empty() ? domain : c.host;
-    net::stream_socket sock;
-    if (!sock.connect(host, c.port, c.direct_tls, c.proxy, 8'000, "xmpp-" + domain)) {
-      push_event(ev_xmpp_stanzas{c.reply_room, domain, {}, sock.last_error()});
-      return;
-    }
-    if (!sock.write_text(proto::xmpp::build_stream_open(domain))) {
-      push_event(ev_xmpp_stanzas{c.reply_room, domain, {}, sock.last_error()});
-      return;
-    }
-    std::vector<std::string> chunks;
-    std::array<std::uint8_t, 4096> buf{};
-    const std::ptrdiff_t n = sock.read_some(buf);
-    if (n > 0) {
-      std::string initial(reinterpret_cast<const char *>(buf.data()), static_cast<std::size_t>(n));
-      chunks.push_back(initial);
-      if (!c.direct_tls && initial.find("urn:ietf:params:xml:ns:xmpp-tls") != std::string::npos) {
-        if (sock.write_text(proto::xmpp::build_starttls())) {
-          const std::ptrdiff_t n2 = sock.read_some(buf);
-          if (n2 > 0 && std::string_view(reinterpret_cast<const char *>(buf.data()),
-                                         static_cast<std::size_t>(n2))
-                                .find("proceed") != std::string_view::npos) {
-            if (sock.upgrade_to_tls(domain)) {
-              (void)sock.write_text(proto::xmpp::build_stream_open(domain));
-              const std::ptrdiff_t n3 = sock.read_some(buf);
-              if (n3 > 0) {
-                chunks.emplace_back(reinterpret_cast<const char *>(buf.data()),
-                                    static_cast<std::size_t>(n3));
+
+    if (!c.persistent) {
+      net::stream_socket sock;
+      if (!sock.connect(host, c.port, c.direct_tls, c.proxy, 8'000, "xmpp-" + domain)) {
+        push_event(ev_xmpp_stanzas{c.reply_room, domain, {}, sock.last_error()});
+        return;
+      }
+      if (!sock.write_text(proto::xmpp::build_stream_open(domain))) {
+        push_event(ev_xmpp_stanzas{c.reply_room, domain, {}, sock.last_error()});
+        return;
+      }
+      std::vector<std::string> chunks;
+      std::array<std::uint8_t, 4096> buf{};
+      const std::ptrdiff_t n = sock.read_some(buf);
+      if (n > 0) {
+        std::string initial(reinterpret_cast<const char *>(buf.data()), static_cast<std::size_t>(n));
+        chunks.push_back(initial);
+        if (!c.direct_tls && initial.find("urn:ietf:params:xml:ns:xmpp-tls") != std::string::npos) {
+          if (sock.write_text(proto::xmpp::build_starttls())) {
+            const std::ptrdiff_t n2 = sock.read_some(buf);
+            if (n2 > 0 && std::string_view(reinterpret_cast<const char *>(buf.data()),
+                                           static_cast<std::size_t>(n2))
+                                  .find("proceed") != std::string_view::npos) {
+              if (sock.upgrade_to_tls(domain)) {
+                (void)sock.write_text(proto::xmpp::build_stream_open(domain));
+                const std::ptrdiff_t n3 = sock.read_some(buf);
+                if (n3 > 0) {
+                  chunks.emplace_back(reinterpret_cast<const char *>(buf.data()),
+                                      static_cast<std::size_t>(n3));
+                }
               }
             }
           }
         }
       }
+      sock.close();
+      push_event(ev_xmpp_stanzas{c.reply_room, domain, std::move(chunks), {}});
+      return;
     }
-    sock.close();
-    push_event(ev_xmpp_stanzas{c.reply_room, domain, std::move(chunks), {}});
+
+    // Milestone 33: Persistent bidirectional background XMPP stream with SM/Ping keepalives & sends.
+    stop_persistent_xmpp();
+    {
+      std::lock_guard<std::mutex> lk(xmpp_mu_);
+      std::queue<std::string> empty;
+      xmpp_out_queue_.swap(empty);
+    }
+    xmpp_stop_.store(false, std::memory_order_relaxed);
+    xmpp_thread_ = std::thread([this, c, domain, host, parsed_jid] {
+      net::stream_socket sock;
+      if (!sock.connect(host, c.port, c.direct_tls, c.proxy, 8'000, "xmpp-" + domain)) {
+        push_event(ev_xmpp_stanzas{c.reply_room, domain, {}, sock.last_error()});
+        return;
+      }
+      (void)sock.set_read_timeout(200);
+      if (!sock.write_text(proto::xmpp::build_stream_open(domain))) {
+        push_event(ev_xmpp_stanzas{c.reply_room, domain, {}, sock.last_error()});
+        return;
+      }
+      xmpp_connected_.store(true, std::memory_order_relaxed);
+      bool sasl_sent = false;
+      std::uint32_t inbound_h = 0;
+      std::array<std::uint8_t, 4096> buf{};
+      while (!xmpp_stop_.load(std::memory_order_relaxed)) {
+        {
+          std::lock_guard<std::mutex> lk(xmpp_mu_);
+          while (!xmpp_out_queue_.empty()) {
+            const std::string st = std::move(xmpp_out_queue_.front());
+            xmpp_out_queue_.pop();
+            if (!sock.write_text(st)) {
+              xmpp_stop_.store(true, std::memory_order_relaxed);
+              break;
+            }
+          }
+        }
+        if (xmpp_stop_.load(std::memory_order_relaxed))
+          break;
+        if (!sock.wait_readable(80))
+          continue;
+        const std::ptrdiff_t n = sock.read_some(buf);
+        if (n <= 0)
+          break;
+        std::string frame(reinterpret_cast<const char *>(buf.data()), static_cast<std::size_t>(n));
+        if (!c.direct_tls && !sock.is_tls() &&
+            frame.find("urn:ietf:params:xml:ns:xmpp-tls") != std::string::npos) {
+          if (sock.write_text(proto::xmpp::build_starttls())) {
+            const std::ptrdiff_t n2 = sock.read_some(buf);
+            if (n2 > 0 && std::string_view(reinterpret_cast<const char *>(buf.data()),
+                                           static_cast<std::size_t>(n2))
+                                  .find("proceed") != std::string_view::npos &&
+                sock.upgrade_to_tls(domain)) {
+              (void)sock.write_text(proto::xmpp::build_stream_open(domain));
+            }
+          }
+        } else if (!sasl_sent && !c.config.password.empty() &&
+                   frame.find("urn:xmpp:sasl:2") != std::string::npos) {
+          sasl_sent = true;
+          const std::string local = parsed_jid ? parsed_jid->localpart : c.config.bare_jid;
+          (void)sock.write_text(
+              proto::xmpp::build_sasl2_bind2_auth(local, c.config.password, c.config.resource));
+        }
+        // XEP-0198 Stream Management <r/> ack & XEP-0199 Ping reply.
+        if (frame.find("<r xmlns='urn:xmpp:sm:3'") != std::string::npos ||
+            frame.find("<r xmlns=\"urn:xmpp:sm:3\"") != std::string::npos) {
+          (void)sock.write_text(proto::xmpp::build_sm_ack(inbound_h));
+        }
+        if (frame.find("<message") != std::string::npos)
+          ++inbound_h;
+        if (frame.find("urn:xmpp:ping") != std::string::npos) {
+          (void)sock.write_text(proto::xmpp::build_xmpp_pong_iq("ping-resp", domain));
+        }
+        push_event(ev_xmpp_stanzas{c.reply_room, domain, {std::move(frame)}, {}});
+      }
+      xmpp_connected_.store(false, std::memory_order_relaxed);
+      sock.close();
+    });
   }
 
   void do_matrix_rtc_join(const cmd_matrix_rtc_join &c) {
@@ -2010,7 +2520,11 @@ struct command_reply {
 
   if (cmd == "run") {
     if (args.empty())
-      return {true, "Usage: /run <executable> [args...] (runs in repo/ with toolchain/bin PATH)"};
+      return {true, "Usage: /run <executable> [args...] | /run kill (runs in repo/ with toolchain/bin PATH)"};
+    if (args[0] == "kill") {
+      worker.cancel_active_run();
+      return {true, "Signaled termination to active toolchain process."};
+    }
     agent::tool_request tr;
     tr.call_id = "run-" + std::to_string(rt.current_round++);
     tr.tool_name = "run_command";
@@ -2573,6 +3087,20 @@ struct command_reply {
 
   if (cmd == "irc") {
     const std::string sub = args.empty() ? "demo" : args[0];
+    if (sub == "disconnect") {
+      worker.enqueue(cmd_irc_disconnect{room});
+      return {true, "Closing live IRCv3 session..."};
+    }
+    if (sub == "say" && args.size() >= 3) {
+      std::string msg;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          msg.push_back(' ');
+        msg += args[i];
+      }
+      worker.enqueue(cmd_irc_send{room, args[1], std::move(msg)});
+      return {true, "Sent IRCv3 PRIVMSG to " + args[1]};
+    }
     if (sub == "connect" && args.size() >= 2) {
       proto::irc::irc_config cfg;
       cfg.server_host = args[1];
@@ -2582,8 +3110,8 @@ struct command_reply {
         cfg.nick = args[3];
       if (args.size() >= 5)
         cfg.auto_join_channels.push_back(args[4]);
-      worker.enqueue(cmd_irc_connect{room, cfg, rt.proxy});
-      return {true, "Connecting live IRCv3 socket to " + cfg.server_host + ":" +
+      worker.enqueue(cmd_irc_connect{room, cfg, rt.proxy, true});
+      return {true, "Connecting persistent live IRCv3 socket to " + cfg.server_host + ":" +
                         std::to_string(cfg.port) + (cfg.use_tls ? " (TLS)..." : " (TCP)...")};
     }
     if (sub == "join" && args.size() >= 2) {
@@ -2625,12 +3153,26 @@ struct command_reply {
 
   if (cmd == "xmpp") {
     const std::string sub = args.empty() ? "demo" : args[0];
+    if (sub == "disconnect") {
+      worker.enqueue(cmd_xmpp_disconnect{room});
+      return {true, "Closing live XMPP session..."};
+    }
+    if (sub == "say" && args.size() >= 3) {
+      std::string msg;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          msg.push_back(' ');
+        msg += args[i];
+      }
+      worker.enqueue(cmd_xmpp_send{room, args[1], std::move(msg), "chat"});
+      return {true, "Sent XMPP message stanza to " + args[1]};
+    }
     if (sub == "connect" && args.size() >= 3) {
       proto::xmpp::xmpp_config cfg;
       cfg.bare_jid = args[2].find('@') != std::string::npos ? args[2] : (args[2] + "@" + args[1]);
       cfg.password = args.size() >= 4 ? args[3] : "";
-      worker.enqueue(cmd_xmpp_connect{room, cfg, args[1], 5222, false, rt.proxy});
-      return {true, "Connecting live XMPP socket to " + args[1] + ":5222 (STARTTLS) as " +
+      worker.enqueue(cmd_xmpp_connect{room, cfg, args[1], 5222, false, rt.proxy, true});
+      return {true, "Connecting persistent live XMPP socket to " + args[1] + ":5222 (STARTTLS) as " +
                         cfg.bare_jid + "..."};
     }
     std::string payload = "OMEMO 2 pure C++26 verified message";
@@ -2854,6 +3396,30 @@ struct command_reply {
 
   if (cmd == "e2ee") {
     const std::string sub = args.empty() ? "test" : args[0];
+    if (sub == "upload") {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login or /oidc first."};
+      rt.ensure_e2ee_identity();
+      const auto otks = rt.e2ee_account->generate_one_time_keys(10);
+      const std::string dev =
+          rt.matrix.device_id.empty() ? std::string("PCHAT26") : rt.matrix.device_id;
+      worker.enqueue(cmd_matrix_keys_upload{room, rt.matrix, rt.matrix.user.value, dev,
+                                            *rt.e2ee_account, otks, rt.proxy});
+      return {true, "Uploading signed Ed25519 device keys + 10 one-time keys to homeserver..."};
+    }
+    if (sub == "share") {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login or /oidc first."};
+      if (args.size() < 2)
+        return {true, "Usage: /e2ee share <@user1:server> [@user2:server...]"};
+      rt.ensure_e2ee_identity();
+      auto &meg = rt.megolm.ensure_outbound(room.value);
+      std::vector<std::string> members(args.begin() + 1, args.end());
+      worker.enqueue(cmd_matrix_share_room_key{
+          room, room, rt.matrix, *rt.e2ee_account, meg.session_key_b64(), std::move(members),
+          rt.device_trust.to_json(), false, rt.proxy});
+      return {true, "Querying device keys, claiming OTKs, and sharing Megolm room key via Olm..."};
+    }
     if (sub == "init") {
       rt.e2ee_account.reset();
       rt.cross_signing.reset();
