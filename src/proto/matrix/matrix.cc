@@ -36,6 +36,23 @@ struct redaction_event {
   std::string reason;
 };
 
+struct edit_event {
+  core::event_id event_id;
+  core::event_id target_event_id;
+  core::user_id sender;
+  std::string new_body;
+  std::string new_formatted_html;
+  core::moment origin_server_ts = 0;
+};
+
+struct poll_response_event {
+  core::event_id event_id;
+  core::event_id poll_event_id;
+  core::user_id sender;
+  std::vector<std::string> answers;
+  core::moment origin_server_ts = 0;
+};
+
 // Build Matrix Canonical JSON for signing (removes unsigned & signatures per spec).
 [[nodiscard]] inline std::string canonical_signing_json(const json::object &raw_event) {
   json::object stripped = raw_event;
@@ -221,6 +238,80 @@ inline void apply_rich_topic(core::room_summary &room, const json::value &conten
   if (out.target_event_id.empty() || out.key.empty())
     return std::nullopt;
   return out;
+}
+
+// Parse Matrix m.replace edit event (MSC2676 / Matrix Spec 11.18).
+[[nodiscard]] inline std::optional<edit_event> parse_edit_event(const json::value &ev) {
+  if (ev.string_at("type", "") != "m.room.message")
+    return std::nullopt;
+  const json::value *content = ev.find("content");
+  if (!content || !content->is_object())
+    return std::nullopt;
+  const json::value *rel = content->find("m.relates_to");
+  if (!rel || !rel->is_object() || rel->string_at("rel_type", "") != "m.replace")
+    return std::nullopt;
+  const std::string_view target = rel->string_at("event_id", "");
+  if (target.empty())
+    return std::nullopt;
+  const json::value *nc = content->find("m.new_content");
+  if (!nc || !nc->is_object())
+    nc = content;
+  edit_event out;
+  out.event_id = core::event_id{std::string(ev.string_at("event_id", ""))};
+  out.target_event_id = core::event_id{std::string(target)};
+  out.sender = core::user_id{std::string(ev.string_at("sender", ""))};
+  out.origin_server_ts = ev.int_at("origin_server_ts", 0);
+  out.new_body = std::string(nc->string_at("body", ""));
+  if (nc->string_at("format", "") == "org.matrix.custom.html")
+    out.new_formatted_html = std::string(nc->string_at("formatted_body", ""));
+  return out;
+}
+
+// Parse MSC3381 poll vote response (m.poll.response / org.matrix.msc3381.poll.response).
+[[nodiscard]] inline std::optional<poll_response_event> parse_poll_response(const json::value &ev) {
+  const std::string_view type = ev.string_at("type", "");
+  if (type != "m.poll.response" && type != "org.matrix.msc3381.poll.response")
+    return std::nullopt;
+  const json::value *content = ev.find("content");
+  if (!content || !content->is_object())
+    return std::nullopt;
+  const json::value *rel = content->find("m.relates_to");
+  if (!rel || !rel->is_object() || rel->string_at("rel_type", "") != "m.reference")
+    return std::nullopt;
+  const std::string_view target = rel->string_at("event_id", "");
+  if (target.empty())
+    return std::nullopt;
+  const json::value *resp = content->find("m.poll.response");
+  if (!resp)
+    resp = content->find("org.matrix.msc3381.poll.response");
+  if (!resp || !resp->is_object())
+    return std::nullopt;
+  poll_response_event out;
+  out.event_id = core::event_id{std::string(ev.string_at("event_id", ""))};
+  out.poll_event_id = core::event_id{std::string(target)};
+  out.sender = core::user_id{std::string(ev.string_at("sender", ""))};
+  out.origin_server_ts = ev.int_at("origin_server_ts", 0);
+  if (const json::value *ans = resp->find("answers"); ans && ans->is_array()) {
+    for (const auto &a : *ans->as_array())
+      if (a.is_string() && !a.as_string().empty())
+        out.answers.emplace_back(a.as_string());
+  }
+  return out;
+}
+
+// Parse MSC3381 poll end event target poll_event_id.
+[[nodiscard]] inline std::optional<core::event_id> parse_poll_end_target(const json::value &ev) {
+  const std::string_view type = ev.string_at("type", "");
+  if (type != "m.poll.end" && type != "org.matrix.msc3381.poll.end")
+    return std::nullopt;
+  const json::value *content = ev.find("content");
+  const json::value *rel = (content && content->is_object()) ? content->find("m.relates_to") : nullptr;
+  if (!rel || !rel->is_object())
+    return std::nullopt;
+  const std::string_view target = rel->string_at("event_id", "");
+  if (target.empty())
+    return std::nullopt;
+  return core::event_id{std::string(target)};
 }
 
 // Construct a valid MSC4140 delayed/scheduled send payload wrapper.
