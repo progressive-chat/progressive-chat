@@ -115,8 +115,8 @@ extern "C++" int main() {
           ":loop.local CAP * ACK :server-time message-tags\r\n"
           ":loop.local 001 tester :Welcome to Loopback IRCv3\r\n";
       (void)::send(c, reply.data(), static_cast<int>(reply.size()), 0);
-      // Read client's PONG / CAP REQ / CAP END response cleanly before closing.
-      (void)::recv(c, buf, sizeof(buf), 0);
+      // Drain client PONG / CAP REQ / CAP END responses cleanly until client closes.
+      while (::recv(c, buf, sizeof(buf), 0) > 0) {}
       close_native(c);
     });
 

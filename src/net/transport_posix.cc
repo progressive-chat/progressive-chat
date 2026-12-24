@@ -8,6 +8,7 @@ module;
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -43,6 +44,11 @@ struct scoped_fd {
 
 int connect_tcp(const std::string &host, std::uint16_t port, std::int32_t timeout_ms,
                 std::string &err_out) {
+  static const bool kSigpipeIgnored = [] {
+    (void)::signal(SIGPIPE, SIG_IGN);
+    return true;
+  }();
+  (void)kSigpipeIgnored;
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;  // Supports both IPv4 and IPv6 (e.g. progressive.chat / Yggdrasil)
   hints.ai_socktype = SOCK_STREAM;
@@ -65,6 +71,10 @@ int connect_tcp(const std::string &host, std::uint16_t port, std::int32_t timeou
     tv.tv_usec = (timeout_ms % 1000) * 1000;
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#if defined(SO_NOSIGPIPE)
+    int no_sigpipe = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
     if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
       connected = fd;
       break;
@@ -79,8 +89,13 @@ int connect_tcp(const std::string &host, std::uint16_t port, std::int32_t timeou
 
 bool send_all_raw(int fd, std::span<const std::uint8_t> data) {
   std::size_t off = 0;
+#if defined(MSG_NOSIGNAL)
+  constexpr int kFlags = MSG_NOSIGNAL;
+#else
+  constexpr int kFlags = 0;
+#endif
   while (off < data.size()) {
-    const ssize_t n = ::send(fd, data.data() + off, data.size() - off, 0);
+    const ssize_t n = ::send(fd, data.data() + off, data.size() - off, kFlags);
     if (n <= 0)
       return false;
     off += static_cast<std::size_t>(n);
