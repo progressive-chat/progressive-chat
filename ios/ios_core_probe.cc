@@ -23,10 +23,12 @@ import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
 import pchat.proto.xmpp.client;
 import pchat.applets.radio;
+import pchat.applets.radio.stream;
 import pchat.applets.browser;
 import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.agent.client;
+import pchat.agent.remote;
 import pchat.runtime.worker;
 import pchat.wm.layout;
 import pchat.theme.palette;
@@ -231,6 +233,29 @@ struct ios_engine {
                 else
                   append_notice(bl.reply_room, "Browser loaded: " + bl.url);
               },
+              [this](const runtime::ev_ssh_probed &sp) {
+                if (!sp.result.ok)
+                  append_notice(sp.reply_room, "SSH " + sp.host + " error: " + sp.result.error);
+                else
+                  append_notice(sp.reply_room, "SSH " + sp.host + ": " + sp.result.server_banner);
+              },
+              [this](const runtime::ev_codeserver_probed &cp) {
+                if (!cp.health.ok)
+                  append_notice(cp.reply_room, "Code-Server error: " + cp.health.error);
+                else
+                  append_notice(cp.reply_room, "Code-Server online: " + cp.health.status_label);
+              },
+              [this](const runtime::ev_radio_stream_probed &rp) {
+                if (!rp.probe.stream_title.empty())
+                  rt.radio.apply_icy_metadata("StreamTitle='" + rp.probe.stream_title + "';");
+                if (rp.probe.ok)
+                  append_notice(rp.reply_room, "Radio stream: " + rp.probe.codec + " (" +
+                                                   std::to_string(rp.probe.frames_parsed) +
+                                                   " frames)");
+              },
+              [this](const runtime::ev_agent_tool_event &te) {
+                append_notice(te.room, "Tool " + te.tool_name + (te.ok ? " OK" : " ERR"));
+              },
           },
           ev);
     }
@@ -385,7 +410,7 @@ void pchat_ios_submit_input(const char *text) {
     if (e.rt.provider.kind != runtime::ai_provider_kind::none) {
       reply.body = "Streaming response...";
       e.store.append_event(std::move(reply));
-      std::vector<agent::wire::chat_turn> turns = {{"user", input}};
+      std::vector<agent::wire::chat_turn> turns = {{"user", input, {}, {}}};
       e.worker.enqueue(runtime::cmd_agent_prompt{room, rid, e.rt.provider, e.rt.agent_cfg,
                                                  std::move(turns), e.rt.proxy});
     } else {

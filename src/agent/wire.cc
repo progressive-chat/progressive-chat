@@ -14,7 +14,31 @@ namespace json = pchat::core::json;
 struct chat_turn {
   std::string role;  // system, user, assistant, tool
   std::string text;
+  std::string tool_call_id;
+  std::string tool_name;
 };
+
+struct tool_definition {
+  std::string name;
+  std::string description;
+  std::string parameters_schema_json;
+};
+
+// Built-in JSON schemas advertised to OpenAI/Anthropic models for sandboxed tool calling.
+[[nodiscard]] inline std::vector<tool_definition> default_sandbox_tool_definitions() {
+  return {
+      {"list_dir", "List files in a workspace-relative directory.",
+       R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})"},
+      {"read_file", "Read lines from a workspace-relative file.",
+       R"({"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]})"},
+      {"search_files", "Search text across files inside the workspace sandbox.",
+       R"({"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]})"},
+      {"apply_patch", "Replace an exact substring in a workspace file and emit a unified diff.",
+       R"({"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"}},"required":["path","target","replacement"]})"},
+      {"run_command", "Execute a sandboxed shell command and capture VT100 terminal output.",
+       R"({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]})"},
+  };
+}
 
 struct stream_delta {
   std::string text_delta;
@@ -25,10 +49,11 @@ struct stream_delta {
   bool done = false;
 };
 
-// Build OpenAI Chat Completions JSON request.
+// Build OpenAI Chat Completions JSON request (with optional function tools).
 [[nodiscard]] inline std::string encode_openai_chat_request(
     std::string_view model, std::span<const chat_turn> turns, bool stream = true,
-    std::string_view reasoning_effort = {}) {
+    std::string_view reasoning_effort = {},
+    std::span<const tool_definition> tools = {}) {
   json::object body;
   body.insert_or_assign("model", json::value(std::string(model)));
   body.insert_or_assign("stream", json::value(stream));
@@ -39,17 +64,36 @@ struct stream_delta {
     json::object m;
     m.insert_or_assign("role", json::value(t.role));
     m.insert_or_assign("content", json::value(t.text));
+    if (!t.tool_call_id.empty())
+      m.insert_or_assign("tool_call_id", json::value(t.tool_call_id));
+    if (!t.tool_name.empty())
+      m.insert_or_assign("name", json::value(t.tool_name));
     msgs.emplace_back(std::move(m));
   }
   body.insert_or_assign("messages", json::value(std::move(msgs)));
+  if (!tools.empty()) {
+    json::array tarr;
+    for (const auto &td : tools) {
+      json::object fn;
+      fn.insert_or_assign("name", json::value(td.name));
+      fn.insert_or_assign("description", json::value(td.description));
+      if (auto sc = json::parse(td.parameters_schema_json))
+        fn.insert_or_assign("parameters", std::move(*sc));
+      json::object wrap;
+      wrap.insert_or_assign("type", json::value("function"));
+      wrap.insert_or_assign("function", json::value(std::move(fn)));
+      tarr.emplace_back(std::move(wrap));
+    }
+    body.insert_or_assign("tools", json::value(std::move(tarr)));
+  }
   return json::dump_canonical(json::value(std::move(body)));
 }
 
-// Build Anthropic Messages API JSON request with optional adaptive thinking and prompt cache.
+// Build Anthropic Messages API JSON request with optional adaptive thinking, prompt cache, and tools.
 [[nodiscard]] inline std::string encode_anthropic_messages_request(
     std::string_view model, std::string_view system_prompt, std::span<const chat_turn> turns,
     std::int64_t max_tokens = 8192, std::int64_t thinking_budget = 0,
-    bool cache_system = true) {
+    bool cache_system = true, std::span<const tool_definition> tools = {}) {
   json::object body;
   body.insert_or_assign("model", json::value(std::string(model)));
   body.insert_or_assign("max_tokens", json::value(max_tokens));
@@ -73,12 +117,24 @@ struct stream_delta {
     th.insert_or_assign("budget_tokens", json::value(thinking_budget));
     body.insert_or_assign("thinking", json::value(std::move(th)));
   }
+  if (!tools.empty()) {
+    json::array tarr;
+    for (const auto &td : tools) {
+      json::object item;
+      item.insert_or_assign("name", json::value(td.name));
+      item.insert_or_assign("description", json::value(td.description));
+      if (auto sc = json::parse(td.parameters_schema_json))
+        item.insert_or_assign("input_schema", std::move(*sc));
+      tarr.emplace_back(std::move(item));
+    }
+    body.insert_or_assign("tools", json::value(std::move(tarr)));
+  }
   json::array msgs;
   for (const auto &t : turns) {
     if (t.role == "system")
       continue;
     json::object m;
-    m.insert_or_assign("role", json::value(t.role));
+    m.insert_or_assign("role", json::value(t.role == "tool" ? std::string("user") : t.role));
     m.insert_or_assign("content", json::value(t.text));
     msgs.emplace_back(std::move(m));
   }

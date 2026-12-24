@@ -30,6 +30,7 @@ import pchat.agent.harness;
 import pchat.agent.wire;
 import pchat.agent.protocols;
 import pchat.agent.executor;
+import pchat.agent.remote;
 import pchat.proto.matrix.client;
 import pchat.proto.matrix.rtc;
 import pchat.proto.irc.client;
@@ -38,6 +39,7 @@ import pchat.runtime.worker;
 import pchat.wm.layout;
 import pchat.wm.applet;
 import pchat.applets.radio;
+import pchat.applets.radio.stream;
 import pchat.applets.browser;
 import pchat.app.requests;
 import pchat.app.sample;
@@ -310,6 +312,53 @@ class program {
                                            (bt ? bt->title : bl.url));
                 }
               },
+              [this](const runtime::ev_ssh_probed &sp) {
+                if (!sp.result.ok) {
+                  append_system_notice(sp.reply_room,
+                                       "SSH probe " + sp.host + " error: " + sp.result.error);
+                  return;
+                }
+                const std::string line =
+                    "SSH " + sp.host + ": " + sp.result.server_banner +
+                    (sp.result.server_kex.supports_curve25519 ? " [curve25519-sha256]" : "") +
+                    (sp.result.server_kex.supports_ed25519 ? " [ssh-ed25519]" : "");
+                rt_.executor.terminal().feed("$ ssh " + sp.host + "\n" + line + "\n");
+                append_system_notice(sp.reply_room, line);
+              },
+              [this](const runtime::ev_codeserver_probed &cp) {
+                if (!cp.health.ok) {
+                  append_system_notice(cp.reply_room,
+                                       "Code-Server " + cp.base_url + " error: " + cp.health.error);
+                  return;
+                }
+                append_system_notice(cp.reply_room,
+                                     "Code-Server " + cp.base_url + " online (status=" +
+                                         cp.health.status_label + ")");
+              },
+              [this](const runtime::ev_radio_stream_probed &rp) {
+                if (!rp.probe.ok) {
+                  append_system_notice(rp.reply_room,
+                                       "Radio stream error: " + rp.probe.error);
+                  return;
+                }
+                if (!rp.probe.stream_title.empty()) {
+                  rt_.radio.apply_icy_metadata("StreamTitle='" + rp.probe.stream_title + "';");
+                }
+                if (!rp.probe.decoded_pcm_48k.empty())
+                  (void)audio_.push_pcm_f32(rp.probe.decoded_pcm_48k);
+                append_system_notice(rp.reply_room,
+                                     "Radio stream [" + rp.probe.codec + " " +
+                                         std::to_string(rp.probe.sample_rate_hz) + "Hz " +
+                                         std::to_string(rp.probe.frames_parsed) + " frames]" +
+                                         (rp.probe.stream_title.empty()
+                                              ? std::string{}
+                                              : (" | Now: " + rp.probe.stream_title)));
+              },
+              [this](const runtime::ev_agent_tool_event &te) {
+                rt_.executor.terminal().feed("[tool:" + te.tool_name + "] " + te.output + "\n");
+                append_system_notice(te.room, "Agent tool " + te.tool_name +
+                                                  (te.ok ? " OK" : " BLOCKED/ERR"));
+              },
           },
           ev);
     }
@@ -423,9 +472,11 @@ class program {
         reply.agent_meta = std::move(meta);
         store_.append_event(std::move(reply));
         std::vector<agent::wire::chat_turn> turns;
-        turns.push_back({"user", msg.text});
+        turns.push_back({"user", msg.text, {}, {}});
         worker_.enqueue(runtime::cmd_agent_prompt{
-            msg.room, reply_id, rt_.provider, rt_.agent_cfg, std::move(turns), rt_.proxy});
+            msg.room, reply_id, rt_.provider, rt_.agent_cfg, std::move(turns), rt_.proxy,
+            rt_.executor.workspace(), true,
+            (room && room->protocol != core::protocol_kind::agent)});
       } else {
         meta.thinking_ms = 320;
         reply.body = "Queued under " + meta.harness_profile +
@@ -526,7 +577,17 @@ class program {
               [&](const radio_toggle_play &) {
                 rt_.radio.toggle_play_pause();
                 audio_.set_volume(rt_.radio.volume_pct(), rt_.radio.muted());
-                audio_.set_playing(rt_.radio.state() == applets::radio::playback_state::playing);
+                const bool now_playing =
+                    (rt_.radio.state() == applets::radio::playback_state::playing);
+                audio_.set_playing(now_playing);
+                if (now_playing) {
+                  if (const auto *st = rt_.radio.current_station()) {
+                    const core::room_id target =
+                        store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                    worker_.enqueue(
+                        runtime::cmd_radio_stream_probe{target, st->stream_url, rt_.proxy});
+                  }
+                }
               },
               [&](const radio_next &) {
                 rt_.radio.next_station();
