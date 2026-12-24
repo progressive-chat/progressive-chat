@@ -61,6 +61,7 @@ enum class ai_provider_kind : std::uint8_t {
   openai,
   anthropic,
   agyremote,
+  gemini,
 };
 
 [[nodiscard]] constexpr std::string_view provider_name(ai_provider_kind p) noexcept {
@@ -69,6 +70,7 @@ enum class ai_provider_kind : std::uint8_t {
     case ai_provider_kind::openai: return "openai";
     case ai_provider_kind::anthropic: return "anthropic";
     case ai_provider_kind::agyremote: return "agyremote";
+    case ai_provider_kind::gemini: return "gemini";
   }
   return "offline";
 }
@@ -446,6 +448,8 @@ enum class matrix_room_op_kind : std::uint8_t {
   resolve_alias = 36,
   put_alias = 37,
   delete_alias = 38,
+  fetch_event_context = 39,
+  send_spoiler_message = 40,
 };
 
 struct cmd_matrix_room_op {
@@ -483,6 +487,7 @@ struct ev_notice {
   bool is_error = false;
   std::vector<proto::matrix::public_room_entry> public_rooms{};
   std::map<std::string, std::string, std::less<>> room_members{};
+  std::vector<core::timeline_event> context_events{};
 };
 
 struct ev_matrix_logged_in {
@@ -523,6 +528,9 @@ struct ev_agent_done {
   std::string event_id;
   std::int64_t elapsed_ms = 0;
   std::string error;
+  std::uint32_t input_tokens = 0;
+  std::uint32_t output_tokens = 0;
+  std::uint32_t cached_tokens = 0;
 };
 
 struct ev_matrix_history {
@@ -1104,6 +1112,17 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::delete_alias) {
       req = proto::matrix::build_delete_alias_request(
           c.session.homeserver, c.session.access_token, c.arg1);
+    } else if (c.op == matrix_room_op_kind::fetch_event_context) {
+      std::int32_t limit = 10;
+      if (!c.arg2.empty())
+        (void)std::from_chars(c.arg2.data(), c.arg2.data() + c.arg2.size(), limit);
+      req = proto::matrix::build_event_context_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, limit);
+    } else if (c.op == matrix_room_op_kind::send_spoiler_message) {
+      const std::string txn =
+          "spl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      req = proto::matrix::build_formatted_message_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, txn, c.arg1, c.arg2);
     }
 
     const net::http_response resp =
@@ -1247,6 +1266,18 @@ class live_worker {
                            "Published room alias " + c.arg1 + " -> " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::delete_alias) {
       push_event(ev_notice{c.reply_room, "Deleted room alias " + c.arg1, false});
+    } else if (c.op == matrix_room_op_kind::fetch_event_context) {
+      auto ctx = proto::matrix::parse_event_context_response(c.reply_room, resp, c.session.user.value);
+      const std::size_t n = ctx.events.size();
+      push_event(ev_notice{c.reply_room,
+                           "Loaded event context around " + c.arg1 + " (" + std::to_string(n) +
+                               " event(s))",
+                           false, {}, {}, std::move(ctx.events)});
+    } else if (c.op == matrix_room_op_kind::send_spoiler_message) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Sent Matrix spoiler message" + (eid ? (" -> " + *eid) : std::string{}),
+                           false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -2616,6 +2647,9 @@ class live_worker {
                                                              : c.workspace_root);
     agent::doom_loop_guard doom;
     constexpr int kMaxToolRounds = 4;
+    std::uint32_t total_in_tokens = 0;
+    std::uint32_t total_out_tokens = 0;
+    std::uint32_t total_cached_tokens = 0;
 
     for (int round = 0; round < kMaxToolRounds; ++round) {
       if (const auto comp = agent::wire::compact_conversation_turns(conversation, 32'000, 4);
@@ -2639,6 +2673,10 @@ class live_worker {
         req = agent::client::build_anthropic_http(c.provider.base_url, c.provider.secret,
                                                   c.provider.model_id, preamble, conversation,
                                                   8192, 0, tools);
+      } else if (c.provider.kind == ai_provider_kind::gemini) {
+        req = agent::client::build_gemini_http(c.provider.base_url, c.provider.secret,
+                                               c.provider.model_id, preamble, conversation, tools,
+                                               0);
       } else if (c.provider.kind == ai_provider_kind::agyremote) {
         const std::string prompt = conversation.empty() ? "" : conversation.back().text;
         core::json::object obj;
@@ -2693,9 +2731,14 @@ class live_worker {
       if (!resp.ok()) {
         push_event(ev_agent_done{
             c.room, c.target_event_id, dt,
-            resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+            resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error,
+            total_in_tokens, total_out_tokens, total_cached_tokens});
         return;
       }
+
+      total_in_tokens += bridge.acc.input_tokens();
+      total_out_tokens += bridge.acc.output_tokens();
+      total_cached_tokens += bridge.acc.cached_tokens();
 
       const auto &calls = bridge.acc.tool_calls();
       if (!c.enable_tool_loop || calls.empty() || round + 1 >= kMaxToolRounds ||
@@ -2703,7 +2746,8 @@ class live_worker {
         if (!bridge.saw_sse && !bridge.raw_fallback.empty()) {
           push_event(ev_agent_delta{c.room, c.target_event_id, bridge.raw_fallback, {}});
         }
-        push_event(ev_agent_done{c.room, c.target_event_id, dt, {}});
+        push_event(ev_agent_done{c.room, c.target_event_id, dt, {}, total_in_tokens,
+                                 total_out_tokens, total_cached_tokens});
         return;
       }
 
@@ -2836,7 +2880,8 @@ class live_worker {
         const auto dt_end = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - t0)
                                 .count();
-        push_event(ev_agent_done{c.room, c.target_event_id, dt_end, {}});
+        push_event(ev_agent_done{c.room, c.target_event_id, dt_end, {}, total_in_tokens,
+                                 total_out_tokens, total_cached_tokens});
         return;
       }
     }
@@ -2970,6 +3015,7 @@ struct runtime_state {
   proto::matrix::sync_metrics sync_stats{};
   ai_provider_config provider{};
   agent::agent_session_config agent_cfg{};
+  agent::client::token_usage_ledger usage{};
   store::outbox_queue outbox{};
   store::device_trust_store device_trust{};
   pending_tool_approval pending_approval{};
@@ -3282,6 +3328,62 @@ struct runtime_state {
     return dispatched;
   }
 
+  // Milestone 51: Scheduled chat message dispatcher combined with Hermes cron evaluation.
+  struct scheduler_tick_result {
+    std::vector<agent::scheduler::scheduled_job> cron_jobs;
+    std::size_t messages_sent = 0;
+  };
+
+  [[nodiscard]] scheduler_tick_result tick_scheduled_messages(core::chat_store &chat,
+                                                              live_worker &worker,
+                                                              core::moment now_ms) {
+    scheduler_tick_result out;
+    for (auto &job : scheduler.tick(now_ms)) {
+      if (!job.send_as_chat_message) {
+        out.cron_jobs.push_back(std::move(job));
+        continue;
+      }
+      const core::room_id target =
+          job.target_room.empty() && chat.active_room ? *chat.active_room : job.target_room;
+      const std::string txn =
+          "sch-" + job.id + "-" + std::to_string(now_ms);
+      const std::string local_id = "$" + txn;
+      core::timeline_event ev;
+      ev.id = core::event_id{local_id};
+      ev.room = target;
+      ev.sender = matrix.connected ? matrix.user : core::user_id{"@local:progressive.chat"};
+      ev.sender_display_name = "You";
+      ev.body = job.prompt;
+      ev.origin_server_ts = now_ms;
+      ev.local_backdate_ts = now_ms;
+      ev.outgoing = true;
+      if (matrix.connected) {
+        ev.delivery = core::delivery_state::sending;
+        chat.append_event(std::move(ev));
+        cmd_matrix_send send_cmd{target, local_id, txn, job.prompt, matrix, proxy, false, {}};
+        const auto *rs = chat.find_room(target.value);
+        if (rs && rs->encryption != core::encryption_state::none && e2ee_account) {
+          auto &meg = megolm.ensure_outbound(target.value);
+          const auto enc_req = proto::matrix::build_encrypted_room_message_request(
+              matrix.homeserver, matrix.access_token, target.value, txn,
+              e2ee_account->curve25519_b64(), matrix.device_id, meg, job.prompt);
+          send_cmd.encrypt_megolm = true;
+          send_cmd.prebuilt_encrypted_body = enc_req.body;
+        }
+        worker.enqueue(std::move(send_cmd));
+      } else {
+        ev.delivery = core::delivery_state::offline_queued;
+        chat.append_event(std::move(ev));
+        (void)outbox.enqueue({txn, target, job.prompt, now_ms, 0, now_ms,
+                              core::protocol_kind::matrix, local_id, std::nullopt});
+      }
+      ++out.messages_sent;
+    }
+    if (out.messages_sent > 0)
+      refresh_banner();
+    return out;
+  }
+
   // Milestone 50: Comprehensive pure C++26 subsystem self-diagnostics JSON report.
   [[nodiscard]] std::string run_doctor_diagnostics(
       const core::chat_store &chat, const wm::workspace_manager *wm_mgr = nullptr) const {
@@ -3323,6 +3425,12 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(browser.tabs().size())));
     root.insert_or_assign("wm_panes",
                           core::json::value(static_cast<std::int64_t>(wm_mgr ? wm_mgr->leaf_count() : 0u)));
+    root.insert_or_assign("provider", core::json::value(std::string(provider_name(provider.kind))));
+    root.insert_or_assign("model", core::json::value(provider.model_id));
+    root.insert_or_assign("usage_requests",
+                          core::json::value(static_cast<std::int64_t>(usage.requests)));
+    root.insert_or_assign("usage_total_tokens",
+                          core::json::value(static_cast<std::int64_t>(usage.total_tokens())));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -3631,7 +3739,7 @@ struct command_reply {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
             "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss | /trust list|observe|verify|blacklist | "
-            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|agyremote <url> <key> [model] | "
+            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /model [id] | /usage [reset] | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
@@ -3649,7 +3757,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text> | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -4216,6 +4324,94 @@ struct command_reply {
   if (cmd == "doctor") {
     rt.ensure_e2ee_identity();
     return {true, "Doctor OK: " + rt.run_doctor_diagnostics(chat, wm_mgr)};
+  }
+
+  if (cmd == "context") {
+    if (args.empty())
+      return {true, "Usage: /context <event_id> [limit]"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first."};
+    const std::string lim = args.size() >= 2 ? args[1] : "10";
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_event_context, rt.matrix,
+                                      args[0], lim, false, rt.proxy});
+    return {true, "Jumping to Matrix event context " + args[0] + " (limit=" + lim + ")..."};
+  }
+
+  if (cmd == "spoiler") {
+    if (args.empty())
+      return {true, "Usage: /spoiler <secret> | /spoiler <reason> | <secret> | /spoiler ||secret||"};
+    const std::string raw = parsed->args;
+    const std::string md = (raw.find("||") != std::string::npos) ? raw : ("||" + raw + "||");
+    const auto sp = proto::matrix::expand_markdown_spoilers(md);
+    if (!rt.matrix.connected) {
+      core::timeline_event ev;
+      ev.id = core::event_id{"$spl-" + std::to_string(rt.current_round++)};
+      ev.room = room;
+      ev.sender = core::user_id{"@local:progressive.chat"};
+      ev.sender_display_name = "You";
+      ev.body = sp.plain_body;
+      ev.formatted_html = sp.formatted_html;
+      ev.spoiler = true;
+      ev.spoiler_reason = sp.reason;
+      ev.outgoing = true;
+      chat.append_event(std::move(ev));
+      return {true, "Posted local Matrix spoiler" +
+                        (sp.reason.empty() ? std::string{} : (" (" + sp.reason + ")")) + ": " +
+                        sp.plain_body};
+    }
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_spoiler_message, rt.matrix,
+                                      sp.plain_body, sp.formatted_html, false, rt.proxy});
+    return {true, "Sending Matrix spoiler message..."};
+  }
+
+  if (cmd == "schedule") {
+    if (args.empty() || args[0] == "list")
+      return {true, rt.scheduler.list_summary()};
+    if (args[0] == "cancel" && args.size() >= 2) {
+      const bool ok = rt.scheduler.remove(args[1]);
+      return {true, ok ? ("Cancelled scheduled job " + args[1])
+                       : ("Scheduled job not found: " + args[1])};
+    }
+    if (args.size() < 2)
+      return {true, "Usage: /schedule <seconds> <message...> | /schedule list | /schedule cancel <id>"};
+    std::int64_t delay_sec = 0;
+    auto [ptr, ec] = std::from_chars(args[0].data(), args[0].data() + args[0].size(), delay_sec);
+    if (ec != std::errc{} || ptr != args[0].data() + args[0].size() || delay_sec <= 0 ||
+        delay_sec > 604'800) {
+      return {true, "Invalid schedule delay seconds (1..604800): " + args[0]};
+    }
+    std::string msg;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        msg.push_back(' ');
+      msg += args[i];
+    }
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string jid =
+        rt.scheduler.add_scheduled_message(now_ms + delay_sec * 1000, std::move(msg), room);
+    return {true, "Scheduled message " + jid + " for " + room.value + " in " +
+                      std::to_string(delay_sec) + "s."};
+  }
+
+  if (cmd == "model") {
+    if (args.empty()) {
+      return {true, "Active AI model: " + rt.provider.model_id + " (provider=" +
+                        std::string(provider_name(rt.provider.kind)) + ")"};
+    }
+    rt.provider.model_id = args[0];
+    rt.agent_cfg.model_id = args[0];
+    rt.refresh_banner();
+    return {true, "Switched active AI model to " + args[0]};
+  }
+
+  if (cmd == "usage") {
+    if (!args.empty() && args[0] == "reset") {
+      rt.usage.reset();
+      return {true, "Reset token usage ledger."};
+    }
+    return {true, rt.usage.summary(rt.provider.model_id)};
   }
 
   if (cmd == "emoji") {
@@ -6032,6 +6228,13 @@ struct command_reply {
   }
 
   if (cmd == "provider") {
+    if (!args.empty() && (args[0] == "offline" || args[0] == "none")) {
+      rt.provider.kind = ai_provider_kind::none;
+      rt.provider.base_url.clear();
+      rt.provider.secret.clear();
+      rt.refresh_banner();
+      return {true, "Switched AI provider to offline preview mode."};
+    }
     if (!args.empty() && args[0] == "local") {
       const std::string base = args.size() >= 2 ? args[1] : "http://127.0.0.1:11434";
       rt.provider.kind = ai_provider_kind::openai;
@@ -6047,20 +6250,28 @@ struct command_reply {
     }
     if (args.size() < 3)
       return {true,
-              "Usage: /provider openai|anthropic|agyremote <base_url> <key> [model] | /provider local [url] [model]"};
+              "Usage: /provider openai|anthropic|gemini|agyremote <base_url|default> <key> [model] | /provider local [url] [model]"};
     if (args[0] == "openai")
       rt.provider.kind = ai_provider_kind::openai;
     else if (args[0] == "anthropic")
       rt.provider.kind = ai_provider_kind::anthropic;
+    else if (args[0] == "gemini")
+      rt.provider.kind = ai_provider_kind::gemini;
     else if (args[0] == "agyremote")
       rt.provider.kind = ai_provider_kind::agyremote;
     else
       return {true, "Unknown provider: " + args[0]};
-    rt.provider.base_url = args[1];
+    rt.provider.base_url =
+        (args[0] == "gemini" && args[1] == "default")
+            ? std::string("https://generativelanguage.googleapis.com")
+            : args[1];
     rt.provider.secret = args[2];
     if (args.size() > 3) {
       rt.provider.model_id = args[3];
       rt.agent_cfg.model_id = args[3];
+    } else if (args[0] == "gemini") {
+      rt.provider.model_id = "gemini-2.5-flash";
+      rt.agent_cfg.model_id = "gemini-2.5-flash";
     }
     rt.refresh_banner();
     return {true, "Configured live AI provider " + args[0] + " (" + rt.provider.model_id + ")"};

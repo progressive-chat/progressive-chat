@@ -110,7 +110,8 @@ class program {
     drain_worker_events();
     drain_requests();
     const core::moment now = now_ms();
-    for (const auto &job : rt_.scheduler.tick(now)) {
+    const auto sched_tick = rt_.tick_scheduled_messages(store_, worker_, now);
+    for (const auto &job : sched_tick.cron_jobs) {
       append_system_notice(job.target_room,
                            "Hermes cron [" + job.name + " #" + std::to_string(job.runs_completed) +
                                "]: " + job.prompt);
@@ -217,6 +218,8 @@ class program {
                     rs->member_count = static_cast<std::uint32_t>(rs->members.size());
                   }
                 }
+                if (!n.context_events.empty())
+                  (void)store_.prepend_events_dedup(n.room, n.context_events);
                 append_system_notice(n.room, n.text);
               },
               [this](const runtime::ev_matrix_logged_in &lg) {
@@ -334,6 +337,8 @@ class program {
                 }
               },
               [this](const runtime::ev_agent_done &done) {
+                if (done.error.empty())
+                  rt_.usage.record(done.input_tokens, done.output_tokens, done.cached_tokens);
                 auto it = store_.timelines.find(done.room.value);
                 if (it == store_.timelines.end())
                   return;

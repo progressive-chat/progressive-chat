@@ -80,6 +80,9 @@ struct stream_delta {
   std::string tool_name;
   std::string tool_args_delta;
   bool done = false;
+  std::uint32_t input_tokens = 0;
+  std::uint32_t output_tokens = 0;
+  std::uint32_t cached_tokens = 0;
 };
 
 // Build OpenAI Chat Completions JSON request (with optional function tools).
@@ -175,6 +178,80 @@ struct stream_delta {
   return json::dump_canonical(json::value(std::move(body)));
 }
 
+// Build Google Gemini API generateContent / streamGenerateContent JSON request
+// with systemInstruction, functionDeclarations, functionResponse turns, and thinkingConfig.
+[[nodiscard]] inline std::string encode_gemini_generate_request(
+    std::string_view system_prompt, std::span<const chat_turn> turns,
+    std::span<const tool_definition> tools = {}, std::int32_t thinking_budget = 0) {
+  json::object body;
+  if (!system_prompt.empty()) {
+    json::object sp;
+    sp.insert_or_assign("text", json::value(std::string(system_prompt)));
+    json::array sparts;
+    sparts.emplace_back(std::move(sp));
+    json::object si;
+    si.insert_or_assign("parts", json::value(std::move(sparts)));
+    body.insert_or_assign("systemInstruction", json::value(std::move(si)));
+  }
+
+  json::array contents;
+  for (const auto &t : turns) {
+    if (t.role == "system")
+      continue;
+    json::object msg;
+    json::array parts;
+    if (t.role == "tool") {
+      msg.insert_or_assign("role", json::value("user"));
+      json::object resp_obj;
+      resp_obj.insert_or_assign("output", json::value(t.text));
+      json::object fr;
+      fr.insert_or_assign("name",
+                          json::value(t.tool_name.empty() ? std::string("tool") : t.tool_name));
+      fr.insert_or_assign("response", json::value(std::move(resp_obj)));
+      json::object part;
+      part.insert_or_assign("functionResponse", json::value(std::move(fr)));
+      parts.emplace_back(std::move(part));
+    } else {
+      msg.insert_or_assign(
+          "role", json::value(t.role == "assistant" ? std::string("model") : std::string("user")));
+      json::object part;
+      part.insert_or_assign("text", json::value(t.text));
+      parts.emplace_back(std::move(part));
+    }
+    msg.insert_or_assign("parts", json::value(std::move(parts)));
+    contents.emplace_back(std::move(msg));
+  }
+  body.insert_or_assign("contents", json::value(std::move(contents)));
+
+  if (!tools.empty()) {
+    json::array decls;
+    for (const auto &td : tools) {
+      json::object fn;
+      fn.insert_or_assign("name", json::value(td.name));
+      fn.insert_or_assign("description", json::value(td.description));
+      if (auto sc = json::parse(td.parameters_schema_json))
+        fn.insert_or_assign("parameters", std::move(*sc));
+      decls.emplace_back(std::move(fn));
+    }
+    json::object tgroup;
+    tgroup.insert_or_assign("functionDeclarations", json::value(std::move(decls)));
+    json::array tarr;
+    tarr.emplace_back(std::move(tgroup));
+    body.insert_or_assign("tools", json::value(std::move(tarr)));
+  }
+
+  if (thinking_budget > 0) {
+    json::object tc;
+    tc.insert_or_assign("thinkingBudget", json::value(static_cast<std::int64_t>(thinking_budget)));
+    tc.insert_or_assign("includeThoughts", json::value(true));
+    json::object gc;
+    gc.insert_or_assign("thinkingConfig", json::value(std::move(tc)));
+    body.insert_or_assign("generationConfig", json::value(std::move(gc)));
+  }
+
+  return json::dump_canonical(json::value(std::move(body)));
+}
+
 // Build AgyRemote Connect-JSON RPC request for product.v1.AgentService/SpawnAgent.
 [[nodiscard]] inline std::string encode_agyremote_spawn_agent(
     std::string_view role, std::string_view prompt, std::string_view model = {}) {
@@ -200,7 +277,7 @@ struct stream_delta {
   return json::dump_canonical(json::value(std::move(rpc)));
 }
 
-// Parse one SSE `data: ...` payload line from OpenAI or Anthropic streams.
+// Parse one SSE `data: ...` payload line from OpenAI, Anthropic, or Google Gemini streams.
 [[nodiscard]] inline std::optional<stream_delta> parse_sse_data_line(std::string_view line) {
   if (line.starts_with("data:"))
     line.remove_prefix(5);
@@ -216,11 +293,29 @@ struct stream_delta {
     return std::nullopt;
 
   stream_delta out;
-  // Anthropic SSE shape: {"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}
+  // Anthropic SSE shape: message_start, content_block_start/delta, message_delta, message_stop.
   const std::string_view etype = parsed->string_at("type", "");
   if (etype == "message_stop") {
     out.done = true;
     return out;
+  }
+  if (etype == "message_start") {
+    if (const auto *msg = parsed->find("message"); msg && msg->is_object()) {
+      if (const auto *u = msg->find("usage"); u && u->is_object()) {
+        out.input_tokens =
+            static_cast<std::uint32_t>(std::max<std::int64_t>(0, u->int_at("input_tokens", 0)));
+        out.cached_tokens = static_cast<std::uint32_t>(
+            std::max<std::int64_t>(0, u->int_at("cache_read_input_tokens", 0)));
+        return out;
+      }
+    }
+  }
+  if (etype == "message_delta") {
+    if (const auto *u = parsed->find("usage"); u && u->is_object()) {
+      out.output_tokens =
+          static_cast<std::uint32_t>(std::max<std::int64_t>(0, u->int_at("output_tokens", 0)));
+      return out;
+    }
   }
   if (etype == "content_block_start") {
     if (const auto *cb = parsed->find("content_block");
@@ -243,7 +338,60 @@ struct stream_delta {
     return out;
   }
 
-  // OpenAI & DeepSeek V4/R1 SSE shape (strictly separates reasoning_content, content, and tool_calls).
+  // Google Gemini SSE shape: candidates[0].content.parts[] (text / thought / functionCall) + usageMetadata.
+  const auto *candidates = parsed->find("candidates");
+  const auto *usage_meta = parsed->find("usageMetadata");
+  if ((candidates && candidates->is_array()) || (usage_meta && usage_meta->is_object())) {
+    if (usage_meta && usage_meta->is_object()) {
+      out.input_tokens = static_cast<std::uint32_t>(
+          std::max<std::int64_t>(0, usage_meta->int_at("promptTokenCount", 0)));
+      out.output_tokens = static_cast<std::uint32_t>(
+          std::max<std::int64_t>(0, usage_meta->int_at("candidatesTokenCount", 0)));
+      out.cached_tokens = static_cast<std::uint32_t>(
+          std::max<std::int64_t>(0, usage_meta->int_at("cachedContentTokenCount", 0)));
+    }
+    if (candidates && candidates->is_array() && !candidates->as_array()->empty()) {
+      const auto &first = (*candidates->as_array())[0];
+      if (const auto *content = first.find("content"); content && content->is_object()) {
+        if (const auto *parts = content->find("parts"); parts && parts->is_array()) {
+          for (const auto &part : *parts->as_array()) {
+            if (!part.is_object())
+              continue;
+            if (const auto *txt = part.find("text"); txt && txt->is_string()) {
+              if (part.bool_at("thought", false))
+                out.thinking_delta += std::string(txt->as_string());
+              else
+                out.text_delta += std::string(txt->as_string());
+            }
+            if (const auto *fc = part.find("functionCall"); fc && fc->is_object()) {
+              out.tool_name = std::string(fc->string_at("name", ""));
+              out.tool_call_id = std::string(fc->string_at(
+                  "id", out.tool_name.empty() ? "gemini_fc" : ("gemini_" + out.tool_name)));
+              if (const auto *args = fc->find("args"); args && args->is_object())
+                out.tool_args_delta = json::dump_canonical(*args);
+              else
+                out.tool_args_delta = "{}";
+            }
+          }
+        }
+      }
+      if (!first.string_at("finishReason", "").empty())
+        out.done = true;
+    }
+    return out;
+  }
+
+  // OpenAI & DeepSeek V4/R1 SSE shape (strictly separates reasoning_content, content, tool_calls, usage).
+  if (const auto *u = parsed->find("usage"); u && u->is_object()) {
+    out.input_tokens =
+        static_cast<std::uint32_t>(std::max<std::int64_t>(0, u->int_at("prompt_tokens", 0)));
+    out.output_tokens =
+        static_cast<std::uint32_t>(std::max<std::int64_t>(0, u->int_at("completion_tokens", 0)));
+    if (const auto *ptd = u->find("prompt_tokens_details"); ptd && ptd->is_object()) {
+      out.cached_tokens = static_cast<std::uint32_t>(
+          std::max<std::int64_t>(0, ptd->int_at("cached_tokens", 0)));
+    }
+  }
   if (const auto *choices = parsed->find("choices");
       choices && choices->is_array() && !choices->as_array()->empty()) {
     const auto &first = (*choices->as_array())[0];
@@ -264,6 +412,8 @@ struct stream_delta {
       out.done = true;
     return out;
   }
+  if (out.input_tokens > 0 || out.output_tokens > 0 || out.cached_tokens > 0)
+    return out;
   return std::nullopt;
 }
 

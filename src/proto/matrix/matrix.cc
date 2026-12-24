@@ -97,6 +97,128 @@ inline void apply_rich_topic(core::room_summary &room, const json::value &conten
   }
 }
 
+// Milestone 51: Matrix Spoilers (data-mx-spoiler HTML parsing & ||secret|| expansion).
+struct parsed_spoiler {
+  bool has_spoiler = false;
+  std::string reason;
+};
+
+[[nodiscard]] inline std::string html_escape_minimal(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (c == '&')
+      out += "&amp;";
+    else if (c == '<')
+      out += "&lt;";
+    else if (c == '>')
+      out += "&gt;";
+    else if (c == '"')
+      out += "&quot;";
+    else
+      out.push_back(c);
+  }
+  return out;
+}
+
+[[nodiscard]] inline parsed_spoiler parse_matrix_spoiler_html(std::string_view html) {
+  parsed_spoiler out;
+  std::string lower;
+  lower.reserve(html.size());
+  for (char c : html) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    lower.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u - 'A' + 'a') : c);
+  }
+  constexpr std::string_view kAttr = "data-mx-spoiler";
+  const std::size_t pos = lower.find(kAttr);
+  if (pos == std::string::npos)
+    return out;
+  out.has_spoiler = true;
+  std::size_t p = pos + kAttr.size();
+  while (p < html.size() && (html[p] == ' ' || html[p] == '\t'))
+    ++p;
+  if (p < html.size() && html[p] == '=') {
+    ++p;
+    while (p < html.size() && (html[p] == ' ' || html[p] == '\t'))
+      ++p;
+    if (p < html.size() && (html[p] == '"' || html[p] == '\'')) {
+      const char q = html[p++];
+      const std::size_t end = html.find(q, p);
+      if (end != std::string_view::npos)
+        out.reason = std::string(html.substr(p, end - p));
+    } else if (p < html.size()) {
+      const std::size_t end = html.find_first_of(" \t/>", p);
+      out.reason = std::string(html.substr(p, end == std::string_view::npos ? html.size() - p : end - p));
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string build_spoiler_html(std::string_view secret,
+                                                    std::string_view reason = {}) {
+  if (reason.empty())
+    return "<span data-mx-spoiler>" + html_escape_minimal(secret) + "</span>";
+  return "<span data-mx-spoiler=\"" + html_escape_minimal(reason) + "\">" +
+         html_escape_minimal(secret) + "</span>";
+}
+
+struct formatted_spoiler_message {
+  bool has_spoiler = false;
+  std::string plain_body;
+  std::string formatted_html;
+  std::string reason;
+};
+
+[[nodiscard]] inline formatted_spoiler_message expand_markdown_spoilers(std::string_view input) {
+  formatted_spoiler_message out;
+  std::size_t pos = 0;
+  while (pos < input.size()) {
+    const std::size_t open = input.find("||", pos);
+    if (open == std::string_view::npos) {
+      const std::string_view tail = input.substr(pos);
+      out.plain_body += tail;
+      out.formatted_html += html_escape_minimal(tail);
+      break;
+    }
+    const std::size_t close = input.find("||", open + 2);
+    if (close == std::string_view::npos) {
+      const std::string_view tail = input.substr(pos);
+      out.plain_body += tail;
+      out.formatted_html += html_escape_minimal(tail);
+      break;
+    }
+    const std::string_view prefix = input.substr(pos, open - pos);
+    out.plain_body += prefix;
+    out.formatted_html += html_escape_minimal(prefix);
+
+    std::string_view inner = input.substr(open + 2, close - (open + 2));
+    std::string_view reason;
+    std::string_view secret = inner;
+    if (const std::size_t bar = inner.find('|'); bar != std::string_view::npos) {
+      reason = inner.substr(0, bar);
+      secret = inner.substr(bar + 1);
+      while (!reason.empty() && (reason.front() == ' ' || reason.front() == '\t'))
+        reason.remove_prefix(1);
+      while (!reason.empty() && (reason.back() == ' ' || reason.back() == '\t'))
+        reason.remove_suffix(1);
+      while (!secret.empty() && (secret.front() == ' ' || secret.front() == '\t'))
+        secret.remove_prefix(1);
+      while (!secret.empty() && (secret.back() == ' ' || secret.back() == '\t'))
+        secret.remove_suffix(1);
+    }
+    if (!out.has_spoiler && !reason.empty())
+      out.reason = std::string(reason);
+    out.has_spoiler = true;
+    out.formatted_html += build_spoiler_html(secret, reason);
+    if (reason.empty())
+      out.plain_body += "[Spoiler: " + std::string(secret) + "]";
+    else
+      out.plain_body += "[Spoiler (" + std::string(reason) + "): " + std::string(secret) + "]";
+    pos = close + 2;
+  }
+  return out;
+}
+
 // Parse a Matrix m.room.message event into a unified core::timeline_event.
 [[nodiscard]] inline std::optional<core::timeline_event> parse_message_event(
     const core::room_id &room, const json::value &ev, std::string_view self_user_id = {}) {
@@ -145,8 +267,13 @@ inline void apply_rich_topic(core::room_summary &room, const json::value &conten
     out.kind = core::message_kind::text;
 
   out.body = std::string(effective->string_at("body", ""));
-  if (effective->string_at("format", "") == "org.matrix.custom.html")
+  if (effective->string_at("format", "") == "org.matrix.custom.html") {
     out.formatted_html = std::string(effective->string_at("formatted_body", ""));
+    if (const auto sp = parse_matrix_spoiler_html(out.formatted_html); sp.has_spoiler) {
+      out.spoiler = true;
+      out.spoiler_reason = sp.reason;
+    }
+  }
 
   // Media attachments (plain mxc:// url or E2EE Matrix Spec v2 EncryptedFile `file` object).
   if (out.kind == core::message_kind::media) {

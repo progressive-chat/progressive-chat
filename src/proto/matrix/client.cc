@@ -3538,4 +3538,87 @@ struct remote_search_hit {
   return parse_room_id_response(resp);
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 51: Matrix Event Context Jump & Formatted HTML / Spoiler Messages
+// ---------------------------------------------------------------------------
+
+struct event_context_result {
+  std::vector<core::timeline_event> events;
+  std::string start_token;
+  std::string end_token;
+  bool ok = false;
+  std::string error;
+};
+
+[[nodiscard]] inline net::http_request build_event_context_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view event_id, std::int32_t limit = 10) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/context/" +
+            net::url_encode(event_id) + "?limit=" + std::to_string(std::clamp(limit, 1, 100));
+  if (!access_token.empty())
+    req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline event_context_result parse_event_context_response(
+    const core::room_id &room, const net::http_response &resp, std::string_view self_user_id = {}) {
+  event_context_result out;
+  if (!resp.ok()) {
+    out.error = resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error;
+    return out;
+  }
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object()) {
+    out.error = "invalid /context JSON";
+    return out;
+  }
+  out.start_token = std::string(doc->string_at("start", ""));
+  out.end_token = std::string(doc->string_at("end", ""));
+
+  if (const auto *before = doc->find("events_before"); before && before->is_array()) {
+    std::vector<core::timeline_event> prev;
+    for (const auto &ev : *before->as_array()) {
+      if (auto parsed = parse_message_event(room, ev, self_user_id))
+        prev.push_back(std::move(*parsed));
+    }
+    std::ranges::reverse(prev);
+    for (auto &ev : prev)
+      out.events.push_back(std::move(ev));
+  }
+  if (const auto *target = doc->find("event"); target && target->is_object()) {
+    if (auto parsed = parse_message_event(room, *target, self_user_id))
+      out.events.push_back(std::move(*parsed));
+  }
+  if (const auto *after = doc->find("events_after"); after && after->is_array()) {
+    for (const auto &ev : *after->as_array()) {
+      if (auto parsed = parse_message_event(room, ev, self_user_id))
+        out.events.push_back(std::move(*parsed));
+    }
+  }
+  out.ok = true;
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_formatted_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view plain_body, std::string_view formatted_html) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  const json::object content = build_message_content(plain_body, formatted_html);
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.message/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(content));
+  return req;
+}
+
 }  // namespace pchat::proto::matrix
