@@ -10,6 +10,7 @@ import pchat.core.types;
 import pchat.core.json;
 import pchat.core.model;
 import pchat.core.markdown;
+import pchat.core.autocomplete;
 import pchat.crypto.primitives;
 import pchat.crypto.curve25519;
 import pchat.crypto.olm;
@@ -68,6 +69,10 @@ struct ios_engine {
   std::string threads_json_cache;
   std::string outbox_cache;
   std::string browser_reader_cache;
+  std::string invites_json_cache;
+  std::string spaces_json_cache;
+  std::string pins_json_cache;
+  std::string autocomplete_json_cache;
 
   void init() {
     if (initialized)
@@ -902,6 +907,97 @@ const char *pchat_ios_browser_reader_markdown(void) {
   auto &e = eng();
   e.browser_reader_cache = e.rt.browser.active_reader_markdown(2048);
   return e.browser_reader_cache.c_str();
+}
+
+const char *pchat_ios_invites_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::array arr;
+  for (const auto &inv : e.store.pending_invites) {
+    core::json::object o;
+    o.insert_or_assign("room_id", core::json::value(inv.id.value));
+    o.insert_or_assign("name", core::json::value(inv.room_name));
+    o.insert_or_assign("inviter", core::json::value(inv.inviter));
+    o.insert_or_assign("is_direct", core::json::value(inv.is_direct));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(arr.size())));
+  root.insert_or_assign("invites", core::json::value(std::move(arr)));
+  e.invites_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.invites_json_cache.c_str();
+}
+
+const char *pchat_ios_spaces_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::array arr;
+  for (const auto &sp : e.store.spaces) {
+    core::json::object o;
+    o.insert_or_assign("id", core::json::value(sp.id.value));
+    o.insert_or_assign("name", core::json::value(sp.name));
+    o.insert_or_assign("rooms", core::json::value(static_cast<std::int64_t>(sp.child_rooms.size())));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(arr.size())));
+  root.insert_or_assign("spaces", core::json::value(std::move(arr)));
+  e.spaces_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.spaces_json_cache.c_str();
+}
+
+int pchat_ios_accept_invite(const char *room_id) {
+  if (!room_id || !*room_id)
+    return 0;
+  const std::string cmd = std::string("/accept ") + room_id;
+  pchat_ios_submit_input(cmd.c_str());
+  return 1;
+}
+
+int pchat_ios_reject_invite(const char *room_id) {
+  if (!room_id || !*room_id)
+    return 0;
+  const std::string cmd = std::string("/reject ") + room_id;
+  pchat_ios_submit_input(cmd.c_str());
+  return 1;
+}
+
+const char *pchat_ios_pinned_events_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::array arr;
+  if (e.store.active_room) {
+    if (const auto *rs = e.store.find_room(e.store.active_room->value)) {
+      const auto *tl = e.store.timeline_of(rs->id.value);
+      for (const auto &eid : rs->pinned_events) {
+        std::string body;
+        if (tl) {
+          for (const auto &ev : *tl) {
+            if (ev.id == eid) {
+              body = ev.body;
+              break;
+            }
+          }
+        }
+        core::json::object o;
+        o.insert_or_assign("event_id", core::json::value(eid.value));
+        o.insert_or_assign("body", core::json::value(body));
+        arr.emplace_back(std::move(o));
+      }
+    }
+  }
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(arr.size())));
+  root.insert_or_assign("pins", core::json::value(std::move(arr)));
+  e.pins_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.pins_json_cache.c_str();
+}
+
+const char *pchat_ios_autocomplete_json(const char *partial_input) {
+  auto &e = eng();
+  const std::string_view sv = partial_input ? std::string_view(partial_input) : std::string_view{};
+  const core::room_id *active = e.store.active_room ? &(*e.store.active_room) : nullptr;
+  const auto res = core::autocomplete::complete_composer_input(
+      sv, e.store, active, e.rt.custom_emoji_shortcodes, 8);
+  e.autocomplete_json_cache = core::autocomplete::serialize_completion_json(res);
+  return e.autocomplete_json_cache.c_str();
 }
 
 const char *pchat_ios_radio_station_name(void) {
