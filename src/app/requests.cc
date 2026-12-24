@@ -102,6 +102,11 @@ struct call_toggle_join {};
 struct call_toggle_mute {};
 struct call_toggle_video {};
 
+struct approve_pending_tool {
+  bool always_allow = false;
+};
+struct deny_pending_tool {};
+
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
                              cycle_proxy_mode, cycle_surface_mode, cycle_accent, cycle_harness,
@@ -112,7 +117,7 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              radio_toggle_fav, radio_toggle_mute, radio_vol_delta, browser_back,
                              browser_forward, browser_reload, browser_toggle_bookmark,
                              browser_open_url, call_toggle_join, call_toggle_mute,
-                             call_toggle_video>;
+                             call_toggle_video, approve_pending_tool, deny_pending_tool>;
 
 class request_queue {
  public:

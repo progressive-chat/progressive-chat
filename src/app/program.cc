@@ -359,6 +359,31 @@ class program {
                 append_system_notice(te.room, "Agent tool " + te.tool_name +
                                                   (te.ok ? " OK" : " BLOCKED/ERR"));
               },
+              [this](const runtime::ev_matrix_sliding_synced &ss) {
+                if (!ss.error.empty()) {
+                  append_system_notice(ss.reply_room, "MSC4186 Sliding Sync error: " + ss.error);
+                  return;
+                }
+                rt_.sync_stats.record_latency(ss.latency_ms);
+                const auto res = rt_.sliding_sync.ingest(store_, ss.account, ss.self_user_id,
+                                                         ss.raw_json, &rt_.sync_stats, &rt_.megolm);
+                if (res.ok) {
+                  append_system_notice(ss.reply_room,
+                                       "MSC4186 Sliding Sync pos=" + res.pos + " | rooms=" +
+                                           std::to_string(res.rooms_updated) + "/" +
+                                           std::to_string(res.total_room_count) + " | events=" +
+                                           std::to_string(res.events_added) + " in " +
+                                           std::to_string(ss.latency_ms) + "ms.");
+                } else {
+                  append_system_notice(ss.reply_room, "MSC4186 parse failed: " + res.error);
+                }
+              },
+              [this](const runtime::ev_tool_approval_needed &ap) {
+                rt_.pending_approval = {true, ap.room, ap.request, ap.preview_detail};
+                append_system_notice(ap.room, "Agent tool awaiting approval: " +
+                                                  ap.request.tool_name + " (" + ap.preview_detail +
+                                                  ")");
+              },
           },
           ev);
     }
@@ -678,6 +703,20 @@ class program {
               },
               [&](const call_toggle_mute &) { rt_.rtc_call.toggle_mute(); },
               [&](const call_toggle_video &) { rt_.rtc_call.toggle_video(); },
+              [&](const approve_pending_tool &r) {
+                const core::room_id target = rt_.pending_approval.active
+                                                 ? rt_.pending_approval.room
+                                                 : (store_.active_room ? *store_.active_room
+                                                                       : core::room_id{"!prog:matrix"});
+                append_system_notice(target, rt_.resolve_pending_approval(true, r.always_allow));
+              },
+              [&](const deny_pending_tool &) {
+                const core::room_id target = rt_.pending_approval.active
+                                                 ? rt_.pending_approval.room
+                                                 : (store_.active_room ? *store_.active_room
+                                                                       : core::room_id{"!prog:matrix"});
+                append_system_notice(target, rt_.resolve_pending_approval(false, false));
+              },
           },
           req);
     }
@@ -772,8 +811,23 @@ class program {
       }
     }
 
+    ui::tool_approval_view aview;
+    aview.visible = rt_.pending_approval.active;
+    if (aview.visible) {
+      aview.tool_name = rt_.pending_approval.request.tool_name;
+      if (rt_.pending_approval.request.originates_from_human_room)
+        aview.risk_label = "HUMAN ROOM BOUNDARY";
+      else if (rt_.pending_approval.request.risk == agent::tool_risk::shell_exec)
+        aview.risk_label = "SHELL EXEC";
+      else if (rt_.pending_approval.request.risk == agent::tool_risk::workspace_write)
+        aview.risk_label = "WORKSPACE WRITE";
+      else
+        aview.risk_label = "CONFIRM";
+      aview.preview_detail = rt_.pending_approval.preview_detail;
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
-                       tview, dview, rt_.i18n, drawer_open_, width_, height_, &requests_);
+                       tview, dview, aview, rt_.i18n, drawer_open_, width_, height_, &requests_);
   }
 };
 

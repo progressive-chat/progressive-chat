@@ -184,11 +184,19 @@ struct cmd_radio_stream_probe {
   net::proxy_config proxy;
 };
 
+struct cmd_matrix_sliding_sync {
+  core::room_id reply_room;
+  matrix_session session;
+  proto::matrix::sliding_sync_config config;
+  net::proxy_config proxy;
+};
+
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
                                     cmd_agent_prompt, cmd_matrix_oidc, cmd_matrix_history,
                                     cmd_radio_search, cmd_irc_connect, cmd_xmpp_connect,
                                     cmd_matrix_rtc_join, cmd_browser_fetch, cmd_ssh_probe,
-                                    cmd_codeserver_probe, cmd_radio_stream_probe>;
+                                    cmd_codeserver_probe, cmd_radio_stream_probe,
+                                    cmd_matrix_sliding_sync>;
 
 // Typed Worker -> UI events.
 struct ev_notice {
@@ -304,11 +312,27 @@ struct ev_agent_tool_event {
   std::string diff_text;
 };
 
+struct ev_matrix_sliding_synced {
+  core::room_id reply_room;
+  core::account_id account;
+  std::string self_user_id;
+  std::string raw_json;
+  std::int64_t latency_ms = 0;
+  std::string error;
+};
+
+struct ev_tool_approval_needed {
+  core::room_id room;
+  agent::tool_request request;
+  std::string preview_detail;
+};
+
 using worker_event = std::variant<ev_notice, ev_matrix_logged_in, ev_matrix_synced, ev_matrix_sent,
                                   ev_agent_delta, ev_agent_done, ev_matrix_history,
                                   ev_radio_results, ev_irc_lines, ev_xmpp_stanzas, ev_rtc_focus,
                                   ev_browser_loaded, ev_ssh_probed, ev_codeserver_probed,
-                                  ev_radio_stream_probed, ev_agent_tool_event>;
+                                  ev_radio_stream_probed, ev_agent_tool_event,
+                                  ev_matrix_sliding_synced, ev_tool_approval_needed>;
 
 [[nodiscard]] inline std::uint16_t parse_port_or(std::string_view s,
                                                  std::uint16_t fallback) noexcept {
@@ -434,8 +458,27 @@ class live_worker {
             [this](const cmd_ssh_probe &c) { do_ssh_probe(c); },
             [this](const cmd_codeserver_probe &c) { do_codeserver_probe(c); },
             [this](const cmd_radio_stream_probe &c) { do_radio_stream_probe(c); },
+            [this](const cmd_matrix_sliding_sync &c) { do_matrix_sliding_sync(c); },
         },
         cmd);
+  }
+
+  void do_matrix_sliding_sync(const cmd_matrix_sliding_sync &c) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const net::http_request req = proto::matrix::build_msc4186_sliding_sync_request(
+        c.session.homeserver, c.session.access_token, c.config);
+    const net::http_response resp = net::perform_http(req, c.proxy, c.session.account.value);
+    const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    if (!resp.ok()) {
+      push_event(ev_matrix_sliding_synced{
+          c.reply_room, c.session.account, c.session.user.value, {}, dt,
+          resp.error.empty() ? ("HTTP " + std::to_string(resp.status)) : resp.error});
+      return;
+    }
+    push_event(ev_matrix_sliding_synced{c.reply_room, c.session.account, c.session.user.value,
+                                        resp.body, dt, {}});
   }
 
   void do_ssh_probe(const cmd_ssh_probe &c) {
@@ -862,6 +905,11 @@ class live_worker {
           tr.risk = agent::tool_risk::read_only;
 
         const auto res = exec.execute(c.harness, tr);
+        if (res.verdict == agent::permission_verdict::require_user_confirmation) {
+          push_event(ev_tool_approval_needed{c.room, tr, tr.arguments_json});
+          halted = true;
+          break;
+        }
         push_event(ev_agent_tool_event{
             c.room, tr.tool_name, res.ok, res.ok ? res.output : ("ERROR: " + res.error),
             res.diff_text.empty() ? std::string{} : exec.last_diff_path(), res.diff_text});
@@ -883,14 +931,25 @@ class live_worker {
   }
 };
 
+// Pending Human-in-the-Loop (HITL) confirmation card state for risky agent tools.
+struct pending_tool_approval {
+  bool active = false;
+  core::room_id room;
+  agent::tool_request request{};
+  std::string preview_detail;
+};
+
 // State bundle mutated by slash commands and worker callbacks.
 struct runtime_state {
   net::proxy_config proxy{};
   matrix_session matrix{};
+  proto::matrix::sliding_sync_session sliding_sync{};
   proto::matrix::sync_metrics sync_stats{};
   ai_provider_config provider{};
   agent::agent_session_config agent_cfg{};
   store::outbox_queue outbox{};
+  store::device_trust_store device_trust{};
+  pending_tool_approval pending_approval{};
   std::optional<crypto::olm::olm_account> e2ee_account{};
   std::optional<crypto::e2ee::cross_signing_bundle> cross_signing{};
   std::string ssss_recovery_key{};
@@ -956,6 +1015,7 @@ struct runtime_state {
     s.browser_bookmarks = browser.bookmarks();
     if (const auto *bt = browser.active_tab())
       s.browser_last_url = bt->url;
+    s.device_trust_json = device_trust.to_json();
     return s;
   }
 
@@ -976,7 +1036,35 @@ struct runtime_state {
       radio.toggle_mute();
     if (!s.browser_bookmarks.empty())
       browser.set_bookmarks(s.browser_bookmarks);
+    if (!s.device_trust_json.empty())
+      (void)device_trust.load_json(s.device_trust_json);
     refresh_banner();
+  }
+
+  // Human-UI-only HITL approval execution (honors Cordis monotonic anti-escalation rule).
+  [[nodiscard]] std::string resolve_pending_approval(bool approved, bool always_allow = false) {
+    if (!pending_approval.active)
+      return "No pending tool awaiting approval.";
+    auto req = pending_approval.request;
+    pending_approval.active = false;
+    if (!approved)
+      return "Denied tool request: " + req.tool_name;
+    agent::agent_session_config exec_cfg = agent_cfg;
+    req.originates_from_human_room = false;  // Explicitly confirmed by local human operator.
+    exec_cfg.approvals = agent::approval_policy::full_auto_sandboxed;
+    if (always_allow && agent::cordis::can_transition_approval_policy(
+                            agent::cordis::control_caller::human_ui, agent_cfg.approvals,
+                            agent::approval_policy::full_auto_sandboxed)) {
+      agent_cfg.approvals = agent::approval_policy::full_auto_sandboxed;
+    }
+    const auto res = executor.execute(exec_cfg, req);
+    if (!res.ok)
+      return "Approved tool " + req.tool_name + " failed: " + res.error;
+    std::string out = res.output;
+    if (out.size() > 200)
+      out = out.substr(0, 197) + "...";
+    return "Approved & executed " + req.tool_name +
+           (always_allow ? " (policy=full_auto_sandboxed): " : ": ") + out;
   }
 
   void ensure_cordis_defaults() {
@@ -1101,18 +1189,65 @@ struct command_reply {
 
   if (cmd == "help") {
     return {true,
-            "Commands: /login <hs> <user> <pass> | /oidc <hs> | /sync | /autosync on|off | "
-            "/history | /watch <room> | /e2ee init|test|sas|qr | /proxy direct|socks5|tor|http|i2p "
-            "| /provider openai|anthropic|agyremote <url> <key> [model] | "
+            "Commands: /login <hs> <user> <pass> | /oidc <hs> | /sync | /slidingsync [lo hi] | /autosync on|off | "
+            "/history | /watch <room> | /e2ee init|test|sas|qr | /trust list|observe|verify|blacklist | "
+            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|agyremote <url> <key> [model] | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec|diff | "
+            "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|exec | /approve [always] | /deny | "
             "/ssh probe <host> [port] | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
             "/memory save|recall | /checkpoint | /fork <round> | /poll <q>|<a1>|<a2> | "
-            "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|seal <args> | "
+            "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
+  }
+
+  if (cmd == "slidingsync") {
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first for MSC4186 Sliding Sync."};
+    if (args.size() >= 2) {
+      const std::size_t lo = parse_port_or(args[0], 0);
+      const std::size_t hi = parse_port_or(args[1], 19);
+      rt.sliding_sync.set_viewport(lo, hi);
+    }
+    rt.sliding_sync.subscribe_room(room.value);
+    worker.enqueue(cmd_matrix_sliding_sync{room, rt.matrix, rt.sliding_sync.config(), rt.proxy});
+    return {true, "Running MSC4186 Simplified Sliding Sync (pos=" +
+                      (rt.sliding_sync.pos().empty() ? "initial" : rt.sliding_sync.pos()) + ")..."};
+  }
+
+  if (cmd == "approve") {
+    const bool always = (!args.empty() && args[0] == "always");
+    return {true, rt.resolve_pending_approval(true, always)};
+  }
+
+  if (cmd == "deny") {
+    return {true, rt.resolve_pending_approval(false, false)};
+  }
+
+  if (cmd == "trust") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "observe" && args.size() >= 4) {
+      const auto r = rt.device_trust.observe_device(args[1], args[2], args[3], {}, 0);
+      if (r == store::observe_device_result::key_mismatch_blocked)
+        return {true, "WARNING: Key mismatch detected for " + args[1] + "/" + args[2] +
+                          " -> device BLACKLISTED!"};
+      return {true, "Observed device " + args[1] + "/" + args[2] + " (TOFU trusted, total=" +
+                        std::to_string(rt.device_trust.size()) + ")"};
+    }
+    if (sub == "verify" && args.size() >= 3) {
+      const bool ok = rt.device_trust.mark_verified(args[1], args[2], true, 0);
+      return {true, ok ? ("Verified & cross-signed " + args[1] + "/" + args[2])
+                       : ("Device not found: " + args[1] + "/" + args[2])};
+    }
+    if (sub == "blacklist" && args.size() >= 3) {
+      const bool ok = rt.device_trust.mark_blacklisted(args[1], args[2]);
+      return {true, ok ? ("Blacklisted " + args[1] + "/" + args[2])
+                       : ("Device not found: " + args[1] + "/" + args[2])};
+    }
+    return {true, "E2EE device trust registry: " + std::to_string(rt.device_trust.size()) +
+                      " tracked device(s)."};
   }
 
   if (cmd == "ssh") {
@@ -1219,6 +1354,11 @@ struct command_reply {
     }
     tr.arguments_json = core::json::dump_canonical(core::json::value(std::move(a)));
     const auto res = rt.executor.execute(rt.agent_cfg, tr);
+    if (res.verdict == agent::permission_verdict::require_user_confirmation) {
+      rt.pending_approval = {true, room, tr, tr.arguments_json};
+      return {true, "Tool " + tr.tool_name +
+                        " requires confirmation (click Approve/Deny or run /approve | /deny)."};
+    }
     if (!res.ok)
       return {true, "Tool " + tr.tool_name + " blocked/failed: " + res.error};
     std::string out = res.output;
@@ -1503,6 +1643,16 @@ struct command_reply {
   }
 
   if (cmd == "memory") {
+    if (args.size() >= 3 && args[0] == "save-history") {
+      const bool ok = store::save_encrypted_timeline_cache(args[1], chat, args[2]);
+      return {true, std::string("PCV1 encrypted timeline cache save ") + (ok ? "OK: " : "FAILED: ") +
+                        args[1]};
+    }
+    if (args.size() >= 3 && args[0] == "load-history") {
+      const std::size_t n = store::load_encrypted_timeline_cache(args[1], chat, args[2]);
+      return {true, "PCV1 encrypted timeline cache restored " + std::to_string(n) +
+                        " event(s) from " + args[1]};
+    }
     if (args.size() >= 3 && args[0] == "save") {
       std::string val;
       for (std::size_t i = 2; i < args.size(); ++i) {
@@ -1782,6 +1932,16 @@ struct command_reply {
   }
 
   if (cmd == "vault") {
+    if (args.size() >= 3 && args[0] == "save-history") {
+      const bool ok = store::save_encrypted_timeline_cache(args[1], chat, args[2]);
+      return {true, std::string("PCV1 encrypted timeline cache save ") + (ok ? "OK: " : "FAILED: ") +
+                        args[1]};
+    }
+    if (args.size() >= 3 && args[0] == "load-history") {
+      const std::size_t n = store::load_encrypted_timeline_cache(args[1], chat, args[2]);
+      return {true, "PCV1 encrypted timeline cache restored " + std::to_string(n) +
+                        " event(s) from " + args[1]};
+    }
     if (args.size() >= 3 && args[0] == "save") {
       const auto snap = rt.capture_snapshot(wm_mgr);
       const bool ok = store::save_encrypted_vault_file(args[1], snap, args[2]);

@@ -294,6 +294,7 @@ struct workspace_snapshot {
   std::map<std::string, std::string, std::less<>> megolm_inbound_keys;
   std::vector<std::string> browser_bookmarks;
   std::string browser_last_url;
+  std::string device_trust_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -327,6 +328,7 @@ struct workspace_snapshot {
     bms.emplace_back(u);
   root.insert_or_assign("browser_bookmarks", core::json::value(std::move(bms)));
   root.insert_or_assign("browser_last_url", core::json::value(s.browser_last_url));
+  root.insert_or_assign("device_trust_json", core::json::value(s.device_trust_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -367,6 +369,7 @@ struct workspace_snapshot {
         s.browser_bookmarks.emplace_back(b.as_string());
   }
   s.browser_last_url = std::string(doc->string_at("browser_last_url", ""));
+  s.device_trust_json = std::string(doc->string_at("device_trust_json", ""));
   return s;
 }
 
@@ -420,6 +423,294 @@ struct workspace_snapshot {
     return std::nullopt;
   return parse_workspace_snapshot(
       std::string_view(reinterpret_cast<const char *>(plain->data()), plain->size()));
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 19: Cross-Signing Device Trust Registry (TOFU + Key-Change MITM
+// Detection) & PCV1 Encrypted Timeline Message History Store
+// ---------------------------------------------------------------------------
+
+enum class device_trust_state : std::uint8_t {
+  unverified = 0,
+  tofu_trusted = 1,
+  verified = 2,
+  blacklisted = 3,
+};
+
+[[nodiscard]] constexpr std::string_view device_trust_name(device_trust_state st) noexcept {
+  switch (st) {
+    case device_trust_state::unverified: return "unverified";
+    case device_trust_state::tofu_trusted: return "tofu";
+    case device_trust_state::verified: return "verified";
+    case device_trust_state::blacklisted: return "blacklisted";
+  }
+  return "unverified";
+}
+
+enum class observe_device_result : std::uint8_t {
+  added_tofu = 0,
+  unchanged = 1,
+  key_mismatch_blocked = 2,
+};
+
+struct tracked_device {
+  std::string user_id;
+  std::string device_id;
+  std::string ed25519_key;
+  std::string curve25519_key;
+  device_trust_state trust = device_trust_state::tofu_trusted;
+  bool cross_signed = false;
+  core::moment first_seen_ts = 0;
+  core::moment verified_ts = 0;
+};
+
+class device_trust_store {
+ public:
+  [[nodiscard]] observe_device_result observe_device(std::string_view user_id,
+                                                     std::string_view device_id,
+                                                     std::string_view ed25519_key,
+                                                     std::string_view curve25519_key,
+                                                     core::moment now_ms = 0) {
+    const std::string key = make_key(user_id, device_id);
+    if (auto it = devices_.find(key); it != devices_.end()) {
+      if (it->second.ed25519_key != ed25519_key ||
+          (!curve25519_key.empty() && !it->second.curve25519_key.empty() &&
+           it->second.curve25519_key != curve25519_key)) {
+        // Key changed for an already-seen device ID: immediately block as MITM risk.
+        it->second.trust = device_trust_state::blacklisted;
+        it->second.cross_signed = false;
+        return observe_device_result::key_mismatch_blocked;
+      }
+      return observe_device_result::unchanged;
+    }
+    tracked_device dev;
+    dev.user_id = std::string(user_id);
+    dev.device_id = std::string(device_id);
+    dev.ed25519_key = std::string(ed25519_key);
+    dev.curve25519_key = std::string(curve25519_key);
+    dev.trust = device_trust_state::tofu_trusted;
+    dev.first_seen_ts = now_ms;
+    devices_.insert_or_assign(key, std::move(dev));
+    return observe_device_result::added_tofu;
+  }
+
+  bool mark_verified(std::string_view user_id, std::string_view device_id, bool cross_signed = true,
+                     core::moment now_ms = 0) {
+    auto it = devices_.find(make_key(user_id, device_id));
+    if (it == devices_.end())
+      return false;
+    it->second.trust = device_trust_state::verified;
+    it->second.cross_signed = cross_signed;
+    it->second.verified_ts = now_ms;
+    return true;
+  }
+
+  bool mark_blacklisted(std::string_view user_id, std::string_view device_id) {
+    auto it = devices_.find(make_key(user_id, device_id));
+    if (it == devices_.end())
+      return false;
+    it->second.trust = device_trust_state::blacklisted;
+    it->second.cross_signed = false;
+    return true;
+  }
+
+  [[nodiscard]] bool should_encrypt_for(std::string_view user_id, std::string_view device_id,
+                                        bool strict_verified_only = false) const noexcept {
+    auto it = devices_.find(make_key(user_id, device_id));
+    if (it == devices_.end())
+      return !strict_verified_only;
+    if (it->second.trust == device_trust_state::blacklisted)
+      return false;
+    if (strict_verified_only)
+      return it->second.trust == device_trust_state::verified;
+    return true;
+  }
+
+  [[nodiscard]] const tracked_device *find(std::string_view user_id,
+                                           std::string_view device_id) const noexcept {
+    auto it = devices_.find(make_key(user_id, device_id));
+    return it == devices_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return devices_.size(); }
+  [[nodiscard]] const std::map<std::string, tracked_device, std::less<>> &all() const noexcept {
+    return devices_;
+  }
+
+  [[nodiscard]] std::string to_json() const {
+    core::json::array arr;
+    for (const auto &[_, d] : devices_) {
+      core::json::object obj;
+      obj.insert_or_assign("user_id", core::json::value(d.user_id));
+      obj.insert_or_assign("device_id", core::json::value(d.device_id));
+      obj.insert_or_assign("ed25519_key", core::json::value(d.ed25519_key));
+      obj.insert_or_assign("curve25519_key", core::json::value(d.curve25519_key));
+      obj.insert_or_assign("trust", core::json::value(static_cast<std::int64_t>(d.trust)));
+      obj.insert_or_assign("cross_signed", core::json::value(d.cross_signed));
+      obj.insert_or_assign("first_seen_ts", core::json::value(d.first_seen_ts));
+      obj.insert_or_assign("verified_ts", core::json::value(d.verified_ts));
+      arr.emplace_back(std::move(obj));
+    }
+    return core::json::dump_canonical(core::json::value(std::move(arr)));
+  }
+
+  bool load_json(std::string_view raw) {
+    auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_array())
+      return false;
+    devices_.clear();
+    for (const auto &item : *doc->as_array()) {
+      if (!item.is_object())
+        continue;
+      tracked_device d;
+      d.user_id = std::string(item.string_at("user_id", ""));
+      d.device_id = std::string(item.string_at("device_id", ""));
+      d.ed25519_key = std::string(item.string_at("ed25519_key", ""));
+      d.curve25519_key = std::string(item.string_at("curve25519_key", ""));
+      d.trust = static_cast<device_trust_state>(
+          std::clamp<std::int64_t>(item.int_at("trust", 0), 0, 3));
+      d.cross_signed = item.bool_at("cross_signed", false);
+      d.first_seen_ts = item.int_at("first_seen_ts", 0);
+      d.verified_ts = item.int_at("verified_ts", 0);
+      if (!d.user_id.empty() && !d.device_id.empty())
+        devices_.insert_or_assign(make_key(d.user_id, d.device_id), std::move(d));
+    }
+    return true;
+  }
+
+ private:
+  static std::string make_key(std::string_view u, std::string_view d) {
+    return std::string(u) + "|" + std::string(d);
+  }
+  std::map<std::string, tracked_device, std::less<>> devices_;
+};
+
+// Persist entire chat_store timelines into an authenticated PCV1 encrypted file on disk.
+[[nodiscard]] inline bool save_encrypted_timeline_cache(const std::filesystem::path &path,
+                                                        const core::chat_store &store,
+                                                        std::string_view passphrase) {
+  core::json::object root;
+  root.insert_or_assign("schema", core::json::value(1));
+  core::json::array rooms_arr;
+  for (const auto &r : store.rooms) {
+    core::json::object ro;
+    ro.insert_or_assign("id", core::json::value(r.id.value));
+    ro.insert_or_assign("name", core::json::value(r.name));
+    ro.insert_or_assign("protocol", core::json::value(static_cast<std::int64_t>(r.protocol)));
+    ro.insert_or_assign("encryption", core::json::value(static_cast<std::int64_t>(r.encryption)));
+    rooms_arr.emplace_back(std::move(ro));
+  }
+  root.insert_or_assign("rooms", core::json::value(std::move(rooms_arr)));
+
+  core::json::object tls;
+  for (const auto &[rid, evs] : store.timelines) {
+    core::json::array earr;
+    for (const auto &ev : evs) {
+      core::json::object eo;
+      eo.insert_or_assign("id", core::json::value(ev.id.value));
+      eo.insert_or_assign("sender", core::json::value(ev.sender.value));
+      eo.insert_or_assign("sender_name", core::json::value(ev.sender_display_name));
+      eo.insert_or_assign("kind", core::json::value(static_cast<std::int64_t>(ev.kind)));
+      eo.insert_or_assign("body", core::json::value(ev.body));
+      eo.insert_or_assign("ts", core::json::value(ev.origin_server_ts));
+      eo.insert_or_assign("outgoing", core::json::value(ev.outgoing));
+      eo.insert_or_assign("encrypted", core::json::value(ev.encrypted));
+      earr.emplace_back(std::move(eo));
+    }
+    tls.insert_or_assign(rid, core::json::value(std::move(earr)));
+  }
+  root.insert_or_assign("timelines", core::json::value(std::move(tls)));
+
+  const std::string plain = core::json::dump_canonical(core::json::value(std::move(root)));
+  std::array<std::uint8_t, 16> salt{};
+  crypto::random_bytes(salt);
+  const std::span<const std::uint8_t> bytes(
+      reinterpret_cast<const std::uint8_t *>(plain.data()), plain.size());
+  const auto sealed = seal_vault(bytes, passphrase, salt);
+
+  std::error_code ec;
+  if (path.has_parent_path())
+    std::filesystem::create_directories(path.parent_path(), ec);
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs)
+      return false;
+    ofs.write(reinterpret_cast<const char *>(sealed.data()),
+              static_cast<std::streamsize>(sealed.size()));
+    ofs.flush();
+    if (!ofs.good())
+      return false;
+  }
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    std::filesystem::remove(path, ec);
+    ec.clear();
+    std::filesystem::rename(tmp, path, ec);
+  }
+  return !ec;
+}
+
+[[nodiscard]] inline std::size_t load_encrypted_timeline_cache(const std::filesystem::path &path,
+                                                               core::chat_store &store,
+                                                               std::string_view passphrase) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs)
+    return 0;
+  crypto::byte_vec sealed((std::istreambuf_iterator<char>(ifs)),
+                          std::istreambuf_iterator<char>());
+  const auto plain = open_vault(sealed, passphrase);
+  if (!plain)
+    return 0;
+  const std::string_view text(reinterpret_cast<const char *>(plain->data()), plain->size());
+  auto doc = core::json::parse(text);
+  if (!doc || !doc->is_object())
+    return 0;
+
+  if (const auto *rooms = doc->find("rooms"); rooms && rooms->is_array()) {
+    for (const auto &r : *rooms->as_array()) {
+      if (!r.is_object())
+        continue;
+      const std::string rid(r.string_at("id", ""));
+      if (rid.empty() || store.find_room(rid))
+        continue;
+      core::room_summary rs;
+      rs.id = core::room_id{rid};
+      rs.name = std::string(r.string_at("name", rid));
+      rs.protocol = static_cast<core::protocol_kind>(
+          std::clamp<std::int64_t>(r.int_at("protocol", 0), 0, 3));
+      rs.encryption = static_cast<core::encryption_state>(
+          std::clamp<std::int64_t>(r.int_at("encryption", 0), 0, 3));
+      store.rooms.push_back(std::move(rs));
+    }
+  }
+
+  std::size_t restored = 0;
+  if (const auto *tls = doc->find("timelines"); tls && tls->is_object()) {
+    for (const auto &[rid, arr] : *tls->as_object()) {
+      if (!arr.is_array())
+        continue;
+      for (const auto &eo : *arr.as_array()) {
+        if (!eo.is_object())
+          continue;
+        core::timeline_event ev;
+        ev.id = core::event_id{std::string(eo.string_at("id", ""))};
+        ev.room = core::room_id{rid};
+        ev.sender = core::user_id{std::string(eo.string_at("sender", ""))};
+        ev.sender_display_name = std::string(eo.string_at("sender_name", ev.sender.value));
+        ev.kind = static_cast<core::message_kind>(
+            std::clamp<std::int64_t>(eo.int_at("kind", 0), 0, 8));
+        ev.body = std::string(eo.string_at("body", ""));
+        ev.origin_server_ts = eo.int_at("ts", 0);
+        ev.outgoing = eo.bool_at("outgoing", false);
+        ev.encrypted = eo.bool_at("encrypted", false);
+        store.append_event(std::move(ev));
+        ++restored;
+      }
+    }
+  }
+  return restored;
 }
 
 }  // namespace pchat::store

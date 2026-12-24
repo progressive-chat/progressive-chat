@@ -35,5 +35,6 @@ pchat_add_test(m16_m17 pchat_core pchat_crypto pchat_net pchat_agent pchat_apple
 if(WIN32)
   target_link_libraries(pchat-m16_m17-test PRIVATE ws2_32)
 endif()
+pchat_add_test(m18_m19 pchat_core pchat_crypto pchat_store pchat_proto pchat_applets pchat_agent pchat_runtime pchat_net)
 pchat_add_test(wm pchat_wm)
 pchat_add_test(theme pchat_theme)

@@ -22,7 +22,7 @@
   <key>CFBundleVersion</key>
   <string>@PCHAT_VERSION_SAID@</string>
   <key>LSMinimumSystemVersion</key>
-  <string>15.0</string>
+  <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSAppTransportSecurity</key>
