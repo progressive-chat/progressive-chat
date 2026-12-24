@@ -254,6 +254,28 @@ struct token_usage_ledger {
   std::uint64_t input_tokens = 0;
   std::uint64_t output_tokens = 0;
   std::uint64_t cached_tokens = 0;
+  double budget_cap_usd = 0.0;  // 0 = uncapped
+
+  void set_budget_usd(double cap) noexcept { budget_cap_usd = cap > 0.0 ? cap : 0.0; }
+
+  [[nodiscard]] bool budget_exceeded(std::string_view model_id) const noexcept {
+    return budget_cap_usd > 0.0 && estimated_cost_usd(model_id) >= budget_cap_usd;
+  }
+
+  [[nodiscard]] std::string budget_status(std::string_view model_id) const {
+    auto fmt_usd = [](double v) {
+      const std::uint64_t micro = static_cast<std::uint64_t>(std::max(0.0, v) * 10000.0 + 0.5);
+      std::string frac = std::to_string(micro % 10000u);
+      while (frac.size() < 4u)
+        frac.insert(frac.begin(), '0');
+      return "$" + std::to_string(micro / 10000u) + "." + frac;
+    };
+    const double spent = estimated_cost_usd(model_id);
+    if (budget_cap_usd <= 0.0)
+      return "Budget [" + fmt_usd(spent) + " / uncapped]";
+    return "Budget [" + fmt_usd(spent) + " / " + fmt_usd(budget_cap_usd) +
+           (spent >= budget_cap_usd ? " | EXCEEDED]" : " | OK]");
+  }
 
   void record(std::uint64_t in_tok, std::uint64_t out_tok, std::uint64_t cached_tok = 0) noexcept {
     ++requests;
@@ -321,6 +343,7 @@ struct token_usage_ledger {
     o.insert_or_assign("input_tokens", json::value(static_cast<std::int64_t>(input_tokens)));
     o.insert_or_assign("output_tokens", json::value(static_cast<std::int64_t>(output_tokens)));
     o.insert_or_assign("cached_tokens", json::value(static_cast<std::int64_t>(cached_tokens)));
+    o.insert_or_assign("budget_cap_usd", json::value(budget_cap_usd));
     return json::dump_canonical(json::value(std::move(o)));
   }
 
@@ -335,6 +358,8 @@ struct token_usage_ledger {
         static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("output_tokens", 0)));
     cached_tokens =
         static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("cached_tokens", 0)));
+    if (const auto *b = doc->find("budget_cap_usd"); b && b->is_number())
+      budget_cap_usd = std::max(0.0, b->as_double(0.0));
     return true;
   }
 };

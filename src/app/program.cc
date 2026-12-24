@@ -222,6 +222,12 @@ class program {
                   (void)store_.prepend_events_dedup(n.room, n.context_events);
                 if (!n.devices.empty())
                   rt_.matrix_devices = n.devices;
+                if (n.synced_push_rules && n.synced_push_rules->ok) {
+                  rt_.notifications.set_dnd(n.synced_push_rules->dnd_master);
+                  for (const auto &kw : n.synced_push_rules->keywords)
+                    rt_.notifications.add_keyword(kw);
+                  rt_.refresh_banner();
+                }
                 append_system_notice(n.room, n.text);
               },
               [this](const runtime::ev_matrix_logged_in &lg) {
@@ -798,6 +804,11 @@ class program {
       reply.origin_server_ts = ts + 1;
 
       if (rt_.provider.kind != runtime::ai_provider_kind::none) {
+        std::string budget_err;
+        if (!rt_.can_dispatch_agent_prompt(budget_err)) {
+          append_system_notice(msg.room, std::move(budget_err));
+          return;
+        }
         reply.body = "Streaming response...";
         reply.agent_meta = std::move(meta);
         store_.append_event(std::move(reply));
@@ -807,7 +818,7 @@ class program {
             msg.room, reply_id, rt_.provider, rt_.agent_cfg, std::move(turns), rt_.proxy,
             rt_.executor.workspace(), true,
             (room && room->protocol != core::protocol_kind::agent), rt_.mcp_servers,
-            rt_.lsp_servers, rt_.build_failover_providers()});
+            rt_.lsp_servers, rt_.build_failover_providers(), rt_.custom_system_prompt});
       } else {
         meta.thinking_ms = 320;
         reply.body = "Queued under " + meta.harness_profile +

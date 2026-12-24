@@ -80,6 +80,7 @@ struct ios_engine {
   std::string usage_cache;
   std::string devices_json_cache;
   std::string presets_json_cache;
+  std::string budget_cache;
 
   void init() {
     if (initialized)
@@ -177,6 +178,12 @@ struct ios_engine {
                   (void)store.prepend_events_dedup(n.room, n.context_events);
                 if (!n.devices.empty())
                   rt.matrix_devices = n.devices;
+                if (n.synced_push_rules && n.synced_push_rules->ok) {
+                  rt.notifications.set_dnd(n.synced_push_rules->dnd_master);
+                  for (const auto &kw : n.synced_push_rules->keywords)
+                    rt.notifications.add_keyword(kw);
+                  rt.refresh_banner();
+                }
                 append_notice(n.room, n.text);
               },
               [this](const runtime::ev_matrix_logged_in &lg) {
@@ -624,13 +631,18 @@ void pchat_ios_submit_input(const char *text) {
     reply.sender_display_name = "Agent";
     reply.kind = core::message_kind::agent_response;
     if (e.rt.provider.kind != runtime::ai_provider_kind::none) {
+      std::string budget_err;
+      if (!e.rt.can_dispatch_agent_prompt(budget_err)) {
+        e.append_notice(room, std::move(budget_err));
+        return;
+      }
       reply.body = "Streaming response...";
       e.store.append_event(std::move(reply));
       std::vector<agent::wire::chat_turn> turns = {{"user", input, {}, {}}};
       e.worker.enqueue(runtime::cmd_agent_prompt{
           room, rid, e.rt.provider, e.rt.agent_cfg, std::move(turns), e.rt.proxy,
           e.rt.executor.workspace(), true, false, e.rt.mcp_servers, e.rt.lsp_servers,
-          e.rt.build_failover_providers()});
+          e.rt.build_failover_providers(), e.rt.custom_system_prompt});
     } else {
       reply.body = "Offline preview under " +
                    std::string(agent::harness_name(e.rt.agent_cfg.profile)) +
@@ -1134,6 +1146,12 @@ const char *pchat_ios_presets_json(void) {
   auto &e = eng();
   e.presets_json_cache = e.rt.presets.serialize_json();
   return e.presets_json_cache.c_str();
+}
+
+const char *pchat_ios_budget_status(void) {
+  auto &e = eng();
+  e.budget_cache = e.rt.usage.budget_status(e.rt.provider.model_id);
+  return e.budget_cache.c_str();
 }
 
 }  // extern "C"

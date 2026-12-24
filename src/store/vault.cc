@@ -390,6 +390,7 @@ struct workspace_snapshot {
   std::string ai_provider_json;
   std::string ai_presets_json;
   std::string usage_ledger_json;
+  std::string custom_system_prompt;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -447,6 +448,7 @@ struct workspace_snapshot {
   root.insert_or_assign("ai_provider_json", core::json::value(s.ai_provider_json));
   root.insert_or_assign("ai_presets_json", core::json::value(s.ai_presets_json));
   root.insert_or_assign("usage_ledger_json", core::json::value(s.usage_ledger_json));
+  root.insert_or_assign("custom_system_prompt", core::json::value(s.custom_system_prompt));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -510,6 +512,7 @@ struct workspace_snapshot {
   s.ai_provider_json = std::string(doc->string_at("ai_provider_json", ""));
   s.ai_presets_json = std::string(doc->string_at("ai_presets_json", ""));
   s.usage_ledger_json = std::string(doc->string_at("usage_ledger_json", ""));
+  s.custom_system_prompt = std::string(doc->string_at("custom_system_prompt", ""));
   return s;
 }
 

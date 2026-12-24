@@ -366,13 +366,13 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == kIdHubBtn) {
         std::string info = std::string(pchat_ios_notifications_summary()) + " | " +
                            pchat_ios_outbox_summary() + "\n" + pchat_ios_presence_summary() +
+                           "\n" + pchat_ios_usage_summary() + " | " + pchat_ios_budget_status() +
+                           "\nPresets: " + std::string(pchat_ios_presets_json()).substr(0, 180) +
+                           "\nDevices: " + std::string(pchat_ios_devices_json()).substr(0, 180) +
                            "\nFolders: " + pchat_ios_folders_json() +
-                           "\nThreads: " + pchat_ios_threads_json() +
-                           "\nPins: " + pchat_ios_pinned_events_json() +
-                           "\nInvites: " + pchat_ios_invites_json() +
-                           "\n\nDoctor: " + std::string(pchat_ios_doctor_json()).substr(0, 360);
+                           "\n\nDoctor: " + std::string(pchat_ios_doctor_json()).substr(0, 320);
         const std::wstring wmsg = utf8_to_wide(info.c_str());
-        ::MessageBoxW(hwnd, wmsg.c_str(), L"Workspace Hub (M40-M50 Doctor, Folders & Presence)",
+        ::MessageBoxW(hwnd, wmsg.c_str(), L"Workspace Hub (M40-M56 Doctor, AI & Devices)",
                       MB_OK);
         refresh_ui(hwnd);
       }

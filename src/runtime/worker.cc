@@ -159,6 +159,7 @@ struct cmd_agent_prompt {
   std::vector<mcp_server_binding> mcp_servers{};
   std::vector<lsp_server_binding> lsp_servers{};
   std::vector<ai_provider_config> fallback_providers{};
+  std::string custom_system_prompt{};
 };
 
 struct cmd_matrix_oidc {
@@ -467,6 +468,10 @@ enum class matrix_room_op_kind : std::uint8_t {
   list_devices = 42,
   rename_device = 43,
   delete_device = 44,
+  search_user_directory = 45,
+  get_user_profile = 46,
+  sync_push_rules_pull = 47,
+  sync_push_rules_push = 48,
 };
 
 struct cmd_matrix_room_op {
@@ -506,6 +511,7 @@ struct ev_notice {
   std::map<std::string, std::string, std::less<>> room_members{};
   std::vector<core::timeline_event> context_events{};
   std::vector<proto::matrix::matrix_device_info> devices{};
+  std::optional<proto::matrix::remote_push_rules> synced_push_rules{};
 };
 
 struct ev_matrix_logged_in {
@@ -1157,6 +1163,40 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::delete_device) {
       req = proto::matrix::build_delete_device_request(
           c.session.homeserver, c.session.access_token, c.arg1);
+    } else if (c.op == matrix_room_op_kind::search_user_directory) {
+      req = proto::matrix::build_user_directory_search_request(
+          c.session.homeserver, c.session.access_token, c.arg1, 10);
+    } else if (c.op == matrix_room_op_kind::get_user_profile) {
+      req = proto::matrix::build_get_profile_request(
+          c.session.homeserver, c.session.access_token, c.arg1);
+    } else if (c.op == matrix_room_op_kind::sync_push_rules_pull) {
+      req = proto::matrix::build_get_push_rules_request(
+          c.session.homeserver, c.session.access_token);
+    } else if (c.op == matrix_room_op_kind::sync_push_rules_push) {
+      const auto mreq = proto::matrix::build_put_master_push_rule_enabled_request(
+          c.session.homeserver, c.session.access_token, c.flag);
+      const auto mresp = net::perform_http(mreq, c.proxy, c.session.account.value);
+      if (!mresp.ok()) {
+        push_event(ev_notice{
+            c.reply_room,
+            "Push rules master sync failed: " +
+                (mresp.error.empty() ? ("HTTP " + std::to_string(mresp.status)) : mresp.error),
+            true});
+        return;
+      }
+      std::size_t pushed_kw = 0;
+      for (const auto &kw : c.extra_args) {
+        const auto kreq = proto::matrix::build_put_keyword_push_rule_request(
+            c.session.homeserver, c.session.access_token, kw);
+        const auto kresp = net::perform_http(kreq, c.proxy, c.session.account.value);
+        if (kresp.ok())
+          ++pushed_kw;
+      }
+      push_event(ev_notice{c.reply_room,
+                           "Pushed Matrix push rules (DND=" + std::string(c.flag ? "ON" : "OFF") +
+                               ", keywords=" + std::to_string(pushed_kw) + ")",
+                           false});
+      return;
     }
 
     const net::http_response resp =
@@ -1331,6 +1371,30 @@ class live_worker {
                            "Renamed Matrix device " + c.arg1 + " to '" + c.arg2 + "'", false});
     } else if (c.op == matrix_room_op_kind::delete_device) {
       push_event(ev_notice{c.reply_room, "Deleted Matrix device " + c.arg1, false});
+    } else if (c.op == matrix_room_op_kind::search_user_directory) {
+      const auto users = proto::matrix::parse_user_directory_search_response(resp);
+      std::string out = "User directory '" + c.arg1 + "' (" + std::to_string(users.size()) + "):";
+      for (std::size_t i = 0; i < users.size() && i < 8u; ++i) {
+        out += " " + users[i].user_id +
+               (users[i].display_name.empty() ? std::string{} : ("(" + users[i].display_name + ")"));
+      }
+      push_event(ev_notice{c.reply_room, std::move(out), false});
+    } else if (c.op == matrix_room_op_kind::get_user_profile) {
+      const auto prof = proto::matrix::parse_get_profile_response(c.arg1, resp);
+      std::string out = "Whois " + prof.user_id;
+      if (!prof.display_name.empty())
+        out += " [" + prof.display_name + "]";
+      if (!prof.avatar_url.empty())
+        out += " avatar=" + prof.avatar_url;
+      if (!c.arg2.empty())
+        out += " | " + c.arg2;
+      push_event(ev_notice{c.reply_room, std::move(out), false});
+    } else if (c.op == matrix_room_op_kind::sync_push_rules_pull) {
+      auto pr = proto::matrix::parse_get_push_rules_response(resp);
+      std::string out = "Pulled Matrix push rules (DND=" +
+                        std::string(pr.dnd_master ? "ON" : "OFF") +
+                        ", keywords=" + std::to_string(pr.keywords.size()) + ")";
+      push_event(ev_notice{c.reply_room, std::move(out), false, {}, {}, {}, {}, std::move(pr)});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -2676,6 +2740,8 @@ class live_worker {
       if (!overlay.empty())
         preamble += "\n" + overlay;
     }
+    if (!c.custom_system_prompt.empty())
+      preamble += "\n[User Custom System Prompt]\n" + c.custom_system_prompt;
     auto tools = c.enable_tool_loop ? agent::wire::default_sandbox_tool_definitions()
                                     : std::vector<agent::wire::tool_definition>{};
     std::vector<mcp_server_binding> active_mcp_servers = c.mcp_servers;
@@ -3114,6 +3180,7 @@ struct runtime_state {
   agent::agent_session_config agent_cfg{};
   agent::client::token_usage_ledger usage{};
   agent::client::provider_preset_registry presets{};
+  std::string custom_system_prompt{};
   std::vector<proto::matrix::matrix_device_info> matrix_devices{};
   store::outbox_queue outbox{};
   store::device_trust_store device_trust{};
@@ -3183,6 +3250,15 @@ struct runtime_state {
                                           core::moment interval_ms = 5'000) const noexcept {
     return auto_sync_enabled && matrix.connected && !autosync_in_flight &&
            (now_ms - last_autosync_ms >= interval_ms);
+  }
+
+  [[nodiscard]] bool can_dispatch_agent_prompt(std::string &blocked_reason) const {
+    if (usage.budget_exceeded(provider.model_id)) {
+      blocked_reason =
+          "Agent request blocked by /budget guardrail: " + usage.budget_status(provider.model_id);
+      return false;
+    }
+    return true;
   }
 
   [[nodiscard]] std::vector<ai_provider_config> build_failover_providers() const {
@@ -3287,6 +3363,7 @@ struct runtime_state {
     }
     s.ai_presets_json = presets.serialize_json();
     s.usage_ledger_json = usage.serialize_json();
+    s.custom_system_prompt = custom_system_prompt;
     return s;
   }
 
@@ -3355,6 +3432,7 @@ struct runtime_state {
       (void)presets.restore_json(s.ai_presets_json);
     if (!s.usage_ledger_json.empty())
       (void)usage.restore_json(s.usage_ledger_json);
+    custom_system_prompt = s.custom_system_prompt;
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -3576,6 +3654,10 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(presets.size())));
     root.insert_or_assign("matrix_devices",
                           core::json::value(static_cast<std::int64_t>(matrix_devices.size())));
+    root.insert_or_assign("custom_system_prompt_len",
+                          core::json::value(static_cast<std::int64_t>(custom_system_prompt.size())));
+    root.insert_or_assign("budget_exceeded",
+                          core::json::value(usage.budget_exceeded(provider.model_id)));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -3884,7 +3966,7 @@ struct command_reply {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
             "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss | /trust list|observe|verify|blacklist | "
-            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | "
+            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
@@ -3902,7 +3984,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -4756,6 +4838,139 @@ struct command_reply {
       return {true, "Reset token usage ledger."};
     }
     return {true, rt.usage.summary(rt.provider.model_id)};
+  }
+
+  if (cmd == "system") {
+    if (args.empty()) {
+      return {true, rt.custom_system_prompt.empty()
+                        ? "No custom agent system prompt set."
+                        : ("Custom system prompt (" +
+                           std::to_string(rt.custom_system_prompt.size()) + " chars): " +
+                           rt.custom_system_prompt)};
+    }
+    if (args[0] == "clear" || args[0] == "reset") {
+      rt.custom_system_prompt.clear();
+      return {true, "Cleared custom agent system prompt."};
+    }
+    rt.custom_system_prompt = parsed->args;
+    return {true, "Set custom agent system prompt (" +
+                      std::to_string(rt.custom_system_prompt.size()) + " chars)."};
+  }
+
+  if (cmd == "budget") {
+    if (args.empty())
+      return {true, rt.usage.budget_status(rt.provider.model_id)};
+    if (args[0] == "off" || args[0] == "clear" || args[0] == "none") {
+      rt.usage.set_budget_usd(0.0);
+      return {true, "Disabled agent cost guardrail. " + rt.usage.budget_status(rt.provider.model_id)};
+    }
+    char *endp = nullptr;
+    const double cap = std::strtod(args[0].c_str(), &endp);
+    if (endp == args[0].c_str() || cap < 0.0 || !std::isfinite(cap))
+      return {true, "Invalid USD budget amount: " + args[0]};
+    rt.usage.set_budget_usd(cap);
+    return {true, rt.usage.budget_status(rt.provider.model_id)};
+  }
+
+  if (cmd == "context-stats") {
+    std::size_t tl_chars = 0;
+    std::size_t tl_msgs = 0;
+    if (const auto *tl = chat.timeline_of(room.value)) {
+      tl_msgs = tl->size();
+      for (const auto &ev : *tl)
+        tl_chars += ev.body.size();
+    }
+    const std::size_t est_tokens = (tl_chars + rt.custom_system_prompt.size() + 3u) / 4u;
+    const int kv_pct = static_cast<int>(rt.prefix_cache.hit_rate() * 100.0);
+    return {true, "ContextStats [room=" + room.value + ", msgs=" + std::to_string(tl_msgs) +
+                      ", est_ctx_tokens=" + std::to_string(est_tokens) +
+                      ", custom_sys_chars=" + std::to_string(rt.custom_system_prompt.size()) +
+                      ", kv_cache=" + std::to_string(kv_pct) + "%] | " +
+                      rt.usage.summary(rt.provider.model_id) + " | " +
+                      rt.usage.budget_status(rt.provider.model_id)};
+  }
+
+  if (cmd == "users") {
+    if (args.empty())
+      return {true, "Usage: /users <search_query>"};
+    if (!rt.matrix.connected) {
+      std::string needle = args[0];
+      for (char &ch : needle)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      std::set<std::string, std::less<>> hits;
+      for (const auto &r : chat.rooms) {
+        for (const auto &[uid, dname] : r.members) {
+          std::string lo = uid + " " + dname;
+          for (char &ch : lo)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (lo.find(needle) != std::string::npos)
+            hits.insert(uid + "(" + dname + ")");
+        }
+      }
+      if (hits.empty())
+        return {true, "Local user search '" + args[0] + "': 0 match(es)."};
+      std::string out = "Local users (" + std::to_string(hits.size()) + "):";
+      for (const auto &h : hits)
+        out += " " + h;
+      return {true, out};
+    }
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::search_user_directory, rt.matrix,
+                                      parsed->args, {}, false, rt.proxy});
+    return {true, "Searching Matrix user directory for '" + parsed->args + "'..."};
+  }
+
+  if (cmd == "whois") {
+    if (args.empty())
+      return {true, "Usage: /whois <@user:server>"};
+    const std::string &uid = args[0];
+    std::string meta = "shared_rooms=" + std::to_string(chat.shared_rooms_with(uid).size());
+    if (const auto *p = chat.presence_of(uid)) {
+      const char *plbl = (p->status == core::presence_kind::online)
+                             ? "online"
+                             : (p->status == core::presence_kind::away ? "away" : "offline");
+      meta += " presence=" + std::string(plbl);
+    }
+    if (chat.is_ignored(uid))
+      meta += " [IGNORED]";
+    if (!rt.matrix.connected)
+      return {true, "Whois " + uid + " | " + meta};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::get_user_profile, rt.matrix, uid,
+                                      std::move(meta), false, rt.proxy});
+    return {true, "Looking up Matrix profile for " + uid + "..."};
+  }
+
+  if (cmd == "knocks") {
+    const auto *rs = chat.find_room(room.value);
+    if (!rs || rs->pending_knocks.empty())
+      return {true, "No pending MSC2403 knocks in " + room.value};
+    std::string out =
+        "Pending knocks in " + room.value + " (" + std::to_string(rs->pending_knocks.size()) + "):";
+    for (const auto &[uid, reason] : rs->pending_knocks)
+      out += " " + uid + (reason.empty() ? std::string{} : ("(" + reason + ")"));
+    return {true, out};
+  }
+
+  if (cmd == "approve-knock" || cmd == "deny-knock") {
+    if (args.empty())
+      return {true, "Usage: /" + cmd + " <@user:server> [reason]"};
+    if (auto *rs = chat.find_room(room.value))
+      rs->pending_knocks.erase(args[0]);
+    const bool approve = (cmd == "approve-knock");
+    if (!rt.matrix.connected) {
+      return {true, std::string(approve ? "Approved knock from " : "Denied knock from ") + args[0] +
+                        " locally."};
+    }
+    std::string reason;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        reason.push_back(' ');
+      reason += args[i];
+    }
+    worker.enqueue(cmd_matrix_room_op{
+        room, approve ? matrix_room_op_kind::invite_user : matrix_room_op_kind::kick_user,
+        rt.matrix, args[0], std::move(reason), false, rt.proxy});
+    return {true, std::string(approve ? "Approving knock (inviting " : "Denying knock (kicking ") +
+                      args[0] + ")..."};
   }
 
   if (cmd == "emoji") {
@@ -6159,6 +6374,21 @@ struct command_reply {
 
   if (cmd == "notify") {
     const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "sync") {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login first to sync push rules."};
+      const std::string dir = args.size() >= 2 ? args[1] : "pull";
+      if (dir == "push") {
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::sync_push_rules_push,
+                                          rt.matrix, {}, {}, rt.notifications.dnd(), rt.proxy, {},
+                                          rt.notifications.keywords()});
+        return {true, "Pushing Matrix push rules (.m.rule.master + " +
+                          std::to_string(rt.notifications.keywords().size()) + " keyword(s))..."};
+      }
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::sync_push_rules_pull, rt.matrix,
+                                        {}, {}, false, rt.proxy});
+      return {true, "Pulling Matrix push rules from homeserver..."};
+    }
     if (sub == "dnd") {
       const bool on = args.size() < 2 ? !rt.notifications.dnd() : (args[1] == "on" || args[1] == "1");
       rt.notifications.set_dnd(on);

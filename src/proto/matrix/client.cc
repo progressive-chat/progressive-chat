@@ -675,6 +675,24 @@ class sliding_sync_session {
               rs->avatar_mxc = std::string(c->string_at("url", ""));
             } else if (t == "m.room.encryption") {
               rs->encryption = core::encryption_state::unverified;
+            } else if (t == "m.room.member") {
+              const std::string_view uid = se.string_at("state_key", "");
+              const std::string_view mem = c->string_at("membership", "");
+              if (!uid.empty()) {
+                if (mem == "join") {
+                  const std::string_view dname = c->string_at("displayname", uid);
+                  rs->members.insert_or_assign(
+                      std::string(uid), dname.empty() ? std::string(uid) : std::string(dname));
+                  rs->pending_knocks.erase(std::string(uid));
+                } else if (mem == "knock") {
+                  rs->pending_knocks.insert_or_assign(std::string(uid),
+                                                      std::string(c->string_at("reason", "")));
+                } else if (mem == "leave" || mem == "ban" || mem == "invite") {
+                  rs->members.erase(std::string(uid));
+                  rs->pending_knocks.erase(std::string(uid));
+                }
+                rs->member_count = static_cast<std::uint32_t>(rs->members.size());
+              }
             }
           }
         }
@@ -958,8 +976,13 @@ class sliding_sync_session {
                   const std::string_view dname = content->string_at("displayname", uid);
                   room->members.insert_or_assign(std::string(uid),
                                                  dname.empty() ? std::string(uid) : std::string(dname));
-                } else if (mem == "leave" || mem == "ban") {
+                  room->pending_knocks.erase(std::string(uid));
+                } else if (mem == "knock") {
+                  room->pending_knocks.insert_or_assign(std::string(uid),
+                                                        std::string(content->string_at("reason", "")));
+                } else if (mem == "leave" || mem == "ban" || mem == "invite") {
                   room->members.erase(std::string(uid));
+                  room->pending_knocks.erase(std::string(uid));
                 }
                 room->member_count = static_cast<std::uint32_t>(room->members.size());
               }
@@ -1041,6 +1064,28 @@ class sliding_sync_session {
                   for (const auto &p : *pins->as_array())
                     if (p.is_string() && !p.as_string().empty())
                       room->pinned_events.push_back(core::event_id{std::string(p.as_string())});
+                }
+              }
+              continue;
+            }
+            if (etype == "m.room.member") {
+              if (const json::value *content = ev.find("content"); content && content->is_object()) {
+                const std::string_view uid = ev.string_at("state_key", "");
+                const std::string_view mem = content->string_at("membership", "");
+                if (!uid.empty()) {
+                  if (mem == "join") {
+                    const std::string_view dname = content->string_at("displayname", uid);
+                    room->members.insert_or_assign(
+                        std::string(uid), dname.empty() ? std::string(uid) : std::string(dname));
+                    room->pending_knocks.erase(std::string(uid));
+                  } else if (mem == "knock") {
+                    room->pending_knocks.insert_or_assign(
+                        std::string(uid), std::string(content->string_at("reason", "")));
+                  } else if (mem == "leave" || mem == "ban" || mem == "invite") {
+                    room->members.erase(std::string(uid));
+                    room->pending_knocks.erase(std::string(uid));
+                  }
+                  room->member_count = static_cast<std::uint32_t>(room->members.size());
                 }
               }
               continue;
@@ -3736,6 +3781,184 @@ struct matrix_device_info {
   req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = "{}";
+  return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 55: Matrix User Directory, Profile Lookup & Push Rules Server Sync
+// ---------------------------------------------------------------------------
+
+struct user_directory_entry {
+  std::string user_id;
+  std::string display_name;
+  std::string avatar_url;
+};
+
+[[nodiscard]] inline net::http_request build_user_directory_search_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view search_term,
+    std::int32_t limit = 10) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("search_term", json::value(std::string(search_term)));
+  body.insert_or_assign("limit", json::value(static_cast<std::int64_t>(std::clamp(limit, 1, 50))));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/user_directory/search";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::vector<user_directory_entry> parse_user_directory_search_response(
+    const net::http_response &resp) {
+  std::vector<user_directory_entry> out;
+  if (!resp.ok())
+    return out;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return out;
+  const auto *results = doc->find("results");
+  if (!results || !results->is_array())
+    return out;
+  for (const auto &item : *results->as_array()) {
+    if (!item.is_object())
+      continue;
+    user_directory_entry e;
+    e.user_id = std::string(item.string_at("user_id", ""));
+    e.display_name = std::string(item.string_at("display_name", ""));
+    e.avatar_url = std::string(item.string_at("avatar_url", ""));
+    if (!e.user_id.empty())
+      out.push_back(std::move(e));
+  }
+  return out;
+}
+
+struct user_profile_info {
+  std::string user_id;
+  std::string display_name;
+  std::string avatar_url;
+  bool ok = false;
+};
+
+[[nodiscard]] inline net::http_request build_get_profile_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/profile/" + net::url_encode(user_id);
+  if (!access_token.empty())
+    req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline user_profile_info parse_get_profile_response(std::string_view user_id,
+                                                                  const net::http_response &resp) {
+  user_profile_info out;
+  out.user_id = std::string(user_id);
+  if (!resp.ok())
+    return out;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return out;
+  out.display_name = std::string(doc->string_at("displayname", ""));
+  out.avatar_url = std::string(doc->string_at("avatar_url", ""));
+  out.ok = true;
+  return out;
+}
+
+struct remote_push_rules {
+  bool dnd_master = false;
+  std::vector<std::string> keywords;
+  bool ok = false;
+};
+
+[[nodiscard]] inline net::http_request build_get_push_rules_request(
+    std::string_view homeserver_base, std::string_view access_token) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/pushrules/";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline remote_push_rules parse_get_push_rules_response(
+    const net::http_response &resp) {
+  remote_push_rules out;
+  if (!resp.ok())
+    return out;
+  auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return out;
+  const auto *global = doc->find("global");
+  if (!global || !global->is_object())
+    return out;
+  if (const auto *ovr = global->find("override"); ovr && ovr->is_array()) {
+    for (const auto &r : *ovr->as_array()) {
+      if (r.is_object() && r.string_at("rule_id", "") == ".m.rule.master") {
+        out.dnd_master = r.bool_at("enabled", false);
+        break;
+      }
+    }
+  }
+  if (const auto *cnt = global->find("content"); cnt && cnt->is_array()) {
+    for (const auto &r : *cnt->as_array()) {
+      if (!r.is_object() || !r.bool_at("enabled", true))
+        continue;
+      const std::string_view rid = r.string_at("rule_id", "");
+      if (rid.starts_with(".m.rule."))
+        continue;
+      const std::string_view pat = r.string_at("pattern", rid);
+      if (!pat.empty())
+        out.keywords.emplace_back(pat);
+    }
+  }
+  out.ok = true;
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_put_master_push_rule_enabled_request(
+    std::string_view homeserver_base, std::string_view access_token, bool enabled) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("enabled", json::value(enabled));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/pushrules/global/override/.m.rule.master/enabled";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_put_keyword_push_rule_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view keyword) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::array actions;
+  actions.emplace_back("notify");
+  json::object tweak;
+  tweak.insert_or_assign("set_tweak", json::value("highlight"));
+  actions.emplace_back(std::move(tweak));
+  json::object body;
+  body.insert_or_assign("actions", json::value(std::move(actions)));
+  body.insert_or_assign("pattern", json::value(std::string(keyword)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/pushrules/global/content/" + net::url_encode(keyword);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
   return req;
 }
 
