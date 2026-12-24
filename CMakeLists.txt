@@ -106,7 +106,8 @@ target_sources(pchat_core PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
         src/core/markdown.cc
         src/core/rich_text.cc
         src/core/media.cc
-        src/core/i18n.cc)
+        src/core/i18n.cc
+        src/core/notifications.cc)
 target_sources(pchat_core PRIVATE src/core/version_impl.cc)
 set_source_files_properties(src/core/version_impl.cc PROPERTIES
   COMPILE_DEFINITIONS "PCHAT_VERSION_STRING=\"${PCHAT_VERSION_SAID}\"")

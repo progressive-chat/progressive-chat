@@ -40,6 +40,34 @@ struct media_attachment {
   std::string encrypted_file_json;  // Raw Matrix Spec v2 EncryptedFile JSON
 };
 
+struct poll_snapshot {
+  std::string question;
+  std::vector<std::pair<std::string, std::string>> choices;  // (answer_id, label)
+  std::map<std::string, std::string, std::less<>> votes;     // sender_user_id -> answer_id
+  bool closed = false;
+
+  [[nodiscard]] std::map<std::string, std::size_t, std::less<>> tally() const {
+    std::map<std::string, std::size_t, std::less<>> counts;
+    for (const auto &[aid, _] : choices)
+      counts[aid] = 0;
+    for (const auto &[_, aid] : votes) {
+      if (auto it = counts.find(aid); it != counts.end())
+        ++it->second;
+    }
+    return counts;
+  }
+
+  [[nodiscard]] std::string format_summary() const {
+    const auto counts = tally();
+    std::string out = (closed ? "[Poll Closed] " : "[Poll] ") + question;
+    for (const auto &[aid, label] : choices) {
+      const std::size_t n = counts.contains(aid) ? counts.at(aid) : 0u;
+      out += " | [" + aid + "] " + label + " (" + std::to_string(n) + ")";
+    }
+    return out;
+  }
+};
+
 struct agent_tool_trace {
   std::string call_id;
   std::string tool_name;
@@ -97,6 +125,7 @@ struct timeline_event {
   std::vector<edit_revision> edit_history;  // AyuGram / mux style edit history
   std::vector<link_preview> previews;
   std::optional<media_attachment> attachment;
+  std::optional<poll_snapshot> poll;
   std::optional<agent_turn_meta> agent_meta;
 };
 
@@ -139,6 +168,7 @@ struct room_summary {
   room_kind kind = room_kind::group;
   std::string name;
   std::string canonical_alias;
+  std::string avatar_mxc;
   std::string topic_plain;
   std::string topic_html;  // MSC3765 rich topic
   std::string last_preview;

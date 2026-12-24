@@ -64,6 +64,7 @@ struct ios_engine {
   std::string search_json_cache;
   std::string export_cache;
   std::string typing_cache;
+  std::string notif_cache;
 
   void init() {
     if (initialized)
@@ -163,6 +164,7 @@ struct ios_engine {
                   rt.matrix.oidc_token_endpoint = lg.oidc_token_endpoint;
                   rt.matrix.device_id = lg.result.device_id;
                   rt.matrix.connected = true;
+                  rt.notifications.set_self(lg.result.user.value);
                   rt.refresh_banner();
                   append_notice(lg.reply_room,
                                 "Matrix logged in as " + lg.result.user.value + " (" +
@@ -184,6 +186,7 @@ struct ios_engine {
                     rt.e2ee_account ? &(*rt.e2ee_account) : nullptr);
                 if (res.ok && !res.next_batch.empty())
                   rt.matrix.since_token = res.next_batch;
+                (void)runtime::evaluate_store_notifications(store, rt);
                 rt.refresh_banner();
                 append_notice(sy.reply_room,
                               "Synced " + std::to_string(res.rooms_updated) + " room(s), " +
@@ -311,6 +314,10 @@ struct ios_engine {
                 const auto res = rt.sliding_sync.ingest(
                     store, ss.account, ss.self_user_id, ss.raw_json, &rt.sync_stats, &rt.megolm,
                     rt.e2ee_account ? &(*rt.e2ee_account) : nullptr);
+                if (res.ok) {
+                  (void)runtime::evaluate_store_notifications(store, rt);
+                  rt.refresh_banner();
+                }
                 append_notice(ss.reply_room, "Sliding Sync pos=" + res.pos + " rooms=" +
                                                  std::to_string(res.rooms_updated));
                 for (const auto &smsg :
@@ -829,6 +836,12 @@ const char *pchat_ios_typing_summary(void) {
     e.typing_cache = rs->typing_users.front() + " +" +
                      std::to_string(rs->typing_users.size() - 1) + " typing...";
   return e.typing_cache.c_str();
+}
+
+const char *pchat_ios_notifications_summary(void) {
+  auto &e = eng();
+  e.notif_cache = e.rt.notifications.summary();
+  return e.notif_cache.c_str();
 }
 
 const char *pchat_ios_radio_station_name(void) {

@@ -12,6 +12,7 @@ import pchat.core.markdown;
 import pchat.core.media;
 import pchat.core.rich_text;
 import pchat.core.i18n;
+import pchat.core.notifications;
 import pchat.crypto.primitives;
 import pchat.crypto.curve25519;
 import pchat.crypto.olm;
@@ -419,17 +420,25 @@ enum class matrix_room_op_kind : std::uint8_t {
   send_typing = 14,
   send_read_receipt = 15,
   set_displayname = 16,
+  send_reaction = 17,
+  send_edit = 18,
+  redact_event = 19,
+  send_poll_start = 20,
+  send_poll_response = 21,
+  set_avatar_url = 22,
+  set_room_avatar = 23,
 };
 
 struct cmd_matrix_room_op {
   core::room_id reply_room;
   matrix_room_op_kind op = matrix_room_op_kind::join_room;
   matrix_session session;
-  std::string arg1;  // room name / room_or_alias / search query / thread root_event_id / target user / event_id
-  std::string arg2;  // topic / thread body text / reason / silent flag
-  bool flag = false; // is_public (create_room) / plain (create_dm) / typing (send_typing) / private (send_read_receipt)
+  std::string arg1;  // room name / room_or_alias / search query / target event_id / target user / question / mxc_url
+  std::string arg2;  // topic / body text / reason / reaction key / silent flag
+  bool flag = false; // is_public (create_room) / plain (create_dm) / typing / private receipt
   net::proxy_config proxy;
   core::power_levels power_levels{};
+  std::vector<std::string> extra_args{};
 };
 
 using worker_command = std::variant<cmd_matrix_login, cmd_matrix_sync, cmd_matrix_send,
@@ -939,6 +948,37 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::set_displayname) {
       req = proto::matrix::build_set_displayname_request(
           c.session.homeserver, c.session.access_token, c.session.user.value, c.arg1);
+    } else if (c.op == matrix_room_op_kind::send_reaction) {
+      const std::string txn =
+          "rx-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      req = proto::matrix::build_reaction_request(c.session.homeserver, c.session.access_token,
+                                                  c.reply_room.value, txn, c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::send_edit) {
+      const std::string txn =
+          "ed-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      req = proto::matrix::build_edit_message_request(c.session.homeserver, c.session.access_token,
+                                                      c.reply_room.value, txn, c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::redact_event) {
+      const std::string txn =
+          "rd-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      req = proto::matrix::build_redact_request(c.session.homeserver, c.session.access_token,
+                                                c.reply_room.value, c.arg1, txn, c.arg2);
+    } else if (c.op == matrix_room_op_kind::send_poll_start) {
+      const std::string txn =
+          "pl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      req = proto::matrix::build_poll_start_request(c.session.homeserver, c.session.access_token,
+                                                    c.reply_room.value, txn, c.arg1, c.extra_args);
+    } else if (c.op == matrix_room_op_kind::send_poll_response) {
+      const std::string txn =
+          "vt-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      req = proto::matrix::build_poll_response_request(c.session.homeserver, c.session.access_token,
+                                                       c.reply_room.value, txn, c.arg1, c.extra_args);
+    } else if (c.op == matrix_room_op_kind::set_avatar_url) {
+      req = proto::matrix::build_set_avatar_url_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, c.arg1);
+    } else if (c.op == matrix_room_op_kind::set_room_avatar) {
+      req = proto::matrix::build_set_room_avatar_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1);
     }
 
     const net::http_response resp =
@@ -984,6 +1024,40 @@ class live_worker {
                              false});
     } else if (c.op == matrix_room_op_kind::set_displayname) {
       push_event(ev_notice{c.reply_room, "Updated Matrix profile displayname: " + c.arg1, false});
+    } else if (c.op == matrix_room_op_kind::send_reaction) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Sent m.reaction '" + c.arg2 + "' on " + c.arg1 +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::send_edit) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Sent m.replace edit for " + c.arg1 +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::redact_event) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Redacted event " + c.arg1 +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::send_poll_start) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Started MSC3381 poll '" + c.arg1 + "'" +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::send_poll_response) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Sent MSC3381 poll vote on " + c.arg1 +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::set_avatar_url) {
+      push_event(ev_notice{c.reply_room, "Updated Matrix profile avatar: " + c.arg1, false});
+    } else if (c.op == matrix_room_op_kind::set_room_avatar) {
+      push_event(ev_notice{c.reply_room, "Updated Matrix room avatar: " + c.arg1, false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -2746,6 +2820,7 @@ struct runtime_state {
   applets::radio::radio_controller radio{};
   applets::browser::browser_controller browser{};
   core::i18n::catalog i18n{};
+  core::notifications::push_rules_engine notifications{};
   agent::exec::tool_executor executor{[] {
     std::error_code ec;
     auto p = std::filesystem::current_path(ec);
@@ -2980,9 +3055,38 @@ struct runtime_state {
     s += provider_name(provider.kind);
     if (outbox.size() > 0)
       s += " | Outbox: " + std::to_string(outbox.size());
+    if (notifications.dnd())
+      s += " | DND";
+    else if (notifications.unread_alerts() > 0)
+      s += " | Alerts: " + std::to_string(notifications.unread_alerts());
     status_banner = std::move(s);
   }
 };
+
+// Evaluate newly synced timeline events across rooms through Matrix Spec 11.13 push rules.
+inline std::size_t evaluate_store_notifications(const core::chat_store &chat, runtime_state &rt) {
+  if (rt.matrix.connected && !rt.matrix.user.empty())
+    rt.notifications.set_self(rt.matrix.user.value);
+  std::size_t triggered = 0;
+  for (const auto &room : chat.rooms) {
+    const auto *tl = chat.timeline_of(room.id.value);
+    if (!tl || tl->empty())
+      continue;
+    const std::size_t start = tl->size() > 8u ? (tl->size() - 8u) : 0u;
+    for (std::size_t i = start; i < tl->size(); ++i) {
+      const auto &ev = (*tl)[i];
+      if (ev.id.value.starts_with("$init-") || ev.id.value.starts_with("$sys-") ||
+          ev.id.value.starts_with("$local-")) {
+        continue;
+      }
+      const std::size_t before = rt.notifications.unread_alerts();
+      (void)rt.notifications.ingest_event(room, ev);
+      if (rt.notifications.unread_alerts() > before)
+        ++triggered;
+    }
+  }
+  return triggered;
+}
 
 struct command_reply {
   bool handled = false;
@@ -3138,7 +3242,9 @@ struct command_reply {
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
-            "/memory save|recall | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | "
+            "/memory save|recall | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | "
+            "/react <ev_id> <emoji> | /edit <ev_id> <text> | /redact <ev_id> [reason] | /avatar <mxc> [room] | "
+            "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
   }
@@ -4485,6 +4591,195 @@ struct command_reply {
                       " strings across 18 Voyage palettes)"};
   }
 
+  if (cmd == "react") {
+    if (args.size() < 2)
+      return {true, "Usage: /react <event_id> <emoji_or_key>"};
+    const core::user_id me =
+        rt.matrix.connected ? rt.matrix.user : core::user_id{"@anton:progressive.chat"};
+    if (auto it = chat.timelines.find(room.value); it != chat.timelines.end()) {
+      for (auto &ev : it->second) {
+        if (ev.id.value != args[0])
+          continue;
+        bool found = false;
+        for (auto &grp : ev.reactions) {
+          if (grp.key == args[1]) {
+            if (std::ranges::find(grp.senders, me) == grp.senders.end())
+              grp.senders.push_back(me);
+            grp.self_reacted = true;
+            found = true;
+            break;
+          }
+        }
+        if (!found)
+          ev.reactions.push_back({args[1], {me}, true});
+        break;
+      }
+    }
+    if (rt.matrix.connected) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_reaction, rt.matrix,
+                                        args[0], args[1], false, rt.proxy});
+      return {true, "Sending m.reaction '" + args[1] + "' for " + args[0] + "..."};
+    }
+    return {true, "Added local reaction '" + args[1] + "' on " + args[0]};
+  }
+
+  if (cmd == "edit") {
+    if (args.size() < 2)
+      return {true, "Usage: /edit <event_id> <new_body>"};
+    const std::size_t sp = parsed->args.find(' ');
+    const std::string new_body =
+        sp == std::string::npos ? args[1] : parsed->args.substr(sp + 1);
+    if (auto it = chat.timelines.find(room.value); it != chat.timelines.end()) {
+      for (auto &ev : it->second) {
+        if (ev.id.value == args[0]) {
+          ev.edit_history.push_back({ev.id, ev.body, ev.origin_server_ts});
+          ev.body = new_body;
+          break;
+        }
+      }
+    }
+    if (rt.matrix.connected) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_edit, rt.matrix, args[0],
+                                        new_body, false, rt.proxy});
+      return {true, "Sending m.replace edit for " + args[0] + "..."};
+    }
+    return {true, "Edited event " + args[0] + " locally."};
+  }
+
+  if (cmd == "redact") {
+    if (args.empty())
+      return {true, "Usage: /redact <event_id> [reason]"};
+    std::string reason;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        reason.push_back(' ');
+      reason += args[i];
+    }
+    if (auto it = chat.timelines.find(room.value); it != chat.timelines.end()) {
+      for (auto &ev : it->second) {
+        if (ev.id.value == args[0]) {
+          ev.kind = core::message_kind::redacted;
+          ev.body = "Message redacted";
+          ev.formatted_html.clear();
+          ev.poll.reset();
+          break;
+        }
+      }
+    }
+    if (rt.matrix.connected) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::redact_event, rt.matrix,
+                                        args[0], std::move(reason), false, rt.proxy});
+      return {true, "Redacting event " + args[0] + "..."};
+    }
+    return {true, "Redacted event " + args[0] + " locally."};
+  }
+
+  if (cmd == "avatar") {
+    if (args.empty())
+      return {true, "Usage: /avatar <mxc://server/id> [room]"};
+    const bool is_room = args.size() >= 2 && args[1] == "room";
+    if (is_room) {
+      if (auto *rs = chat.find_room(room.value))
+        rs->avatar_mxc = args[0];
+    }
+    if (!rt.matrix.connected)
+      return {true, std::string("Set local ") + (is_room ? "room" : "profile") +
+                        " avatar: " + args[0]};
+    worker.enqueue(cmd_matrix_room_op{
+        room,
+        is_room ? matrix_room_op_kind::set_room_avatar : matrix_room_op_kind::set_avatar_url,
+        rt.matrix, args[0], {}, false, rt.proxy});
+    return {true, std::string("Updating Matrix ") + (is_room ? "room" : "profile") +
+                      " avatar to " + args[0] + "..."};
+  }
+
+  if (cmd == "notify") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "dnd") {
+      const bool on = args.size() < 2 ? !rt.notifications.dnd() : (args[1] == "on" || args[1] == "1");
+      rt.notifications.set_dnd(on);
+      rt.refresh_banner();
+      return {true, std::string("Do Not Disturb (Matrix .m.rule.master): ") + (on ? "ON" : "OFF")};
+    }
+    if (sub == "keyword" && args.size() >= 3) {
+      if (args[1] == "add") {
+        rt.notifications.add_keyword(args[2]);
+        return {true, "Added push rule keyword '" + args[2] + "' (total=" +
+                          std::to_string(rt.notifications.keywords().size()) + ")"};
+      }
+      if (args[1] == "remove") {
+        const bool ok = rt.notifications.remove_keyword(args[2]);
+        return {true, ok ? ("Removed push rule keyword '" + args[2] + "'")
+                         : ("Keyword not found: " + args[2])};
+      }
+    }
+    if (sub == "room" && args.size() >= 2) {
+      core::notification_level lvl = core::notification_level::all_messages;
+      if (args[1] == "mentions")
+        lvl = core::notification_level::mentions_only;
+      else if (args[1] == "mute" || args[1] == "muted")
+        lvl = core::notification_level::muted;
+      rt.notifications.set_room_level(room.value, lvl);
+      if (auto *rs = chat.find_room(room.value))
+        rs->notifications = lvl;
+      return {true, "Set room " + room.value + " notification level to '" + args[1] + "'."};
+    }
+    if (sub == "mute-sender" && args.size() >= 2) {
+      rt.notifications.mute_sender(args[1]);
+      return {true, "Muted notifications from sender " + args[1]};
+    }
+    if (sub == "unmute-sender" && args.size() >= 2) {
+      rt.notifications.unmute_sender(args[1]);
+      return {true, "Unmuted sender " + args[1]};
+    }
+    if (sub == "vip" && args.size() >= 2) {
+      rt.notifications.set_vip_sender(args[1]);
+      return {true, "Marked VIP sender " + args[1] + " (always highlight)"};
+    }
+    if (sub == "clear") {
+      rt.notifications.clear_inbox();
+      rt.refresh_banner();
+      return {true, "Cleared notification inbox."};
+    }
+    if (sub == "list") {
+      const auto &inbox = rt.notifications.inbox();
+      if (inbox.empty())
+        return {true, "Notification inbox empty. " + rt.notifications.summary()};
+      std::string out = "Recent alerts (" + std::to_string(inbox.size()) + "):";
+      const std::size_t start = inbox.size() > 4u ? (inbox.size() - 4u) : 0u;
+      for (std::size_t i = start; i < inbox.size(); ++i)
+        out += " [" + inbox[i].rule_id + "] " + inbox[i].sender + ": " + inbox[i].preview;
+      return {true, out};
+    }
+    return {true, rt.notifications.summary()};
+  }
+
+  if (cmd == "vote") {
+    if (args.size() < 2)
+      return {true, "Usage: /vote <poll_event_id> <answer_id>"};
+    const std::string voter =
+        rt.matrix.connected ? rt.matrix.user.value : std::string("@anton:progressive.chat");
+    bool updated_local = false;
+    if (auto it = chat.timelines.find(room.value); it != chat.timelines.end()) {
+      for (auto &ev : it->second) {
+        if (ev.id.value == args[0] && ev.poll && !ev.poll->closed) {
+          ev.poll->votes.insert_or_assign(voter, args[1]);
+          ev.body = ev.poll->format_summary();
+          updated_local = true;
+          break;
+        }
+      }
+    }
+    if (rt.matrix.connected) {
+      std::vector<std::string> ans = {args[1]};
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_poll_response, rt.matrix,
+                                        args[0], {}, false, rt.proxy, {}, std::move(ans)});
+      return {true, "Sending MSC3381 vote (" + args[1] + ") for poll " + args[0] + "..."};
+    }
+    return {true, updated_local ? ("Recorded local vote '" + args[1] + "' on poll " + args[0])
+                                : ("Poll not found locally: " + args[0])};
+  }
+
   if (cmd == "poll") {
     std::vector<std::string> parts;
     std::size_t p = 0;
@@ -4502,7 +4797,29 @@ struct command_reply {
     }
     if (parts.size() < 3)
       return {true, "Usage: /poll <question> | <option1> | <option2>"};
-    return {true, "MSC3381 Poll created: \"" + parts[0] + "\" (" +
+    std::vector<std::string> choices(parts.begin() + 1, parts.end());
+    core::poll_snapshot snap;
+    snap.question = parts[0];
+    for (std::size_t i = 0; i < choices.size(); ++i)
+      snap.choices.emplace_back("a" + std::to_string(i + 1), choices[i]);
+    const std::string local_pid = "$poll-" + std::to_string(rt.current_round++);
+    core::timeline_event pev;
+    pev.id = core::event_id{local_pid};
+    pev.room = room;
+    pev.sender = rt.matrix.connected ? rt.matrix.user : core::user_id{"@anton:progressive.chat"};
+    pev.sender_display_name = "You";
+    pev.kind = core::message_kind::poll;
+    pev.outgoing = true;
+    pev.body = snap.format_summary();
+    pev.poll = std::move(snap);
+    chat.append_event(std::move(pev));
+    if (rt.matrix.connected) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_poll_start, rt.matrix,
+                                        parts[0], {}, false, rt.proxy, {}, std::move(choices)});
+      return {true, "Sending MSC3381 Poll: \"" + parts[0] + "\" (" +
+                        std::to_string(parts.size() - 1) + " choices)..."};
+    }
+    return {true, "MSC3381 Poll created (" + local_pid + "): \"" + parts[0] + "\" (" +
                       std::to_string(parts.size() - 1) + " choices)"};
   }
 

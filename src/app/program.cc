@@ -223,6 +223,7 @@ class program {
                   rt_.matrix.oidc_token_endpoint = lg.oidc_token_endpoint;
                   rt_.matrix.device_id = lg.result.device_id;
                   rt_.matrix.connected = true;
+                  rt_.notifications.set_self(lg.result.user.value);
                   rt_.auto_sync_enabled = true;
                   rt_.ensure_e2ee_identity();
                   rt_.refresh_banner();
@@ -262,6 +263,7 @@ class program {
                 if (outcome.ok) {
                   if (!outcome.next_batch.empty())
                     rt_.matrix.since_token = outcome.next_batch;
+                  (void)runtime::evaluate_store_notifications(store_, rt_);
                   rt_.refresh_banner();
                   std::string msg = "Synced " + std::to_string(outcome.rooms_updated) +
                                     " room(s), " + std::to_string(outcome.events_added) +
@@ -493,6 +495,8 @@ class program {
                     store_, ss.account, ss.self_user_id, ss.raw_json, &rt_.sync_stats, &rt_.megolm,
                     rt_.e2ee_account ? &(*rt_.e2ee_account) : nullptr);
                 if (res.ok) {
+                  (void)runtime::evaluate_store_notifications(store_, rt_);
+                  rt_.refresh_banner();
                   for (const auto &smsg : runtime::handle_incoming_sas_events(
                            res.sas_events, ss.reply_room, rt_, worker_)) {
                     append_system_notice(ss.reply_room, smsg);
@@ -686,6 +690,13 @@ class program {
             if (auto updated = core::markdown::apply_sed(rev->body, *sed)) {
               rev->edit_history.push_back({rev->id, rev->body, rev->origin_server_ts});
               rev->body = std::move(*updated);
+              if (rt_.matrix.connected && rev->id.value.starts_with('$') &&
+                  !rev->id.value.starts_with("$local-") && !rev->id.value.starts_with("$sys-") &&
+                  !rev->id.value.starts_with("$init-")) {
+                worker_.enqueue(runtime::cmd_matrix_room_op{
+                    msg.room, runtime::matrix_room_op_kind::send_edit, rt_.matrix, rev->id.value,
+                    rev->body, false, rt_.proxy});
+              }
               return;
             }
             break;
@@ -1272,8 +1283,17 @@ class program {
                       break;
                     }
                   }
-                  if (!found_key)
-                    ev.reactions.push_back({r.key, {me}});
+                  if (!found_key) {
+                    ev.reactions.push_back({r.key, {me}, true});
+                    if (rt_.matrix.connected && r.event.value.starts_with('$') &&
+                        !r.event.value.starts_with("$local-") &&
+                        !r.event.value.starts_with("$sys-") &&
+                        !r.event.value.starts_with("$init-")) {
+                      worker_.enqueue(runtime::cmd_matrix_room_op{
+                          r.room, runtime::matrix_room_op_kind::send_reaction, rt_.matrix,
+                          r.event.value, r.key, false, rt_.proxy});
+                    }
+                  }
                   break;
                 }
               },

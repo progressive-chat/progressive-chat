@@ -374,6 +374,127 @@ struct sliding_sync_outcome {
   return build_msc4186_sliding_sync_request(homeserver_base, access_token, cfg);
 }
 
+// Shared timeline handler for redactions, MSC2677 reactions, m.replace edits, and MSC3381 polls.
+// Returns true if the event was consumed (and sets added_event=true when a new timeline entry was appended).
+[[nodiscard]] inline bool apply_matrix_relation_or_poll(
+    core::chat_store &store, const std::string &rid, const json::value &ev,
+    std::string_view self_user_id, bool &added_event) {
+  added_event = false;
+  const std::string_view etype = ev.string_at("type", "");
+
+  if (etype == "m.room.redaction") {
+    const std::string_view target = ev.string_at("redacts", "");
+    auto it = store.timelines.find(rid);
+    if (!target.empty() && it != store.timelines.end()) {
+      for (auto &existing : it->second) {
+        if (existing.id.value == target) {
+          existing.kind = core::message_kind::redacted;
+          existing.body = "Message redacted";
+          existing.formatted_html.clear();
+          existing.poll.reset();
+        }
+      }
+    }
+    return true;
+  }
+
+  if (auto rx = parse_reaction_event(ev)) {
+    auto it = store.timelines.find(rid);
+    if (it != store.timelines.end()) {
+      for (auto &existing : it->second) {
+        if (existing.id == rx->target_event_id) {
+          bool found = false;
+          for (auto &grp : existing.reactions) {
+            if (grp.key == rx->key) {
+              if (std::ranges::find(grp.senders, rx->sender) == grp.senders.end())
+                grp.senders.push_back(rx->sender);
+              if (rx->sender.value == self_user_id)
+                grp.self_reacted = true;
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            existing.reactions.push_back(
+                {rx->key, {rx->sender}, rx->sender.value == self_user_id});
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  if (auto ed = parse_edit_event(ev)) {
+    auto it = store.timelines.find(rid);
+    if (it != store.timelines.end()) {
+      for (auto &existing : it->second) {
+        if (existing.id == ed->target_event_id) {
+          existing.edit_history.push_back({existing.id, existing.body, existing.origin_server_ts});
+          existing.body = ed->new_body;
+          existing.formatted_html = ed->new_formatted_html;
+          return true;
+        }
+      }
+    }
+    return true;
+  }
+
+  if (auto poll = parse_poll_start(ev)) {
+    core::timeline_event pev;
+    pev.id = poll->poll_event_id;
+    pev.room = core::room_id{rid};
+    pev.sender = core::user_id{std::string(ev.string_at("sender", ""))};
+    pev.sender_display_name = pev.sender.value;
+    pev.origin_server_ts = ev.int_at("origin_server_ts", 0);
+    pev.outgoing = !self_user_id.empty() && pev.sender.value == self_user_id;
+    pev.delivery = core::delivery_state::synced;
+    pev.kind = core::message_kind::poll;
+    core::poll_snapshot snap;
+    snap.question = poll->question;
+    for (const auto &a : poll->answers)
+      snap.choices.emplace_back(a.id, a.text);
+    snap.closed = poll->closed;
+    pev.body = snap.format_summary();
+    pev.poll = std::move(snap);
+    store.append_event(std::move(pev));
+    added_event = true;
+    return true;
+  }
+
+  if (auto vote = parse_poll_response(ev)) {
+    auto it = store.timelines.find(rid);
+    if (it != store.timelines.end()) {
+      for (auto &existing : it->second) {
+        if (existing.id == vote->poll_event_id && existing.poll && !existing.poll->closed) {
+          if (vote->answers.empty())
+            existing.poll->votes.erase(vote->sender.value);
+          else
+            existing.poll->votes.insert_or_assign(vote->sender.value, vote->answers.front());
+          existing.body = existing.poll->format_summary();
+          break;
+        }
+      }
+    }
+    return true;
+  }
+
+  if (auto end_id = parse_poll_end_target(ev)) {
+    auto it = store.timelines.find(rid);
+    if (it != store.timelines.end()) {
+      for (auto &existing : it->second) {
+        if (existing.id == *end_id && existing.poll) {
+          existing.poll->closed = true;
+          existing.body = existing.poll->format_summary();
+          break;
+        }
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
 // Stateful MSC4186 Simplified Sliding Sync viewport & delta-ops controller.
 class sliding_sync_session {
  public:
@@ -549,6 +670,8 @@ class sliding_sync_session {
                 rs->name = std::string(n);
             } else if (t == "m.room.topic") {
               rs->topic_plain = std::string(c->string_at("topic", ""));
+            } else if (t == "m.room.avatar") {
+              rs->avatar_mxc = std::string(c->string_at("url", ""));
             } else if (t == "m.room.encryption") {
               rs->encryption = core::encryption_state::unverified;
             }
@@ -559,6 +682,12 @@ class sliding_sync_session {
           for (const auto &ev : *tl->as_array()) {
             if (!ev.is_object())
               continue;
+            bool added = false;
+            if (apply_matrix_relation_or_poll(store, rid, ev, self_user_id, added)) {
+              if (added)
+                ++out.events_added;
+              continue;
+            }
             const std::string_view etype = ev.string_at("type", "");
             if (etype == "m.room.encrypted" && keyring) {
               if (const auto *c = ev.find("content"); c && c->is_object()) {
@@ -724,6 +853,8 @@ class sliding_sync_session {
                 room->name = std::string(n);
             } else if (etype == "m.room.topic") {
               apply_rich_topic(*room, *content);
+            } else if (etype == "m.room.avatar") {
+              room->avatar_mxc = std::string(content->string_at("url", ""));
             } else if (etype == "m.room.power_levels") {
               room->powers = parse_power_levels(*content);
             } else if (etype == "m.room.encryption") {
@@ -792,45 +923,15 @@ class sliding_sync_session {
 
         if (const json::value *evs = tl->find("events"); evs && evs->is_array()) {
           for (const auto &ev : *evs->as_array()) {
+            bool added = false;
+            if (apply_matrix_relation_or_poll(store, rid, ev, self_user_id, added)) {
+              if (added) {
+                ++gap.events_ingested;
+                ++out.events_added;
+              }
+              continue;
+            }
             const std::string_view etype = ev.string_at("type", "");
-            if (etype == "m.room.redaction") {
-              const std::string_view target = ev.string_at("redacts", "");
-              auto it = store.timelines.find(rid);
-              if (!target.empty() && it != store.timelines.end()) {
-                for (auto &existing : it->second) {
-                  if (existing.id.value == target) {
-                    existing.kind = core::message_kind::redacted;
-                    existing.body = "Message redacted";
-                    existing.formatted_html.clear();
-                  }
-                }
-              }
-              continue;
-            }
-            if (auto rx = parse_reaction_event(ev)) {
-              auto it = store.timelines.find(rid);
-              if (it != store.timelines.end()) {
-                for (auto &existing : it->second) {
-                  if (existing.id == rx->target_event_id) {
-                    bool found = false;
-                    for (auto &grp : existing.reactions) {
-                      if (grp.key == rx->key) {
-                        grp.senders.push_back(rx->sender);
-                        if (rx->sender.value == self_user_id)
-                          grp.self_reacted = true;
-                        found = true;
-                        break;
-                      }
-                    }
-                    if (!found) {
-                      existing.reactions.push_back(
-                          {rx->key, {rx->sender}, rx->sender.value == self_user_id});
-                    }
-                  }
-                }
-              }
-              continue;
-            }
             if (etype == "m.room.encrypted" && keyring) {
               if (const json::value *content = ev.find("content"); content && content->is_object()) {
                 const std::string_view sid = content->string_at("session_id", "");
@@ -2702,6 +2803,167 @@ struct room_member_info {
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = json::dump_canonical(json::value(std::move(body)));
   return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 40: Live Matrix Reactions (m.reaction), Edits (m.replace),
+// MSC3381 Polls (poll.start / poll.response), and Profile/Room Avatars
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_reaction_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view target_event_id, std::string_view key) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object rel;
+  rel.insert_or_assign("event_id", json::value(std::string(target_event_id)));
+  rel.insert_or_assign("key", json::value(std::string(key)));
+  rel.insert_or_assign("rel_type", json::value("m.annotation"));
+  json::object body;
+  body.insert_or_assign("m.relates_to", json::value(std::move(rel)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.reaction/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_edit_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view target_event_id, std::string_view new_body,
+    std::string_view new_formatted_html = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object new_content;
+  new_content.insert_or_assign("body", json::value(std::string(new_body)));
+  new_content.insert_or_assign("msgtype", json::value("m.text"));
+  if (!new_formatted_html.empty()) {
+    new_content.insert_or_assign("format", json::value("org.matrix.custom.html"));
+    new_content.insert_or_assign("formatted_body", json::value(std::string(new_formatted_html)));
+  }
+  json::object rel;
+  rel.insert_or_assign("event_id", json::value(std::string(target_event_id)));
+  rel.insert_or_assign("rel_type", json::value("m.replace"));
+
+  json::object body;
+  body.insert_or_assign("body", json::value("* " + std::string(new_body)));
+  body.insert_or_assign("m.new_content", json::value(std::move(new_content)));
+  body.insert_or_assign("m.relates_to", json::value(std::move(rel)));
+  body.insert_or_assign("msgtype", json::value("m.text"));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.message/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_poll_start_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view question,
+    std::span<const std::string> choice_labels, std::uint32_t max_selections = 1,
+    bool disclosed = true) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::object q_obj;
+  q_obj.insert_or_assign("org.matrix.msc1767.text", json::value(std::string(question)));
+  json::array answers;
+  std::string fallback = std::string(question);
+  for (std::size_t i = 0; i < choice_labels.size(); ++i) {
+    const std::string aid = "a" + std::to_string(i + 1);
+    json::object a;
+    a.insert_or_assign("id", json::value(aid));
+    a.insert_or_assign("org.matrix.msc1767.text", json::value(choice_labels[i]));
+    answers.emplace_back(std::move(a));
+    fallback += "\n" + std::to_string(i + 1) + ". " + choice_labels[i];
+  }
+  json::object poll_obj;
+  poll_obj.insert_or_assign("answers", json::value(std::move(answers)));
+  poll_obj.insert_or_assign(
+      "kind", json::value(disclosed ? "org.matrix.msc3381.poll.disclosed"
+                                    : "org.matrix.msc3381.poll.undisclosed"));
+  poll_obj.insert_or_assign("max_selections",
+                            json::value(static_cast<std::int64_t>(std::max<std::uint32_t>(1, max_selections))));
+  poll_obj.insert_or_assign("question", json::value(std::move(q_obj)));
+
+  json::object body;
+  body.insert_or_assign("org.matrix.msc1767.text", json::value(std::move(fallback)));
+  body.insert_or_assign("org.matrix.msc3381.poll.start", json::value(std::move(poll_obj)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/org.matrix.msc3381.poll.start/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_poll_response_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view poll_event_id,
+    std::span<const std::string> answer_ids) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::array ans;
+  for (const auto &aid : answer_ids)
+    ans.emplace_back(aid);
+  json::object resp;
+  resp.insert_or_assign("answers", json::value(std::move(ans)));
+  json::object rel;
+  rel.insert_or_assign("event_id", json::value(std::string(poll_event_id)));
+  rel.insert_or_assign("rel_type", json::value("m.reference"));
+  json::object body;
+  body.insert_or_assign("m.relates_to", json::value(std::move(rel)));
+  body.insert_or_assign("org.matrix.msc3381.poll.response", json::value(std::move(resp)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/org.matrix.msc3381.poll.response/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_set_avatar_url_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view mxc_url) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("avatar_url", json::value(std::string(mxc_url)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/profile/" + net::url_encode(user_id) + "/avatar_url";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_set_room_avatar_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view mxc_url) {
+  json::object body;
+  body.insert_or_assign("url", json::value(std::string(mxc_url)));
+  return build_put_room_state_request(homeserver_base, access_token, room_id, "m.room.avatar", "",
+                                      body);
 }
 
 }  // namespace pchat::proto::matrix
