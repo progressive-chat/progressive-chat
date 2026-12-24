@@ -209,7 +209,8 @@ target_sources(pchat_agent PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
         src/agent/remote.cc
         src/agent/swarm.cc
         src/agent/stdio_bridge.cc
-        src/agent/scheduler.cc)
+        src/agent/scheduler.cc
+        src/agent/workspace.cc)
 target_compile_features(pchat_agent PUBLIC cxx_std_26)
 target_compile_options(pchat_agent PUBLIC ${pchat_std_flags})
 target_link_libraries(pchat_agent PUBLIC pchat_core pchat_crypto pchat_net)

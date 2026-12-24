@@ -262,6 +262,42 @@ class swarm_orchestrator {
     return json::dump_canonical(json::value(std::move(root)));
   }
 
+  std::size_t restore_json(std::string_view raw) {
+    auto doc = json::parse(raw);
+    if (!doc || !doc->is_object())
+      return 0;
+    title_ = std::string(doc->string_at("title", "Progressive Swarm"));
+    total_tokens_used_ =
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("total_tokens_used", 0)));
+    const std::int64_t cap = doc->int_at("total_token_budget", 2'000'000);
+    if (cap > 0)
+      total_token_budget_ = static_cast<std::uint64_t>(cap);
+    members_.clear();
+    std::size_t loaded = 0;
+    if (const auto *marr = doc->find("members"); marr && marr->is_array()) {
+      for (const auto &mv : *marr->as_array()) {
+        if (!mv.is_object())
+          continue;
+        swarm_member m;
+        m.name = std::string(mv.string_at("name", ""));
+        if (m.name.empty())
+          continue;
+        m.role = parse_role(mv.string_at("role", "coder"));
+        m.state = static_cast<worker_state>(
+            std::clamp<std::int64_t>(mv.int_at("state", 0), 0, 4));
+        m.tokens_used =
+            static_cast<std::uint64_t>(std::max<std::int64_t>(0, mv.int_at("tokens_used", 0)));
+        m.token_budget = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(1, mv.int_at("token_budget", 200'000)));
+        m.brief = std::string(mv.string_at("brief", ""));
+        const std::string key = m.name;
+        members_.insert_or_assign(key, std::move(m));
+        ++loaded;
+      }
+    }
+    return loaded;
+  }
+
  private:
   std::string title_;
   approval_policy parent_policy_ = approval_policy::auto_read_ask_write;

@@ -1129,6 +1129,8 @@ struct e2ee_panel_view {
   std::string cross_signing_short;
   std::string recovery_key_short;
   std::string sas_preview;
+  bool sas_active = false;
+  std::string sas_status;
   std::string proxy_label;
   std::string tls_label;
   std::string test_status;
@@ -1146,6 +1148,8 @@ struct e2ee_inspector_overlay : scene::Node {
   nodes::Text line_test{"", 12.0f, 0u, true};
   label_button btn_rotate{};
   label_button btn_proxy{};
+  label_button btn_sas_primary{};
+  label_button btn_sas_cancel{};
   label_button btn_test{};
   label_button btn_close{};
 
@@ -1167,8 +1171,8 @@ struct e2ee_inspector_overlay : scene::Node {
       this->setVisible(false);
       return;
     }
-    const float panel_w = std::min(460.0f, std::max(300.0f, win_w - 32.0f));
-    const float panel_h = 228.0f;
+    const float panel_w = std::min(500.0f, std::max(320.0f, win_w - 32.0f));
+    const float panel_h = 256.0f;
     this->apply({.anchor = scene::anchor::kTopRight,
                  .origin = scene::anchor::kTopRight,
                  .x = -16.0f,
@@ -1217,9 +1221,37 @@ struct e2ee_inspector_overlay : scene::Node {
                    .origin = scene::anchor::kBottomLeft,
                    .x = 226.0f,
                    .y = -14.0f,
-                   .width = 104.0f,
+                   .width = 96.0f,
                    .height = 30.0f},
                   "Verify E2EE", pal.accent_fill, pal.on_accent);
+    if (info.sas_active) {
+      btn_sas_primary.sync(q, app::e2ee_confirm_sas{true},
+                           {.anchor = scene::anchor::kBottomLeft,
+                            .origin = scene::anchor::kBottomLeft,
+                            .x = 16.0f,
+                            .y = -50.0f,
+                            .width = 112.0f,
+                            .height = 28.0f},
+                           "They Match!", pal.thought_green, 0xFF000000u);
+      btn_sas_cancel.sync(q, app::e2ee_confirm_sas{false},
+                          {.anchor = scene::anchor::kBottomLeft,
+                           .origin = scene::anchor::kBottomLeft,
+                           .x = 136.0f,
+                           .y = -50.0f,
+                           .width = 96.0f,
+                           .height = 28.0f},
+                          "Mismatch", pal.highlight_bg, 0xFFFFFFFFu);
+    } else {
+      btn_sas_primary.sync(q, app::e2ee_start_sas{},
+                           {.anchor = scene::anchor::kBottomLeft,
+                            .origin = scene::anchor::kBottomLeft,
+                            .x = 16.0f,
+                            .y = -50.0f,
+                            .width = 112.0f,
+                            .height = 28.0f},
+                           "Start SAS", pal.toolbar, pal.accent);
+      btn_sas_cancel.setVisible(false);
+    }
     btn_close.sync(q, app::toggle_e2ee_panel{},
                    {.anchor = scene::anchor::kBottomRight,
                     .origin = scene::anchor::kBottomRight,
@@ -1242,6 +1274,8 @@ struct e2ee_inspector_overlay : scene::Node {
     f(line_test);
     f(btn_rotate);
     f(btn_proxy);
+    f(btn_sas_primary);
+    f(btn_sas_cancel);
     f(btn_test);
     f(btn_close);
   }
@@ -1467,6 +1501,61 @@ struct swarm_ecosystem_overlay : scene::Node {
   }
 };
 
+// Unobtrusive Issue #51 agentic coding onboarding strip (AGENTS.md non-invasive envelope).
+struct agents_hint_bar : scene::Node {
+  nodes::Box<> bg{0u};
+  nodes::Text text{"", 11.5f, 0u, false};
+  label_button btn_setup{};
+  label_button btn_dismiss{};
+
+  agents_hint_bar() {
+    bg.apply({.fill = true, .cornerRadius = 6.0f});
+    text.apply({.anchor = scene::anchor::kCentreLeft, .origin = scene::anchor::kCentreLeft, .x = 12.0f});
+  }
+
+  void sync(const theme::palette &pal, std::string_view hint, float x, float y, float w,
+            app::request_queue *q) {
+    if (hint.empty()) {
+      this->setVisible(false);
+      return;
+    }
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = x + 8.0f,
+                 .y = y + 2.0f,
+                 .width = std::max(w - 16.0f, 180.0f),
+                 .height = 30.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    bg.setColour(pal.surface_raised);
+    std::string clipped(hint);
+    if (clipped.size() > 74)
+      clipped = clipped.substr(0, 71) + "...";
+    text.setText(clipped);
+    text.setColour(pal.text_secondary);
+    btn_setup.sync(q, app::init_noninvasive_workspace{},
+                   {.anchor = scene::anchor::kCentreRight,
+                    .origin = scene::anchor::kCentreRight,
+                    .x = -34.0f,
+                    .width = 112.0f,
+                    .height = 22.0f},
+                   "Setup AGENTS.md", pal.accent_fill, pal.on_accent);
+    btn_dismiss.sync(q, app::dismiss_agents_md_hint{},
+                     {.anchor = scene::anchor::kCentreRight,
+                      .origin = scene::anchor::kCentreRight,
+                      .x = -6.0f,
+                      .width = 22.0f,
+                      .height = 22.0f},
+                     "x", pal.toolbar, pal.text_secondary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(bg);
+    f(text);
+    f(btn_setup);
+    f(btn_dismiss);
+  }
+};
+
 // Complete Voyage + Quasi-WM application window.
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
@@ -1496,6 +1585,7 @@ struct voyage_window : scene::Node {
   std::array<divider_bar, kMaxDividers> dividers{};
   classic_composer composer{};
   call_status_bar call_bar{};
+  agents_hint_bar agents_hint{};
   floating_pip_card pip_card{};
   tool_approval_overlay approval_overlay{};
   swarm_ecosystem_overlay swarm_overlay{};
@@ -1516,8 +1606,8 @@ struct voyage_window : scene::Node {
             const browser_view &browser_info, const call_view &call_info,
             const terminal_view &term_info, const diff_view &diff_info,
             const tool_approval_view &approval_info, const swarm_panel_view &swarm_info,
-            const core::i18n::catalog &i18n, bool drawer_open, float width, float height,
-            app::request_queue *q) {
+            std::string_view agents_hint_text, const core::i18n::catalog &i18n, bool drawer_open,
+            float width, float height, app::request_queue *q) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -1695,7 +1785,10 @@ struct voyage_window : scene::Node {
 
     // Quasi-WM tiled workspace area
     call_bar.sync(pal, call_info, wm_x, top_h, wm_w, q);
-    const wm::rect wm_viewport{wm_x, top_h + call_h, wm_w, std::max(h - top_h - call_h, 80.0f)};
+    const float hint_h = agents_hint_text.empty() ? 0.0f : 34.0f;
+    agents_hint.sync(pal, agents_hint_text, wm_x, top_h + call_h, wm_w, q);
+    const wm::rect wm_viewport{wm_x, top_h + call_h + hint_h, wm_w,
+                               std::max(h - top_h - call_h - hint_h, 80.0f)};
     const wm::computed_layout layout = wm_mgr.compute(wm_viewport, 3.0f, 520.0f);
     const core::room_summary *active_room =
         store.active_room ? store.find_room(store.active_room->value) : nullptr;
@@ -1744,6 +1837,7 @@ struct voyage_window : scene::Node {
       f(d);
     f(composer);
     f(call_bar);
+    f(agents_hint);
     f(spaces_rail);
     for (auto &sb : space_buttons)
       f(sb);
