@@ -485,6 +485,7 @@ enum class matrix_room_op_kind : std::uint8_t {
   put_direct_chats = 57,
   sync_room_push_rule = 58,
   put_room_state = 59,
+  send_poll_end = 60,
 };
 
 struct cmd_matrix_room_op {
@@ -1293,6 +1294,11 @@ class live_worker {
       req = proto::matrix::build_put_room_state_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, c.arg2,
           body_json);
+    } else if (c.op == matrix_room_op_kind::send_poll_end) {
+      const std::string txn =
+          "pend-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      req = proto::matrix::build_poll_end_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, txn, c.arg1, c.arg2);
     }
 
     const net::http_response resp =
@@ -1533,6 +1539,12 @@ class live_worker {
       push_event(ev_notice{c.reply_room,
                            "Sent Matrix state event " + c.arg1 +
                                (c.arg2.empty() ? std::string{} : (" [" + c.arg2 + "]")) +
+                               (eid ? (" -> " + *eid) : std::string{}),
+                           false});
+    } else if (c.op == matrix_room_op_kind::send_poll_end) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Closed MSC3381 poll " + c.arg1 +
                                (eid ? (" -> " + *eid) : std::string{}),
                            false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
@@ -3812,6 +3824,8 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(chat.pending_invites.size())));
     root.insert_or_assign("outbox_pending",
                           core::json::value(static_cast<std::int64_t>(outbox.size())));
+    root.insert_or_assign("media_cache_entries",
+                          core::json::value(static_cast<std::int64_t>(media_cache.size())));
     root.insert_or_assign("presences_tracked",
                           core::json::value(static_cast<std::int64_t>(chat.presences.size())));
     root.insert_or_assign("folders_custom",
@@ -4209,15 +4223,15 @@ struct command_reply {
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
-            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|cache | "
+            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|refresh|list | /lsp ping|attach|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /run <exe> [args] | "
             "/join <room> | /go <query> | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip|preset | /devtools [event|state] | /plugins | /hook list|add|remove | /skill list|save|show|use|delete | "
-            "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | "
-            "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /avatar <mxc> [room] | "
+            "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
+            "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
@@ -4364,6 +4378,36 @@ struct command_reply {
                                                "application/octet-stream", std::move(enc_json),
                                                rt.proxy});
       return {true, "Downloading MSC3916 media " + args[1] + "..."};
+    }
+    if (sub == "list") {
+      std::string out;
+      std::size_t room_media = 0;
+      if (const auto *tl = chat.timeline_of(room.value)) {
+        for (const auto &ev : *tl) {
+          if (ev.attachment) {
+            ++room_media;
+            if (room_media <= 8u) {
+              out += " | " + ev.attachment->filename + " [" + ev.attachment->mimetype +
+                     (ev.attachment->encrypted ? ", E2EE" : "") + "]";
+            }
+          }
+        }
+      }
+      return {true, "Room attachments (" + std::to_string(room_media) + ")" + out + " || " +
+                        rt.media_cache.summary()};
+    }
+    if (sub == "prune") {
+      std::size_t keep_n = 0;
+      if (args.size() >= 2) {
+        std::size_t parsed_n = 0;
+        auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), parsed_n);
+        if (ec == std::errc{} && ptr == args[1].data() + args[1].size())
+          keep_n = parsed_n;
+      }
+      const auto st = rt.media_cache.prune(keep_n);
+      return {true, "Pruned " + std::to_string(st.removed) + " cached media entry/entries (freed " +
+                        std::to_string(st.bytes_freed) + " bytes; remaining=" +
+                        std::to_string(rt.media_cache.size()) + ")."};
     }
     return {true, rt.media_cache.summary()};
   }
@@ -8023,9 +8067,14 @@ struct command_reply {
     const std::string voter =
         rt.matrix.connected ? rt.matrix.user.value : std::string("@anton:progressive.chat");
     bool updated_local = false;
+    bool already_closed = false;
     if (auto it = chat.timelines.find(room.value); it != chat.timelines.end()) {
       for (auto &ev : it->second) {
-        if (ev.id.value == args[0] && ev.poll && !ev.poll->closed) {
+        if (ev.id.value == args[0] && ev.poll) {
+          if (ev.poll->closed) {
+            already_closed = true;
+            break;
+          }
           ev.poll->votes.insert_or_assign(voter, args[1]);
           ev.body = ev.poll->format_summary();
           updated_local = true;
@@ -8033,6 +8082,8 @@ struct command_reply {
         }
       }
     }
+    if (already_closed)
+      return {true, "Poll " + args[0] + " is already closed."};
     if (rt.matrix.connected) {
       std::vector<std::string> ans = {args[1]};
       worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_poll_response, rt.matrix,
@@ -8041,6 +8092,76 @@ struct command_reply {
     }
     return {true, updated_local ? ("Recorded local vote '" + args[1] + "' on poll " + args[0])
                                 : ("Poll not found locally: " + args[0])};
+  }
+
+  if (cmd == "poll-close") {
+    if (args.empty())
+      return {true, "Usage: /poll-close <poll_event_id> [closing_summary...]"};
+    std::string summary;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        summary.push_back(' ');
+      summary += args[i];
+    }
+    bool found_local = false;
+    if (auto it = chat.timelines.find(room.value); it != chat.timelines.end()) {
+      for (auto &ev : it->second) {
+        if (ev.id.value == args[0] && ev.poll) {
+          ev.poll->closed = true;
+          ev.body = ev.poll->format_summary();
+          if (summary.empty())
+            summary = "Poll ended: " + ev.body;
+          found_local = true;
+          break;
+        }
+      }
+    }
+    if (summary.empty())
+      summary = "Poll closed.";
+    if (rt.matrix.connected) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_poll_end, rt.matrix,
+                                        args[0], summary, false, rt.proxy});
+      return {true, "Closing MSC3381 poll " + args[0] + " (" + summary + ")..."};
+    }
+    return {true, found_local ? ("Closed MSC3381 poll " + args[0] + ": " + summary)
+                              : ("Poll not found locally: " + args[0])};
+  }
+
+  if (cmd == "purge") {
+    if (args.empty())
+      return {true, "Usage: /purge <@user:server> [limit]"};
+    std::size_t limit = 10;
+    if (args.size() >= 2) {
+      std::size_t parsed_n = 10;
+      auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), parsed_n);
+      if (ec == std::errc{} && ptr == args[1].data() + args[1].size())
+        limit = std::clamp<std::size_t>(parsed_n, 1u, 50u);
+    }
+    std::size_t redacted_local = 0;
+    std::size_t queued_remote = 0;
+    if (auto it = chat.timelines.find(room.value); it != chat.timelines.end()) {
+      for (auto rev = it->second.rbegin(); rev != it->second.rend() && redacted_local < limit;
+           ++rev) {
+        if (rev->sender.value != args[0] || rev->kind == core::message_kind::redacted)
+          continue;
+        rev->kind = core::message_kind::redacted;
+        rev->body = "Message redacted";
+        rev->formatted_html.clear();
+        rev->poll.reset();
+        ++redacted_local;
+        if (rt.matrix.connected && rev->id.value.starts_with('$') &&
+            !rev->id.value.starts_with("$local-") && !rev->id.value.starts_with("$sys-") &&
+            !rev->id.value.starts_with("$init-") && !rev->id.value.starts_with("$ios-")) {
+          worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::redact_event, rt.matrix,
+                                            rev->id.value, "Moderation purge", false, rt.proxy});
+          ++queued_remote;
+        }
+      }
+    }
+    return {true, "Purged " + std::to_string(redacted_local) + " message(s) by " + args[0] +
+                      (queued_remote > 0
+                           ? (" (queued " + std::to_string(queued_remote) + " Matrix redaction(s))")
+                           : std::string(" (local)"))};
   }
 
   if (cmd == "poll") {

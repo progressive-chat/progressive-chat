@@ -472,33 +472,58 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *wmPresets = pchat_ios_wm_presets_json();
   const char *subagents = pchat_ios_subagents_json();
   const char *skillsHooks = pchat_ios_skills_hooks_json();
+  const char *media = pchat_ios_media_summary();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
                        usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
                        dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
                        workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
                        subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
-                       presets ? presets : "{}", devices ? devices : "{}",
+                       media ? media : "", presets ? presets : "{}", devices ? devices : "{}",
                        folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 1200)
-    info = [[info substringToIndex:1197] stringByAppendingString:@"..."];
+  if (info.length > 1240)
+    info = [[info substringToIndex:1237] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M70 Doctor, AI, E2EE & Ecosystem)";
+  alert.messageText = @"Workspace Hub (M40-M72 Doctor, AI, E2EE & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
+  [alert addButtonWithTitle:@"Quick Switch..."];
+  [alert addButtonWithTitle:@"Worktree Diff"];
   [alert addButtonWithTitle:@"Toggle DND"];
   [alert addButtonWithTitle:@"Flush Outbox"];
   [alert addButtonWithTitle:@"All Folders"];
   NSModalResponse resp = [alert runModal];
-  if (resp == NSAlertSecondButtonReturn)
+  if (resp == NSAlertSecondButtonReturn) {
+    NSAlert *qAlert = [[NSAlert alloc] init];
+    qAlert.messageText = @"Quick Switch (/go)";
+    qAlert.informativeText = @"Enter room name, alias, or ID:";
+    NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    qAlert.accessoryView = input;
+    [qAlert addButtonWithTitle:@"Jump"];
+    [qAlert addButtonWithTitle:@"Cancel"];
+    if ([qAlert runModal] == NSAlertFirstButtonReturn && input.stringValue.length > 0)
+      (void)pchat_ios_quick_switch(input.stringValue.UTF8String);
+  } else if (resp == NSAlertThirdButtonReturn) {
+    const char *diff = pchat_ios_worktree_diff_text();
+    NSString *dstr = (diff && *diff) ? [NSString stringWithUTF8String:diff]
+                                     : @"No active worktree or agent diff recorded yet.";
+    if (dstr.length > 1200)
+      dstr = [[dstr substringToIndex:1197] stringByAppendingString:@"..."];
+    NSAlert *dAlert = [[NSAlert alloc] init];
+    dAlert.messageText = @"Worktree / Agent Diff";
+    dAlert.informativeText = dstr;
+    [dAlert addButtonWithTitle:@"OK"];
+    [dAlert runModal];
+  } else if (resp == NSAlertThirdButtonReturn + 1) {
     pchat_ios_submit_input("/notify dnd");
-  else if (resp == NSAlertThirdButtonReturn)
+  } else if (resp == NSAlertThirdButtonReturn + 2) {
     pchat_ios_submit_input("/outbox flush");
-  else if (resp == NSAlertThirdButtonReturn + 1)
+  } else if (resp == NSAlertThirdButtonReturn + 3) {
     pchat_ios_select_folder("all");
+  }
   [self refreshUI];
 }
 

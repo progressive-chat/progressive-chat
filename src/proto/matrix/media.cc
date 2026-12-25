@@ -392,6 +392,39 @@ class media_cache {
 
   [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
   [[nodiscard]] std::size_t total_bytes() const noexcept { return total_bytes_; }
+  [[nodiscard]] const std::map<std::string, media_cache_entry, std::less<>> &entries()
+      const noexcept {
+    return entries_;
+  }
+
+  struct prune_stats {
+    std::size_t removed = 0;
+    std::size_t bytes_freed = 0;
+  };
+
+  prune_stats prune(std::size_t keep_latest = 0) {
+    prune_stats st;
+    while (entries_.size() > keep_latest && !order_.empty()) {
+      const std::string victim = order_.front();
+      order_.pop_front();
+      if (auto it = entries_.find(victim); it != entries_.end()) {
+        st.bytes_freed += it->second.bytes.size();
+        total_bytes_ -= it->second.bytes.size();
+        entries_.erase(it);
+        ++st.removed;
+      }
+    }
+    if (keep_latest == 0 && !entries_.empty()) {
+      for (const auto &[_, e] : entries_) {
+        st.bytes_freed += e.bytes.size();
+        ++st.removed;
+      }
+      entries_.clear();
+      order_.clear();
+      total_bytes_ = 0;
+    }
+    return st;
+  }
 
   [[nodiscard]] std::string summary() const {
     std::size_t ready = 0;
