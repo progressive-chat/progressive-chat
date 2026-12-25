@@ -486,6 +486,8 @@ enum class matrix_room_op_kind : std::uint8_t {
   sync_room_push_rule = 58,
   put_room_state = 59,
   send_poll_end = 60,
+  send_delayed_message = 61,
+  update_delayed_event = 62,
 };
 
 struct cmd_matrix_room_op {
@@ -984,10 +986,8 @@ class live_worker {
       req = proto::matrix::build_room_membership_action_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, "unban", c.arg1, c.arg2);
     } else if (c.op == matrix_room_op_kind::set_topic) {
-      core::json::object st;
-      st.insert_or_assign("topic", core::json::value(c.arg1));
-      req = proto::matrix::build_put_room_state_request(
-          c.session.homeserver, c.session.access_token, c.reply_room.value, "m.room.topic", "", st);
+      req = proto::matrix::build_rich_topic_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, c.arg2);
     } else if (c.op == matrix_room_op_kind::set_name) {
       core::json::object st;
       st.insert_or_assign("name", core::json::value(c.arg1));
@@ -1299,6 +1299,17 @@ class live_worker {
           "pend-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
       req = proto::matrix::build_poll_end_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, txn, c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::send_delayed_message) {
+      const std::string txn =
+          "dly-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+      std::int64_t delay_ms = 5'000;
+      if (!c.arg2.empty())
+        (void)std::from_chars(c.arg2.data(), c.arg2.data() + c.arg2.size(), delay_ms);
+      req = proto::matrix::build_delayed_message_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, txn, c.arg1, delay_ms);
+    } else if (c.op == matrix_room_op_kind::update_delayed_event) {
+      req = proto::matrix::build_update_delayed_event_request(
+          c.session.homeserver, c.session.access_token, c.arg1, c.arg2);
     }
 
     const net::http_response resp =
@@ -1547,6 +1558,15 @@ class live_worker {
                            "Closed MSC3381 poll " + c.arg1 +
                                (eid ? (" -> " + *eid) : std::string{}),
                            false});
+    } else if (c.op == matrix_room_op_kind::send_delayed_message) {
+      const auto did = proto::matrix::parse_delay_id_response(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Queued MSC4140 delayed message (delay_id=" +
+                               (did ? *did : std::string("unknown")) + ")",
+                           false});
+    } else if (c.op == matrix_room_op_kind::update_delayed_event) {
+      push_event(ev_notice{c.reply_room,
+                           "Updated MSC4140 delayed event " + c.arg1 + " (" + c.arg2 + ")", false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3384,6 +3404,10 @@ struct runtime_state {
   agent::cordis::prefix_cache_planner prefix_cache{};
   agent::cordis::session_log agent_log{};
   agent::cordis::tool_hook_registry tool_hooks{};
+  agent::workspace::snapshot_manager snapshots{};
+  std::vector<std::string> pending_delay_ids{};
+  std::uint32_t compaction_count = 0;
+  std::size_t compacted_chars_saved = 0;
   agent::protocols::hermes_memory_store memory{};
   agent::swarm::swarm_orchestrator swarm{};
   wm::ecosystem::ecosystem_host ecosystem{};
@@ -3810,6 +3834,12 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(tool_hooks.size())));
     root.insert_or_assign("hermes_skills",
                           core::json::value(static_cast<std::int64_t>(memory.skill_count())));
+    root.insert_or_assign("workspace_snapshots",
+                          core::json::value(static_cast<std::int64_t>(snapshots.size())));
+    root.insert_or_assign("delayed_events",
+                          core::json::value(static_cast<std::int64_t>(pending_delay_ids.size())));
+    root.insert_or_assign("context_compactions",
+                          core::json::value(static_cast<std::int64_t>(compaction_count)));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4225,7 +4255,7 @@ struct command_reply {
             "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|refresh|list | /lsp ping|attach|list | "
-            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /run <exe> [args] | "
+            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /run <exe> [args] | "
             "/join <room> | /go <query> | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
@@ -4236,7 +4266,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -5278,9 +5308,120 @@ struct command_reply {
     return {true, "ContextStats [room=" + room.value + ", msgs=" + std::to_string(tl_msgs) +
                       ", est_ctx_tokens=" + std::to_string(est_tokens) +
                       ", custom_sys_chars=" + std::to_string(rt.custom_system_prompt.size()) +
-                      ", kv_cache=" + std::to_string(kv_pct) + "%] | " +
+                      ", kv_cache=" + std::to_string(kv_pct) +
+                      "%, compactions=" + std::to_string(rt.compaction_count) +
+                      ", saved_chars=" + std::to_string(rt.compacted_chars_saved) +
+                      ", snapshots=" + std::to_string(rt.snapshots.size()) + "] | " +
                       rt.usage.summary(rt.provider.model_id) + " | " +
                       rt.usage.budget_status(rt.provider.model_id)};
+  }
+
+  if (cmd == "snapshot" || cmd == "rewind") {
+    const std::string sub = (cmd == "rewind") ? "rewind" : (args.empty() ? "list" : args[0]);
+    if (sub == "create") {
+      std::string label;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          label.push_back(' ');
+        label += args[i];
+      }
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      const auto ent = rt.snapshots.create_snapshot(rt.executor.workspace(), label, now_ms);
+      if (!ent)
+        return {true, "Failed to create workspace snapshot in " + rt.executor.workspace().string()};
+      (void)rt.agent_log.append(rt.current_round, 0, now_ms, agent::cordis::log_entry_kind::checkpoint,
+                                "workspace:snapshot",
+                                "created " + ent->id + " (" + std::to_string(ent->file_count) +
+                                    " files)");
+      return {true, "Created workspace snapshot " + ent->id + " [" + ent->label + "] (" +
+                        std::to_string(ent->file_count) + " file(s), " +
+                        std::to_string(ent->total_bytes) + " bytes)."};
+    }
+    if (sub == "diff") {
+      if (args.size() < 2)
+        return {true, "Usage: /snapshot diff <snapshot_id>"};
+      const auto d = rt.snapshots.diff_snapshot(rt.executor.workspace(), args[1]);
+      if (!d.ok)
+        return {true, "Snapshot diff failed: " + d.error};
+      std::string out = "Snapshot diff [" + args[1] + "]: modified=" +
+                        std::to_string(d.modified.size()) + " added=" +
+                        std::to_string(d.added.size()) + " deleted=" +
+                        std::to_string(d.deleted.size());
+      for (const auto &p : d.modified)
+        out += " [M " + p + "]";
+      for (const auto &p : d.added)
+        out += " [A " + p + "]";
+      for (const auto &p : d.deleted)
+        out += " [D " + p + "]";
+      return {true, std::move(out)};
+    }
+    if (sub == "rewind") {
+      const std::string target_id =
+          (cmd == "rewind") ? (args.empty() ? std::string{} : args[0])
+                            : (args.size() >= 2 ? args[1] : std::string{});
+      if (target_id.empty())
+        return {true, "Usage: /rewind <snapshot_id> (or /snapshot rewind <snapshot_id>)"};
+      const auto rw = rt.snapshots.rewind_snapshot(rt.executor.workspace(), target_id);
+      if (!rw.ok)
+        return {true, "Snapshot rewind failed: " + rw.error};
+      (void)rt.agent_log.append(rt.current_round++, 0, 0, agent::cordis::log_entry_kind::checkpoint,
+                                "workspace:rewind",
+                                "rewound to " + target_id + " (restored=" +
+                                    std::to_string(rw.restored_files) + ", removed=" +
+                                    std::to_string(rw.removed_files) + ")");
+      return {true, "Rewound workspace to " + target_id + " (restored " +
+                        std::to_string(rw.restored_files) + " file(s), removed " +
+                        std::to_string(rw.removed_files) + " added file(s))."};
+    }
+    if (rt.snapshots.size() == 0)
+      return {true, "Workspace snapshots: none. Use /snapshot create [label]."};
+    std::string out = "Workspace snapshots (" + std::to_string(rt.snapshots.size()) + "):";
+    for (const auto &e : rt.snapshots.entries()) {
+      out += " | " + e.id + " [" + e.label + "] (" + std::to_string(e.file_count) + " files, " +
+             std::to_string(e.total_bytes) + "B)";
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "delayed") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "send-in") {
+      if (args.size() < 3)
+        return {true, "Usage: /delayed send-in <seconds> <message...>"};
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login first for MSC4140 delayed events."};
+      std::int64_t secs = 0;
+      auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), secs);
+      if (ec != std::errc{} || ptr != args[1].data() + args[1].size() || secs < 1 || secs > 86400)
+        return {true, "MSC4140 delay must be between 1 and 86400 seconds."};
+      std::string msg;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          msg.push_back(' ');
+        msg += args[i];
+      }
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_delayed_message, rt.matrix,
+                                        msg, std::to_string(secs * 1000), false, rt.proxy});
+      return {true, "Submitting MSC4140 server-delayed message (" + std::to_string(secs) + "s)..."};
+    }
+    if ((sub == "cancel" || sub == "send" || sub == "restart") && args.size() >= 2) {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login first."};
+      if (sub == "cancel" || sub == "send")
+        std::erase(rt.pending_delay_ids, args[1]);
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::update_delayed_event, rt.matrix,
+                                        args[1], sub, false, rt.proxy});
+      return {true, "Sending MSC4140 '" + sub + "' for delayed event " + args[1] + "..."};
+    }
+    if (rt.pending_delay_ids.empty())
+      return {true, "MSC4140 delayed events tracked: 0. Use /delayed send-in <sec> <msg...>."};
+    std::string out =
+        "MSC4140 delayed events (" + std::to_string(rt.pending_delay_ids.size()) + "):";
+    for (const auto &did : rt.pending_delay_ids)
+      out += " " + did;
+    return {true, std::move(out)};
   }
 
   if (cmd == "users") {
@@ -5415,6 +5556,8 @@ struct command_reply {
     return {true, "RoomInfo [" + rs->id.value + "] name='" + rs->name + "' enc=" + enc +
                       " join_rule=" + rs->join_rule + " history=" + rs->history_visibility +
                       " guest=" + rs->guest_access +
+                      (rs->topic_plain.empty() ? std::string{} : (" topic='" + rs->topic_plain + "'")) +
+                      " rich_topic=" + (rs->topic_html.empty() ? "no" : "yes") +
                       " members=" + std::to_string(rs->members.size()) +
                       " pins=" + std::to_string(rs->pinned_events.size()) +
                       " knocks=" + std::to_string(rs->pending_knocks.size())};
@@ -5983,13 +6126,35 @@ struct command_reply {
 
   if (cmd == "topic" || cmd == "rename") {
     if (args.empty())
-      return {true, "Usage: /" + cmd + " <text>"};
+      return {true, cmd == "topic" ? "Usage: /topic <plain_text> [|html=<rich_html>]"
+                                   : "Usage: /rename <text>"};
+    if (cmd == "topic") {
+      std::string plain = parsed->args;
+      std::string html;
+      if (const std::size_t sep = plain.find("|html="); sep != std::string::npos) {
+        html = plain.substr(sep + 6);
+        plain = plain.substr(0, sep);
+        while (!plain.empty() && (plain.back() == ' ' || plain.back() == '\t'))
+          plain.pop_back();
+      }
+      if (auto *rs = chat.find_room(room.value)) {
+        rs->topic_plain = plain;
+        if (!html.empty())
+          rs->topic_html = html;
+      }
+      if (!rt.matrix.connected)
+        return {true, "Updated local room topic" +
+                          std::string(html.empty() ? "" : " (MSC3765 rich HTML)") + ": " + plain};
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_topic, rt.matrix, plain,
+                                        html, false, rt.proxy});
+      return {true, "Updating Matrix room topic" +
+                        std::string(html.empty() ? "..." : " (MSC3765 rich topic)...")};
+    }
     if (!rt.matrix.connected)
       return {true, "Not logged in to Matrix. Run /login first."};
-    const auto op =
-        (cmd == "topic") ? matrix_room_op_kind::set_topic : matrix_room_op_kind::set_name;
-    worker.enqueue(cmd_matrix_room_op{room, op, rt.matrix, parsed->args, {}, false, rt.proxy});
-    return {true, "Updating Matrix room " + cmd + "..."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_name, rt.matrix, parsed->args,
+                                      {}, false, rt.proxy});
+    return {true, "Updating Matrix room rename..."};
   }
 
   if (cmd == "power") {
@@ -7960,6 +8125,9 @@ struct command_reply {
                         std::to_string(budget) + " chars; turns=" +
                         std::to_string(turns.size()) + ")."};
     }
+    ++rt.compaction_count;
+    if (comp.chars_before > comp.chars_after)
+      rt.compacted_chars_saved += (comp.chars_before - comp.chars_after);
     return {true, "Compacted " + std::to_string(comp.compacted_turns) + " turn(s): " +
                       std::to_string(comp.chars_before) + " -> " +
                       std::to_string(comp.chars_after) + " chars (kept " +

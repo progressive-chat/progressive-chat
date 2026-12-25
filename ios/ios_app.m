@@ -657,6 +657,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   const char *subagents = pchat_ios_subagents_json();
   const char *skillsHooks = pchat_ios_skills_hooks_json();
   const char *media = pchat_ios_media_summary();
+  const char *snapshots = pchat_ios_snapshots_json();
   const char *threads = pchat_ios_threads_json();
   const char *pins = pchat_ios_pinned_events_json();
   const char *invites = pchat_ios_invites_json();
@@ -665,19 +666,20 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
       invData ? [NSJSONSerialization JSONObjectWithData:invData options:0 error:nil] : nil;
   NSArray *invList = [invDoc isKindOfClass:[NSDictionary class]] ? invDoc[@"invites"] : @[];
   NSString *summary = [NSString
-      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
+      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
                        notif ? notif : "", outbox ? outbox : "", usage ? usage : "",
                        budget ? budget : "", roomInfo ? roomInfo : "{}", dms ? dms : "{}",
                        templates ? templates : "{}", wsPlan ? wsPlan : "{}",
                        workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
                        subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
-                       media ? media : "", presets ? presets : "{}", devices ? devices : "{}",
+                       media ? media : "", snapshots ? snapshots : "{}",
+                       presets ? presets : "{}", devices ? devices : "{}",
                        threads ? threads : "{}", pins ? pins : "{}",
                        (unsigned long)invList.count];
-  if (summary.length > 1000)
-    summary = [[summary substringToIndex:997] stringByAppendingString:@"..."];
+  if (summary.length > 1020)
+    summary = [[summary substringToIndex:1017] stringByAppendingString:@"..."];
   UIAlertController *hub =
-      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M74)"
+      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M76)"
                                           message:summary
                                    preferredStyle:UIAlertControllerStyleAlert];
   if (invList.count > 0 && [invList.firstObject isKindOfClass:[NSDictionary class]]) {

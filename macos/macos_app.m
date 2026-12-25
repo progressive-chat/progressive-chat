@@ -513,21 +513,23 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *subagents = pchat_ios_subagents_json();
   const char *skillsHooks = pchat_ios_skills_hooks_json();
   const char *media = pchat_ios_media_summary();
+  const char *snapshots = pchat_ios_snapshots_json();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
                        usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
                        dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
                        workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
                        subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
-                       media ? media : "", presets ? presets : "{}", devices ? devices : "{}",
+                       media ? media : "", snapshots ? snapshots : "{}",
+                       presets ? presets : "{}", devices ? devices : "{}",
                        folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 1240)
-    info = [[info substringToIndex:1237] stringByAppendingString:@"..."];
+  if (info.length > 1280)
+    info = [[info substringToIndex:1277] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M74 Doctor, AI, E2EE & Ecosystem)";
+  alert.messageText = @"Workspace Hub (M40-M76 Doctor, AI, E2EE & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Quick Switch..."];
