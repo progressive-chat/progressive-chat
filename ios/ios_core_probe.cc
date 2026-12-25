@@ -108,6 +108,8 @@ struct ios_engine {
   std::string privacy_media_json_cache;
   std::string read_mode_action_cache;
   std::string security_posture_json_cache;
+  std::string routing_cost_json_cache;
+  std::string routing_action_cache;
 
   void init() {
     if (initialized)
@@ -236,6 +238,9 @@ struct ios_engine {
                 if (!n.space_hierarchy_json.empty() && !n.space_hierarchy_parent.empty()) {
                   (void)proto::matrix::ingest_space_hierarchy(
                       store, core::space_id{n.space_hierarchy_parent}, n.space_hierarchy_json);
+                }
+                if (!n.synced_widgets_room.empty()) {
+                  rt.room_widgets.insert_or_assign(n.synced_widgets_room, n.synced_widgets);
                 }
                 append_notice(n.room, n.text);
               },
@@ -1625,6 +1630,41 @@ const char *pchat_ios_security_posture_json(void) {
                         core::json::value(static_cast<std::int64_t>(e.store.spaces.size())));
   e.security_posture_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.security_posture_json_cache.c_str();
+}
+
+const char *pchat_ios_routing_cost_json(void) {
+  auto &e = eng();
+  const std::string active_m = e.rt.effective_agent_model();
+  core::json::object root;
+  root.insert_or_assign("strategy", core::json::value(e.rt.model_routing.strategy));
+  root.insert_or_assign(
+      "tier",
+      core::json::value(std::string(agent::model_tier_name(
+          e.rt.model_routing.effective_tier(e.rt.agent_cfg.mode)))));
+  root.insert_or_assign("routed_model", core::json::value(active_m));
+  root.insert_or_assign("fast_model", core::json::value(e.rt.model_routing.fast_model));
+  root.insert_or_assign("balanced_model", core::json::value(e.rt.model_routing.balanced_model));
+  root.insert_or_assign("reasoning_model", core::json::value(e.rt.model_routing.reasoning_model));
+  root.insert_or_assign("budget_status", core::json::value(e.rt.usage.budget_status(active_m)));
+  root.insert_or_assign("widgets_count",
+                        core::json::value(static_cast<std::int64_t>(e.rt.total_room_widgets())));
+  root.insert_or_assign("audit_entries",
+                        core::json::value(static_cast<std::int64_t>(e.rt.agent_log.size())));
+  e.routing_cost_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.routing_cost_json_cache.c_str();
+}
+
+const char *pchat_ios_cycle_routing_strategy(void) {
+  auto &e = eng();
+  if (e.rt.model_routing.strategy == "manual")
+    e.rt.model_routing.strategy = "auto";
+  else if (e.rt.model_routing.strategy == "auto")
+    e.rt.model_routing.strategy = "tier";
+  else
+    e.rt.model_routing.strategy = "manual";
+  e.routing_action_cache = "Model routing -> '" + e.rt.model_routing.strategy + "' (active=" +
+                           e.rt.effective_agent_model() + ")";
+  return e.routing_action_cache.c_str();
 }
 
 }  // extern "C"

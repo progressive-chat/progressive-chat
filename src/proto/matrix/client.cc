@@ -5441,4 +5441,133 @@ struct space_hierarchy_entry {
                                       "m.room.canonical_alias", "", content);
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 89: Matrix Room Widgets (im.vector.modular.widgets / m.widget) &
+//               MSC3266 Room Summary Preview API
+// ---------------------------------------------------------------------------
+
+struct room_widget {
+  std::string id;
+  std::string type = "m.custom";
+  std::string url;
+  std::string name;
+  std::string creator_user_id;
+};
+
+[[nodiscard]] inline std::vector<room_widget> parse_room_widgets_from_state(
+    std::string_view state_array_json) {
+  std::vector<room_widget> out;
+  const auto doc = json::parse(state_array_json);
+  if (!doc || !doc->is_array())
+    return out;
+  for (const auto &ev : *doc->as_array()) {
+    if (!ev.is_object())
+      continue;
+    const std::string_view etype = ev.string_at("type", "");
+    if (etype != "im.vector.modular.widgets" && etype != "m.widget")
+      continue;
+    const json::value *content = ev.find("content");
+    if (!content || !content->is_object())
+      continue;
+    const std::string url = std::string(content->string_at("url", ""));
+    if (url.empty())
+      continue;  // Empty content means widget was removed per Matrix spec.
+    room_widget w;
+    w.id = std::string(content->string_at("id", ev.string_at("state_key", "")));
+    if (w.id.empty())
+      continue;
+    w.type = std::string(content->string_at("type", "m.custom"));
+    w.url = url;
+    w.name = std::string(content->string_at("name", w.id));
+    w.creator_user_id = std::string(content->string_at("creatorUserId", ev.string_at("sender", "")));
+    bool replaced = false;
+    for (auto &existing : out) {
+      if (existing.id == w.id) {
+        existing = std::move(w);
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced)
+      out.push_back(std::move(w));
+  }
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_put_widget_state_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view widget_id, std::string_view url, std::string_view name,
+    std::string_view type = "m.custom", std::string_view creator_user_id = {}) {
+  json::object content;
+  content.insert_or_assign("id", json::value(std::string(widget_id)));
+  content.insert_or_assign("type", json::value(type.empty() ? std::string("m.custom")
+                                                            : std::string(type)));
+  content.insert_or_assign("url", json::value(std::string(url)));
+  content.insert_or_assign("name", json::value(name.empty() ? std::string(widget_id)
+                                                            : std::string(name)));
+  if (!creator_user_id.empty())
+    content.insert_or_assign("creatorUserId", json::value(std::string(creator_user_id)));
+  return build_put_room_state_request(homeserver_base, access_token, room_id,
+                                      "im.vector.modular.widgets", widget_id, content);
+}
+
+[[nodiscard]] inline net::http_request build_delete_widget_state_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view widget_id) {
+  json::object empty_content;
+  return build_put_room_state_request(homeserver_base, access_token, room_id,
+                                      "im.vector.modular.widgets", widget_id, empty_content);
+}
+
+struct msc3266_room_summary {
+  std::string room_id;
+  std::string name;
+  std::string topic;
+  std::string canonical_alias;
+  std::string join_rule;
+  std::string room_type;
+  std::string avatar_url;
+  std::uint32_t num_joined_members = 0;
+  bool world_readable = false;
+  bool guest_can_join = false;
+};
+
+// MSC3266 Room Summary API: GET /_matrix/client/v1/room_summary/{roomIdOrAlias}
+[[nodiscard]] inline net::http_request build_msc3266_room_summary_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view room_id_or_alias) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v1/room_summary/" + net::url_encode(room_id_or_alias);
+  if (!access_token.empty())
+    req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline std::optional<msc3266_room_summary> parse_msc3266_room_summary(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  msc3266_room_summary out;
+  out.room_id = std::string(doc->string_at("room_id", ""));
+  if (out.room_id.empty())
+    return std::nullopt;
+  out.canonical_alias = std::string(doc->string_at("canonical_alias", ""));
+  out.name = std::string(doc->string_at("name", out.canonical_alias.empty() ? out.room_id
+                                                                            : out.canonical_alias));
+  out.topic = std::string(doc->string_at("topic", ""));
+  out.join_rule = std::string(doc->string_at("join_rule", "invite"));
+  out.room_type = std::string(doc->string_at("room_type", ""));
+  out.avatar_url = std::string(doc->string_at("avatar_url", ""));
+  out.num_joined_members =
+      static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("num_joined_members", 0)));
+  out.world_readable = doc->bool_at("world_readable", false);
+  out.guest_can_join = doc->bool_at("guest_can_join", false);
+  return out;
+}
+
 }  // namespace pchat::proto::matrix
