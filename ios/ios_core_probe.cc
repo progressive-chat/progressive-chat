@@ -114,6 +114,7 @@ struct ios_engine {
   std::string tasks_action_cache;
   std::string index_retention_json_cache;
   std::string index_rebuild_cache;
+  std::string e2ee_audit_json_cache;
 
   void init() {
     if (initialized)
@@ -254,6 +255,9 @@ struct ios_engine {
                 }
                 if (!n.threepids.empty()) {
                   rt.cached_threepids = n.threepids;
+                }
+                if (!n.account_data_type.empty() && !n.account_data_json.empty()) {
+                  rt.cached_account_data.insert_or_assign(n.account_data_type, n.account_data_json);
                 }
                 append_notice(n.room, n.text);
               },
@@ -1753,6 +1757,30 @@ const char *pchat_ios_rebuild_code_index(void) {
                           ", modules=" + std::to_string(e.rt.code_index.modules_found) +
                           ", symbols=" + std::to_string(e.rt.code_index.symbols.size());
   return e.index_rebuild_cache.c_str();
+}
+
+const char *pchat_ios_e2ee_audit_json(void) {
+  auto &e = eng();
+  const auto a = e.rt.evaluate_e2ee_audit(e.store, e.store.active_room);
+  core::json::object root;
+  root.insert_or_assign("grade", core::json::value(a.grade));
+  root.insert_or_assign("score", core::json::value(static_cast<std::int64_t>(a.score)));
+  root.insert_or_assign("room_encrypted", core::json::value(a.room_encrypted));
+  root.insert_or_assign("inbound_sessions",
+                        core::json::value(static_cast<std::int64_t>(a.inbound_sessions)));
+  root.insert_or_assign("outbound_sessions",
+                        core::json::value(static_cast<std::int64_t>(a.outbound_sessions)));
+  root.insert_or_assign("verified_devices",
+                        core::json::value(static_cast<std::int64_t>(a.verified_devices)));
+  root.insert_or_assign("blacklisted_devices",
+                        core::json::value(static_cast<std::int64_t>(a.blacklisted_devices)));
+  root.insert_or_assign("has_backup", core::json::value(a.has_backup));
+  root.insert_or_assign("has_dehydrated", core::json::value(a.has_dehydrated));
+  root.insert_or_assign(
+      "dep_graph_nodes",
+      core::json::value(static_cast<std::int64_t>(e.rt.code_index.module_imports.size())));
+  e.e2ee_audit_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.e2ee_audit_json_cache.c_str();
 }
 
 }  // extern "C"
