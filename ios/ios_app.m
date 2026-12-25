@@ -610,6 +610,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   const char *wmPresets = pchat_ios_wm_presets_json();
   const char *subagents = pchat_ios_subagents_json();
   const char *skillsHooks = pchat_ios_skills_hooks_json();
+  const char *media = pchat_ios_media_summary();
   const char *threads = pchat_ios_threads_json();
   const char *pins = pchat_ios_pinned_events_json();
   const char *invites = pchat_ios_invites_json();
@@ -618,19 +619,19 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
       invData ? [NSJSONSerialization JSONObjectWithData:invData options:0 error:nil] : nil;
   NSArray *invList = [invDoc isKindOfClass:[NSDictionary class]] ? invDoc[@"invites"] : @[];
   NSString *summary = [NSString
-      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
+      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
                        notif ? notif : "", outbox ? outbox : "", usage ? usage : "",
                        budget ? budget : "", roomInfo ? roomInfo : "{}", dms ? dms : "{}",
                        templates ? templates : "{}", wsPlan ? wsPlan : "{}",
                        workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
                        subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
-                       presets ? presets : "{}", devices ? devices : "{}",
+                       media ? media : "", presets ? presets : "{}", devices ? devices : "{}",
                        threads ? threads : "{}", pins ? pins : "{}",
                        (unsigned long)invList.count];
-  if (summary.length > 980)
-    summary = [[summary substringToIndex:977] stringByAppendingString:@"..."];
+  if (summary.length > 1000)
+    summary = [[summary substringToIndex:997] stringByAppendingString:@"..."];
   UIAlertController *hub =
-      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M70)"
+      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M72)"
                                           message:summary
                                    preferredStyle:UIAlertControllerStyleAlert];
   if (invList.count > 0 && [invList.firstObject isKindOfClass:[NSDictionary class]]) {
@@ -652,6 +653,51 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                             }]];
     }
   }
+  [hub addAction:[UIAlertAction actionWithTitle:@"Quick Switch (/go)..."
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *action) {
+                                          (void)action;
+                                          UIAlertController *qAlert = [UIAlertController
+                                              alertControllerWithTitle:@"Quick Switch (/go)"
+                                                               message:@"Enter room name, alias, or ID:"
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+                                          [qAlert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+                                            tf.placeholder = @"e.g. agent, progressive, irc";
+                                          }];
+                                          [qAlert addAction:[UIAlertAction
+                                                                actionWithTitle:@"Jump"
+                                                                          style:UIAlertActionStyleDefault
+                                                                        handler:^(UIAlertAction *act) {
+                                                                          (void)act;
+                                                                          NSString *q = qAlert.textFields.firstObject.text;
+                                                                          if (q.length > 0)
+                                                                            (void)pchat_ios_quick_switch(q.UTF8String);
+                                                                          [self refreshUI];
+                                                                        }]];
+                                          [qAlert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                                                     style:UIAlertActionStyleCancel
+                                                                                   handler:nil]];
+                                          [self presentViewController:qAlert animated:YES completion:nil];
+                                        }]];
+  [hub addAction:[UIAlertAction actionWithTitle:@"Worktree Diff"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *action) {
+                                          (void)action;
+                                          const char *diff = pchat_ios_worktree_diff_text();
+                                          NSString *dstr = (diff && *diff)
+                                                               ? [NSString stringWithUTF8String:diff]
+                                                               : @"No active worktree or agent diff recorded yet.";
+                                          if (dstr.length > 900)
+                                            dstr = [[dstr substringToIndex:897] stringByAppendingString:@"..."];
+                                          UIAlertController *dAlert = [UIAlertController
+                                              alertControllerWithTitle:@"Worktree / Agent Diff"
+                                                               message:dstr
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+                                          [dAlert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                                                     style:UIAlertActionStyleCancel
+                                                                                   handler:nil]];
+                                          [self presentViewController:dAlert animated:YES completion:nil];
+                                        }]];
   [hub addAction:[UIAlertAction actionWithTitle:@"Toggle DND"
                                           style:UIAlertActionStyleDefault
                                         handler:^(UIAlertAction *action) {

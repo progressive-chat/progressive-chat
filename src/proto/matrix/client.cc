@@ -3315,6 +3315,32 @@ struct room_member_info {
   return req;
 }
 
+[[nodiscard]] inline net::http_request build_poll_end_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view poll_event_id, std::string_view summary_text = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object rel;
+  rel.insert_or_assign("event_id", json::value(std::string(poll_event_id)));
+  rel.insert_or_assign("rel_type", json::value("m.reference"));
+  json::object body;
+  body.insert_or_assign("m.relates_to", json::value(std::move(rel)));
+  body.insert_or_assign("org.matrix.msc3381.poll.end", json::value(json::object{}));
+  body.insert_or_assign(
+      "org.matrix.msc1767.text",
+      json::value(summary_text.empty() ? std::string("Poll closed.") : std::string(summary_text)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/org.matrix.msc3381.poll.end/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
 [[nodiscard]] inline net::http_request build_set_avatar_url_request(
     std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
     std::string_view mxc_url) {

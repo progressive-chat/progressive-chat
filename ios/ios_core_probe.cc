@@ -91,6 +91,8 @@ struct ios_engine {
   std::string subagents_json_cache;
   std::string worktree_diff_cache;
   std::string skills_hooks_json_cache;
+  std::string quick_switch_cache;
+  std::string media_summary_cache;
 
   void init() {
     if (initialized)
@@ -1311,6 +1313,31 @@ const char *pchat_ios_skills_hooks_json(void) {
   root.insert_or_assign("hooks", core::json::value(std::move(harr)));
   e.skills_hooks_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.skills_hooks_json_cache.c_str();
+}
+
+const char *pchat_ios_quick_switch(const char *query) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const std::string cmd = std::string("/go ") + (query ? query : "");
+  const auto res = runtime::handle_slash_command(cmd, room, e.store, e.rt, e.worker, &e.wm);
+  e.quick_switch_cache = res.handled ? res.message : "No matching room.";
+  return e.quick_switch_cache.c_str();
+}
+
+const char *pchat_ios_media_summary(void) {
+  auto &e = eng();
+  std::size_t room_att = 0;
+  if (e.store.active_room) {
+    if (const auto *tl = e.store.timeline_of(e.store.active_room->value)) {
+      for (const auto &ev : *tl)
+        if (ev.attachment)
+          ++room_att;
+    }
+  }
+  e.media_summary_cache =
+      "Attachments: " + std::to_string(room_att) + " | " + e.rt.media_cache.summary();
+  return e.media_summary_cache.c_str();
 }
 
 }  // extern "C"
