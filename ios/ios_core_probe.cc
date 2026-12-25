@@ -115,6 +115,7 @@ struct ios_engine {
   std::string index_retention_json_cache;
   std::string index_rebuild_cache;
   std::string e2ee_audit_json_cache;
+  std::string compact_policy_json_cache;
 
   void init() {
     if (initialized)
@@ -258,6 +259,9 @@ struct ios_engine {
                 }
                 if (!n.account_data_type.empty() && !n.account_data_json.empty()) {
                   rt.cached_account_data.insert_or_assign(n.account_data_type, n.account_data_json);
+                }
+                if (!n.state_diff_room.empty() && !n.state_diff_json.empty()) {
+                  rt.last_server_state_json.insert_or_assign(n.state_diff_room, n.state_diff_json);
                 }
                 append_notice(n.room, n.text);
               },
@@ -1782,6 +1786,12 @@ const char *pchat_ios_e2ee_audit_json(void) {
       core::json::value(static_cast<std::int64_t>(e.rt.code_index.module_imports.size())));
   e.e2ee_audit_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.e2ee_audit_json_cache.c_str();
+}
+
+const char *pchat_ios_compact_policy_json(void) {
+  auto &e = eng();
+  e.compact_policy_json_cache = e.rt.compaction_policy.serialize_json();
+  return e.compact_policy_json_cache.c_str();
 }
 
 }  // extern "C"

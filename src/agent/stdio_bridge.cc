@@ -358,7 +358,7 @@ class stdio_jsonrpc_client {
 
 // Discover available tools from a live MCP stdio server (initialize + tools/list).
 [[nodiscard]] inline std::vector<protocols::mcp_tool_info> discover_mcp_tools(
-    const std::vector<std::string> &argv, int timeout_ms = 4000) {
+    const std::vector<std::string> &argv, int timeout_ms = 10000) {
   stdio_jsonrpc_client cli(framing_mode::ndjson);
   if (!cli.spawn(argv))
     return {};
@@ -378,7 +378,7 @@ class stdio_jsonrpc_client {
 // Invoke a single tool on a live MCP stdio server (initialize + tools/call).
 [[nodiscard]] inline protocols::mcp_call_result invoke_mcp_tool(
     const std::vector<std::string> &argv, std::string_view tool_name,
-    std::string_view arguments_json = "{}", int timeout_ms = 5000) {
+    std::string_view arguments_json = "{}", int timeout_ms = 10000) {
   protocols::mcp_call_result out;
   stdio_jsonrpc_client cli(framing_mode::ndjson);
   if (!cli.spawn(argv)) {
@@ -409,7 +409,7 @@ class stdio_jsonrpc_client {
 // Query live LSP 3.17 textDocument/definition over Content-Length stdio pipes.
 [[nodiscard]] inline std::optional<std::string> query_lsp_definition(
     const std::vector<std::string> &argv, std::string_view root_uri, std::string_view file_uri,
-    std::int64_t line, std::int64_t character, int timeout_ms = 5000) {
+    std::int64_t line, std::int64_t character, int timeout_ms = 10000) {
   stdio_jsonrpc_client cli(framing_mode::content_length);
   if (!cli.spawn(argv))
     return std::nullopt;

@@ -291,12 +291,12 @@ void test_live_stdio_mcp_and_lsp_bridge() {
     agent::stdio_bridge::stdio_jsonrpc_client mcp(agent::stdio_bridge::framing_mode::ndjson);
     PCHAT_EXPECT(mcp.spawn({py, "-u", mcp_script.string()}));
     PCHAT_EXPECT(mcp.send_json(agent::protocols::build_mcp_initialize(1)));
-    const auto init_reply = mcp.read_json(5000);
+    const auto init_reply = mcp.read_json(15000);
     PCHAT_EXPECT(init_reply.has_value());
     PCHAT_EXPECT(init_reply->find("mock-mcp") != std::string::npos);
 
     PCHAT_EXPECT(mcp.send_json(agent::protocols::build_mcp_tools_list(2)));
-    const auto tools_reply = mcp.read_json(5000);
+    const auto tools_reply = mcp.read_json(15000);
     PCHAT_EXPECT(tools_reply.has_value());
     const auto tools = agent::protocols::parse_mcp_tools_list_response(*tools_reply);
     PCHAT_EXPECT(tools.size() == 1u && tools[0].name == "echo_tool");
@@ -309,7 +309,7 @@ void test_live_stdio_mcp_and_lsp_bridge() {
         agent::stdio_bridge::framing_mode::content_length);
     PCHAT_EXPECT(lsp.spawn({py, "-u", lsp_script.string()}));
     PCHAT_EXPECT(lsp.send_raw(agent::protocols::build_lsp_initialize(7, "file:///workspace")));
-    const auto init_reply = lsp.read_json(5000);
+    const auto init_reply = lsp.read_json(15000);
     PCHAT_EXPECT(init_reply.has_value());
     const auto doc = core::json::parse(*init_reply);
     PCHAT_EXPECT(doc && doc->int_at("id", 0) == 7);

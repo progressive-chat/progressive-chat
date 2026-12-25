@@ -630,4 +630,48 @@ struct prompt_lint_report {
   return rep;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 98: Smart Context Compaction Policy (PCV1 Vault v4)
+// ---------------------------------------------------------------------------
+
+struct context_compaction_policy {
+  bool auto_compact = true;
+  std::uint8_t trigger_pct = 80;
+  std::uint32_t keep_recent_turns = 6;
+  bool pin_project_rules = true;
+  bool pin_hermes_memory = true;
+
+  [[nodiscard]] bool should_compact(std::size_t used_tokens,
+                                    std::size_t limit_tokens) const noexcept {
+    if (!auto_compact || limit_tokens == 0)
+      return false;
+    return (used_tokens * 100u) >= (limit_tokens * static_cast<std::size_t>(trigger_pct));
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object o;
+    o.insert_or_assign("auto_compact", core::json::value(auto_compact));
+    o.insert_or_assign("trigger_pct", core::json::value(static_cast<std::int64_t>(trigger_pct)));
+    o.insert_or_assign("keep_recent_turns",
+                       core::json::value(static_cast<std::int64_t>(keep_recent_turns)));
+    o.insert_or_assign("pin_project_rules", core::json::value(pin_project_rules));
+    o.insert_or_assign("pin_hermes_memory", core::json::value(pin_hermes_memory));
+    return core::json::dump_canonical(core::json::value(std::move(o)));
+  }
+
+  bool restore_json(std::string_view raw) {
+    const auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_object())
+      return false;
+    auto_compact = doc->bool_at("auto_compact", true);
+    trigger_pct = static_cast<std::uint8_t>(
+        std::clamp<std::int64_t>(doc->int_at("trigger_pct", 80), 30, 95));
+    keep_recent_turns = static_cast<std::uint32_t>(
+        std::clamp<std::int64_t>(doc->int_at("keep_recent_turns", 6), 1, 50));
+    pin_project_rules = doc->bool_at("pin_project_rules", true);
+    pin_hermes_memory = doc->bool_at("pin_hermes_memory", true);
+    return true;
+  }
+};
+
 }  // namespace pchat::agent
