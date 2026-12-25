@@ -2238,7 +2238,7 @@ struct public_room_entry {
 
 [[nodiscard]] inline net::http_request build_public_rooms_request(
     std::string_view homeserver_base, std::string_view access_token,
-    std::string_view search_term = {}, std::int32_t limit = 20) {
+    std::string_view search_term = {}, std::int32_t limit = 20, std::string_view server = {}) {
   std::string base(homeserver_base);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
@@ -2252,6 +2252,8 @@ struct public_room_entry {
   net::http_request req;
   req.method = "POST";
   req.url = base + "/_matrix/client/v3/publicRooms";
+  if (!server.empty())
+    req.url += "?server=" + net::url_encode(server);
   if (!access_token.empty())
     req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
   req.headers.push_back({"Content-Type", "application/json"});
@@ -5276,6 +5278,8 @@ struct room_state_reconcile_result {
       apply_rich_topic(room, *content);
     } else if (etype == "m.room.avatar") {
       room.avatar_mxc = std::string(content->string_at("url", ""));
+    } else if (etype == "m.room.canonical_alias") {
+      room.canonical_alias = std::string(content->string_at("alias", ""));
     } else if (etype == "m.room.encryption") {
       if (room.encryption == core::encryption_state::none)
         room.encryption = core::encryption_state::unverified;
@@ -5782,6 +5786,41 @@ struct matrix_threepid_info {
     out.push_back(std::move(info));
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 97: Room Local vs Server State Drift Audit (`diff_room_state`)
+// ---------------------------------------------------------------------------
+
+struct room_state_drift_entry {
+  std::string field;
+  std::string local_value;
+  std::string server_value;
+};
+
+[[nodiscard]] inline std::vector<room_state_drift_entry> diff_room_state_against_server(
+    const core::room_summary &local, std::string_view server_state_array_json) {
+  std::vector<room_state_drift_entry> diffs;
+  core::room_summary projected = local;
+  const auto res = apply_room_state_reconciliation(projected, server_state_array_json);
+  if (!res.ok)
+    return diffs;
+  auto cmp = [&](std::string_view field, const std::string &lv, const std::string &sv) {
+    if (lv != sv)
+      diffs.push_back({std::string(field), lv, sv});
+  };
+  cmp("name", local.name, projected.name);
+  cmp("topic", local.topic_plain, projected.topic_plain);
+  cmp("canonical_alias", local.canonical_alias, projected.canonical_alias);
+  cmp("avatar_mxc", local.avatar_mxc, projected.avatar_mxc);
+  cmp("join_rule", local.join_rule, projected.join_rule);
+  cmp("history_visibility", local.history_visibility, projected.history_visibility);
+  cmp("guest_access", local.guest_access, projected.guest_access);
+  const std::string le = local.encryption == core::encryption_state::none ? "plain" : "encrypted";
+  const std::string pe =
+      projected.encryption == core::encryption_state::none ? "plain" : "encrypted";
+  cmp("encryption", le, pe);
+  return diffs;
 }
 
 }  // namespace pchat::proto::matrix

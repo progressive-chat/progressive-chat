@@ -1236,6 +1236,63 @@ struct workspace_code_index {
     return out;
   }
 
+  // Milestone 98: Workspace Refactor Blast-Radius Report uniting symbol search + reverse graph.
+  struct refactor_impact_report {
+    std::string query;
+    std::vector<std::string> direct_files;
+    std::vector<std::string> direct_modules;
+    std::vector<std::string> reverse_dependents;
+    std::string risk_level = "low";
+  };
+
+  [[nodiscard]] refactor_impact_report analyze_refactor_impact(std::string_view query) const {
+    refactor_impact_report rep;
+    rep.query = std::string(query);
+    std::set<std::string, std::less<>> files_set;
+    std::set<std::string, std::less<>> mods_set;
+    for (const auto &hit : search(query, 64)) {
+      files_set.insert(hit.rel_path);
+      if (const auto fm = file_to_module.find(hit.rel_path); fm != file_to_module.end())
+        mods_set.insert(fm->second);
+      else
+        mods_set.insert(hit.rel_path);
+    }
+    const auto dv = inspect_dependencies(query);
+    if (!dv.imports.empty() || !dv.imported_by.empty() || module_imports.contains(dv.target))
+      mods_set.insert(dv.target);
+    for (const auto &[path, mod] : file_to_module) {
+      if (mods_set.contains(mod))
+        files_set.insert(path);
+    }
+
+    // Transitive BFS across reverse dependents (up to 3 hops) for accurate blast radius.
+    std::set<std::string, std::less<>> rev_set;
+    std::vector<std::string> frontier(mods_set.begin(), mods_set.end());
+    for (int hop = 0; hop < 3 && !frontier.empty(); ++hop) {
+      std::vector<std::string> next_frontier;
+      for (const auto &cur : frontier) {
+        const auto cur_dv = inspect_dependencies(cur);
+        for (const auto &dep : cur_dv.imported_by) {
+          if (!mods_set.contains(dep) && rev_set.insert(dep).second)
+            next_frontier.push_back(dep);
+        }
+      }
+      frontier = std::move(next_frontier);
+    }
+
+    rep.direct_files.assign(files_set.begin(), files_set.end());
+    rep.direct_modules.assign(mods_set.begin(), mods_set.end());
+    rep.reverse_dependents.assign(rev_set.begin(), rev_set.end());
+    const std::size_t affected = rep.direct_files.size() + rep.reverse_dependents.size();
+    if (affected >= 4u)
+      rep.risk_level = "high";
+    else if (affected >= 2u)
+      rep.risk_level = "medium";
+    else
+      rep.risk_level = "low";
+    return rep;
+  }
+
   [[nodiscard]] std::vector<indexed_symbol> search(std::string_view query,
                                                    std::size_t limit = 16) const {
     std::vector<indexed_symbol> exact_hits;
