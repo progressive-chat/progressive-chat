@@ -7711,7 +7711,7 @@ struct command_reply {
         out_tok = parsed_out;
       }
     }
-    agent::token_usage_ledger probe;
+    agent::client::token_usage_ledger probe;
     probe.record(in_tok, out_tok, 0);
     auto fmt_usd = [](double v) {
       const std::uint64_t micro = static_cast<std::uint64_t>(std::max(0.0, v) * 10000.0 + 0.5);
