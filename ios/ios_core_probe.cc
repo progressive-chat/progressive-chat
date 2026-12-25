@@ -116,6 +116,8 @@ struct ios_engine {
   std::string index_rebuild_cache;
   std::string e2ee_audit_json_cache;
   std::string compact_policy_json_cache;
+  std::string verify_all_json_cache;
+  std::string relays_json_cache;
 
   void init() {
     if (initialized)
@@ -1792,6 +1794,33 @@ const char *pchat_ios_compact_policy_json(void) {
   auto &e = eng();
   e.compact_policy_json_cache = e.rt.compaction_policy.serialize_json();
   return e.compact_policy_json_cache.c_str();
+}
+
+const char *pchat_ios_verify_all_json(void) {
+  auto &e = eng();
+  const auto rep = e.rt.run_full_self_verification(e.store);
+  core::json::object root;
+  root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(100)));
+  root.insert_or_assign("passed", core::json::value(static_cast<std::int64_t>(rep.passed)));
+  root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(rep.total)));
+  root.insert_or_assign("all_pass", core::json::value(rep.passed == rep.total));
+  core::json::array pillars;
+  for (const auto &c : rep.checks) {
+    core::json::object o;
+    o.insert_or_assign("name", core::json::value(c.name));
+    o.insert_or_assign("passed", core::json::value(c.passed));
+    o.insert_or_assign("detail", core::json::value(c.detail));
+    pillars.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("pillars", core::json::value(std::move(pillars)));
+  e.verify_all_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.verify_all_json_cache.c_str();
+}
+
+const char *pchat_ios_relays_json(void) {
+  auto &e = eng();
+  e.relays_json_cache = e.rt.relays.serialize_json();
+  return e.relays_json_cache.c_str();
 }
 
 }  // extern "C"

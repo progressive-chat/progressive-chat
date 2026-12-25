@@ -435,6 +435,7 @@ struct workspace_snapshot {
   std::string model_routing_json;
   std::string agent_tasks_json;
   std::string compaction_policy_json;
+  std::string relay_rules_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -505,6 +506,7 @@ struct workspace_snapshot {
   root.insert_or_assign("model_routing_json", core::json::value(s.model_routing_json));
   root.insert_or_assign("agent_tasks_json", core::json::value(s.agent_tasks_json));
   root.insert_or_assign("compaction_policy_json", core::json::value(s.compaction_policy_json));
+  root.insert_or_assign("relay_rules_json", core::json::value(s.relay_rules_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -581,6 +583,7 @@ struct workspace_snapshot {
   s.model_routing_json = std::string(doc->string_at("model_routing_json", ""));
   s.agent_tasks_json = std::string(doc->string_at("agent_tasks_json", ""));
   s.compaction_policy_json = std::string(doc->string_at("compaction_policy_json", ""));
+  s.relay_rules_json = std::string(doc->string_at("relay_rules_json", ""));
   return s;
 }
 

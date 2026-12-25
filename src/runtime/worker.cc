@@ -514,6 +514,7 @@ enum class matrix_room_op_kind : std::uint8_t {
   put_account_data = 82,
   search_federated_directory = 83,
   diff_room_state = 84,
+  federation_check = 85,
 };
 
 struct cmd_matrix_room_op {
@@ -994,6 +995,30 @@ class live_worker {
   }
 
   void do_matrix_room_op(const cmd_matrix_room_op &c) {
+    if (c.op == matrix_room_op_kind::federation_check) {
+      const auto wk_req = proto::matrix::build_well_known_client_request(c.arg1);
+      const auto wk_resp = net::perform_http(wk_req, c.proxy, c.session.account.value);
+      std::string hs_base = proto::matrix::normalize_homeserver_target(c.arg1);
+      if (wk_resp.ok()) {
+        if (const auto delegated = proto::matrix::parse_well_known_homeserver(wk_resp.body))
+          hs_base = *delegated;
+      }
+      const auto ver_req = proto::matrix::build_server_versions_request(hs_base);
+      const auto ver_resp = net::perform_http(ver_req, c.proxy, c.session.account.value);
+      const auto rep = proto::matrix::evaluate_federation_report(c.arg1, wk_resp, ver_resp);
+      const std::string latest =
+          rep.spec_versions.empty() ? std::string("none") : rep.spec_versions.back();
+      std::string out = "Federation Check [" + rep.target + " -> " + rep.resolved_homeserver +
+                        "]: versions=" + std::to_string(rep.spec_versions.size()) +
+                        " (latest=" + latest + "), well_known=" +
+                        (rep.well_known_found ? "yes" : "no") +
+                        ", sliding_sync=" + (rep.has_sliding_sync ? "yes" : "no") +
+                        ", auth_media=" + (rep.has_auth_media ? "yes" : "no") +
+                        ", oidc=" + (rep.has_oidc ? "yes" : "no");
+      push_event(ev_notice{c.reply_room, std::move(out), !rep.versions_ok});
+      return;
+    }
+
     net::http_request req;
     if (c.op == matrix_room_op_kind::create_room) {
       req = proto::matrix::build_create_room_request(
@@ -3830,6 +3855,224 @@ struct runtime_state {
   std::map<std::string, std::string, std::less<>> last_server_state_json{};
   agent::context_compaction_policy compaction_policy{};
 
+  // Milestone 99: Cross-Protocol Bridge Relay Rules with Anti-Loop Guard (Vault v4).
+  struct relay_rule {
+    std::uint32_t id = 0;
+    std::string src_room;
+    std::string dst_room;
+    std::string prefix = "[relay]";
+    bool enabled = true;
+  };
+
+  class relay_registry {
+   public:
+    std::uint32_t add(std::string src, std::string dst, std::string prefix = "[relay]") {
+      if (src.empty() || dst.empty() || src == dst)
+        return 0;
+      if (prefix.empty())
+        prefix = "[relay]";
+      for (const auto &r : rules_)
+        if (r.src_room == src && r.dst_room == dst)
+          return r.id;
+      const std::uint32_t id = next_id_++;
+      rules_.push_back({id, std::move(src), std::move(dst), std::move(prefix), true});
+      return id;
+    }
+
+    bool remove(std::uint32_t id) {
+      const auto old = rules_.size();
+      std::erase_if(rules_, [&](const relay_rule &r) { return r.id == id; });
+      return rules_.size() < old;
+    }
+
+    void clear() { rules_.clear(); }
+
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> match_targets(
+        std::string_view src_room, std::string_view incoming_body) const {
+      std::vector<std::pair<std::string, std::string>> out;
+      if (incoming_body.find("[relay]") != std::string_view::npos)
+        return out;  // Universal anti-loop protection.
+      for (const auto &r : rules_) {
+        if (!r.enabled || r.src_room != src_room)
+          continue;
+        if (!r.prefix.empty() && incoming_body.find(r.prefix) != std::string_view::npos)
+          continue;
+        out.emplace_back(r.dst_room, r.prefix + " " + std::string(incoming_body));
+      }
+      return out;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return rules_.size(); }
+    [[nodiscard]] const std::vector<relay_rule> &rules() const noexcept { return rules_; }
+
+    [[nodiscard]] std::string serialize_json() const {
+      core::json::array arr;
+      for (const auto &r : rules_) {
+        core::json::object o;
+        o.insert_or_assign("id", core::json::value(static_cast<std::int64_t>(r.id)));
+        o.insert_or_assign("src", core::json::value(r.src_room));
+        o.insert_or_assign("dst", core::json::value(r.dst_room));
+        o.insert_or_assign("prefix", core::json::value(r.prefix));
+        o.insert_or_assign("enabled", core::json::value(r.enabled));
+        arr.emplace_back(std::move(o));
+      }
+      return core::json::dump_canonical(core::json::value(std::move(arr)));
+    }
+
+    std::size_t restore_json(std::string_view raw) {
+      const auto doc = core::json::parse(raw);
+      if (!doc || !doc->is_array())
+        return 0;
+      rules_.clear();
+      next_id_ = 1;
+      for (const auto &v : *doc->as_array()) {
+        if (!v.is_object())
+          continue;
+        relay_rule r;
+        r.id = static_cast<std::uint32_t>(std::max<std::int64_t>(1, v.int_at("id", next_id_)));
+        r.src_room = std::string(v.string_at("src", ""));
+        r.dst_room = std::string(v.string_at("dst", ""));
+        r.prefix = std::string(v.string_at("prefix", "[relay]"));
+        r.enabled = v.bool_at("enabled", true);
+        if (r.src_room.empty() || r.dst_room.empty() || r.src_room == r.dst_room)
+          continue;
+        next_id_ = std::max(next_id_, r.id + 1u);
+        rules_.push_back(std::move(r));
+      }
+      return rules_.size();
+    }
+
+   private:
+    std::vector<relay_rule> rules_;
+    std::uint32_t next_id_ = 1;
+  };
+
+  relay_registry relays{};
+
+  // Milestone 100 (Centennial): 8-Pillar Deterministic In-Process Self-Verification Suite.
+  struct pillar_check_result {
+    std::string name;
+    bool passed = false;
+    std::string detail;
+  };
+
+  struct full_verification_report {
+    std::size_t passed = 0;
+    std::size_t total = 0;
+    std::vector<pillar_check_result> checks;
+  };
+
+  [[nodiscard]] full_verification_report run_full_self_verification(
+      const core::chat_store &chat) const {
+    full_verification_report rep;
+    auto record = [&](std::string name, bool ok, std::string detail) {
+      ++rep.total;
+      if (ok)
+        ++rep.passed;
+      rep.checks.push_back({std::move(name), ok, std::move(detail)});
+    };
+
+    // Pillar 1: Pure C++26 Crypto & Megolm E2EE
+    {
+      const auto d = crypto::sha256("progressive-chat-m100");
+      const std::array<std::uint8_t, 16> salt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+      const std::array<std::uint8_t, 4> ikm{'M', '1', '0', '0'};
+      const auto hk = crypto::hkdf_sha256(salt, ikm, ikm, 32);
+      auto meg = crypto::olm::megolm_outbound_session::create();
+      const std::string ct = meg.encrypt_text("centennial-e2ee");
+      const bool ok = (d.size() == 32u && hk.size() == 32u && !ct.empty());
+      record("Crypto/E2EE", ok, ok ? "SHA-256 + HKDF + Megolm OK" : "crypto failure");
+    }
+
+    // Pillar 2: PCV1 Authenticated Encrypted Vault v4 + Tamper Detection
+    {
+      const std::array<std::uint8_t, 16> salt{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
+      const std::string plain = R"({"milestone":100})";
+      const std::span<const std::uint8_t> ps(
+          reinterpret_cast<const std::uint8_t *>(plain.data()), plain.size());
+      auto sealed = store::seal_vault(ps, "m100-pass", salt);
+      const auto opened = store::open_vault(sealed, "m100-pass");
+      bool ok = opened.has_value() &&
+                std::string(opened->begin(), opened->end()) == plain;
+      if (!sealed.empty()) {
+        sealed.back() ^= 0xFFu;
+        ok = ok && !store::open_vault(sealed, "m100-pass").has_value();
+      }
+      record("PCV1 Vault v4", ok, ok ? "Encrypt-then-MAC + tamper reject OK" : "vault failure");
+    }
+
+    // Pillar 3: Multi-Protocol Codecs (Matrix + IRCv3 + XMPP)
+    {
+      const auto wk = proto::matrix::parse_well_known_homeserver(
+          R"({"m.homeserver":{"base_url":"https://matrix.progressive.chat"}})");
+      const auto irc = proto::irc::parse_line(":anton!u@h PRIVMSG #pchat :hello");
+      const auto xmpp = proto::xmpp::build_chat_stanza("peer@progressive.chat", "m100", "hi");
+      const bool ok = wk.has_value() && *wk == "https://matrix.progressive.chat" &&
+                      irc.has_value() && irc->command == "PRIVMSG" &&
+                      xmpp.find("<body>hi</body>") != std::string::npos;
+      record("Multi-Protocol", ok, ok ? "Matrix + IRCv3 + XMPP codecs OK" : "codec failure");
+    }
+
+    // Pillar 4: Cordis Security Posture & Prompt Secret Linter
+    {
+      const auto pos = evaluate_security_posture();
+      const auto clean = agent::lint_prompt_text("Compile pure C++26 modules");
+      const std::string synth = std::string("sk-") + "ant-" + "0123456789abcdef9999";
+      const auto leaked = agent::lint_prompt_text("Key=" + synth);
+      const bool ok = (pos.total >= 12u && clean.safe && !leaked.safe);
+      record("Cordis/Linter", ok, ok ? "Policy matrix + secret scanner OK" : "cordis failure");
+    }
+
+    // Pillar 5: Workspace Code Indexer & Transitive Dependency Graph
+    {
+      agent::workspace::workspace_code_index idx;
+      idx.files_scanned = 2;
+      idx.modules_found = 2;
+      idx.file_to_module["a.cc"] = "p.a";
+      idx.file_to_module["b.cc"] = "p.b";
+      idx.module_imports["p.a"] = {};
+      idx.module_imports["p.b"] = {"p.a"};
+      const auto imp = idx.analyze_refactor_impact("p.a");
+      const bool ok = (imp.reverse_dependents.size() == 1u && imp.reverse_dependents[0] == "p.b");
+      record("CodeIndex/Deps", ok, ok ? "Symbol + reverse impact graph OK" : "index failure");
+    }
+
+    // Pillar 6: Quasi-WM Binary Split-Tree Layout Serialization
+    {
+      wm::workspace_manager wm_a;
+      wm_a.apply_chat_agent_radio_preset("!r", "agent");
+      const std::string json_layout = wm_a.save_layout_json();
+      wm::workspace_manager wm_b;
+      const bool ok = !json_layout.empty() && wm_b.load_layout_json(json_layout);
+      record("Quasi-WM", ok, ok ? "Split-tree JSON round-trip OK" : "wm failure");
+    }
+
+    // Pillar 7: Ecosystem Applets (Progressive Radio & Progressive Browser)
+    {
+      decltype(radio) r_probe;
+      r_probe.set_volume(65);
+      decltype(browser) b_probe;
+      (void)b_probe.begin_navigate("https://progressive.chat");
+      const bool ok = !r_probe.muted() && b_probe.active_tab() != nullptr &&
+                      b_probe.active_tab()->url == "https://progressive.chat";
+      record("Radio/Browser", ok, ok ? "Compiled-in ecosystem applets OK" : "applet failure");
+    }
+
+    // Pillar 8: Media Privacy Sanitizer & O(1) BlurHash DC
+    {
+      const auto dc = core::media::decode_blurhash_average_rgb("LGF5]+Yk^6#M@-5c,1J5@[or[Q6.");
+      const std::vector<std::uint8_t> dirty_jpg = {
+          0xFFu, 0xD8u, 0xFFu, 0xE1u, 0x00u, 0x08u, 'E', 'x', 'i', 'f', 0x00u, 0x00u,
+          0xFFu, 0xDAu, 0x00u, 0x02u, 0x11u, 0xFFu, 0xD9u};
+      const auto san = core::media::sanitize_image_metadata(dirty_jpg);
+      const bool ok = dc.has_value() && san.stripped && san.bytes_removed > 0u;
+      record("Media/Privacy", ok, ok ? "BlurHash DC + EXIF strip OK" : "media failure");
+    }
+
+    (void)chat;
+    return rep;
+  }
+
   struct e2ee_audit_summary {
     bool room_encrypted = false;
     std::size_t inbound_sessions = 0;
@@ -4352,6 +4595,7 @@ struct runtime_state {
     s.model_routing_json = model_routing.serialize_json();
     s.agent_tasks_json = tasks.serialize_json();
     s.compaction_policy_json = compaction_policy.serialize_json();
+    s.relay_rules_json = relays.serialize_json();
     return s;
   }
 
@@ -4458,6 +4702,8 @@ struct runtime_state {
       (void)tasks.restore_json(s.agent_tasks_json);
     if (!s.compaction_policy_json.empty())
       (void)compaction_policy.restore_json(s.compaction_policy_json);
+    if (!s.relay_rules_json.empty())
+      (void)relays.restore_json(s.relay_rules_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -4746,6 +4992,14 @@ struct runtime_state {
         core::json::value(static_cast<std::int64_t>(compaction_policy.keep_recent_turns)));
     root.insert_or_assign("compact_pin_rules",
                           core::json::value(compaction_policy.pin_project_rules));
+    root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(100)));
+    root.insert_or_assign("relay_rules",
+                          core::json::value(static_cast<std::int64_t>(relays.size())));
+    const auto vrep = run_full_self_verification(chat);
+    root.insert_or_assign("verify_all_passed",
+                          core::json::value(static_cast<std::int64_t>(vrep.passed)));
+    root.insert_or_assign("verify_all_total",
+                          core::json::value(static_cast<std::int64_t>(vrep.total)));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -5158,7 +5412,7 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /bench-core | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -5169,7 +5423,7 @@ struct command_reply {
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|clear | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -8697,6 +8951,111 @@ struct command_reply {
         out += (i ? "," : "") + rep.reverse_dependents[i];
     }
     return {true, std::move(out)};
+  }
+
+  if (cmd == "federation-check") {
+    if (args.empty())
+      return {true, "Usage: /federation-check <domain_or_url> (probe .well-known & /versions)"};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::federation_check, rt.matrix,
+                                      args[0], {}, false, rt.proxy});
+    return {true, "Probing Matrix federation .well-known & /versions for " + args[0] + "..."};
+  }
+
+  if (cmd == "relay") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "add") {
+      if (args.size() < 3)
+        return {true, "Usage: /relay add <src_room> <dst_room> [prefix]"};
+      const std::string pref = args.size() >= 4 ? args[3] : "[relay]";
+      const std::uint32_t id = rt.relays.add(args[1], args[2], pref);
+      if (id == 0)
+        return {true, "Rejected invalid relay rule (source and destination must differ)."};
+      return {true, "Added cross-protocol relay #" + std::to_string(id) + ": " + args[1] + " -> " +
+                        args[2] + " (prefix=" + pref + ")"};
+    }
+    if (sub == "remove" && args.size() >= 2) {
+      std::uint32_t id = 0;
+      auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), id);
+      if (ec != std::errc{} || id == 0)
+        return {true, "Invalid relay id: " + args[1]};
+      return {true, rt.relays.remove(id) ? ("Removed relay #" + std::to_string(id))
+                                         : ("Relay not found: #" + std::to_string(id))};
+    }
+    if (sub == "clear") {
+      rt.relays.clear();
+      return {true, "Cleared all cross-protocol relay rules."};
+    }
+    if (sub == "test" && args.size() >= 3) {
+      std::string msg;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          msg.push_back(' ');
+        msg += args[i];
+      }
+      const auto targets = rt.relays.match_targets(args[1], msg);
+      if (targets.empty())
+        return {true, "Relay dry-run [" + args[1] + "]: 0 forwards (no rule or anti-loop blocked)"};
+      std::string out = "Relay dry-run [" + args[1] + "] -> " + std::to_string(targets.size()) +
+                        " target(s):";
+      for (const auto &[dst, fwd] : targets)
+        out += " | " + dst + ": " + fwd;
+      return {true, std::move(out)};
+    }
+    if (rt.relays.size() == 0)
+      return {true, "Cross-Protocol Relays: 0 configured. Use /relay add <src> <dst> [prefix]."};
+    std::string out = "Cross-Protocol Relays (" + std::to_string(rt.relays.size()) + "):";
+    for (const auto &r : rt.relays.rules())
+      out += " | #" + std::to_string(r.id) + " " + r.src_room + " -> " + r.dst_room + " (" +
+             r.prefix + ")";
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "verify-all") {
+    const auto rep = rt.run_full_self_verification(chat);
+    std::string out = "Centennial Self-Verification (M100): " + std::to_string(rep.passed) + "/" +
+                      std::to_string(rep.total) +
+                      (rep.passed == rep.total ? " PASS" : " DEGRADED");
+    for (const auto &c : rep.checks)
+      out += " | " + c.name + ":" + (c.passed ? "OK" : "FAIL");
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "doctor-export") {
+    if (args.empty())
+      return {true, "Usage: /doctor-export <workspace_rel_path.md>"};
+    const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[0]);
+    if (!resolved)
+      return {true, "Doctor export path escapes workspace sandbox."};
+    const auto vrep = rt.run_full_self_verification(chat);
+    const auto e2ee = rt.evaluate_e2ee_audit(chat, room);
+    const auto posture = rt.evaluate_security_posture();
+    const std::string doc_json = rt.run_doctor_diagnostics(chat);
+    std::string md = "# Progressive Chat M100 Diagnostic Report\n\n";
+    md += "- **Milestone**: 100 (Centennial Pure C++26 Release)\n";
+    md += "- **Self-Verification (`/verify-all`)**: " + std::to_string(vrep.passed) + "/" +
+          std::to_string(vrep.total) + "\n";
+    md += "- **E2EE Audit**: Grade " + e2ee.grade + " (" + std::to_string(e2ee.score) + "/100)\n";
+    md += "- **Cordis Posture**: ALLOW=" + std::to_string(posture.allowed) +
+          " ASK=" + std::to_string(posture.ask) + " DENY=" + std::to_string(posture.denied) + "\n";
+    md += "- **Active Routed Model**: `" + rt.effective_agent_model() + "` (strategy=" +
+          rt.model_routing.strategy + ")\n";
+    md += "- **Compaction Policy**: auto=" +
+          std::string(rt.compaction_policy.auto_compact ? "on" : "off") +
+          ", threshold=" + std::to_string(rt.compaction_policy.trigger_pct) + "%\n";
+    md += "- **Active Cross-Protocol Relays**: " + std::to_string(rt.relays.size()) + "\n\n";
+    md += "## Verification Pillars\n\n";
+    for (const auto &c : vrep.checks)
+      md += "- [" + std::string(c.passed ? "x" : " ") + "] **" + c.name + "**: " + c.detail + "\n";
+    md += "\n## Raw `/doctor` JSON\n\n```json\n" + doc_json + "\n```\n";
+    std::error_code ec;
+    if (resolved->has_parent_path())
+      std::filesystem::create_directories(resolved->parent_path(), ec);
+    std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+    if (!ofs)
+      return {true, "Failed to export diagnostic report to " + args[0]};
+    ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
+    return {true, "Exported M100 diagnostic Markdown report (" + std::to_string(md.size()) +
+                      " bytes) to " + args[0]};
   }
 
   if (cmd == "audit-export") {
