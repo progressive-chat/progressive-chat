@@ -247,9 +247,6 @@ extern "C++" int main() {
   rt.matrix.homeserver = srv.base_url();
   rt.matrix.access_token = "tok95";
   rt.matrix.user = core::user_id{"@anton:progressive.chat"};
-  rt.proxy.kind = core::transport_proxy_kind::tor;
-  rt.proxy.proxy_host = "127.0.0.1";
-  rt.proxy.proxy_port = 9050;
 
   runtime::live_worker worker;
 
@@ -291,11 +288,13 @@ extern "C++" int main() {
 
   const auto reqs = srv.requests();
   PCHAT_EXPECT(reqs.size() == 2u);
-  PCHAT_EXPECT(reqs[0].method == "PUT" &&
-               reqs[0].path.find("/account_data/com.progressive.prefs") != std::string::npos &&
-               reqs[0].body.find("\"compact\":true") != std::string::npos);
-  PCHAT_EXPECT(reqs[1].method == "GET" &&
-               reqs[1].path.find("/account_data/com.progressive.prefs") != std::string::npos);
+  if (reqs.size() >= 2u) {
+    PCHAT_EXPECT(reqs[0].method == "PUT" &&
+                 reqs[0].path.find("/account_data/com.progressive.prefs") != std::string::npos &&
+                 reqs[0].body.find("\"compact\":true") != std::string::npos);
+    PCHAT_EXPECT(reqs[1].method == "GET" &&
+                 reqs[1].path.find("/account_data/com.progressive.prefs") != std::string::npos);
+  }
 
   // 2. M95: E2EE Security Score Audit (/e2ee audit) + MITM blacklist penalty
   const auto e0 = runtime::handle_slash_command("/e2ee audit", rid, store, rt, worker);
@@ -322,6 +321,9 @@ extern "C++" int main() {
 
   // 3. M95: Multi-Protocol Transport Diagnostics (/net-diag)
   rt.matrix.connected = true;
+  rt.proxy.kind = core::transport_proxy_kind::tor;
+  rt.proxy.proxy_host = "127.0.0.1";
+  rt.proxy.proxy_port = 9050;
   const auto nd = runtime::handle_slash_command("/net-diag", rid, store, rt, worker);
   PCHAT_EXPECT(nd.handled && nd.message.find("Matrix=connected") != std::string::npos &&
                nd.message.find("IRC=offline") != std::string::npos &&
