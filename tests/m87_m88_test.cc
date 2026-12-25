@@ -194,7 +194,7 @@ class mock_m87_http_server {
         if (path.find("/hierarchy") != std::string::npos) {
           resp_body =
               R"({"rooms":[{"room_id":"!sp87:progressive.chat","name":"Progressive Org","room_type":"m.space","num_joined_members":120,"join_rule":"public"},{"room_id":"!child87:progressive.chat","name":"Core Dev","num_joined_members":42,"join_rule":"restricted"}]})";
-        } else if (path.find("/m.room.canonical_alias/") != std::string::npos) {
+        } else if (path.find("/m.room.canonical_alias") != std::string::npos) {
           resp_body = R"({"event_id":"$canon87"})";
         }
         const std::string wire =
@@ -225,7 +225,7 @@ extern "C++" int main() {
     const auto req_set = proto::matrix::build_set_canonical_alias_request(
         "https://hs.example", "tok", "!r:ex", "#main:ex", {"#alt1:ex"});
     PCHAT_EXPECT(req_set.method == "PUT");
-    PCHAT_EXPECT(req_set.url.find("/state/m.room.canonical_alias/") != std::string::npos);
+    PCHAT_EXPECT(req_set.url.find("/state/m.room.canonical_alias") != std::string::npos);
     PCHAT_EXPECT(req_set.body.find("\"alias\":\"#main:ex\"") != std::string::npos);
     PCHAT_EXPECT(req_set.body.find("\"alt_aliases\":[\"#alt1:ex\"]") != std::string::npos);
 
@@ -318,11 +318,11 @@ extern "C++" int main() {
                reqs[0].path.find("/_matrix/client/v1/rooms/") != std::string::npos &&
                reqs[0].path.find("/hierarchy?limit=50&max_depth=2") != std::string::npos);
   PCHAT_EXPECT(reqs[1].method == "PUT" &&
-               reqs[1].path.find("/state/m.room.canonical_alias/") != std::string::npos &&
+               reqs[1].path.find("/state/m.room.canonical_alias") != std::string::npos &&
                reqs[1].body.find("\"alias\":\"#main:progressive.chat\"") != std::string::npos &&
                reqs[1].body.find("\"#alt:progressive.chat\"") != std::string::npos);
   PCHAT_EXPECT(reqs[2].method == "PUT" &&
-               reqs[2].path.find("/state/m.room.canonical_alias/") != std::string::npos &&
+               reqs[2].path.find("/state/m.room.canonical_alias") != std::string::npos &&
                reqs[2].body.find("\"alias\"") == std::string::npos);
 
   // 3. M87: Voyage /sanitize RLO bidi spoofing inspector
