@@ -94,6 +94,7 @@ struct ios_engine {
   std::string quick_switch_cache;
   std::string media_summary_cache;
   std::string edit_history_json_cache;
+  std::string snapshots_json_cache;
 
   void init() {
     if (initialized)
@@ -196,6 +197,16 @@ struct ios_engine {
                   for (const auto &kw : n.synced_push_rules->keywords)
                     rt.notifications.add_keyword(kw);
                   rt.refresh_banner();
+                }
+                if (const std::size_t pos = n.text.find("delay_id="); pos != std::string::npos) {
+                  const std::size_t start = pos + 9;
+                  const std::size_t end = n.text.find_first_of(") \t\r\n", start);
+                  const std::string did = n.text.substr(
+                      start, end == std::string::npos ? std::string::npos : end - start);
+                  if (!did.empty() && did != "unknown" &&
+                      std::ranges::find(rt.pending_delay_ids, did) == rt.pending_delay_ids.end()) {
+                    rt.pending_delay_ids.push_back(did);
+                  }
                 }
                 append_notice(n.room, n.text);
               },
@@ -1380,6 +1391,29 @@ int pchat_ios_export_megolm_keys(const char *rel_path, const char *passphrase) {
 
 const char *pchat_ios_shortcuts_summary(void) {
   return "Cmd/Ctrl+K Quick Switch | Cmd/Ctrl+Shift+H Workspace Hub | Cmd/Ctrl+T Cycle Theme | Tab Autocomplete | Enter Send";
+}
+
+const char *pchat_ios_snapshots_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::array arr;
+  for (const auto &s : e.rt.snapshots.entries()) {
+    core::json::object o;
+    o.insert_or_assign("id", core::json::value(s.id));
+    o.insert_or_assign("label", core::json::value(s.label));
+    o.insert_or_assign("files", core::json::value(static_cast<std::int64_t>(s.file_count)));
+    o.insert_or_assign("bytes", core::json::value(static_cast<std::int64_t>(s.total_bytes)));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(arr.size())));
+  root.insert_or_assign("snapshots", core::json::value(std::move(arr)));
+  root.insert_or_assign(
+      "delayed_events",
+      core::json::value(static_cast<std::int64_t>(e.rt.pending_delay_ids.size())));
+  root.insert_or_assign("compactions",
+                        core::json::value(static_cast<std::int64_t>(e.rt.compaction_count)));
+  e.snapshots_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.snapshots_json_cache.c_str();
 }
 
 }  // extern "C"

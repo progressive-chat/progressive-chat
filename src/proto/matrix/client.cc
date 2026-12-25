@@ -670,7 +670,7 @@ class sliding_sync_session {
               if (const std::string_view n = c->string_at("name", ""); !n.empty())
                 rs->name = std::string(n);
             } else if (t == "m.room.topic") {
-              rs->topic_plain = std::string(c->string_at("topic", ""));
+              apply_rich_topic(*rs, *c);
             } else if (t == "m.room.avatar") {
               rs->avatar_mxc = std::string(c->string_at("url", ""));
             } else if (t == "m.room.encryption") {
@@ -4762,6 +4762,88 @@ struct megolm_import_result {
   req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = content_json.empty() ? std::string("{}") : std::string(content_json);
+  return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 75: MSC3765 Rich Topics & MSC4140 Server-Side Delayed Events
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_rich_topic_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view plain_topic, std::string_view html_topic = {}) {
+  json::object content;
+  content.insert_or_assign("topic", json::value(std::string(plain_topic)));
+  if (!html_topic.empty()) {
+    json::array reps;
+    json::object r_plain;
+    r_plain.insert_or_assign("mimetype", json::value("text/plain"));
+    r_plain.insert_or_assign("body", json::value(std::string(plain_topic)));
+    reps.emplace_back(std::move(r_plain));
+    json::object r_html;
+    r_html.insert_or_assign("mimetype", json::value("text/html"));
+    r_html.insert_or_assign("body", json::value(std::string(html_topic)));
+    reps.emplace_back(std::move(r_html));
+    json::object mtopic;
+    mtopic.insert_or_assign("m.text", json::value(std::move(reps)));
+    content.insert_or_assign("m.topic", json::value(std::move(mtopic)));
+  }
+  return build_put_room_state_request(homeserver_base, access_token, room_id, "m.room.topic", "",
+                                      content);
+}
+
+[[nodiscard]] inline net::http_request build_delayed_message_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, std::string_view body_text, std::int64_t delay_ms) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  const std::int64_t clamped = std::clamp<std::int64_t>(delay_ms, 1'000, 86'400'000);
+  json::object body;
+  body.insert_or_assign("msgtype", json::value("m.text"));
+  body.insert_or_assign("body", json::value(std::string(body_text)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/m.room.message/" + net::url_encode(txn_id) +
+            "?org.matrix.msc4140.delay=" + std::to_string(clamped);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::optional<std::string> parse_delay_id_response(
+    const net::http_response &resp) {
+  if (!resp.ok())
+    return std::nullopt;
+  const auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const std::string_view did = doc->string_at("delay_id", "");
+  if (did.empty())
+    return std::nullopt;
+  return std::string(did);
+}
+
+[[nodiscard]] inline net::http_request build_update_delayed_event_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view delay_id,
+    std::string_view action) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  const std::string_view safe_act =
+      (action == "cancel" || action == "restart" || action == "send") ? action
+                                                                      : std::string_view("cancel");
+  json::object body;
+  body.insert_or_assign("action", json::value(std::string(safe_act)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/" +
+            net::url_encode(delay_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
   return req;
 }
 

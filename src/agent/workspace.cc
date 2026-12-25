@@ -880,4 +880,229 @@ struct worktree_apply_result {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// 3. Milestone 76: Pure C++26 Sandboxed Workspace Snapshots & /rewind
+// ---------------------------------------------------------------------------
+
+struct workspace_snapshot_entry {
+  std::string id;
+  std::string label;
+  std::size_t file_count = 0;
+  std::size_t total_bytes = 0;
+  core::moment created_ts = 0;
+  std::filesystem::path snapshot_dir;
+};
+
+struct snapshot_diff_summary {
+  bool ok = false;
+  std::vector<std::string> modified;
+  std::vector<std::string> added;
+  std::vector<std::string> deleted;
+  std::string error;
+};
+
+struct snapshot_rewind_result {
+  bool ok = false;
+  std::size_t restored_files = 0;
+  std::size_t removed_files = 0;
+  std::string error;
+};
+
+class snapshot_manager {
+ public:
+  static constexpr std::string_view kSnapshotRootDir = ".pchat-snapshots";
+
+  [[nodiscard]] std::optional<workspace_snapshot_entry> create_snapshot(
+      const std::filesystem::path &workspace_root, std::string label, core::moment now_ms = 0) {
+    std::error_code ec;
+    if (workspace_root.empty() || !std::filesystem::is_directory(workspace_root, ec))
+      return std::nullopt;
+    const std::string id = "snap-" + std::to_string(next_id_++);
+    const std::filesystem::path snap_dir = workspace_root / std::string(kSnapshotRootDir) / id;
+    std::filesystem::create_directories(snap_dir, ec);
+    if (ec)
+      return std::nullopt;
+
+    workspace_snapshot_entry entry;
+    entry.id = id;
+    entry.label = label.empty() ? id : std::move(label);
+    entry.created_ts = now_ms;
+    entry.snapshot_dir = snap_dir;
+
+    const auto files = collect_workspace_files(workspace_root);
+    for (const auto &rel : files) {
+      const auto src = workspace_root / rel;
+      const auto dst = snap_dir / rel;
+      if (dst.has_parent_path())
+        std::filesystem::create_directories(dst.parent_path(), ec);
+      std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+      if (!ec) {
+        ++entry.file_count;
+        const auto sz = std::filesystem::file_size(src, ec);
+        if (!ec)
+          entry.total_bytes += static_cast<std::size_t>(sz);
+      }
+      ec.clear();
+    }
+    entries_.push_back(entry);
+    return entry;
+  }
+
+  [[nodiscard]] snapshot_diff_summary diff_snapshot(const std::filesystem::path &workspace_root,
+                                                    std::string_view id) const {
+    snapshot_diff_summary out;
+    const auto *ent = find(id);
+    if (!ent) {
+      out.error = "unknown snapshot id: " + std::string(id);
+      return out;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(ent->snapshot_dir, ec)) {
+      out.error = "snapshot directory missing on disk";
+      return out;
+    }
+    const auto cur_files = collect_workspace_files(workspace_root);
+    const auto snap_files = collect_snapshot_files(ent->snapshot_dir);
+    std::set<std::string, std::less<>> cur_set;
+    std::set<std::string, std::less<>> snap_set;
+    for (const auto &p : cur_files)
+      cur_set.insert(p.generic_string());
+    for (const auto &p : snap_files)
+      snap_set.insert(p.generic_string());
+
+    for (const auto &rel : cur_set) {
+      if (!snap_set.contains(rel)) {
+        out.added.push_back(rel);
+      } else if (!files_equal(workspace_root / rel, ent->snapshot_dir / rel)) {
+        out.modified.push_back(rel);
+      }
+    }
+    for (const auto &rel : snap_set) {
+      if (!cur_set.contains(rel))
+        out.deleted.push_back(rel);
+    }
+    out.ok = true;
+    return out;
+  }
+
+  [[nodiscard]] snapshot_rewind_result rewind_snapshot(const std::filesystem::path &workspace_root,
+                                                       std::string_view id) const {
+    snapshot_rewind_result out;
+    const auto *ent = find(id);
+    if (!ent) {
+      out.error = "unknown snapshot id: " + std::string(id);
+      return out;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(ent->snapshot_dir, ec)) {
+      out.error = "snapshot directory missing on disk";
+      return out;
+    }
+    const auto cur_files = collect_workspace_files(workspace_root);
+    const auto snap_files = collect_snapshot_files(ent->snapshot_dir);
+    std::set<std::string, std::less<>> snap_set;
+    for (const auto &p : snap_files)
+      snap_set.insert(p.generic_string());
+
+    // Remove newly created files not present in the target snapshot.
+    for (const auto &rel : cur_files) {
+      if (!snap_set.contains(rel.generic_string())) {
+        if (std::filesystem::remove(workspace_root / rel, ec) && !ec)
+          ++out.removed_files;
+        ec.clear();
+      }
+    }
+    // Restore every file captured in the snapshot.
+    for (const auto &rel : snap_files) {
+      const auto src = ent->snapshot_dir / rel;
+      const auto dst = workspace_root / rel;
+      if (dst.has_parent_path())
+        std::filesystem::create_directories(dst.parent_path(), ec);
+      std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+      if (!ec)
+        ++out.restored_files;
+      ec.clear();
+    }
+    out.ok = true;
+    return out;
+  }
+
+  [[nodiscard]] const workspace_snapshot_entry *find(std::string_view id) const noexcept {
+    for (const auto &e : entries_)
+      if (e.id == id || e.label == id)
+        return &e;
+    return nullptr;
+  }
+
+  [[nodiscard]] const std::vector<workspace_snapshot_entry> &entries() const noexcept {
+    return entries_;
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+
+ private:
+  static bool is_skipped_top_dir(std::string_view name) noexcept {
+    return name == ".git" || name == kSnapshotRootDir || name == "worktrees" ||
+           name == "node_modules" || name == "build" || name.starts_with("build-");
+  }
+
+  static std::vector<std::filesystem::path> collect_workspace_files(
+      const std::filesystem::path &root) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    auto it = std::filesystem::recursive_directory_iterator(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+      const auto rel = std::filesystem::relative(it->path(), root, ec);
+      if (ec || rel.empty()) {
+        ec.clear();
+        continue;
+      }
+      const std::string first_seg = rel.begin()->string();
+      if (is_skipped_top_dir(first_seg)) {
+        if (it->is_directory(ec))
+          it.disable_recursion_pending();
+        continue;
+      }
+      if (!it->is_regular_file(ec))
+        continue;
+      const auto sz = it->file_size(ec);
+      if (ec || sz > 512u * 1024u)
+        continue;
+      out.push_back(rel);
+      if (out.size() >= 256u)
+        break;
+    }
+    return out;
+  }
+
+  static std::vector<std::filesystem::path> collect_snapshot_files(
+      const std::filesystem::path &snap_root) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(snap_root, ec)) {
+      if (ec)
+        break;
+      if (!entry.is_regular_file(ec))
+        continue;
+      const auto rel = std::filesystem::relative(entry.path(), snap_root, ec);
+      if (!ec && !rel.empty())
+        out.push_back(rel);
+    }
+    return out;
+  }
+
+  static bool files_equal(const std::filesystem::path &a, const std::filesystem::path &b) {
+    std::ifstream fa(a, std::ios::binary);
+    std::ifstream fb(b, std::ios::binary);
+    if (!fa || !fb)
+      return false;
+    const std::string sa((std::istreambuf_iterator<char>(fa)), std::istreambuf_iterator<char>());
+    const std::string sb((std::istreambuf_iterator<char>(fb)), std::istreambuf_iterator<char>());
+    return sa == sb;
+  }
+
+  std::vector<workspace_snapshot_entry> entries_;
+  std::uint64_t next_id_ = 1;
+};
+
 }  // namespace pchat::agent::workspace

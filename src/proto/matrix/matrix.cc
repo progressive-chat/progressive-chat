@@ -85,7 +85,15 @@ inline void apply_rich_topic(core::room_summary &room, const json::value &conten
   room.topic_plain = std::string(content.string_at("topic", ""));
   const json::value *rich = content.find("m.topic");
   if (!rich)
+    rich = content.find("org.matrix.msc3765.m.topic");
+  if (!rich)
     rich = content.find("org.matrix.msc3765.topic");
+  if (rich && rich->is_object()) {
+    const json::value *mtxt = rich->find("m.text");
+    if (!mtxt)
+      mtxt = rich->find("org.matrix.msc1767.text");
+    rich = mtxt;
+  }
   if (rich && rich->is_array()) {
     for (const auto &rep : *rich->as_array()) {
       const std::string_view mime = rep.string_at("mimetype", "");
