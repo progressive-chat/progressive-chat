@@ -4692,7 +4692,8 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(cached_pushers.size())));
     root.insert_or_assign("cached_threepids",
                           core::json::value(static_cast<std::int64_t>(cached_threepids.size())));
-    const auto e2ee_a = evaluate_e2ee_audit(chat, chat.active_room);
+    const auto e2ee_a =
+        evaluate_e2ee_audit(chat, chat.active_room.value_or(core::room_id{}));
     root.insert_or_assign("e2ee_grade", core::json::value(e2ee_a.grade));
     root.insert_or_assign("e2ee_score", core::json::value(static_cast<std::int64_t>(e2ee_a.score)));
     root.insert_or_assign("dep_graph_nodes",
