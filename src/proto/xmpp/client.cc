@@ -168,12 +168,33 @@ struct xmpp_config {
          "'><reaction>" + xml::escape_text(emoji) + "</reaction></reactions></message>";
 }
 
-// XEP-0045 Multi-User Chat (MUC) join presence.
+// XEP-0045 Multi-User Chat (MUC) join, leave, nick change, and subject stanzas.
 [[nodiscard]] inline std::string build_muc_join(std::string_view room_jid, std::string_view nick,
                                                 std::uint32_t max_stanzas = 30) {
   return "<presence to='" + xml::escape_text(room_jid) + "/" + xml::escape_text(nick) +
          "'><x xmlns='http://jabber.org/protocol/muc'><history maxstanzas='" +
          std::to_string(max_stanzas) + "'/></x></presence>";
+}
+
+[[nodiscard]] inline std::string build_muc_leave(std::string_view room_jid, std::string_view nick,
+                                                 std::string_view status = {}) {
+  std::string out = "<presence to='" + xml::escape_text(room_jid) + "/" + xml::escape_text(nick) +
+                    "' type='unavailable'>";
+  if (!status.empty())
+    out += "<status>" + xml::escape_text(status) + "</status>";
+  out += "</presence>";
+  return out;
+}
+
+[[nodiscard]] inline std::string build_muc_nick_change(std::string_view room_jid,
+                                                       std::string_view new_nick) {
+  return "<presence to='" + xml::escape_text(room_jid) + "/" + xml::escape_text(new_nick) + "'/>";
+}
+
+[[nodiscard]] inline std::string build_muc_subject_stanza(std::string_view room_jid,
+                                                          std::string_view subject) {
+  return "<message to='" + xml::escape_text(room_jid) + "' type='groupchat'><subject>" +
+         xml::escape_text(subject) + "</subject></message>";
 }
 
 // XEP-0363 HTTP File Upload slot request + XEP-0454 `aesgcm://` encrypted media URL codec.

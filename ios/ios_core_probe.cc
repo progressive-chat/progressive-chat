@@ -93,6 +93,7 @@ struct ios_engine {
   std::string skills_hooks_json_cache;
   std::string quick_switch_cache;
   std::string media_summary_cache;
+  std::string edit_history_json_cache;
 
   void init() {
     if (initialized)
@@ -1338,6 +1339,47 @@ const char *pchat_ios_media_summary(void) {
   e.media_summary_cache =
       "Attachments: " + std::to_string(room_att) + " | " + e.rt.media_cache.summary();
   return e.media_summary_cache.c_str();
+}
+
+const char *pchat_ios_edit_history_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::array arr;
+  if (e.store.active_room) {
+    if (const auto *tl = e.store.timeline_of(e.store.active_room->value)) {
+      for (const auto &ev : *tl) {
+        if (ev.edit_history.empty())
+          continue;
+        core::json::object eo;
+        eo.insert_or_assign("event_id", core::json::value(ev.id.value));
+        eo.insert_or_assign("current_body", core::json::value(ev.body));
+        core::json::array revs;
+        for (const auto &rev : ev.edit_history)
+          revs.emplace_back(rev.body);
+        eo.insert_or_assign("revisions", core::json::value(std::move(revs)));
+        arr.emplace_back(std::move(eo));
+      }
+    }
+  }
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(arr.size())));
+  root.insert_or_assign("edited_events", core::json::value(std::move(arr)));
+  e.edit_history_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.edit_history_json_cache.c_str();
+}
+
+int pchat_ios_export_megolm_keys(const char *rel_path, const char *passphrase) {
+  if (!rel_path || !*rel_path || !passphrase || !*passphrase)
+    return 0;
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const std::string cmd = std::string("/e2ee export-keys ") + rel_path + " " + passphrase;
+  const auto res = runtime::handle_slash_command(cmd, room, e.store, e.rt, e.worker, &e.wm);
+  return (res.handled && res.message.find("Exported ") == 0u) ? 1 : 0;
+}
+
+const char *pchat_ios_shortcuts_summary(void) {
+  return "Cmd/Ctrl+K Quick Switch | Cmd/Ctrl+Shift+H Workspace Hub | Cmd/Ctrl+T Cycle Theme | Tab Autocomplete | Enter Send";
 }
 
 }  // extern "C"

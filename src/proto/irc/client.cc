@@ -170,6 +170,24 @@ class ircv3_session {
     return "JOIN " + std::string(channel) + "\r\n";
   }
 
+  [[nodiscard]] static std::string build_part(std::string_view channel,
+                                              std::string_view reason = {}) {
+    if (reason.empty())
+      return "PART " + std::string(channel) + "\r\n";
+    return "PART " + std::string(channel) + " :" + std::string(reason) + "\r\n";
+  }
+
+  [[nodiscard]] static std::string build_topic(std::string_view channel,
+                                               std::string_view topic = {}) {
+    if (topic.empty())
+      return "TOPIC " + std::string(channel) + "\r\n";
+    return "TOPIC " + std::string(channel) + " :" + std::string(topic) + "\r\n";
+  }
+
+  [[nodiscard]] static std::string build_whois(std::string_view nick) {
+    return "WHOIS " + std::string(nick) + "\r\n";
+  }
+
   // Build PRIVMSG with optional draft/reply tag.
   [[nodiscard]] static std::string build_privmsg(std::string_view target, std::string_view text,
                                                  std::string_view reply_msgid = {}) {

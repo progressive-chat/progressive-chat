@@ -84,6 +84,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/pin", "/pin <event_id>"},
     {"/unpin", "/unpin <event_id>"},
     {"/upgrade", "/upgrade [room_version]"},
+    {"/follow-upgrade", "Jump/join replacement room from m.room.tombstone"},
     {"/fav", "Toggle Matrix m.favourite tag on active room"},
     {"/lowprio", "Toggle Matrix m.lowpriority tag on active room"},
     {"/ignore", "/ignore [@user:server]"},
@@ -149,8 +150,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/proxy", "/proxy direct|tor|socks5|i2p|http"},
     {"/e2ee", "/e2ee init|test|sas|upload|share|backup|export-keys|import-keys"},
     {"/sas", "Start Matrix SAS v1 device verification"},
-    {"/irc", "/irc connect|say|history|disconnect"},
-    {"/xmpp", "/xmpp connect|say|carbons|mam|disconnect"},
+    {"/irc", "/irc connect|say|join|part|topic|whois|react|reply|multiline|history"},
+    {"/xmpp", "/xmpp connect|say|join|leave|nick|subject|correct|retract|react|carbons|mam"},
     {"/lang", "/lang en|ru"},
     {"/status", "Show engine and transport status"},
 };
