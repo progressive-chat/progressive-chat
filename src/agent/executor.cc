@@ -144,6 +144,38 @@ class tool_executor {
   [[nodiscard]] const std::string &last_diff_path() const noexcept { return last_diff_path_; }
   [[nodiscard]] const std::string &last_diff() const noexcept { return last_diff_; }
 
+  // Milestone 86: Codex-style dry-run unified diff preview without modifying disk files.
+  [[nodiscard]] tool_execution_result preview_apply_patch(std::string_view rel,
+                                                          std::string_view target,
+                                                          std::string_view replacement) const {
+    tool_execution_result res;
+    const auto resolved = resolve_sandboxed_path(workspace_root_, rel);
+    if (!resolved) {
+      res.error = "path escapes workspace sandbox";
+      return res;
+    }
+    std::string before;
+    {
+      std::ifstream ifs(*resolved, std::ios::binary);
+      if (!ifs) {
+        res.error = "file not found: " + std::string(rel);
+        return res;
+      }
+      before.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    }
+    const std::size_t pos = before.find(target);
+    if (target.empty() || pos == std::string::npos) {
+      res.error = "patch target text not found";
+      return res;
+    }
+    std::string after = before;
+    after.replace(pos, target.size(), replacement);
+    res.diff_text = generate_unified_diff(rel, before, after);
+    res.output = "Dry-run patch valid for " + std::string(rel) + " (0 bytes written)";
+    res.ok = true;
+    return res;
+  }
+
   [[nodiscard]] tool_execution_result execute(const agent_session_config &cfg,
                                               const tool_request &req) {
     tool_execution_result res;
@@ -555,38 +587,6 @@ class tool_executor {
     last_diff_path_ = std::string(rel);
     last_diff_ = res.diff_text;
     res.output = "Patched " + std::string(rel);
-    res.ok = true;
-    return res;
-  }
-
-  // Milestone 86: Codex-style dry-run unified diff preview without modifying disk files.
-  [[nodiscard]] tool_execution_result preview_apply_patch(std::string_view rel,
-                                                          std::string_view target,
-                                                          std::string_view replacement) const {
-    tool_execution_result res;
-    const auto resolved = resolve_sandboxed_path(workspace_root_, rel);
-    if (!resolved) {
-      res.error = "path escapes workspace sandbox";
-      return res;
-    }
-    std::string before;
-    {
-      std::ifstream ifs(*resolved, std::ios::binary);
-      if (!ifs) {
-        res.error = "file not found: " + std::string(rel);
-        return res;
-      }
-      before.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    }
-    const std::size_t pos = before.find(target);
-    if (target.empty() || pos == std::string::npos) {
-      res.error = "patch target text not found";
-      return res;
-    }
-    std::string after = before;
-    after.replace(pos, target.size(), replacement);
-    res.diff_text = generate_unified_diff(rel, before, after);
-    res.output = "Dry-run patch valid for " + std::string(rel) + " (0 bytes written)";
     res.ok = true;
     return res;
   }
