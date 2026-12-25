@@ -118,6 +118,8 @@ struct ios_engine {
   std::string compact_policy_json_cache;
   std::string verify_all_json_cache;
   std::string relays_json_cache;
+  std::string tool_stats_json_cache;
+  std::string playbooks_json_cache;
 
   void init() {
     if (initialized)
@@ -289,6 +291,7 @@ struct ios_engine {
               },
               [this](const runtime::ev_matrix_synced &sy) {
                 if (!sy.error.empty()) {
+                  rt.sync_stats.record_error();
                   append_notice(sy.reply_room, "Matrix /sync error: " + sy.error);
                   return;
                 }
@@ -1821,6 +1824,18 @@ const char *pchat_ios_relays_json(void) {
   auto &e = eng();
   e.relays_json_cache = e.rt.relays.serialize_json();
   return e.relays_json_cache.c_str();
+}
+
+const char *pchat_ios_tool_stats_json(void) {
+  auto &e = eng();
+  e.tool_stats_json_cache = e.rt.tool_telemetry.serialize_json();
+  return e.tool_stats_json_cache.c_str();
+}
+
+const char *pchat_ios_playbooks_json(void) {
+  auto &e = eng();
+  e.playbooks_json_cache = e.rt.playbooks.serialize_json();
+  return e.playbooks_json_cache.c_str();
 }
 
 }  // extern "C"

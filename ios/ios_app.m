@@ -670,6 +670,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   const char *e2eeAudit = pchat_ios_e2ee_audit_json();
   const char *compPol = pchat_ios_compact_policy_json();
   const char *verifyAll = pchat_ios_verify_all_json();
+  const char *toolStats = pchat_ios_tool_stats_json();
   const char *threads = pchat_ios_threads_json();
   const char *pins = pchat_ios_pinned_events_json();
   const char *invites = pchat_ios_invites_json();
@@ -678,7 +679,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
       invData ? [NSJSONSerialization JSONObjectWithData:invData options:0 error:nil] : nil;
   NSArray *invList = [invDoc isKindOfClass:[NSDictionary class]] ? invDoc[@"invites"] : @[];
   NSString *summary = [NSString
-      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nSecurity Posture: %s\nRouting/Cost: %s\nTasks: %s\nCode Index/Hygiene: %s\nE2EE Audit: %s\nCompaction Policy: %s\nVerify-All (M100): %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
+      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nSecurity Posture: %s\nRouting/Cost: %s\nTasks: %s\nCode Index/Hygiene: %s\nE2EE Audit: %s\nCompaction Policy: %s\nVerify-All (M100): %s\nTool Telemetry (M102): %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
                        notif ? notif : "", outbox ? outbox : "", usage ? usage : "",
                        budget ? budget : "", roomInfo ? roomInfo : "{}", dms ? dms : "{}",
                        templates ? templates : "{}", wsPlan ? wsPlan : "{}",
@@ -691,13 +692,13 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                        routingCost ? routingCost : "{}", tasksJson ? tasksJson : "{}",
                        idxRet ? idxRet : "{}", e2eeAudit ? e2eeAudit : "{}",
                        compPol ? compPol : "{}", verifyAll ? verifyAll : "{}",
-                       presets ? presets : "{}", devices ? devices : "{}",
-                       threads ? threads : "{}", pins ? pins : "{}",
+                       toolStats ? toolStats : "{}", presets ? presets : "{}",
+                       devices ? devices : "{}", threads ? threads : "{}", pins ? pins : "{}",
                        (unsigned long)invList.count];
-  if (summary.length > 1620)
-    summary = [[summary substringToIndex:1617] stringByAppendingString:@"..."];
+  if (summary.length > 1680)
+    summary = [[summary substringToIndex:1677] stringByAppendingString:@"..."];
   UIAlertController *hub =
-      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M100)"
+      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M102)"
                                           message:summary
                                    preferredStyle:UIAlertControllerStyleAlert];
   if (invList.count > 0 && [invList.firstObject isKindOfClass:[NSDictionary class]]) {

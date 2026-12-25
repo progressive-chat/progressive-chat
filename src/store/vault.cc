@@ -329,6 +329,50 @@ struct search_query {
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
 
+// Milestone 101: Complete room backup JSON (metadata, members, pins, and sanitized timeline).
+[[nodiscard]] inline std::string export_room_backup_json(
+    const core::room_summary &room, std::span<const core::timeline_event> events) {
+  core::json::object root;
+  root.insert_or_assign("schema", core::json::value(static_cast<std::int64_t>(1)));
+  root.insert_or_assign("room_id", core::json::value(room.id.value));
+  root.insert_or_assign("name", core::json::value(theme::sanitize_bidi_overrides(room.name)));
+  root.insert_or_assign("canonical_alias", core::json::value(room.canonical_alias));
+  root.insert_or_assign("protocol", core::json::value(core::protocol_name(room.protocol)));
+  root.insert_or_assign("encrypted",
+                        core::json::value(room.encryption != core::encryption_state::none));
+  root.insert_or_assign("join_rule", core::json::value(room.join_rule));
+  root.insert_or_assign("history_visibility", core::json::value(room.history_visibility));
+  root.insert_or_assign("guest_access", core::json::value(room.guest_access));
+  core::json::object members_obj;
+  for (const auto &[uid, dname] : room.members)
+    members_obj.insert_or_assign(uid, core::json::value(theme::sanitize_bidi_overrides(dname)));
+  root.insert_or_assign("member_count",
+                        core::json::value(static_cast<std::int64_t>(room.members.size())));
+  root.insert_or_assign("members", core::json::value(std::move(members_obj)));
+  core::json::array pins_arr;
+  for (const auto &pid : room.pinned_events)
+    pins_arr.emplace_back(pid.value);
+  root.insert_or_assign("pinned_events", core::json::value(std::move(pins_arr)));
+  core::json::array ev_arr;
+  for (const auto &ev : events) {
+    core::json::object obj;
+    obj.insert_or_assign("event_id", core::json::value(ev.id.value));
+    obj.insert_or_assign("sender", core::json::value(ev.sender.value));
+    obj.insert_or_assign("sender_name",
+                         core::json::value(theme::sanitize_bidi_overrides(ev.sender_display_name)));
+    obj.insert_or_assign("ts", core::json::value(ev.origin_server_ts));
+    obj.insert_or_assign("encrypted", core::json::value(ev.encrypted));
+    obj.insert_or_assign("body", core::json::value(ev.kind == core::message_kind::redacted
+                                                       ? "Message redacted"
+                                                       : theme::sanitize_bidi_overrides(ev.body)));
+    ev_arr.emplace_back(std::move(obj));
+  }
+  root.insert_or_assign("timeline_count",
+                        core::json::value(static_cast<std::int64_t>(ev_arr.size())));
+  root.insert_or_assign("events", core::json::value(std::move(ev_arr)));
+  return core::json::dump_canonical(core::json::value(std::move(root)));
+}
+
 [[nodiscard]] inline std::string export_room_text(const core::room_summary &room,
                                                   std::span<const core::timeline_event> events) {
   std::string out = "# " + theme::sanitize_bidi_overrides(room.name) + " (" + room.id.value + ")\n";
@@ -436,6 +480,7 @@ struct workspace_snapshot {
   std::string agent_tasks_json;
   std::string compaction_policy_json;
   std::string relay_rules_json;
+  std::string playbooks_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -507,6 +552,7 @@ struct workspace_snapshot {
   root.insert_or_assign("agent_tasks_json", core::json::value(s.agent_tasks_json));
   root.insert_or_assign("compaction_policy_json", core::json::value(s.compaction_policy_json));
   root.insert_or_assign("relay_rules_json", core::json::value(s.relay_rules_json));
+  root.insert_or_assign("playbooks_json", core::json::value(s.playbooks_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -584,6 +630,7 @@ struct workspace_snapshot {
   s.agent_tasks_json = std::string(doc->string_at("agent_tasks_json", ""));
   s.compaction_policy_json = std::string(doc->string_at("compaction_policy_json", ""));
   s.relay_rules_json = std::string(doc->string_at("relay_rules_json", ""));
+  s.playbooks_json = std::string(doc->string_at("playbooks_json", ""));
   return s;
 }
 

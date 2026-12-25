@@ -3902,6 +3902,22 @@ struct runtime_state {
       return out;
     }
 
+    [[nodiscard]] bool has_rule_for(std::string_view src_room) const noexcept {
+      for (const auto &r : rules_)
+        if (r.enabled && r.src_room == src_room)
+          return true;
+      return false;
+    }
+
+    void record_forwarded(std::size_t n = 1) noexcept { forwarded_count_ += n; }
+    void record_loop_blocked(std::size_t n = 1) noexcept { loop_blocked_count_ += n; }
+    void reset_stats() noexcept {
+      forwarded_count_ = 0;
+      loop_blocked_count_ = 0;
+    }
+    [[nodiscard]] std::size_t forwarded_count() const noexcept { return forwarded_count_; }
+    [[nodiscard]] std::size_t loop_blocked_count() const noexcept { return loop_blocked_count_; }
+
     [[nodiscard]] std::size_t size() const noexcept { return rules_.size(); }
     [[nodiscard]] const std::vector<relay_rule> &rules() const noexcept { return rules_; }
 
@@ -3945,9 +3961,251 @@ struct runtime_state {
    private:
     std::vector<relay_rule> rules_;
     std::uint32_t next_id_ = 1;
+    std::size_t forwarded_count_ = 0;
+    std::size_t loop_blocked_count_ = 0;
   };
 
   relay_registry relays{};
+  std::uint64_t relay_seq = 1;
+
+  // Milestone 101: Live cross-protocol relay dispatch with anti-loop accounting.
+  std::size_t dispatch_relay_for_event(std::string_view src_room, std::string_view sender,
+                                       std::string_view incoming_body, core::chat_store &chat,
+                                       live_worker &worker) {
+    if (!relays.has_rule_for(src_room))
+      return 0;
+    const auto targets = relays.match_targets(src_room, incoming_body);
+    if (targets.empty()) {
+      relays.record_loop_blocked();
+      return 0;
+    }
+    std::size_t dispatched = 0;
+    for (const auto &[dst_id, fwd] : targets) {
+      const std::string formatted =
+          sender.empty() ? fwd : (fwd + " (via " + std::string(sender) + ")");
+      const std::uint64_t seq = relay_seq++;
+      const std::string local_id = "$relay-" + std::to_string(seq);
+      core::timeline_event ev;
+      ev.id = core::event_id{local_id};
+      ev.room = core::room_id{dst_id};
+      ev.sender = core::user_id{sender.empty() ? "relay:bridge" : std::string(sender)};
+      ev.sender_display_name = "Relay";
+      ev.body = formatted;
+      ev.outgoing = true;
+      chat.append_event(std::move(ev));
+
+      if (const auto *dst_rs = chat.find_room(dst_id)) {
+        if (dst_rs->protocol == core::protocol_kind::matrix && matrix.connected) {
+          worker.enqueue(cmd_matrix_send{core::room_id{dst_id}, local_id,
+                                         "relay-" + std::to_string(seq), formatted, matrix, proxy});
+        } else if (dst_rs->protocol == core::protocol_kind::irc && worker.irc_live_connected()) {
+          worker.enqueue(cmd_irc_send{core::room_id{dst_id}, dst_rs->name, formatted});
+        } else if (dst_rs->protocol == core::protocol_kind::xmpp && worker.xmpp_live_connected()) {
+          const std::string mtype = (dst_rs->kind == core::room_kind::xmpp_muc) ? "groupchat" : "chat";
+          worker.enqueue(cmd_xmpp_send{core::room_id{dst_id}, dst_rs->name, formatted, mtype});
+        }
+      }
+      relays.record_forwarded();
+      ++dispatched;
+    }
+    return dispatched;
+  }
+
+  // Milestone 102: Real-Time Agent Tool Execution Telemetry & Cordis Block Counters.
+  struct tool_telemetry_entry {
+    std::size_t calls = 0;
+    std::size_t successes = 0;
+    std::size_t failures = 0;
+    std::size_t cordis_blocks = 0;
+    std::int64_t total_us = 0;
+  };
+
+  class tool_telemetry_registry {
+   public:
+    void record(std::string_view tool_name, bool ok, bool cordis_blocked,
+                std::int64_t elapsed_us) {
+      if (tool_name.empty())
+        return;
+      auto &e = entries_[std::string(tool_name)];
+      ++e.calls;
+      if (ok)
+        ++e.successes;
+      else
+        ++e.failures;
+      if (cordis_blocked)
+        ++e.cordis_blocks;
+      if (elapsed_us > 0)
+        e.total_us += elapsed_us;
+    }
+
+    void clear() { entries_.clear(); }
+
+    [[nodiscard]] std::size_t total_calls() const noexcept {
+      std::size_t n = 0;
+      for (const auto &[_, e] : entries_)
+        n += e.calls;
+      return n;
+    }
+
+    [[nodiscard]] std::size_t total_ok() const noexcept {
+      std::size_t n = 0;
+      for (const auto &[_, e] : entries_)
+        n += e.successes;
+      return n;
+    }
+
+    [[nodiscard]] std::size_t total_failures() const noexcept {
+      std::size_t n = 0;
+      for (const auto &[_, e] : entries_)
+        n += e.failures;
+      return n;
+    }
+
+    [[nodiscard]] std::size_t total_blocks() const noexcept {
+      std::size_t n = 0;
+      for (const auto &[_, e] : entries_)
+        n += e.cordis_blocks;
+      return n;
+    }
+
+    [[nodiscard]] std::string serialize_json() const {
+      core::json::object root;
+      root.insert_or_assign("total_calls",
+                            core::json::value(static_cast<std::int64_t>(total_calls())));
+      root.insert_or_assign("total_ok", core::json::value(static_cast<std::int64_t>(total_ok())));
+      root.insert_or_assign("total_failures",
+                            core::json::value(static_cast<std::int64_t>(total_failures())));
+      root.insert_or_assign("total_blocks",
+                            core::json::value(static_cast<std::int64_t>(total_blocks())));
+      core::json::object tools_obj;
+      for (const auto &[name, e] : entries_) {
+        core::json::object o;
+        o.insert_or_assign("calls", core::json::value(static_cast<std::int64_t>(e.calls)));
+        o.insert_or_assign("ok", core::json::value(static_cast<std::int64_t>(e.successes)));
+        o.insert_or_assign("failures", core::json::value(static_cast<std::int64_t>(e.failures)));
+        o.insert_or_assign("cordis_blocks",
+                           core::json::value(static_cast<std::int64_t>(e.cordis_blocks)));
+        const std::int64_t avg_us =
+            e.calls > 0 ? (e.total_us / static_cast<std::int64_t>(e.calls)) : 0;
+        o.insert_or_assign("avg_us", core::json::value(avg_us));
+        tools_obj.insert_or_assign(name, core::json::value(std::move(o)));
+      }
+      root.insert_or_assign("tools", core::json::value(std::move(tools_obj)));
+      return core::json::dump_canonical(core::json::value(std::move(root)));
+    }
+
+    [[nodiscard]] std::string summary() const {
+      if (entries_.empty())
+        return "Tool Telemetry: 0 tool calls recorded.";
+      std::string out = "Tool Telemetry: calls=" + std::to_string(total_calls()) +
+                        ", ok=" + std::to_string(total_ok()) +
+                        ", failed=" + std::to_string(total_failures()) +
+                        ", cordis_blocked=" + std::to_string(total_blocks());
+      for (const auto &[name, e] : entries_) {
+        const std::int64_t avg_us =
+            e.calls > 0 ? (e.total_us / static_cast<std::int64_t>(e.calls)) : 0;
+        out += " | " + name + ":" + std::to_string(e.calls) + "/" + std::to_string(e.successes) +
+               "/blk=" + std::to_string(e.cordis_blocks) + "/" + std::to_string(avg_us) + "us";
+      }
+      return out;
+    }
+
+   private:
+    std::map<std::string, tool_telemetry_entry, std::less<>> entries_;
+  };
+
+  tool_telemetry_registry tool_telemetry{};
+
+  // Milestone 102: Cordis-Guarded Agentic Execution Playbooks (Vault v4 persistent).
+  struct agent_playbook {
+    std::string name;
+    std::vector<std::string> steps;
+    std::size_t runs = 0;
+  };
+
+  class playbook_registry {
+   public:
+    void upsert(std::string name, std::vector<std::string> steps) {
+      if (name.empty() || steps.empty())
+        return;
+      for (auto &pb : items_) {
+        if (pb.name == name) {
+          pb.steps = std::move(steps);
+          return;
+        }
+      }
+      items_.push_back({std::move(name), std::move(steps), 0});
+    }
+
+    bool remove(std::string_view name) {
+      const auto old = items_.size();
+      std::erase_if(items_, [&](const agent_playbook &pb) { return pb.name == name; });
+      return items_.size() < old;
+    }
+
+    [[nodiscard]] const agent_playbook *find(std::string_view name) const noexcept {
+      for (const auto &pb : items_)
+        if (pb.name == name)
+          return &pb;
+      return nullptr;
+    }
+
+    [[nodiscard]] agent_playbook *find_mut(std::string_view name) noexcept {
+      for (auto &pb : items_)
+        if (pb.name == name)
+          return &pb;
+      return nullptr;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+    [[nodiscard]] const std::vector<agent_playbook> &entries() const noexcept { return items_; }
+
+    [[nodiscard]] std::string serialize_json() const {
+      core::json::array arr;
+      for (const auto &pb : items_) {
+        core::json::object o;
+        o.insert_or_assign("name", core::json::value(pb.name));
+        o.insert_or_assign("runs", core::json::value(static_cast<std::int64_t>(pb.runs)));
+        core::json::array sarr;
+        for (const auto &st : pb.steps)
+          sarr.emplace_back(st);
+        o.insert_or_assign("steps", core::json::value(std::move(sarr)));
+        arr.emplace_back(std::move(o));
+      }
+      return core::json::dump_canonical(core::json::value(std::move(arr)));
+    }
+
+    std::size_t restore_json(std::string_view raw) {
+      const auto doc = core::json::parse(raw);
+      if (!doc || !doc->is_array())
+        return 0;
+      items_.clear();
+      for (const auto &v : *doc->as_array()) {
+        if (!v.is_object())
+          continue;
+        const std::string_view n = v.string_at("name", "");
+        if (n.empty())
+          continue;
+        agent_playbook pb;
+        pb.name = std::string(n);
+        pb.runs = static_cast<std::size_t>(std::max<std::int64_t>(0, v.int_at("runs", 0)));
+        if (const auto *sarr = v.find("steps"); sarr && sarr->is_array()) {
+          for (const auto &st : *sarr->as_array())
+            if (st.is_string() && !st.as_string().empty())
+              pb.steps.emplace_back(st.as_string());
+        }
+        if (!pb.steps.empty())
+          items_.push_back(std::move(pb));
+      }
+      return items_.size();
+    }
+
+   private:
+    std::vector<agent_playbook> items_;
+  };
+
+  playbook_registry playbooks{};
+  std::size_t playbook_depth = 0;
 
   // Milestone 100 (Centennial): 8-Pillar Deterministic In-Process Self-Verification Suite.
   struct pillar_check_result {
@@ -4198,6 +4456,31 @@ struct runtime_state {
                                    : "Requires HITL user confirmation";
     }
     return res;
+  }
+
+  // Milestone 102: Cordis pre-flight gate for declarative playbook steps.
+  [[nodiscard]] tool_sim_result evaluate_playbook_step(std::string_view step,
+                                                       bool from_human_room = false) const {
+    const auto f = step.find_first_not_of(" \t");
+    if (f == std::string_view::npos) {
+      return {"slash_cmd", "read_only", "ALLOW", "Empty step", {}, from_human_room};
+    }
+    const std::string_view trimmed = step.substr(f);
+    if (trimmed.starts_with("/run ") || trimmed == "/run")
+      return simulate_tool_policy("run_command", from_human_room);
+    if (trimmed.starts_with("/tool ")) {
+      const std::string_view rest = trimmed.substr(6);
+      const auto rf = rest.find_first_not_of(" \t");
+      const std::string_view sub = rf == std::string_view::npos ? std::string_view{} : rest.substr(rf);
+      if (sub.starts_with("exec"))
+        return simulate_tool_policy("run_command", from_human_room);
+      if (sub.starts_with("write"))
+        return simulate_tool_policy("write_file", from_human_room);
+      if (sub.starts_with("edit"))
+        return simulate_tool_policy("edit_file", from_human_room);
+      return simulate_tool_policy("read_file", from_human_room);
+    }
+    return {"slash_cmd", "read_only", "ALLOW", "Safe diagnostic or slash step", {}, from_human_room};
   }
 
   [[nodiscard]] std::string run_core_micro_benchmark() {
@@ -4596,6 +4879,7 @@ struct runtime_state {
     s.agent_tasks_json = tasks.serialize_json();
     s.compaction_policy_json = compaction_policy.serialize_json();
     s.relay_rules_json = relays.serialize_json();
+    s.playbooks_json = playbooks.serialize_json();
     return s;
   }
 
@@ -4704,6 +4988,8 @@ struct runtime_state {
       (void)compaction_policy.restore_json(s.compaction_policy_json);
     if (!s.relay_rules_json.empty())
       (void)relays.restore_json(s.relay_rules_json);
+    if (!s.playbooks_json.empty())
+      (void)playbooks.restore_json(s.playbooks_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -4993,8 +5279,23 @@ struct runtime_state {
     root.insert_or_assign("compact_pin_rules",
                           core::json::value(compaction_policy.pin_project_rules));
     root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(100)));
+    root.insert_or_assign("current_milestone", core::json::value(static_cast<std::int64_t>(102)));
     root.insert_or_assign("relay_rules",
                           core::json::value(static_cast<std::int64_t>(relays.size())));
+    root.insert_or_assign("relay_forwarded",
+                          core::json::value(static_cast<std::int64_t>(relays.forwarded_count())));
+    root.insert_or_assign("relay_loop_blocked",
+                          core::json::value(static_cast<std::int64_t>(relays.loop_blocked_count())));
+    root.insert_or_assign("sync_batches",
+                          core::json::value(static_cast<std::int64_t>(sync_stats.total_syncs)));
+    root.insert_or_assign("sync_errors",
+                          core::json::value(static_cast<std::int64_t>(sync_stats.error_count)));
+    root.insert_or_assign("playbooks",
+                          core::json::value(static_cast<std::int64_t>(playbooks.size())));
+    root.insert_or_assign("tool_calls_total",
+                          core::json::value(static_cast<std::int64_t>(tool_telemetry.total_calls())));
+    root.insert_or_assign("tool_blocks_total",
+                          core::json::value(static_cast<std::int64_t>(tool_telemetry.total_blocks())));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -5412,7 +5713,7 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /tool-stats [reset|json] | /playbook create|list|show|dry-run|run|delete | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -5423,7 +5724,7 @@ struct command_reply {
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|clear | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|dispatch|stats|clear | /sync-stats [reset] | /room-backup <path.json> | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -8985,6 +9286,30 @@ struct command_reply {
       rt.relays.clear();
       return {true, "Cleared all cross-protocol relay rules."};
     }
+    if (sub == "stats") {
+      return {true, "Cross-Protocol Relay Stats: rules=" + std::to_string(rt.relays.size()) +
+                        ", forwarded=" + std::to_string(rt.relays.forwarded_count()) +
+                        ", loop_blocked=" + std::to_string(rt.relays.loop_blocked_count())};
+    }
+    if (sub == "dispatch" && args.size() >= 3) {
+      std::string msg;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          msg.push_back(' ');
+        msg += args[i];
+      }
+      const std::string sender =
+          rt.matrix.connected ? rt.matrix.user.value : std::string{};
+      const std::size_t n = rt.dispatch_relay_for_event(args[1], sender, msg, chat, worker);
+      if (n == 0) {
+        return {true, "Relay dispatch [" + args[1] + "]: 0 forwards (forwarded=" +
+                          std::to_string(rt.relays.forwarded_count()) +
+                          ", loop_blocked=" + std::to_string(rt.relays.loop_blocked_count()) + ")"};
+      }
+      return {true, "Dispatched relay from [" + args[1] + "] -> " + std::to_string(n) +
+                        " target(s) (forwarded=" + std::to_string(rt.relays.forwarded_count()) +
+                        ", loop_blocked=" + std::to_string(rt.relays.loop_blocked_count()) + ")"};
+    }
     if (sub == "test" && args.size() >= 3) {
       std::string msg;
       for (std::size_t i = 2; i < args.size(); ++i) {
@@ -9056,6 +9381,166 @@ struct command_reply {
     ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
     return {true, "Exported M100 diagnostic Markdown report (" + std::to_string(md.size()) +
                       " bytes) to " + args[0]};
+  }
+
+  if (cmd == "sync-stats") {
+    if (!args.empty() && args[0] == "reset") {
+      rt.sync_stats = {};
+      return {true, "Reset Matrix /sync telemetry counters."};
+    }
+    const std::string since_lbl =
+        rt.matrix.since_token.empty() ? std::string("none") : rt.matrix.since_token;
+    return {true, "Matrix /sync Telemetry: total=" + std::to_string(rt.sync_stats.total_syncs) +
+                      ", events=" + std::to_string(rt.sync_stats.events_ingested) +
+                      ", rooms=" + std::to_string(rt.sync_stats.rooms_touched) +
+                      ", last=" + std::to_string(rt.sync_stats.last_latency_ms) + "ms" +
+                      ", p50=" + std::to_string(rt.sync_stats.percentile(0.5)) + "ms" +
+                      ", p95=" + std::to_string(rt.sync_stats.percentile(0.95)) + "ms" +
+                      ", gaps=" + std::to_string(rt.sync_stats.limited_gaps_seen) +
+                      ", errors=" + std::to_string(rt.sync_stats.error_count) +
+                      " (consec=" + std::to_string(rt.sync_stats.consecutive_errors) +
+                      ", backoff=" + std::to_string(rt.sync_stats.backoff_ms) + "ms)" +
+                      ", since=" + since_lbl};
+  }
+
+  if (cmd == "room-backup") {
+    if (args.empty())
+      return {true, "Usage: /room-backup <workspace_rel_path.json>"};
+    const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[0]);
+    if (!resolved)
+      return {true, "Room backup path escapes workspace sandbox."};
+    const auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "Active room not found for backup: " + room.value};
+    const auto *tl = chat.timeline_of(room.value);
+    const std::span<const core::timeline_event> evs =
+        tl ? std::span<const core::timeline_event>(*tl) : std::span<const core::timeline_event>{};
+    const std::string json = store::export_room_backup_json(*rs, evs);
+    std::error_code ec;
+    if (resolved->has_parent_path())
+      std::filesystem::create_directories(resolved->parent_path(), ec);
+    std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+    if (!ofs)
+      return {true, "Failed to write room backup to " + args[0]};
+    ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+    return {true, "Exported room backup for '" + rs->name + "' (" + std::to_string(evs.size()) +
+                      " event(s), " + std::to_string(json.size()) + " bytes) to " + args[0]};
+  }
+
+  if (cmd == "tool-stats") {
+    if (!args.empty() && args[0] == "reset") {
+      rt.tool_telemetry.clear();
+      return {true, "Reset agent tool telemetry counters."};
+    }
+    if (!args.empty() && args[0] == "json")
+      return {true, rt.tool_telemetry.serialize_json()};
+    return {true, rt.tool_telemetry.summary()};
+  }
+
+  if (cmd == "playbook") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if ((sub == "create" || sub == "save") && args.size() >= 3) {
+      std::string joined;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          joined.push_back(' ');
+        joined += args[i];
+      }
+      std::vector<std::string> steps;
+      std::size_t pos = 0;
+      while (pos <= joined.size()) {
+        const std::size_t sep = joined.find(";;", pos);
+        std::string seg = (sep == std::string::npos) ? joined.substr(pos)
+                                                     : joined.substr(pos, sep - pos);
+        const auto f = seg.find_first_not_of(" \t");
+        const auto l = seg.find_last_not_of(" \t");
+        if (f != std::string::npos)
+          steps.push_back(seg.substr(f, l - f + 1));
+        if (sep == std::string::npos)
+          break;
+        pos = sep + 2;
+      }
+      if (steps.empty())
+        return {true, "Usage: /playbook create <name> <step1> ;; <step2> ..."};
+      const std::size_t nsteps = steps.size();
+      rt.playbooks.upsert(args[1], std::move(steps));
+      return {true, "Saved Cordis playbook '" + args[1] + "' (" + std::to_string(nsteps) +
+                        " step(s))."};
+    }
+    if ((sub == "delete" || sub == "remove") && args.size() >= 2) {
+      return {true, rt.playbooks.remove(args[1]) ? ("Deleted playbook '" + args[1] + "'.")
+                                                 : ("Playbook not found: " + args[1])};
+    }
+    if (sub == "show" && args.size() >= 2) {
+      const auto *pb = rt.playbooks.find(args[1]);
+      if (!pb)
+        return {true, "Playbook not found: " + args[1]};
+      std::string out = "Playbook '" + pb->name + "' (" + std::to_string(pb->steps.size()) +
+                        " step(s), runs=" + std::to_string(pb->runs) + "):";
+      for (std::size_t i = 0; i < pb->steps.size(); ++i)
+        out += " | [" + std::to_string(i + 1) + "] " + pb->steps[i];
+      return {true, std::move(out)};
+    }
+    if (sub == "dry-run" && args.size() >= 2) {
+      const auto *pb = rt.playbooks.find(args[1]);
+      if (!pb)
+        return {true, "Playbook not found: " + args[1]};
+      std::size_t safe = 0;
+      std::size_t blocked = 0;
+      std::string details;
+      for (std::size_t i = 0; i < pb->steps.size(); ++i) {
+        const auto sim = rt.evaluate_playbook_step(pb->steps[i], false);
+        const bool ok_step = (sim.verdict == "ALLOW");
+        if (ok_step)
+          ++safe;
+        else
+          ++blocked;
+        details += " | [" + std::to_string(i + 1) + "] " + sim.verdict + "(" + sim.tool_name +
+                   "): " + pb->steps[i];
+      }
+      return {true, "Playbook dry-run '" + pb->name + "': safe=" + std::to_string(safe) +
+                        ", blocked=" + std::to_string(blocked) +
+                        ", total=" + std::to_string(pb->steps.size()) + details};
+    }
+    if (sub == "run" && args.size() >= 2) {
+      if (rt.playbook_depth >= 3u)
+        return {true, "Playbook recursion limit reached (max depth=3)."};
+      auto *pb = rt.playbooks.find_mut(args[1]);
+      if (!pb)
+        return {true, "Playbook not found: " + args[1]};
+      const std::vector<std::string> steps = pb->steps;
+      ++pb->runs;
+      ++rt.playbook_depth;
+      std::size_t passed = 0;
+      std::size_t blocked = 0;
+      std::string details;
+      for (std::size_t i = 0; i < steps.size(); ++i) {
+        const auto sim = rt.evaluate_playbook_step(steps[i], false);
+        if (sim.verdict != "ALLOW") {
+          ++blocked;
+          rt.tool_telemetry.record(sim.tool_name, false, true, 0);
+          details += " | [" + std::to_string(i + 1) + "] BLOCKED(" + sim.verdict + "): " +
+                     sim.reason;
+          continue;
+        }
+        const auto r = handle_slash_command(steps[i], room, chat, rt, worker, wm_mgr);
+        if (r.handled)
+          ++passed;
+        details += " | [" + std::to_string(i + 1) + "] " +
+                   (r.handled ? r.message : ("skipped: " + steps[i]));
+      }
+      --rt.playbook_depth;
+      return {true, "Playbook run '" + args[1] + "': passed=" + std::to_string(passed) +
+                        ", blocked=" + std::to_string(blocked) +
+                        ", total=" + std::to_string(steps.size()) + details};
+    }
+    if (rt.playbooks.size() == 0)
+      return {true, "Cordis Playbooks: 0 configured. Use /playbook create <name> <step1> ;; <step2>."};
+    std::string out = "Cordis Playbooks (" + std::to_string(rt.playbooks.size()) + "):";
+    for (const auto &pb : rt.playbooks.entries())
+      out += " | " + pb.name + " (" + std::to_string(pb.steps.size()) + " steps, runs=" +
+             std::to_string(pb.runs) + ")";
+    return {true, std::move(out)};
   }
 
   if (cmd == "audit-export") {
@@ -9408,22 +9893,35 @@ struct command_reply {
       return {true, "Unknown /tool subcommand: " + args[0]};
     }
     tr.arguments_json = core::json::dump_canonical(core::json::value(std::move(a)));
+    const auto t_start = std::chrono::steady_clock::now();
+    auto elapsed_us = [&] {
+      return std::chrono::duration_cast<std::chrono::microseconds>(
+                 std::chrono::steady_clock::now() - t_start)
+          .count();
+    };
     const auto pre_h = rt.tool_hooks.evaluate(agent::hook_event::pre_tool_use, tr.tool_name);
     if (!pre_h.matched_hooks.empty()) {
       (void)rt.agent_log.append(rt.current_round, 0, 0, agent::cordis::log_entry_kind::tool_call,
                                 "cordis:pre_hook",
                                 tr.tool_name + " -> " + pre_h.matched_hooks.front());
     }
-    if (pre_h.blocked)
+    if (pre_h.blocked) {
+      rt.tool_telemetry.record(tr.tool_name, false, true, elapsed_us());
       return {true, "Tool " + tr.tool_name + " blocked: " + pre_h.block_reason};
+    }
     const auto res = rt.executor.execute(rt.agent_cfg, tr);
     if (res.verdict == agent::permission_verdict::require_user_confirmation) {
+      rt.tool_telemetry.record(tr.tool_name, false, true, elapsed_us());
       rt.pending_approval = {true, room, tr, tr.arguments_json};
       return {true, "Tool " + tr.tool_name +
                         " requires confirmation (click Approve/Deny or run /approve | /deny)."};
     }
-    if (!res.ok)
+    if (!res.ok) {
+      const bool blocked = (res.verdict == agent::permission_verdict::deny);
+      rt.tool_telemetry.record(tr.tool_name, false, blocked, elapsed_us());
       return {true, "Tool " + tr.tool_name + " blocked/failed: " + res.error};
+    }
+    rt.tool_telemetry.record(tr.tool_name, true, false, elapsed_us());
     const auto post_h = rt.tool_hooks.evaluate(agent::hook_event::post_tool_use, tr.tool_name);
     if (!post_h.matched_hooks.empty()) {
       (void)rt.agent_log.append(rt.current_round, 0, 0, agent::cordis::log_entry_kind::tool_result,
