@@ -958,6 +958,14 @@ struct wm_pane_node : scene::Node {
       title = theme::sanitize_bidi_overrides(active_room->name);
       if (active_room->encryption == core::encryption_state::verified)
         title += " [Verified]";
+      else if (active_room->encryption != core::encryption_state::none)
+        title += " [E2EE]";
+      if (active_room->protocol == core::protocol_kind::matrix) {
+        if (!active_room->join_rule.empty() && active_room->join_rule != "invite")
+          title += " [" + active_room->join_rule + "]";
+        if (!active_room->pending_knocks.empty())
+          title += " [" + std::to_string(active_room->pending_knocks.size()) + " knock(s)]";
+      }
     }
     header_title.setText(title);
     header_title.setColour(pal.text_primary);
@@ -1063,12 +1071,17 @@ struct wm_pane_node : scene::Node {
         applet_subtitle.setVisible(false);
         applet_detail.setVisible(false);
 
-        // Milestone 48: Context banner for m.room.tombstone, active MSC3440 thread, or pinned events.
+        // Milestone 48 & 66: Context banner for tombstone, thread, pinned events, or unread marker.
         float banner_h = 0.0f;
         const bool show_tombstone = shown_room->historical && shown_room->replacement_room.has_value();
         const bool show_thread = !show_tombstone && store.active_thread.has_value();
         const bool show_pinned = !show_tombstone && !show_thread && !shown_room->pinned_events.empty();
-        if (show_tombstone || show_thread || show_pinned) {
+        const std::size_t unread_after_marker =
+            (!show_tombstone && !show_thread && !show_pinned)
+                ? store.unread_count_after_read_marker(shown_room->id.value)
+                : 0u;
+        const bool show_unread_marker = unread_after_marker > 0u;
+        if (show_tombstone || show_thread || show_pinned || show_unread_marker) {
           banner_h = 30.0f;
           ctx_banner_bg.apply({.anchor = scene::anchor::kTopLeft,
                                .x = 0.0f,
@@ -1105,7 +1118,7 @@ struct wm_pane_node : scene::Node {
                                  .width = 52.0f,
                                  .height = 22.0f},
                                 "All", pal.toolbar, pal.text_primary);
-          } else {
+          } else if (show_pinned) {
             std::string pv = shown_room->pinned_events.back().value;
             if (const auto *tl_p = store.timeline_of(shown_room->id.value)) {
               for (const auto &ev : *tl_p) {
@@ -1118,6 +1131,11 @@ struct wm_pane_node : scene::Node {
             ctx_banner_text.setText("Pinned (" + std::to_string(shown_room->pinned_events.size()) +
                                     "): " + pv);
             ctx_banner_text.setColour(pal.text_secondary);
+            ctx_banner_btn.setVisible(false);
+          } else {
+            ctx_banner_text.setText("--- " + std::to_string(unread_after_marker) +
+                                    " New Message(s) since read marker ---");
+            ctx_banner_text.setColour(pal.accent);
             ctx_banner_btn.setVisible(false);
           }
         }

@@ -480,6 +480,9 @@ enum class matrix_room_op_kind : std::uint8_t {
   send_location = 53,
   fetch_bans = 54,
   fetch_server_info = 55,
+  set_read_markers = 56,
+  put_direct_chats = 57,
+  sync_room_push_rule = 58,
 };
 
 struct cmd_matrix_room_op {
@@ -1269,6 +1272,20 @@ class live_worker {
       out += "]";
       push_event(ev_notice{c.reply_room, std::move(out), false});
       return;
+    } else if (c.op == matrix_room_op_kind::set_read_markers) {
+      req = proto::matrix::build_read_markers_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, {}, c.arg1);
+    } else if (c.op == matrix_room_op_kind::put_direct_chats) {
+      req = proto::matrix::build_put_direct_chats_json_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, c.arg1);
+    } else if (c.op == matrix_room_op_kind::sync_room_push_rule) {
+      core::notification_level lvl = core::notification_level::all_messages;
+      if (c.arg1 == "muted")
+        lvl = core::notification_level::muted;
+      else if (c.arg1 == "mentions")
+        lvl = core::notification_level::mentions_only;
+      req = proto::matrix::build_room_push_rule_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, lvl);
     }
 
     const net::http_response resp =
@@ -1496,6 +1513,14 @@ class live_worker {
                (bans[i].reason.empty() ? std::string{} : ("(" + bans[i].reason + ")"));
       }
       push_event(ev_notice{c.reply_room, std::move(out), false});
+    } else if (c.op == matrix_room_op_kind::set_read_markers) {
+      push_event(ev_notice{c.reply_room, "Updated Matrix read markers to " + c.arg1, false});
+    } else if (c.op == matrix_room_op_kind::put_direct_chats) {
+      push_event(ev_notice{c.reply_room, "Synced Matrix m.direct account_data", false});
+    } else if (c.op == matrix_room_op_kind::sync_room_push_rule) {
+      push_event(ev_notice{c.reply_room,
+                           "Synced Matrix push rule for " + c.reply_room.value + " (" + c.arg1 + ")",
+                           false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3757,6 +3782,8 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(chat.custom_folders.size())));
     root.insert_or_assign("ignored_users",
                           core::json::value(static_cast<std::int64_t>(chat.ignored_users.size())));
+    root.insert_or_assign("direct_chat_peers",
+                          core::json::value(static_cast<std::int64_t>(chat.direct_chats.size())));
     root.insert_or_assign("browser_tabs",
                           core::json::value(static_cast<std::int64_t>(browser.tabs().size())));
     root.insert_or_assign("wm_panes",
@@ -4149,7 +4176,7 @@ struct command_reply {
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|refresh|list | /lsp ping|attach|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /run <exe> [args] | "
-            "/join <room> | /go <query> | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /members | /typing [on|off] | /read [private] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
+            "/join <room> | /go <query> | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip|preset | /devtools | /plugins | "
@@ -5886,6 +5913,51 @@ struct command_reply {
                       args[0] + "..."};
   }
 
+  if (cmd == "dms") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "tag") {
+      if (args.size() < 2)
+        return {true, "Usage: /dms tag <@user:server> [room_id]"};
+      const core::room_id target = args.size() >= 3 ? core::room_id{args[2]} : room;
+      if (target.empty())
+        return {true, "No active room to tag as DM."};
+      chat.upsert_direct_chat(args[1], target);
+      if (rt.matrix.connected) {
+        const std::string payload = proto::matrix::serialize_direct_chats_json(chat.direct_chats);
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::put_direct_chats, rt.matrix,
+                                          payload, {}, false, rt.proxy});
+        return {true, "Tagged " + target.value + " as DM with " + args[1] +
+                          " and syncing m.direct..."};
+      }
+      return {true, "Tagged " + target.value + " as DM with " + args[1] + " (local)."};
+    }
+    if (sub == "sync") {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login first to sync m.direct."};
+      const std::string payload = proto::matrix::serialize_direct_chats_json(chat.direct_chats);
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::put_direct_chats, rt.matrix,
+                                        payload, {}, false, rt.proxy});
+      return {true, "Syncing Matrix m.direct (" + std::to_string(chat.direct_chats.size()) +
+                        " peer(s))..."};
+    }
+    if (chat.direct_chats.empty())
+      return {true, "No direct chats tracked in m.direct."};
+    std::string out = "Direct chats (" + std::to_string(chat.direct_chats.size()) + " peer(s)):";
+    std::size_t shown = 0;
+    for (const auto &[peer, rooms] : chat.direct_chats) {
+      if (shown++ >= 8u)
+        break;
+      out += " " + peer + "->[";
+      for (std::size_t i = 0; i < rooms.size(); ++i) {
+        if (i > 0)
+          out += ",";
+        out += rooms[i].value;
+      }
+      out += "]";
+    }
+    return {true, std::move(out)};
+  }
+
   if (cmd == "members") {
     if (rt.matrix.connected && !room.empty() && room.value.starts_with('!')) {
       worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_members, rt.matrix, {}, {},
@@ -5952,6 +6024,28 @@ struct command_reply {
                                       target_ev, {}, priv, rt.proxy});
     return {true, std::string("Sending ") + (priv ? "m.read.private (MSC2285)" : "m.read") +
                       " receipt for " + target_ev + "..."};
+  }
+
+  if (cmd == "mark-read") {
+    std::string target_ev;
+    if (!args.empty()) {
+      target_ev = args[0];
+    } else if (const auto *tl = chat.timeline_of(room.value); tl && !tl->empty()) {
+      target_ev = tl->back().id.value;
+    }
+    if (target_ev.empty())
+      return {true, "No event_id in " + room.value + " to set read marker."};
+    if (auto *rs = chat.find_room(room.value)) {
+      rs->fully_read_event_id = core::event_id{target_ev};
+      rs->unread_count = 0;
+      rs->highlight_count = 0;
+    }
+    if (!rt.matrix.connected)
+      return {true, "Updated local m.fully_read marker to " + target_ev + "."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_read_markers, rt.matrix,
+                                      target_ev, {}, true, rt.proxy});
+    return {true, "Sending Matrix read markers (m.fully_read + m.read.private) for " + target_ev +
+                      "..."};
   }
 
   if (cmd == "nick") {
@@ -7383,6 +7477,16 @@ struct command_reply {
       rt.notifications.set_room_level(room.value, lvl);
       if (auto *rs = chat.find_room(room.value))
         rs->notifications = lvl;
+      if (rt.matrix.connected && !room.empty()) {
+        const std::string lvl_arg =
+            lvl == core::notification_level::muted
+                ? "muted"
+                : (lvl == core::notification_level::mentions_only ? "mentions" : "all");
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::sync_room_push_rule, rt.matrix,
+                                          lvl_arg, {}, false, rt.proxy});
+        return {true, "Set room " + room.value + " notification level to '" + args[1] +
+                          "' and syncing Matrix push rule..."};
+      }
       return {true, "Set room " + room.value + " notification level to '" + args[1] + "'."};
     }
     if (sub == "mute-sender" && args.size() >= 2) {

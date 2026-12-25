@@ -901,12 +901,14 @@ class sliding_sync_session {
           }
         } else if (etype == "m.direct") {
           for (const auto &[peer_uid, rarr] : *content->as_object()) {
-            (void)peer_uid;
             if (!rarr.is_array())
               continue;
-            for (const auto &rv : *rarr.as_array())
-              if (rv.is_string() && !rv.as_string().empty())
+            for (const auto &rv : *rarr.as_array()) {
+              if (rv.is_string() && !rv.as_string().empty()) {
                 direct_room_ids.emplace(rv.as_string());
+                store.upsert_direct_chat(peer_uid, core::room_id{std::string(rv.as_string())});
+              }
+            }
           }
         }
       }
@@ -970,14 +972,24 @@ class sliding_sync_session {
         room->highlight_count = static_cast<std::uint32_t>(notif->int_at("highlight_count", 0));
       }
 
-      // Per-room account_data: m.tag (m.favourite, m.lowpriority, u.<folder>)
+      // Per-room account_data: m.tag (m.favourite, m.lowpriority, u.<folder>) & m.fully_read
       if (const json::value *rad = rdata.find("account_data"); rad && rad->is_object()) {
         if (const json::value *evs = rad->find("events"); evs && evs->is_array()) {
           for (const auto &ev : *evs->as_array()) {
-            if (!ev.is_object() || ev.string_at("type", "") != "m.tag")
+            if (!ev.is_object())
               continue;
+            const std::string_view ad_type = ev.string_at("type", "");
             const json::value *content = ev.find("content");
-            const json::value *tags_obj = content ? content->find("tags") : nullptr;
+            if (!content || !content->is_object())
+              continue;
+            if (ad_type == "m.fully_read") {
+              if (const std::string_view feid = content->string_at("event_id", ""); !feid.empty())
+                room->fully_read_event_id = core::event_id{std::string(feid)};
+              continue;
+            }
+            if (ad_type != "m.tag")
+              continue;
+            const json::value *tags_obj = content->find("tags");
             if (!tags_obj || !tags_obj->is_object())
               continue;
             room->tags.clear();
@@ -4442,6 +4454,94 @@ struct matrix_to_link {
               (out.room_id_or_alias.front() == '!' || out.room_id_or_alias.front() == '#' ||
                out.room_id_or_alias.front() == '@');
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 65: Matrix Read Markers (m.fully_read), m.direct Sync &
+// Per-Room Push Rule Server Sync
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_read_markers_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view fully_read_event_id, std::string_view read_event_id = {},
+    std::string_view private_read_event_id = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  if (!fully_read_event_id.empty())
+    body.insert_or_assign("m.fully_read", json::value(std::string(fully_read_event_id)));
+  if (!read_event_id.empty())
+    body.insert_or_assign("m.read", json::value(std::string(read_event_id)));
+  if (!private_read_event_id.empty())
+    body.insert_or_assign("m.read.private", json::value(std::string(private_read_event_id)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/read_markers";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::string serialize_direct_chats_json(
+    const std::map<std::string, std::vector<core::room_id>, std::less<>> &direct_chats) {
+  json::object root;
+  for (const auto &[peer, rooms] : direct_chats) {
+    json::array arr;
+    for (const auto &r : rooms)
+      arr.emplace_back(r.value);
+    root.insert_or_assign(peer, json::value(std::move(arr)));
+  }
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+[[nodiscard]] inline net::http_request build_put_direct_chats_json_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view direct_chats_json) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/account_data/m.direct";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = direct_chats_json.empty() ? std::string("{}") : std::string(direct_chats_json);
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_room_push_rule_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    core::notification_level level) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  if (level == core::notification_level::all_messages) {
+    req.method = "DELETE";
+    req.url = base + "/_matrix/client/v3/pushrules/global/room/" + net::url_encode(room_id);
+    return req;
+  }
+  req.method = "PUT";
+  req.headers.push_back({"Content-Type", "application/json"});
+  json::object body;
+  body.insert_or_assign("actions", json::value(json::array{}));
+  if (level == core::notification_level::muted) {
+    json::object cond;
+    cond.insert_or_assign("kind", json::value("event_match"));
+    cond.insert_or_assign("key", json::value("room_id"));
+    cond.insert_or_assign("pattern", json::value(std::string(room_id)));
+    json::array conds;
+    conds.emplace_back(std::move(cond));
+    body.insert_or_assign("conditions", json::value(std::move(conds)));
+    req.url = base + "/_matrix/client/v3/pushrules/global/override/" + net::url_encode(room_id);
+  } else {
+    req.url = base + "/_matrix/client/v3/pushrules/global/room/" + net::url_encode(room_id);
+  }
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
 }
 
 }  // namespace pchat::proto::matrix

@@ -201,6 +201,7 @@ struct room_summary {
   std::vector<space_id> parent_spaces;
   std::vector<std::string> tags;  // Matrix m.tag keys (m.favourite, m.lowpriority, u.<folder>)
   std::vector<event_id> pinned_events;
+  std::optional<event_id> fully_read_event_id;  // Matrix m.fully_read read marker
   std::vector<std::string> typing_users;
   std::map<std::string, std::string, std::less<>> members;         // user_id -> display_name
   std::map<std::string, std::string, std::less<>> pending_knocks;  // MSC2403 user_id -> reason
@@ -286,6 +287,7 @@ struct chat_store {
   std::set<std::string, std::less<>> custom_folders;  // Voyage custom folders (u.<name>)
   std::map<std::string, user_presence, std::less<>> presences;  // Matrix m.presence
   std::vector<policy_rule_entry> policy_rules;                  // Matrix m.policy.rule.* (Draupnir)
+  std::map<std::string, std::vector<room_id>, std::less<>> direct_chats;  // Matrix m.direct
   std::map<std::string, std::vector<timeline_event>, std::less<>> timelines;
   std::map<std::string, std::string, std::less<>> drafts;
   std::vector<timeline_event> offline_outbox;
@@ -584,6 +586,28 @@ struct chat_store {
                 std::make_move_iterator(unique.end()));
     }
     return added;
+  }
+
+  void upsert_direct_chat(std::string_view peer_user_id, const room_id &rid) {
+    if (peer_user_id.empty() || rid.empty())
+      return;
+    auto &vec = direct_chats[std::string(peer_user_id)];
+    if (std::ranges::find(vec, rid) == vec.end())
+      vec.push_back(rid);
+    if (auto *r = find_room(rid.value))
+      r->kind = room_kind::direct;
+  }
+
+  [[nodiscard]] std::size_t unread_count_after_read_marker(std::string_view rid) const noexcept {
+    const auto *rs = find_room(rid);
+    const auto *tl = timeline_of(rid);
+    if (!rs || !tl || tl->empty() || !rs->fully_read_event_id || rs->fully_read_event_id->empty())
+      return 0;
+    for (std::size_t i = tl->size(); i > 0; --i) {
+      if ((*tl)[i - 1].id == *rs->fully_read_event_id)
+        return tl->size() - i;
+    }
+    return 0;
   }
 
   // Deterministic Voyage / Progressive-Android inspired room comparator:

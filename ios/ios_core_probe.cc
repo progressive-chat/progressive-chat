@@ -87,6 +87,7 @@ struct ios_engine {
   std::string workflows_json_cache;
   std::string wm_presets_json_cache;
   std::string memory_json_cache;
+  std::string dms_json_cache;
 
   void init() {
     if (initialized)
@@ -1238,6 +1239,35 @@ const char *pchat_ios_memory_json(void) {
   auto &e = eng();
   e.memory_json_cache = e.rt.memory.serialize_json();
   return e.memory_json_cache.c_str();
+}
+
+const char *pchat_ios_dms_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::object dms_obj;
+  for (const auto &[peer, rooms] : e.store.direct_chats) {
+    core::json::array rarr;
+    for (const auto &r : rooms)
+      rarr.emplace_back(r.value);
+    dms_obj.insert_or_assign(peer, core::json::value(std::move(rarr)));
+  }
+  root.insert_or_assign("direct_chats", core::json::value(std::move(dms_obj)));
+  root.insert_or_assign(
+      "peer_count", core::json::value(static_cast<std::int64_t>(e.store.direct_chats.size())));
+  std::string active_marker;
+  std::size_t unread_after = 0;
+  if (e.store.active_room) {
+    if (const auto *rs = e.store.find_room(e.store.active_room->value);
+        rs && rs->fully_read_event_id) {
+      active_marker = rs->fully_read_event_id->value;
+    }
+    unread_after = e.store.unread_count_after_read_marker(e.store.active_room->value);
+  }
+  root.insert_or_assign("active_fully_read", core::json::value(active_marker));
+  root.insert_or_assign("unread_after_marker",
+                        core::json::value(static_cast<std::int64_t>(unread_after)));
+  e.dms_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.dms_json_cache.c_str();
 }
 
 }  // extern "C"
