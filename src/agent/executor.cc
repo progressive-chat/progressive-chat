@@ -180,6 +180,10 @@ class tool_executor {
       return exec_git_status(*args_doc);
     if (req.tool_name == "git_diff")
       return exec_git_diff(*args_doc);
+    if (req.tool_name == "git_log")
+      return exec_git_log(*args_doc);
+    if (req.tool_name == "git_branch")
+      return exec_git_branch(*args_doc);
     if (req.tool_name == "run_command")
       return exec_run_command(*args_doc);
 
@@ -501,6 +505,16 @@ class tool_executor {
       last_diff_ = res.output;
     }
     return res;
+  }
+
+  tool_execution_result exec_git_log(const json::value &args) {
+    const std::int64_t limit = std::clamp<std::int64_t>(args.int_at("limit", 10), 1, 50);
+    return exec_git_readonly("log -n " + std::to_string(limit) + " --oneline --no-decorate",
+                             args.string_at("path", ""));
+  }
+
+  tool_execution_result exec_git_branch(const json::value &) {
+    return exec_git_readonly("branch -a", "");
   }
 
   tool_execution_result exec_apply_patch(const json::value &args) {

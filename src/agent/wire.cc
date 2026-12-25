@@ -43,6 +43,10 @@ struct tool_definition {
        R"({"type":"object","properties":{"path":{"type":"string"}}})"},
       {"git_diff", "Inspect git diff (working tree or staged) inside the workspace sandbox.",
        R"({"type":"object","properties":{"path":{"type":"string"},"staged":{"type":"boolean"}}})"},
+      {"git_log", "Inspect recent git commit history inside the workspace sandbox.",
+       R"({"type":"object","properties":{"limit":{"type":"integer"},"path":{"type":"string"}}})"},
+      {"git_branch", "List local and remote git branches inside the workspace sandbox.",
+       R"({"type":"object","properties":{}})"},
       {"run_command", "Execute a sandboxed shell command and capture VT100 terminal output.",
        R"({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]})"},
   };

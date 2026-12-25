@@ -406,6 +406,55 @@ class browser_controller {
       bookmarks_.push_back(u);
   }
 
+  bool add_bookmark(std::string_view raw_url) {
+    if (raw_url.empty() || raw_url.starts_with("about:"))
+      return false;
+    std::string u(raw_url);
+    if (u.find("://") == std::string::npos)
+      u = "https://" + u;
+    if (std::ranges::find(bookmarks_, u) != bookmarks_.end())
+      return false;
+    bookmarks_.push_back(std::move(u));
+    return true;
+  }
+
+  bool remove_bookmark(std::string_view query) {
+    if (query.empty())
+      return false;
+    auto it = std::ranges::find(bookmarks_, query);
+    if (it == bookmarks_.end()) {
+      const std::string q_low = detail::lower_ascii(query);
+      it = std::ranges::find_if(bookmarks_, [&](const std::string &b) {
+        return detail::lower_ascii(b).find(q_low) != std::string::npos;
+      });
+    }
+    if (it == bookmarks_.end())
+      return false;
+    bookmarks_.erase(it);
+    return true;
+  }
+
+  [[nodiscard]] std::vector<std::string> find_in_active_page(std::string_view query,
+                                                             std::size_t max_hits = 8) const {
+    std::vector<std::string> hits;
+    const auto *t = active_tab();
+    if (!t || query.empty())
+      return hits;
+    const std::string needle = detail::lower_ascii(query);
+    auto check_str = [&](const std::string &text) {
+      if (hits.size() >= max_hits)
+        return;
+      if (detail::lower_ascii(text).find(needle) != std::string::npos) {
+        hits.push_back(text.size() > 120u ? (text.substr(0, 117u) + "...") : text);
+      }
+    };
+    if (!t->page.title.empty())
+      check_str(t->page.title);
+    for (const auto &p : t->page.paragraphs)
+      check_str(p);
+    return hits;
+  }
+
   [[nodiscard]] bool is_bookmarked(std::string_view url) const noexcept {
     return std::ranges::find(bookmarks_, url) != bookmarks_.end();
   }

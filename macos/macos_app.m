@@ -465,21 +465,27 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *presets = pchat_ios_presets_json();
   const char *devices = pchat_ios_devices_json();
   const char *roomInfo = pchat_ios_room_info_json();
+  const char *dms = pchat_ios_dms_json();
   const char *templates = pchat_ios_templates_json();
   const char *wsPlan = pchat_ios_workspace_plan_json();
+  const char *workflows = pchat_ios_workflows_json();
+  const char *wmPresets = pchat_ios_wm_presets_json();
+  const char *subagents = pchat_ios_subagents_json();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nTemplates: %s\nWorkspace: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
                        usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
-                       templates ? templates : "{}", wsPlan ? wsPlan : "{}",
-                       presets ? presets : "{}", devices ? devices : "{}",
-                       folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 1080)
-    info = [[info substringToIndex:1077] stringByAppendingString:@"..."];
+                       dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
+                       workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
+                       subagents ? subagents : "{}", presets ? presets : "{}",
+                       devices ? devices : "{}", folders ? folders : "{}",
+                       doctor ? doctor : "{}"];
+  if (info.length > 1160)
+    info = [[info substringToIndex:1157] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M60 Doctor, AI, Room & Plan)";
+  alert.messageText = @"Workspace Hub (M40-M68 Doctor, AI, Room & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Toggle DND"];
