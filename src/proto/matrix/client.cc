@@ -684,6 +684,8 @@ class sliding_sync_session {
             } else if (t == "m.room.guest_access") {
               if (const std::string_view ga = c->string_at("guest_access", ""); !ga.empty())
                 rs->guest_access = std::string(ga);
+            } else if (t == "m.room.server_acl") {
+              apply_room_server_acl(*rs, *c);
             } else if (t == "m.room.bot_commands" || t == "org.matrix.msc4391.bot_commands") {
               rs->bot_commands.clear();
               if (const auto *cmds = c->find("commands"); cmds && cmds->is_array()) {
@@ -1031,6 +1033,8 @@ class sliding_sync_session {
             } else if (etype == "m.room.guest_access") {
               if (const std::string_view ga = content->string_at("guest_access", ""); !ga.empty())
                 room->guest_access = std::string(ga);
+            } else if (etype == "m.room.server_acl") {
+              apply_room_server_acl(*room, *content);
             } else if (etype == "m.room.bot_commands" ||
                        etype == "org.matrix.msc4391.bot_commands") {
               room->bot_commands.clear();
@@ -4845,6 +4849,97 @@ struct megolm_import_result {
   req.headers.push_back({"Content-Type", "application/json"});
   req.body = json::dump_canonical(json::value(std::move(body)));
   return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 77: Matrix Room Server ACLs (m.room.server_acl) Moderation Parity
+// ---------------------------------------------------------------------------
+
+struct room_server_acl {
+  bool allow_ip_literals = true;
+  std::vector<std::string> allow = {"*"};
+  std::vector<std::string> deny;
+};
+
+[[nodiscard]] inline bool acl_glob_match(std::string_view pattern, std::string_view text) noexcept {
+  std::size_t pi = 0;
+  std::size_t ti = 0;
+  std::size_t star_p = std::string_view::npos;
+  std::size_t star_t = 0;
+  while (ti < text.size()) {
+    if (pi < pattern.size() && (pattern[pi] == '?' || pattern[pi] == text[ti])) {
+      ++pi;
+      ++ti;
+    } else if (pi < pattern.size() && pattern[pi] == '*') {
+      star_p = pi++;
+      star_t = ti;
+    } else if (star_p != std::string_view::npos) {
+      pi = star_p + 1;
+      ti = ++star_t;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.size() && pattern[pi] == '*')
+    ++pi;
+  return pi == pattern.size();
+}
+
+[[nodiscard]] inline bool acl_is_ip_literal(std::string_view host) noexcept {
+  if (host.empty())
+    return false;
+  if (host.front() == '[' && host.back() == ']')
+    return true;  // IPv6 literal
+  bool has_dot = false;
+  for (char c : host) {
+    if (c == '.')
+      has_dot = true;
+    else if (c < '0' || c > '9')
+      return false;
+  }
+  return has_dot;
+}
+
+// Matrix Spec m.room.server_acl evaluation: strip optional :port, reject IP literals if
+// disallowed, check deny list first (deny wins), then require at least one allow match.
+[[nodiscard]] inline bool acl_allows_server(const room_server_acl &acl,
+                                            std::string_view server_name) noexcept {
+  std::string_view host = server_name;
+  if (!host.empty() && host.front() == '[') {
+    const std::size_t rb = host.find(']');
+    if (rb != std::string_view::npos)
+      host = host.substr(0, rb + 1);
+  } else if (const std::size_t colon = host.find(':'); colon != std::string_view::npos) {
+    host = host.substr(0, colon);
+  }
+  if (host.empty())
+    return false;
+  if (!acl.allow_ip_literals && acl_is_ip_literal(host))
+    return false;
+  for (const auto &d : acl.deny)
+    if (acl_glob_match(d, host))
+      return false;
+  for (const auto &a : acl.allow)
+    if (acl_glob_match(a, host))
+      return true;
+  return false;
+}
+
+[[nodiscard]] inline net::http_request build_room_server_acl_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    const room_server_acl &acl) {
+  json::object content;
+  content.insert_or_assign("allow_ip_literals", json::value(acl.allow_ip_literals));
+  json::array al;
+  for (const auto &s : acl.allow)
+    al.emplace_back(s);
+  content.insert_or_assign("allow", json::value(std::move(al)));
+  json::array dn;
+  for (const auto &s : acl.deny)
+    dn.emplace_back(s);
+  content.insert_or_assign("deny", json::value(std::move(dn)));
+  return build_put_room_state_request(homeserver_base, access_token, room_id, "m.room.server_acl",
+                                      "", content);
 }
 
 }  // namespace pchat::proto::matrix

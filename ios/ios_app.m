@@ -658,6 +658,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   const char *skillsHooks = pchat_ios_skills_hooks_json();
   const char *media = pchat_ios_media_summary();
   const char *snapshots = pchat_ios_snapshots_json();
+  const char *cpSnip = pchat_ios_checkpoints_snippets_json();
   const char *threads = pchat_ios_threads_json();
   const char *pins = pchat_ios_pinned_events_json();
   const char *invites = pchat_ios_invites_json();
@@ -666,20 +667,20 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
       invData ? [NSJSONSerialization JSONObjectWithData:invData options:0 error:nil] : nil;
   NSArray *invList = [invDoc isKindOfClass:[NSDictionary class]] ? invDoc[@"invites"] : @[];
   NSString *summary = [NSString
-      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
+      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
                        notif ? notif : "", outbox ? outbox : "", usage ? usage : "",
                        budget ? budget : "", roomInfo ? roomInfo : "{}", dms ? dms : "{}",
                        templates ? templates : "{}", wsPlan ? wsPlan : "{}",
                        workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
                        subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
                        media ? media : "", snapshots ? snapshots : "{}",
-                       presets ? presets : "{}", devices ? devices : "{}",
-                       threads ? threads : "{}", pins ? pins : "{}",
+                       cpSnip ? cpSnip : "{}", presets ? presets : "{}",
+                       devices ? devices : "{}", threads ? threads : "{}", pins ? pins : "{}",
                        (unsigned long)invList.count];
-  if (summary.length > 1020)
-    summary = [[summary substringToIndex:1017] stringByAppendingString:@"..."];
+  if (summary.length > 1060)
+    summary = [[summary substringToIndex:1057] stringByAppendingString:@"..."];
   UIAlertController *hub =
-      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M76)"
+      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M78)"
                                           message:summary
                                    preferredStyle:UIAlertControllerStyleAlert];
   if (invList.count > 0 && [invList.firstObject isKindOfClass:[NSDictionary class]]) {
@@ -706,6 +707,42 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                         handler:^(UIAlertAction *action) {
                                           (void)action;
                                           [self onQuickSwitch];
+                                        }]];
+  [hub addAction:[UIAlertAction actionWithTitle:@"Snapshot Now (/snapshot)"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *action) {
+                                          (void)action;
+                                          const char *res = pchat_ios_create_snapshot("ios-hub");
+                                          NSString *msg = (res && *res)
+                                                              ? [NSString stringWithUTF8String:res]
+                                                              : @"Snapshot done.";
+                                          UIAlertController *sAlert = [UIAlertController
+                                              alertControllerWithTitle:@"Workspace Snapshot"
+                                                               message:msg
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+                                          [sAlert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                                                     style:UIAlertActionStyleCancel
+                                                                                   handler:nil]];
+                                          [self refreshUI];
+                                          [self presentViewController:sAlert animated:YES completion:nil];
+                                        }]];
+  [hub addAction:[UIAlertAction actionWithTitle:@"Rewind Latest (/rewind)"
+                                          style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *action) {
+                                          (void)action;
+                                          const char *res = pchat_ios_rewind_snapshot(NULL);
+                                          NSString *msg = (res && *res)
+                                                              ? [NSString stringWithUTF8String:res]
+                                                              : @"Rewind done.";
+                                          UIAlertController *rAlert = [UIAlertController
+                                              alertControllerWithTitle:@"Workspace Rewind"
+                                                               message:msg
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+                                          [rAlert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                                                     style:UIAlertActionStyleCancel
+                                                                                   handler:nil]];
+                                          [self refreshUI];
+                                          [self presentViewController:rAlert animated:YES completion:nil];
                                         }]];
   [hub addAction:[UIAlertAction actionWithTitle:@"Edit History (/edits)"
                                           style:UIAlertActionStyleDefault

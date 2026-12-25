@@ -198,6 +198,7 @@ struct cmd_matrix_media_download {
   std::string mimetype;
   std::string encrypted_file_json;
   net::proxy_config proxy;
+  bool prefer_auth_media = true;
 };
 
 struct cmd_workspace_run {
@@ -488,6 +489,7 @@ enum class matrix_room_op_kind : std::uint8_t {
   send_poll_end = 60,
   send_delayed_message = 61,
   update_delayed_event = 62,
+  set_server_acl = 63,
 };
 
 struct cmd_matrix_room_op {
@@ -1310,6 +1312,25 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::update_delayed_event) {
       req = proto::matrix::build_update_delayed_event_request(
           c.session.homeserver, c.session.access_token, c.arg1, c.arg2);
+    } else if (c.op == matrix_room_op_kind::set_server_acl) {
+      proto::matrix::room_server_acl acl;
+      if (const auto doc = core::json::parse(c.arg1); doc && doc->is_object()) {
+        acl.allow_ip_literals = doc->bool_at("allow_ip_literals", true);
+        acl.allow.clear();
+        if (const auto *al = doc->find("allow"); al && al->is_array()) {
+          for (const auto &v : *al->as_array())
+            if (v.is_string() && !v.as_string().empty())
+              acl.allow.emplace_back(v.as_string());
+        }
+        acl.deny.clear();
+        if (const auto *dn = doc->find("deny"); dn && dn->is_array()) {
+          for (const auto &v : *dn->as_array())
+            if (v.is_string() && !v.as_string().empty())
+              acl.deny.emplace_back(v.as_string());
+        }
+      }
+      req = proto::matrix::build_room_server_acl_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, acl);
     }
 
     const net::http_response resp =
@@ -1567,6 +1588,9 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::update_delayed_event) {
       push_event(ev_notice{c.reply_room,
                            "Updated MSC4140 delayed event " + c.arg1 + " (" + c.arg2 + ")", false});
+    } else if (c.op == matrix_room_op_kind::set_server_acl) {
+      push_event(ev_notice{c.reply_room,
+                           "Updated Matrix m.room.server_acl for " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -1732,15 +1756,24 @@ class live_worker {
   }
 
   void do_matrix_media_download(const cmd_matrix_media_download &c) {
-    const auto req = proto::matrix::media::build_authenticated_media_download_request(
-        c.session.homeserver, c.session.access_token, c.mxc_uri);
+    const auto req = c.prefer_auth_media
+                         ? proto::matrix::media::build_authenticated_media_download_request(
+                               c.session.homeserver, c.session.access_token, c.mxc_uri)
+                         : proto::matrix::media::build_legacy_media_download_request(
+                               c.session.homeserver, c.session.access_token, c.mxc_uri);
     if (!req) {
       push_event(ev_matrix_media_downloaded{c.reply_room, c.event_id, c.mxc_uri, c.filename,
                                             c.mimetype, {}, !c.encrypted_file_json.empty(), false,
                                             "BIN", 0, 0, "invalid mxc:// URI"});
       return;
     }
-    const net::http_response resp = net::perform_http(*req, c.proxy, c.session.account.value);
+    net::http_response resp = net::perform_http(*req, c.proxy, c.session.account.value);
+    if (c.prefer_auth_media && !resp.ok() && resp.status == 404) {
+      if (const auto legacy_req = proto::matrix::media::build_legacy_media_download_request(
+              c.session.homeserver, c.session.access_token, c.mxc_uri)) {
+        resp = net::perform_http(*legacy_req, c.proxy, c.session.account.value);
+      }
+    }
     if (!resp.ok()) {
       push_event(ev_matrix_media_downloaded{
           c.reply_room, c.event_id, c.mxc_uri, c.filename, c.mimetype, {},
@@ -3408,6 +3441,16 @@ struct runtime_state {
   std::vector<std::string> pending_delay_ids{};
   std::uint32_t compaction_count = 0;
   std::size_t compacted_chars_saved = 0;
+  bool prefer_auth_media = true;
+  struct agent_checkpoint_entry {
+    std::string name;
+    std::uint64_t log_seq = 0;
+    std::uint32_t round = 0;
+    std::string snapshot_id;
+    std::size_t memory_count = 0;
+  };
+  std::vector<agent_checkpoint_entry> checkpoints{};
+  std::map<std::string, std::string, std::less<>> snippets{};
   agent::protocols::hermes_memory_store memory{};
   agent::swarm::swarm_orchestrator swarm{};
   wm::ecosystem::ecosystem_host ecosystem{};
@@ -3560,6 +3603,12 @@ struct runtime_state {
     s.prompt_templates_json = templates.serialize_json();
     s.workflows_json = workflows.serialize_json();
     s.cordis_hooks_json = tool_hooks.serialize_json();
+    {
+      core::json::object sn;
+      for (const auto &[k, v] : snippets)
+        sn.insert_or_assign(k, core::json::value(v));
+      s.snippets_json = core::json::dump_canonical(core::json::value(std::move(sn)));
+    }
     return s;
   }
 
@@ -3637,6 +3686,14 @@ struct runtime_state {
       (void)workflows.restore_json(s.workflows_json);
     if (!s.cordis_hooks_json.empty())
       (void)tool_hooks.restore_json(s.cordis_hooks_json);
+    if (!s.snippets_json.empty()) {
+      if (auto sdoc = core::json::parse(s.snippets_json); sdoc && sdoc->is_object()) {
+        snippets.clear();
+        for (const auto &[k, v] : *sdoc->as_object())
+          if (v.is_string() && !k.empty())
+            snippets.insert_or_assign(k, std::string(v.as_string()));
+      }
+    }
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -3840,6 +3897,11 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(pending_delay_ids.size())));
     root.insert_or_assign("context_compactions",
                           core::json::value(static_cast<std::int64_t>(compaction_count)));
+    root.insert_or_assign("prefer_auth_media", core::json::value(prefer_auth_media));
+    root.insert_or_assign("atomic_checkpoints",
+                          core::json::value(static_cast<std::int64_t>(checkpoints.size())));
+    root.insert_or_assign("prompt_snippets",
+                          core::json::value(static_cast<std::int64_t>(snippets.size())));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4253,9 +4315,9 @@ struct command_reply {
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
-            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|cache | "
+            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|refresh|list | /lsp ping|attach|list | "
-            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /run <exe> [args] | "
+            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /run <exe> [args] | "
             "/join <room> | /go <query> | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
@@ -4266,7 +4328,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -4406,8 +4468,19 @@ struct command_reply {
                                   !enc_json.empty());
       worker.enqueue(cmd_matrix_media_download{room, {}, rt.matrix, args[1], "attachment",
                                                "application/octet-stream", std::move(enc_json),
-                                               rt.proxy});
-      return {true, "Downloading MSC3916 media " + args[1] + "..."};
+                                               rt.proxy, rt.prefer_auth_media});
+      return {true, std::string("Downloading ") +
+                        (rt.prefer_auth_media ? "MSC3916 auth (with v3 fallback)" : "legacy v3") +
+                        " media " + args[1] + "..."};
+    }
+    if (sub == "auth") {
+      if (args.size() >= 2 && (args[1] == "on" || args[1] == "true"))
+        rt.prefer_auth_media = true;
+      else if (args.size() >= 2 && (args[1] == "off" || args[1] == "false"))
+        rt.prefer_auth_media = false;
+      return {true, std::string("Matrix 1.11+ Authenticated Media (MSC3916): ") +
+                        (rt.prefer_auth_media ? "ON (auto-fallback to /_matrix/media/v3 on 404)"
+                                              : "OFF (legacy /_matrix/media/v3)")};
     }
     if (sub == "list") {
       std::string out;
@@ -5471,6 +5544,99 @@ struct command_reply {
     worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::get_user_profile, rt.matrix, uid,
                                       std::move(meta), false, rt.proxy});
     return {true, "Looking up Matrix profile for " + uid + "..."};
+  }
+
+  if (cmd == "profile") {
+    const std::string uid =
+        args.empty()
+            ? (rt.matrix.user.empty() ? std::string("@anton:progressive.chat") : rt.matrix.user.value)
+            : args[0];
+    std::string meta = "shared_rooms=" + std::to_string(chat.shared_rooms_with(uid).size());
+    if (const auto *p = chat.presence_of(uid)) {
+      const char *plbl = (p->status == core::presence_kind::online)
+                             ? "online"
+                             : (p->status == core::presence_kind::away ? "away" : "offline");
+      meta += " presence=" + std::string(plbl);
+    }
+    if (!rt.matrix.connected)
+      return {true, "Profile " + uid + " | " + meta};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::get_user_profile, rt.matrix, uid,
+                                      std::move(meta), false, rt.proxy});
+    return {true, "Fetching Matrix profile for " + uid + "..."};
+  }
+
+  if (cmd == "acl") {
+    auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "Active room not found."};
+    const std::string sub = args.empty() ? "show" : args[0];
+    auto build_acl = [&]() {
+      proto::matrix::room_server_acl a;
+      a.allow_ip_literals = rs->acl_allow_ip_literals;
+      a.allow = rs->acl_allow;
+      a.deny = rs->acl_deny;
+      return a;
+    };
+    auto sync_acl = [&]() -> std::string {
+      if (!rt.matrix.connected)
+        return " (local)";
+      core::json::object o;
+      o.insert_or_assign("allow_ip_literals", core::json::value(rs->acl_allow_ip_literals));
+      core::json::array al;
+      for (const auto &x : rs->acl_allow)
+        al.emplace_back(x);
+      o.insert_or_assign("allow", core::json::value(std::move(al)));
+      core::json::array dn;
+      for (const auto &x : rs->acl_deny)
+        dn.emplace_back(x);
+      o.insert_or_assign("deny", core::json::value(std::move(dn)));
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_server_acl, rt.matrix,
+                                        core::json::dump_canonical(core::json::value(std::move(o))),
+                                        {}, false, rt.proxy});
+      return " (syncing m.room.server_acl...)";
+    };
+    if (sub == "allow" && args.size() >= 2) {
+      if (std::ranges::find(rs->acl_allow, args[1]) == rs->acl_allow.end())
+        rs->acl_allow.push_back(args[1]);
+      std::erase(rs->acl_deny, args[1]);
+      return {true, "ACL allow added '" + args[1] + "'" + sync_acl()};
+    }
+    if (sub == "deny" && args.size() >= 2) {
+      if (std::ranges::find(rs->acl_deny, args[1]) == rs->acl_deny.end())
+        rs->acl_deny.push_back(args[1]);
+      return {true, "ACL deny added '" + args[1] + "'" + sync_acl()};
+    }
+    if (sub == "ip" && args.size() >= 2) {
+      rs->acl_allow_ip_literals = (args[1] == "on" || args[1] == "true" || args[1] == "allow");
+      return {true, std::string("ACL allow_ip_literals=") +
+                        (rs->acl_allow_ip_literals ? "true" : "false") + sync_acl()};
+    }
+    if (sub == "reset") {
+      rs->acl_allow_ip_literals = true;
+      rs->acl_allow = {"*"};
+      rs->acl_deny.clear();
+      return {true, "Reset m.room.server_acl to default allow=[*]" + sync_acl()};
+    }
+    if (sub == "check" && args.size() >= 2) {
+      const bool ok = proto::matrix::acl_allows_server(build_acl(), args[1]);
+      return {true, "ACL check [" + args[1] + "]: " + std::string(ok ? "ALLOW" : "DENY")};
+    }
+    std::string out = "Room Server ACL [" + rs->id.value +
+                      "] allow_ip_literals=" + (rs->acl_allow_ip_literals ? "true" : "false") +
+                      " allow=[";
+    for (std::size_t i = 0; i < rs->acl_allow.size(); ++i) {
+      if (i > 0)
+        out += ",";
+      out += rs->acl_allow[i];
+    }
+    out += "] deny=[";
+    for (std::size_t i = 0; i < rs->acl_deny.size(); ++i) {
+      if (i > 0)
+        out += ",";
+      out += rs->acl_deny[i];
+    }
+    out += "]";
+    return {true, std::move(out)};
   }
 
   if (cmd == "knocks") {
@@ -8081,11 +8247,144 @@ struct command_reply {
 
   if (cmd == "checkpoint") {
     rt.ensure_cordis_defaults();
+    const std::string sub = args.empty() ? "quick" : args[0];
+    if (sub == "list") {
+      if (rt.checkpoints.empty())
+        return {true, "Atomic checkpoints: none. Use /checkpoint save <name>."};
+      std::string out = "Atomic checkpoints (" + std::to_string(rt.checkpoints.size()) + "):";
+      for (const auto &cp : rt.checkpoints) {
+        out += " | " + cp.name + " (round=" + std::to_string(cp.round) +
+               ", snap=" + (cp.snapshot_id.empty() ? std::string("none") : cp.snapshot_id) +
+               ", mem=" + std::to_string(cp.memory_count) + ")";
+      }
+      return {true, std::move(out)};
+    }
+    if (sub == "save") {
+      if (args.size() < 2)
+        return {true, "Usage: /checkpoint save <name>"};
+      const std::string &cp_name = args[1];
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      const auto snap =
+          rt.snapshots.create_snapshot(rt.executor.workspace(), "cp:" + cp_name, now_ms);
+      const std::uint32_t cp_round = rt.current_round++;
+      const std::uint64_t seq = rt.agent_log.append(
+          cp_round, 0, now_ms, agent::cordis::log_entry_kind::checkpoint, "atomic:checkpoint",
+          "Saved atomic checkpoint '" + cp_name + "' (snap=" + (snap ? snap->id : "none") + ")");
+      runtime_state::agent_checkpoint_entry ent{cp_name, seq, cp_round, snap ? snap->id : "",
+                                                rt.memory.memory_count()};
+      bool replaced = false;
+      for (auto &existing : rt.checkpoints) {
+        if (existing.name == cp_name) {
+          existing = ent;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced)
+        rt.checkpoints.push_back(ent);
+      return {true, "Saved atomic checkpoint '" + cp_name + "' (round=" +
+                        std::to_string(cp_round) + ", snap=" +
+                        (ent.snapshot_id.empty() ? std::string("none") : ent.snapshot_id) +
+                        ", mem=" + std::to_string(ent.memory_count) + ")."};
+    }
+    if (sub == "restore") {
+      if (args.size() < 2)
+        return {true, "Usage: /checkpoint restore <name>"};
+      const runtime_state::agent_checkpoint_entry *found = nullptr;
+      for (const auto &cp : rt.checkpoints)
+        if (cp.name == args[1])
+          found = &cp;
+      if (!found)
+        return {true, "Unknown atomic checkpoint: " + args[1]};
+      std::size_t restored_files = 0;
+      std::size_t removed_files = 0;
+      if (!found->snapshot_id.empty()) {
+        const auto rw = rt.snapshots.rewind_snapshot(rt.executor.workspace(), found->snapshot_id);
+        if (!rw.ok)
+          return {true, "Atomic checkpoint restore failed: " + rw.error};
+        restored_files = rw.restored_files;
+        removed_files = rw.removed_files;
+      }
+      rt.agent_log = rt.agent_log.fork_at_round(found->round);
+      rt.current_round = found->round + 1u;
+      (void)rt.agent_log.append(rt.current_round++, 0, 0, agent::cordis::log_entry_kind::checkpoint,
+                                "atomic:restore", "Restored checkpoint '" + found->name + "'");
+      return {true, "Restored atomic checkpoint '" + found->name + "' (round=" +
+                        std::to_string(found->round) + ", restored=" +
+                        std::to_string(restored_files) + " file(s), removed=" +
+                        std::to_string(removed_files) + " file(s))."};
+    }
+    const std::uint32_t cp_round = rt.current_round++;
     const std::uint64_t seq = rt.agent_log.append(
-        rt.current_round++, 0, 0, agent::cordis::log_entry_kind::checkpoint, "user",
+        cp_round, 0, 0, agent::cordis::log_entry_kind::checkpoint, "user",
         "Manual checkpoint for " + room.value);
+    rt.checkpoints.push_back({"cp-" + std::to_string(seq), seq, cp_round, {},
+                              rt.memory.memory_count()});
     return {true, "Session log checkpoint #" + std::to_string(seq) + " (next round=" +
                       std::to_string(rt.current_round) + ")"};
+  }
+
+  if (cmd == "snippet") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "save") {
+      if (args.size() < 3)
+        return {true, "Usage: /snippet save <name> <template_or_command...>"};
+      std::string body;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          body.push_back(' ');
+        body += args[i];
+      }
+      rt.snippets.insert_or_assign(args[1], body);
+      return {true, "Saved Vault v4 snippet '" + args[1] + "' (" + std::to_string(body.size()) +
+                        " chars; total=" + std::to_string(rt.snippets.size()) + ")."};
+    }
+    if (sub == "show" && args.size() >= 2) {
+      const auto it = rt.snippets.find(args[1]);
+      if (it == rt.snippets.end())
+        return {true, "Unknown snippet: " + args[1]};
+      return {true, "Snippet [" + it->first + "]: " + it->second};
+    }
+    if (sub == "delete" && args.size() >= 2) {
+      const bool ok = rt.snippets.erase(args[1]) > 0;
+      return {true, ok ? ("Deleted snippet '" + args[1] + "'.") : ("Unknown snippet: " + args[1])};
+    }
+    if (sub == "use" && args.size() >= 2) {
+      const auto it = rt.snippets.find(args[1]);
+      if (it == rt.snippets.end())
+        return {true, "Unknown snippet: " + args[1]};
+      std::string extra;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          extra.push_back(' ');
+        extra += args[i];
+      }
+      std::string expanded = it->second;
+      bool substituted = false;
+      for (std::size_t pos = 0;
+           (pos = expanded.find("{{input}}", pos)) != std::string::npos;) {
+        expanded.replace(pos, 9, extra);
+        pos += extra.size();
+        substituted = true;
+      }
+      if (!substituted && !extra.empty())
+        expanded += " " + extra;
+      if (!expanded.empty() && expanded.front() == '/' && !expanded.starts_with("/snippet")) {
+        auto sub_rep = handle_slash_command(expanded, room, chat, rt, worker, wm_mgr);
+        return {true, "Snippet [" + args[1] + "] -> " + sub_rep.message};
+      }
+      return {true, "Snippet [" + args[1] + "] expanded: " + expanded};
+    }
+    if (rt.snippets.empty())
+      return {true, "Prompt snippets: none. Use /snippet save <name> <template...>."};
+    std::string out = "Prompt snippets (" + std::to_string(rt.snippets.size()) + "):";
+    for (const auto &[k, v] : rt.snippets) {
+      const std::string preview = v.size() > 36 ? (v.substr(0, 33) + "...") : v;
+      out += " | " + k + "='" + preview + "'";
+    }
+    return {true, std::move(out)};
   }
 
   if (cmd == "fork") {

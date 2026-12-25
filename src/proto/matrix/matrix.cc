@@ -105,6 +105,23 @@ inline void apply_rich_topic(core::room_summary &room, const json::value &conten
   }
 }
 
+// Parse Matrix m.room.server_acl state event into core::room_summary.
+inline void apply_room_server_acl(core::room_summary &room, const json::value &content) {
+  room.acl_allow_ip_literals = content.bool_at("allow_ip_literals", true);
+  room.acl_allow.clear();
+  if (const auto *al = content.find("allow"); al && al->is_array()) {
+    for (const auto &it : *al->as_array())
+      if (it.is_string() && !it.as_string().empty())
+        room.acl_allow.emplace_back(it.as_string());
+  }
+  room.acl_deny.clear();
+  if (const auto *dn = content.find("deny"); dn && dn->is_array()) {
+    for (const auto &it : *dn->as_array())
+      if (it.is_string() && !it.as_string().empty())
+        room.acl_deny.emplace_back(it.as_string());
+  }
+}
+
 // Milestone 51: Matrix Spoilers (data-mx-spoiler HTML parsing & ||secret|| expansion).
 struct parsed_spoiler {
   bool has_spoiler = false;

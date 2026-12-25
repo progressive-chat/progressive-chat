@@ -220,6 +220,37 @@ struct encrypted_attachment {
   return req;
 }
 
+// Legacy Matrix pre-1.11 Media Download fallback: GET /_matrix/media/v3/download/<server>/<id>
+[[nodiscard]] inline std::optional<net::http_request> build_legacy_media_download_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view mxc) {
+  const auto parsed = parse_mxc_uri(mxc);
+  if (!parsed.valid)
+    return std::nullopt;
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/media/v3/download/" + net::url_encode(parsed.server_name) + "/" +
+            net::url_encode(parsed.media_id);
+  if (!access_token.empty())
+    req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+// Matrix 1.11+ / MSC3916 Authenticated URL Preview: GET /_matrix/client/v1/media/preview_url?url=...
+[[nodiscard]] inline net::http_request build_authenticated_url_preview_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view target_url) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v1/media/preview_url?url=" + net::url_encode(target_url);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
 // ---------------------------------------------------------------------------
 // Milestone 31: Pure C++26 Image Header Inspector & In-Memory E2EE Media Cache
 // ---------------------------------------------------------------------------

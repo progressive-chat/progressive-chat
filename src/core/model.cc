@@ -196,6 +196,9 @@ struct room_summary {
   std::string join_rule = "invite";           // Matrix m.room.join_rules
   std::string history_visibility = "shared";  // Matrix m.room.history_visibility
   std::string guest_access = "forbidden";     // Matrix m.room.guest_access
+  bool acl_allow_ip_literals = true;          // Matrix m.room.server_acl
+  std::vector<std::string> acl_allow = {"*"};
+  std::vector<std::string> acl_deny;
   encryption_state encryption = encryption_state::none;
   notification_level notifications = notification_level::all_messages;
   std::vector<space_id> parent_spaces;
