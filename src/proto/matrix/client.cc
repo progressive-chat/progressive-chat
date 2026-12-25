@@ -33,12 +33,33 @@ struct sync_metrics {
   std::vector<std::int64_t> latencies_ms;
   std::size_t total_syncs = 0;
   std::size_t limited_gaps_seen = 0;
+  std::size_t events_ingested = 0;
+  std::size_t rooms_touched = 0;
+  std::size_t error_count = 0;
+  std::size_t consecutive_errors = 0;
+  std::int64_t last_latency_ms = 0;
+  std::int64_t backoff_ms = 0;
 
   void record_latency(std::int64_t ms) {
     ++total_syncs;
+    last_latency_ms = ms;
+    consecutive_errors = 0;
+    backoff_ms = 0;
     latencies_ms.push_back(ms);
     if (latencies_ms.size() > 256)
       latencies_ms.erase(latencies_ms.begin());
+  }
+
+  void record_batch_counts(std::size_t rooms, std::size_t events) noexcept {
+    rooms_touched += rooms;
+    events_ingested += events;
+  }
+
+  void record_error() noexcept {
+    ++error_count;
+    ++consecutive_errors;
+    const std::size_t shift = std::min<std::size_t>(consecutive_errors - 1u, 6u);
+    backoff_ms = static_cast<std::int64_t>(1000u << shift);
   }
 
   [[nodiscard]] std::int64_t percentile(double p) const {
@@ -860,6 +881,8 @@ class sliding_sync_session {
       }
     }
 
+    if (metrics)
+      metrics->record_batch_counts(out.rooms_updated, out.events_added);
     out.ok = true;
     return out;
   }
@@ -1332,6 +1355,8 @@ class sliding_sync_session {
   }
 
   store.sort_rooms();
+  if (metrics)
+    metrics->record_batch_counts(out.rooms_updated, out.events_added);
   out.ok = true;
   return out;
 }
