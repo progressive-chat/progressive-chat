@@ -5385,4 +5385,60 @@ struct room_state_reconcile_result {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 87: Matrix Spaces Hierarchy Parser & Canonical Alias State PUT
+// ---------------------------------------------------------------------------
+
+struct space_hierarchy_entry {
+  std::string room_id;
+  std::string name;
+  std::string room_type;
+  std::uint32_t num_joined_members = 0;
+  std::string join_rule;
+};
+
+[[nodiscard]] inline std::vector<space_hierarchy_entry> parse_space_hierarchy_entries(
+    std::string_view raw_json) {
+  std::vector<space_hierarchy_entry> out;
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  const json::value *rooms = doc->find("rooms");
+  if (!rooms || !rooms->is_array())
+    return out;
+  for (const auto &r : *rooms->as_array()) {
+    if (!r.is_object())
+      continue;
+    space_hierarchy_entry e;
+    e.room_id = std::string(r.string_at("room_id", ""));
+    if (e.room_id.empty())
+      continue;
+    e.name = std::string(r.string_at("name", e.room_id));
+    e.room_type = std::string(r.string_at("room_type", ""));
+    e.num_joined_members =
+        static_cast<std::uint32_t>(std::max<std::int64_t>(0, r.int_at("num_joined_members", 0)));
+    e.join_rule = std::string(r.string_at("join_rule", "invite"));
+    out.push_back(std::move(e));
+  }
+  return out;
+}
+
+// Matrix Spec m.room.canonical_alias state PUT (`alias` omitted when clearing).
+[[nodiscard]] inline net::http_request build_set_canonical_alias_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view canonical_alias, const std::vector<std::string> &alt_aliases = {}) {
+  json::object content;
+  if (!canonical_alias.empty())
+    content.insert_or_assign("alias", json::value(std::string(canonical_alias)));
+  if (!alt_aliases.empty()) {
+    json::array alts;
+    for (const auto &a : alt_aliases)
+      if (!a.empty())
+        alts.emplace_back(a);
+    content.insert_or_assign("alt_aliases", json::value(std::move(alts)));
+  }
+  return build_put_room_state_request(homeserver_base, access_token, room_id,
+                                      "m.room.canonical_alias", "", content);
+}
+
 }  // namespace pchat::proto::matrix

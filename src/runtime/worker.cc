@@ -48,6 +48,7 @@ import pchat.agent.swarm;
 import pchat.agent.stdio_bridge;
 import pchat.agent.scheduler;
 import pchat.agent.workspace;
+import pchat.theme.palette;
 
 export namespace pchat::runtime {
 
@@ -497,6 +498,8 @@ enum class matrix_room_op_kind : std::uint8_t {
   reconcile_room_state = 66,
   sync_user_emotes_pull = 67,
   sync_user_emotes_push = 68,
+  fetch_space_hierarchy = 69,
+  set_canonical_alias = 70,
 };
 
 struct cmd_matrix_room_op {
@@ -539,6 +542,8 @@ struct ev_notice {
   std::optional<proto::matrix::remote_push_rules> synced_push_rules{};
   std::string reconciled_state_json{};
   std::map<std::string, std::string, std::less<>> synced_emotes{};
+  std::string space_hierarchy_json{};
+  std::string space_hierarchy_parent{};
 };
 
 struct ev_matrix_logged_in {
@@ -1368,6 +1373,13 @@ class live_worker {
       }
       req = proto::matrix::build_put_user_emotes_request(
           c.session.homeserver, c.session.access_token, c.session.user.value, emotes);
+    } else if (c.op == matrix_room_op_kind::fetch_space_hierarchy) {
+      const std::string sp_id = c.arg1.empty() ? c.reply_room.value : c.arg1;
+      req = proto::matrix::build_space_hierarchy_request(
+          c.session.homeserver, c.session.access_token, sp_id, 50, 2);
+    } else if (c.op == matrix_room_op_kind::set_canonical_alias) {
+      req = proto::matrix::build_set_canonical_alias_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, c.extra_args);
     }
 
     const net::http_response resp =
@@ -1656,6 +1668,27 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::sync_user_emotes_push) {
       push_event(ev_notice{c.reply_room,
                            "Pushed MSC2545 custom emote pack to im.ponies.user_emotes", false});
+    } else if (c.op == matrix_room_op_kind::fetch_space_hierarchy) {
+      const std::string sp_id = c.arg1.empty() ? c.reply_room.value : c.arg1;
+      const auto entries = proto::matrix::parse_space_hierarchy_entries(resp.body);
+      std::string out =
+          "Space hierarchy [" + sp_id + "] (" + std::to_string(entries.size()) + " room(s)):";
+      for (std::size_t i = 0; i < entries.size() && i < 8u; ++i) {
+        out += " | " + entries[i].name +
+               (entries[i].room_type == "m.space" ? " [SPACE]" : "") + " (" +
+               std::to_string(entries[i].num_joined_members) + "m, " + entries[i].join_rule + ")";
+      }
+      ev_notice ev;
+      ev.room = c.reply_room;
+      ev.text = std::move(out);
+      ev.space_hierarchy_json = resp.body;
+      ev.space_hierarchy_parent = sp_id;
+      push_event(std::move(ev));
+    } else if (c.op == matrix_room_op_kind::set_canonical_alias) {
+      push_event(ev_notice{c.reply_room,
+                           "Updated m.room.canonical_alias for " + c.reply_room.value +
+                               (c.arg1.empty() ? " (cleared)" : (" -> " + c.arg1)),
+                           false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3577,6 +3610,64 @@ struct runtime_state {
   agent::doom_loop_guard doom_guard{};
   agent::workspace::loaded_project_rules loaded_rules{};
   std::size_t reconciled_rooms_count = 0;
+  std::size_t bidi_spoofs_neutralized = 0;
+  struct security_posture_summary {
+    std::size_t allowed = 0;
+    std::size_t ask = 0;
+    std::size_t denied = 0;
+    std::size_t total = 0;
+    std::vector<std::pair<std::string, std::string>> verdicts;
+  };
+
+  [[nodiscard]] security_posture_summary evaluate_security_posture() const {
+    security_posture_summary out;
+    const std::vector<std::pair<std::string, agent::tool_risk>> base_tools = {
+        {"list_dir", agent::tool_risk::read_only},
+        {"read_file", agent::tool_risk::read_only},
+        {"search_files", agent::tool_risk::read_only},
+        {"git_status", agent::tool_risk::read_only},
+        {"git_diff", agent::tool_risk::read_only},
+        {"git_log", agent::tool_risk::read_only},
+        {"git_branch", agent::tool_risk::read_only},
+        {"write_file", agent::tool_risk::workspace_write},
+        {"edit_file", agent::tool_risk::workspace_write},
+        {"apply_patch", agent::tool_risk::workspace_write},
+        {"delete_file", agent::tool_risk::workspace_write},
+        {"exec_command", agent::tool_risk::shell_exec},
+    };
+    auto eval_one = [&](const std::string &name, agent::tool_risk risk) {
+      agent::tool_request req;
+      req.tool_name = name;
+      req.risk = risk;
+      const auto hook_res = tool_hooks.evaluate(agent::hook_event::pre_tool_use, name);
+      std::string v = "ASK";
+      if (hook_res.blocked) {
+        v = "DENY";
+        ++out.denied;
+      } else {
+        const auto pv = agent::evaluate_permission(agent_cfg, req);
+        if (pv == agent::permission_verdict::allow) {
+          v = "ALLOW";
+          ++out.allowed;
+        } else if (pv == agent::permission_verdict::deny) {
+          v = "DENY";
+          ++out.denied;
+        } else {
+          v = "ASK";
+          ++out.ask;
+        }
+      }
+      ++out.total;
+      out.verdicts.emplace_back(name, std::move(v));
+    };
+    for (const auto &[n, r] : base_tools)
+      eval_one(n, r);
+    for (const auto &srv : mcp_servers) {
+      for (const auto &mt : srv.tools)
+        eval_one("mcp__" + srv.server_name + "__" + mt.name, agent::tool_risk::network_egress);
+    }
+    return out;
+  }
   struct provider_health_stats {
     std::uint32_t requests = 0;
     std::uint32_t successes = 0;
@@ -4190,6 +4281,13 @@ struct runtime_state {
         core::json::value(static_cast<std::int64_t>(provider_health.size())));
     root.insert_or_assign("strip_media_exif", core::json::value(strip_media_exif));
     root.insert_or_assign("read_receipt_mode", core::json::value(read_receipt_mode));
+    const auto posture = evaluate_security_posture();
+    root.insert_or_assign("bidi_spoofs_neutralized",
+                          core::json::value(static_cast<std::int64_t>(bidi_spoofs_neutralized)));
+    root.insert_or_assign("audit_allowed_tools",
+                          core::json::value(static_cast<std::int64_t>(posture.allowed)));
+    root.insert_or_assign("audit_denied_tools",
+                          core::json::value(static_cast<std::int64_t>(posture.denied)));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4602,7 +4700,7 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -4613,7 +4711,7 @@ struct command_reply {
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -7413,6 +7511,71 @@ struct command_reply {
     return {true, std::move(out)};
   }
 
+  if (cmd == "audit-risk") {
+    const auto p = rt.evaluate_security_posture();
+    std::string out = "Cordis Risk Audit [mode=" +
+                      std::string(agent::agent_mode_name(rt.agent_cfg.mode)) +
+                      ", hooks=" + std::to_string(rt.tool_hooks.size()) +
+                      "]: ALLOW=" + std::to_string(p.allowed) +
+                      " ASK=" + std::to_string(p.ask) + " DENY=" + std::to_string(p.denied);
+    for (const auto &[tname, verdict] : p.verdicts)
+      out += " | " + tname + ":" + verdict;
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "audit-export") {
+    if (args.empty())
+      return {true, "Usage: /audit-export <workspace_rel_path.jsonl>"};
+    const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[0]);
+    if (!resolved)
+      return {true, "Audit export path escapes workspace sandbox."};
+    const std::string jsonl = rt.agent_log.to_jsonl();
+    std::error_code ec;
+    if (resolved->has_parent_path())
+      std::filesystem::create_directories(resolved->parent_path(), ec);
+    std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+    if (!ofs)
+      return {true, "Failed to write Cordis audit log to " + args[0]};
+    ofs.write(jsonl.data(), static_cast<std::streamsize>(jsonl.size()));
+    return {true, "Exported " + std::to_string(rt.agent_log.size()) +
+                      " Cordis audit entry/entries (" + std::to_string(jsonl.size()) +
+                      " bytes) to " + args[0]};
+  }
+
+  if (cmd == "sanitize") {
+    if (args.empty())
+      return {true, "Usage: /sanitize <text...> (inspect and strip RLO/bidi spoofing overrides)"};
+    const std::string clean = theme::sanitize_bidi_overrides(parsed->args);
+    if (clean != parsed->args) {
+      ++rt.bidi_spoofs_neutralized;
+      const std::size_t overrides =
+          clean.size() > parsed->args.size() ? ((clean.size() - parsed->args.size()) / 3u) : 1u;
+      return {true, "Bidi spoofing neutralized (" + std::to_string(overrides) +
+                        " override(s) replaced): " + clean};
+    }
+    return {true, "Text clean (no bidi spoofing overrides detected): " + clean};
+  }
+
+  if (cmd == "canonical-alias") {
+    if (args.empty())
+      return {true, "Usage: /canonical-alias <#alias:server|clear> [alt_alias...]"};
+    const std::string primary = (args[0] == "clear" || args[0] == "none") ? std::string{} : args[0];
+    std::vector<std::string> alts;
+    for (std::size_t i = 1; i < args.size(); ++i)
+      alts.push_back(args[i]);
+    if (auto *rs = chat.find_room(room.value))
+      rs->canonical_alias = primary;
+    if (!rt.matrix.connected) {
+      return {true, primary.empty()
+                        ? ("Cleared local canonical alias for " + room.value)
+                        : ("Set local canonical alias for " + room.value + " -> " + primary)};
+    }
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_canonical_alias, rt.matrix,
+                                      primary, {}, false, rt.proxy, {}, std::move(alts)});
+    return {true, "Updating Matrix m.room.canonical_alias" +
+                      (primary.empty() ? std::string(" (clearing)...") : (" -> " + primary + "..."))};
+  }
+
   if (cmd == "upload" || cmd == "attach") {
     if (args.empty())
       return {true, "Usage: /" + cmd + " <workspace_rel_path> [plain]"};
@@ -10099,6 +10262,29 @@ struct command_reply {
       worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::add_space_child, rt.matrix,
                                         args[1], args[2], false, rt.proxy, {}, std::move(extras)});
       return {true, "Linking room " + args[2] + " under Space " + args[1] + "..."};
+    }
+    if (sub == "tree") {
+      const std::string sp_id =
+          args.size() >= 2
+              ? args[1]
+              : (!chat.spaces.empty() ? chat.spaces.front().id.value : room.value);
+      if (rt.matrix.connected) {
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_space_hierarchy,
+                                          rt.matrix, sp_id, {}, false, rt.proxy});
+        return {true, "Fetching Matrix Spaces hierarchy for " + sp_id + "..."};
+      }
+      std::string out = "Local Space tree [" + sp_id + "]:";
+      std::size_t children = 0;
+      const core::space_id target_sp{sp_id};
+      for (const auto &r : chat.rooms) {
+        if (std::ranges::find(r.parent_spaces, target_sp) != r.parent_spaces.end()) {
+          out += " | " + r.name + " (" + r.id.value + ")";
+          ++children;
+        }
+      }
+      if (children == 0)
+        out += " (0 linked rooms)";
+      return {true, std::move(out)};
     }
     std::string out = "Spaces (" + std::to_string(chat.spaces.size()) + "):";
     for (const auto &sp : chat.spaces)
