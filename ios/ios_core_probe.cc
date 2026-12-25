@@ -100,6 +100,8 @@ struct ios_engine {
   std::string filter_action_cache;
   std::string account_action_cache;
   std::string lsp_mcp_summary_cache;
+  std::string next_unread_cache;
+  std::string agent_mode_cache;
 
   void init() {
     if (initialized)
@@ -1514,6 +1516,33 @@ const char *pchat_ios_lsp_mcp_summary(void) {
   root.insert_or_assign("accounts", core::json::value(e.rt.accounts.list_summary()));
   e.lsp_mcp_summary_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.lsp_mcp_summary_cache.c_str();
+}
+
+const char *pchat_ios_jump_next_unread(void) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const auto res =
+      runtime::handle_slash_command("/next-unread", room, e.store, e.rt, e.worker, &e.wm);
+  e.next_unread_cache = res.message;
+  return e.next_unread_cache.c_str();
+}
+
+const char *pchat_ios_set_agent_mode(const char *mode) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const std::string cmd =
+      (mode && *mode) ? (std::string("/mode ") + mode) : std::string("/mode");
+  const auto res = runtime::handle_slash_command(cmd, room, e.store, e.rt, e.worker, &e.wm);
+  e.agent_mode_cache = res.message;
+  return e.agent_mode_cache.c_str();
+}
+
+const char *pchat_ios_agent_mode(void) {
+  auto &e = eng();
+  e.agent_mode_cache = std::string(agent::agent_mode_name(e.rt.agent_cfg.mode));
+  return e.agent_mode_cache.c_str();
 }
 
 }  // extern "C"

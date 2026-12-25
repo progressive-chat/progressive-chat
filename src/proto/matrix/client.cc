@@ -5045,4 +5045,186 @@ struct msc4108_qr_payload {
   return p;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 81: MSC3814 Dehydrated Devices (Pure C++26 AES-256-CTR + HMAC)
+// ---------------------------------------------------------------------------
+
+struct dehydrated_device_bundle {
+  std::string device_id;
+  std::string algorithm = "org.matrix.msc3814.v1.olm";
+  std::string iv_b64;
+  std::string mac_b64;
+  std::string ciphertext_b64;
+};
+
+[[nodiscard]] inline dehydrated_device_bundle encrypt_dehydrated_device_pickle(
+    std::string_view device_id, const crypto::olm::olm_account &acct,
+    std::span<const std::uint8_t, 32> master_key) {
+  json::object pickle;
+  pickle.insert_or_assign("curve25519_secret",
+                          json::value(crypto::base64_encode(acct.identity_x25519.secret, false)));
+  pickle.insert_or_assign(
+      "curve25519_public",
+      json::value(crypto::base64_encode(acct.identity_x25519.public_key, false)));
+  pickle.insert_or_assign("ed25519_seed",
+                          json::value(crypto::base64_encode(acct.identity_ed25519.seed, false)));
+  pickle.insert_or_assign(
+      "ed25519_public",
+      json::value(crypto::base64_encode(acct.identity_ed25519.public_key, false)));
+  const std::string plain = json::dump_canonical(json::value(std::move(pickle)));
+
+  static constexpr std::string_view kInfo = "org.matrix.msc3814.v1.olm";
+  const std::span<const std::uint8_t> info_b(
+      reinterpret_cast<const std::uint8_t *>(kInfo.data()), kInfo.size());
+  const auto okm = crypto::hkdf_sha256({}, master_key, info_b, 64);
+  std::array<std::uint8_t, 32> enc_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::copy_n(okm.begin(), 32, enc_key.begin());
+  std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+
+  std::array<std::uint8_t, 16> iv{};
+  crypto::random_bytes(iv);
+  const std::span<const std::uint8_t> plain_b(
+      reinterpret_cast<const std::uint8_t *>(plain.data()), plain.size());
+  const auto ct = crypto::aes256_ctr_crypt(enc_key, iv, plain_b);
+
+  crypto::byte_vec mac_in;
+  mac_in.reserve(iv.size() + ct.size());
+  mac_in.insert(mac_in.end(), iv.begin(), iv.end());
+  mac_in.insert(mac_in.end(), ct.begin(), ct.end());
+  const auto mac = crypto::hmac_sha256(mac_key, mac_in);
+
+  dehydrated_device_bundle out;
+  out.device_id = std::string(device_id);
+  out.algorithm = std::string(kInfo);
+  out.iv_b64 = crypto::base64_encode(iv, false);
+  out.mac_b64 = crypto::base64_encode(mac, false);
+  out.ciphertext_b64 = crypto::base64_encode(ct, false);
+  return out;
+}
+
+[[nodiscard]] inline std::optional<crypto::olm::olm_account> decrypt_dehydrated_device_pickle(
+    const dehydrated_device_bundle &b, std::span<const std::uint8_t, 32> master_key) {
+  const auto iv_opt = crypto::base64_decode(b.iv_b64);
+  const auto mac_opt = crypto::base64_decode(b.mac_b64);
+  const auto ct_opt = crypto::base64_decode(b.ciphertext_b64);
+  if (!iv_opt || !mac_opt || !ct_opt || iv_opt->size() != 16u || mac_opt->size() != 32u)
+    return std::nullopt;
+
+  static constexpr std::string_view kInfo = "org.matrix.msc3814.v1.olm";
+  const std::span<const std::uint8_t> info_b(
+      reinterpret_cast<const std::uint8_t *>(kInfo.data()), kInfo.size());
+  const auto okm = crypto::hkdf_sha256({}, master_key, info_b, 64);
+  std::array<std::uint8_t, 32> enc_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::copy_n(okm.begin(), 32, enc_key.begin());
+  std::copy_n(okm.begin() + 32, 32, mac_key.begin());
+
+  crypto::byte_vec mac_in;
+  mac_in.reserve(iv_opt->size() + ct_opt->size());
+  mac_in.insert(mac_in.end(), iv_opt->begin(), iv_opt->end());
+  mac_in.insert(mac_in.end(), ct_opt->begin(), ct_opt->end());
+  const auto expected_mac = crypto::hmac_sha256(mac_key, mac_in);
+  if (!crypto::constant_time_equal(expected_mac, *mac_opt))
+    return std::nullopt;
+
+  std::array<std::uint8_t, 16> iv{};
+  std::copy_n(iv_opt->begin(), 16, iv.begin());
+  const auto plain = crypto::aes256_ctr_crypt(enc_key, iv, *ct_opt);
+  const auto doc = json::parse(
+      std::string_view(reinterpret_cast<const char *>(plain.data()), plain.size()));
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+
+  const auto c_sec = crypto::base64_decode(doc->string_at("curve25519_secret", ""));
+  const auto c_pub = crypto::base64_decode(doc->string_at("curve25519_public", ""));
+  const auto e_seed = crypto::base64_decode(doc->string_at("ed25519_seed", ""));
+  const auto e_pub = crypto::base64_decode(doc->string_at("ed25519_public", ""));
+  if (!c_sec || !c_pub || !e_seed || !e_pub || c_sec->size() != 32u || c_pub->size() != 32u ||
+      e_seed->size() != 32u || e_pub->size() != 32u) {
+    return std::nullopt;
+  }
+
+  crypto::olm::olm_account acct;
+  std::copy_n(c_sec->begin(), 32, acct.identity_x25519.secret.begin());
+  std::copy_n(c_pub->begin(), 32, acct.identity_x25519.public_key.begin());
+  std::copy_n(e_seed->begin(), 32, acct.identity_ed25519.seed.begin());
+  std::copy_n(e_pub->begin(), 32, acct.identity_ed25519.public_key.begin());
+  return acct;
+}
+
+[[nodiscard]] inline net::http_request build_put_dehydrated_device_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    const dehydrated_device_bundle &b, const crypto::olm::olm_account &acct,
+    std::string_view user_id, std::string_view display_name = "Dehydrated Device") {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object dev_data;
+  dev_data.insert_or_assign("algorithm", json::value(b.algorithm));
+  dev_data.insert_or_assign("iv", json::value(b.iv_b64));
+  dev_data.insert_or_assign("mac", json::value(b.mac_b64));
+  dev_data.insert_or_assign("ciphertext", json::value(b.ciphertext_b64));
+
+  json::object keys;
+  keys.insert_or_assign("curve25519:" + b.device_id, json::value(acct.curve25519_b64()));
+  keys.insert_or_assign("ed25519:" + b.device_id, json::value(acct.ed25519_b64()));
+  json::array algos;
+  algos.emplace_back("m.olm.v1.curve25519-aes-sha2");
+  algos.emplace_back("m.megolm.v1.aes-sha2");
+  json::object dev_keys;
+  dev_keys.insert_or_assign("user_id", json::value(std::string(user_id)));
+  dev_keys.insert_or_assign("device_id", json::value(b.device_id));
+  dev_keys.insert_or_assign("algorithms", json::value(std::move(algos)));
+  dev_keys.insert_or_assign("keys", json::value(std::move(keys)));
+
+  json::object body;
+  body.insert_or_assign("device_id", json::value(b.device_id));
+  body.insert_or_assign("initial_device_display_name", json::value(std::string(display_name)));
+  body.insert_or_assign("device_data", json::value(std::move(dev_data)));
+  body.insert_or_assign("device_keys", json::value(std::move(dev_keys)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_get_dehydrated_device_request(
+    std::string_view homeserver_base, std::string_view access_token) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline std::optional<dehydrated_device_bundle> parse_dehydrated_device_response(
+    const net::http_response &resp) {
+  if (!resp.ok())
+    return std::nullopt;
+  const auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const std::string_view did = doc->string_at("device_id", "");
+  const json::value *dd = doc->find("device_data");
+  if (did.empty() || !dd || !dd->is_object())
+    return std::nullopt;
+  dehydrated_device_bundle out;
+  out.device_id = std::string(did);
+  out.algorithm = std::string(dd->string_at("algorithm", "org.matrix.msc3814.v1.olm"));
+  out.iv_b64 = std::string(dd->string_at("iv", ""));
+  out.mac_b64 = std::string(dd->string_at("mac", ""));
+  out.ciphertext_b64 = std::string(dd->string_at("ciphertext", ""));
+  if (out.iv_b64.empty() || out.ciphertext_b64.empty())
+    return std::nullopt;
+  return out;
+}
+
 }  // namespace pchat::proto::matrix

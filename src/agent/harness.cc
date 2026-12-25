@@ -163,11 +163,37 @@ struct skill_descriptor {
   std::uint32_t usage_count = 0;
 };
 
+enum class agent_mode : std::uint8_t {
+  build = 0,
+  plan = 1,
+  explore = 2,
+};
+
+[[nodiscard]] constexpr std::string_view agent_mode_name(agent_mode m) noexcept {
+  switch (m) {
+    case agent_mode::build: return "build";
+    case agent_mode::plan: return "plan";
+    case agent_mode::explore: return "explore";
+  }
+  return "build";
+}
+
+[[nodiscard]] inline std::optional<agent_mode> parse_agent_mode(std::string_view s) noexcept {
+  if (s == "build")
+    return agent_mode::build;
+  if (s == "plan")
+    return agent_mode::plan;
+  if (s == "explore")
+    return agent_mode::explore;
+  return std::nullopt;
+}
+
 struct agent_session_config {
   core::session_id id;
   harness_profile profile = harness_profile::antigravity;
   execution_backend backend = execution_backend::agyremote;
   approval_policy approvals = approval_policy::auto_read_ask_write;
+  agent_mode mode = agent_mode::build;
   std::string model_id = "claude-sonnet-4-5";
   std::string endpoint_url = "http://127.0.0.1:24190";
   std::string workspace_path;
@@ -185,6 +211,12 @@ struct agent_session_config {
                                                             const tool_request &req) noexcept {
   if (cfg.meter.budget_exceeded())
     return permission_verdict::deny;
+
+  // OpenCode/Claude Code mode guardrail: plan and explore are strictly read-only.
+  if ((cfg.mode == agent_mode::plan || cfg.mode == agent_mode::explore) &&
+      req.risk != tool_risk::read_only) {
+    return permission_verdict::deny;
+  }
 
   // Multi-user human room boundary: never silently execute shell/write/send from untrusted room text.
   if (req.originates_from_human_room) {
@@ -215,35 +247,48 @@ struct agent_session_config {
 
 // Build system prompt prefix tailored to the active harness philosophy.
 [[nodiscard]] inline std::string build_harness_preamble(const agent_session_config &cfg) {
+  std::string base;
   switch (cfg.profile) {
     case harness_profile::freehand:
-      return "You operate in FreeHand mode. You have a single shell tool and a context meter. "
+      base = "You operate in FreeHand mode. You have a single shell tool and a context meter. "
              "Manage your own working memory, inspect files directly, and keep outputs concise.";
+      break;
     case harness_profile::opencode:
-      return "You operate in OpenCode mode with LSP code navigation, explicit Plan/Build phases, "
+      base = "You operate in OpenCode mode with LSP code navigation, explicit Plan/Build phases, "
              "and automatic git checkpoints before destructive edits.";
+      break;
     case harness_profile::hermes:
-      return "You operate in Hermes mode with persistent cross-session memory, reusable skills, "
+      base = "You operate in Hermes mode with persistent cross-session memory, reusable skills, "
              "and optional scheduled autonomy.";
+      break;
     case harness_profile::antigravity:
-      return "You operate in Antigravity mode with subagent delegation, structured artifacts, "
+      base = "You operate in Antigravity mode with subagent delegation, structured artifacts, "
              "skill workflows, and AgyRemote workspace/egress tunneling.";
+      break;
     case harness_profile::codex:
-      return "You operate in Codex mode using structured diffs (apply_patch), sandboxed execution, "
+      base = "You operate in Codex mode using structured diffs (apply_patch), sandboxed execution, "
              "and explicit approval tiers.";
+      break;
     case harness_profile::structured:
-      return "You operate in Structured Coding mode with PreToolUse/PostToolUse hooks, "
+      base = "You operate in Structured Coding mode with PreToolUse/PostToolUse hooks, "
              "hierarchical project instructions, and verified test loops.";
+      break;
     case harness_profile::deepseek:
-      return "You operate in Hardened DeepSeek mode: Cordis-scoped plugins, append-only session "
+      base = "You operate in Hardened DeepSeek mode: Cordis-scoped plugins, append-only session "
              "log, Round/Step Goal execution, pinned KV prefix cache, monotonic sandbox security, "
              "and protected verification artifacts.";
+      break;
     case harness_profile::progressive_ultra:
-      return "You operate in Progressive-Ultra mode combining Cordis scoped plugins, append-only "
+      base = "You operate in Progressive-Ultra mode combining Cordis scoped plugins, append-only "
              "forkable session logs, immutable prefix caching, monotonic anti-escalation sandbox, "
              "LSP/MCP tooling, Hermes persistent memory, and multi-agent swarm delegation.";
+      break;
   }
-  return {};
+  if (cfg.mode == agent_mode::plan)
+    base += " [MODE: PLAN -- strictly read-only analysis and planning; do not mutate files.]";
+  else if (cfg.mode == agent_mode::explore)
+    base += " [MODE: EXPLORE -- fast read-only codebase reconnaissance and search.]";
+  return base;
 }
 
 }  // namespace pchat::agent
