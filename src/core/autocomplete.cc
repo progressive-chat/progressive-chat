@@ -136,8 +136,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/agent", "/agent <prompt> | tools | diff"},
     {"/provider", "/provider openai|anthropic|gemini|agyremote|local|offline"},
     {"/preset", "/preset list|save <name>|use <name>|delete <name>|failover <p1>..."},
-    {"/mode", "/mode [build|plan|explore] (switch agent operational mode)"},
     {"/model", "/model [model_id] (inspect or switch active AI model)"},
+    {"/mode", "/mode [build|plan|explore] (switch agent operational mode)"},
     {"/doom-loop", "/doom-loop status|reset|limit <n> (inspect/recover tool loop guard)"},
     {"/usage", "/usage [reset] (show token & cost accounting)"},
     {"/system", "/system [prompt_text...|clear] (custom agent system prompt)"},
@@ -227,6 +227,7 @@ inline constexpr emoji_entry kBuiltinEmojis[] = {
   res.trigger = trig;
 
   const std::string needle = detail::lower_ascii(token.substr(1));
+  std::vector<completion_item> exact_hits;
   std::vector<completion_item> prefix_hits;
   std::vector<completion_item> substr_hits;
 
@@ -234,7 +235,10 @@ inline constexpr emoji_entry kBuiltinEmojis[] = {
                       std::string_view match_key_a, std::string_view match_key_b = {}) {
     const std::string a = detail::lower_ascii(match_key_a);
     const std::string b = detail::lower_ascii(match_key_b);
-    if (needle.empty() || a.starts_with(needle) || (!b.empty() && b.starts_with(needle))) {
+    if (!needle.empty() && (a == needle || (!b.empty() && b == needle))) {
+      exact_hits.push_back(
+          {trig, std::move(insert_text), std::move(label), std::move(detail_str)});
+    } else if (needle.empty() || a.starts_with(needle) || (!b.empty() && b.starts_with(needle))) {
       prefix_hits.push_back(
           {trig, std::move(insert_text), std::move(label), std::move(detail_str)});
     } else if (a.find(needle) != std::string::npos ||
@@ -305,6 +309,11 @@ inline constexpr emoji_entry kBuiltinEmojis[] = {
     }
   }
 
+  for (auto &it : exact_hits) {
+    if (res.items.size() >= limit)
+      break;
+    res.items.push_back(std::move(it));
+  }
   for (auto &it : prefix_hits) {
     if (res.items.size() >= limit)
       break;
