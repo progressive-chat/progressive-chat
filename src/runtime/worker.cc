@@ -490,6 +490,8 @@ enum class matrix_room_op_kind : std::uint8_t {
   send_delayed_message = 61,
   update_delayed_event = 62,
   set_server_acl = 63,
+  put_dehydrated_device = 64,
+  get_dehydrated_device = 65,
 };
 
 struct cmd_matrix_room_op {
@@ -1331,6 +1333,18 @@ class live_worker {
       }
       req = proto::matrix::build_room_server_acl_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, acl);
+    } else if (c.op == matrix_room_op_kind::put_dehydrated_device) {
+      std::string base = c.session.homeserver;
+      while (!base.empty() && base.back() == '/')
+        base.pop_back();
+      req.method = "PUT";
+      req.url = base + "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device";
+      req.headers.push_back({"Authorization", "Bearer " + c.session.access_token});
+      req.headers.push_back({"Content-Type", "application/json"});
+      req.body = c.arg1;
+    } else if (c.op == matrix_room_op_kind::get_dehydrated_device) {
+      req = proto::matrix::build_get_dehydrated_device_request(
+          c.session.homeserver, c.session.access_token);
     }
 
     const net::http_response resp =
@@ -1591,6 +1605,16 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::set_server_acl) {
       push_event(ev_notice{c.reply_room,
                            "Updated Matrix m.room.server_acl for " + c.reply_room.value, false});
+    } else if (c.op == matrix_room_op_kind::put_dehydrated_device) {
+      push_event(ev_notice{c.reply_room,
+                           "Uploaded MSC3814 dehydrated device " + c.arg2, false});
+    } else if (c.op == matrix_room_op_kind::get_dehydrated_device) {
+      const auto b = proto::matrix::parse_dehydrated_device_response(resp);
+      push_event(ev_notice{
+          c.reply_room,
+          b ? ("Fetched MSC3814 dehydrated device " + b->device_id + " (" + b->algorithm + ")")
+            : std::string("No MSC3814 dehydrated device returned by server."),
+          false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3499,6 +3523,8 @@ struct runtime_state {
   };
   room_timeline_filter active_timeline_filter{};
   std::string last_qr_login_payload;
+  std::optional<proto::matrix::dehydrated_device_bundle> dehydrated_device;
+  agent::doom_loop_guard doom_guard{};
   std::map<std::string, std::vector<agent::protocols::lsp_diagnostic>, std::less<>>
       lsp_diagnostics{};
 
@@ -3702,6 +3728,7 @@ struct runtime_state {
         sn.insert_or_assign(k, core::json::value(v));
       s.snippets_json = core::json::dump_canonical(core::json::value(std::move(sn)));
     }
+    s.agent_mode = std::string(agent::agent_mode_name(agent_cfg.mode));
     return s;
   }
 
@@ -3787,6 +3814,8 @@ struct runtime_state {
             snippets.insert_or_assign(k, std::string(v.as_string()));
       }
     }
+    if (const auto m = agent::parse_agent_mode(s.agent_mode))
+      agent_cfg.mode = *m;
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -4001,6 +4030,16 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(mcp_tool_count())));
     root.insert_or_assign("timeline_filter_active",
                           core::json::value(active_timeline_filter.active()));
+    root.insert_or_assign("agent_mode",
+                          core::json::value(std::string(agent::agent_mode_name(agent_cfg.mode))));
+    root.insert_or_assign("dehydrated_device_ready",
+                          core::json::value(dehydrated_device.has_value()));
+    root.insert_or_assign(
+        "doom_loop_limit",
+        core::json::value(static_cast<std::int64_t>(doom_guard.max_identical_calls)));
+    root.insert_or_assign(
+        "doom_loop_history",
+        core::json::value(static_cast<std::int64_t>(doom_guard.recent_signatures.size())));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4416,8 +4455,8 @@ struct command_reply {
             "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
-            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /run <exe> [args] | "
-            "/join <room> | /go <query> | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
+            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
+            "/join <room> | /go <query> | /next-unread | /watch <room> | /unwatch [room] | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip|preset | /devtools [event|state] | /plugins | /hook list|add|remove | /skill list|save|show|use|delete | "
@@ -9086,6 +9125,44 @@ struct command_reply {
 
   if (cmd == "e2ee") {
     const std::string sub = args.empty() ? "test" : args[0];
+    if (sub == "dehydrate") {
+      const std::string act = args.size() >= 2 ? args[1] : "status";
+      if (act == "create") {
+        rt.ensure_e2ee_identity();
+        const std::string pass = args.size() >= 3 ? args[2] : rt.ssss_recovery_key;
+        const auto mkey = crypto::sha256(pass);
+        const std::string dev_id =
+            "DEHYDRATED_" + std::to_string(rt.current_round++);
+        const auto bundle =
+            proto::matrix::encrypt_dehydrated_device_pickle(dev_id, *rt.e2ee_account, mkey);
+        rt.dehydrated_device = bundle;
+        if (!rt.matrix.connected) {
+          return {true, "Created local MSC3814 dehydrated device " + bundle.device_id + " (" +
+                            bundle.algorithm + ")."};
+        }
+        const auto req = proto::matrix::build_put_dehydrated_device_request(
+            rt.matrix.homeserver, rt.matrix.access_token, bundle, *rt.e2ee_account,
+            rt.matrix.user.value);
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::put_dehydrated_device,
+                                          rt.matrix, req.body, bundle.device_id, false, rt.proxy});
+        return {true, "Uploading MSC3814 dehydrated device " + bundle.device_id + "..."};
+      }
+      if (act == "fetch") {
+        if (!rt.matrix.connected) {
+          if (!rt.dehydrated_device)
+            return {true, "No local MSC3814 dehydrated device stored."};
+          return {true, "Local MSC3814 dehydrated device: " + rt.dehydrated_device->device_id +
+                            " (" + rt.dehydrated_device->algorithm + ")."};
+        }
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::get_dehydrated_device,
+                                          rt.matrix, {}, {}, false, rt.proxy});
+        return {true, "Fetching MSC3814 dehydrated device from homeserver..."};
+      }
+      if (!rt.dehydrated_device)
+        return {true, "MSC3814 dehydrated device: none. Use /e2ee dehydrate create [passphrase]."};
+      return {true, "MSC3814 dehydrated device ready: " + rt.dehydrated_device->device_id + " (" +
+                        rt.dehydrated_device->algorithm + ")."};
+    }
     if (sub == "export-keys") {
       if (args.size() < 3)
         return {true, "Usage: /e2ee export-keys <workspace_rel_path> <passphrase>"};
@@ -9332,10 +9409,111 @@ struct command_reply {
   if (cmd == "watch") {
     if (args.empty())
       return {true, "Usage: /watch <room_id>"};
+    const std::string &target_id = args[0];
+    if (auto *existing = chat.find_room(target_id)) {
+      existing->watching_read_only = true;
+    } else {
+      core::room_summary peeked;
+      peeked.id = core::room_id{target_id};
+      peeked.account = rt.matrix.account;
+      peeked.protocol = core::protocol_kind::matrix;
+      peeked.name = "[PEEK] " + target_id;
+      peeked.watching_read_only = true;
+      chat.rooms.push_back(std::move(peeked));
+    }
+    chat.active_room = core::room_id{target_id};
     if (!rt.matrix.connected)
-      return {true, "Connect with /login first to peek rooms with /watch."};
-    worker.enqueue(cmd_matrix_history{core::room_id{args[0]}, rt.matrix, {}, rt.proxy, true});
-    return {true, "Peeking read-only room " + args[0] + "..."};
+      return {true, "Watching read-only room [PEEK] " + target_id + " locally (connect via /login to fetch live history)."};
+    worker.enqueue(cmd_matrix_history{core::room_id{target_id}, rt.matrix, {}, rt.proxy, true});
+    return {true, "Peeking read-only room " + target_id + "..."};
+  }
+
+  if (cmd == "unwatch") {
+    const std::string target_id = args.empty() ? room.value : args[0];
+    const auto *rs = chat.find_room(target_id);
+    if (!rs)
+      return {true, "Room not found: " + target_id};
+    if (!rs->watching_read_only)
+      return {true, "Room " + target_id + " is not a read-only /watch room (use /leave instead)."};
+    std::erase_if(chat.rooms, [&](const core::room_summary &r) { return r.id.value == target_id; });
+    chat.timelines.erase(target_id);
+    if (chat.active_room && chat.active_room->value == target_id) {
+      if (!chat.rooms.empty())
+        chat.active_room = chat.rooms.front().id;
+      else
+        chat.active_room.reset();
+    }
+    return {true, "Closed read-only peek room " + target_id + "."};
+  }
+
+  if (cmd == "next-unread") {
+    const auto visible = chat.filtered_rooms();
+    if (visible.empty())
+      return {true, "No rooms available."};
+    std::size_t start_idx = 0;
+    if (chat.active_room) {
+      for (std::size_t i = 0; i < visible.size(); ++i) {
+        if (visible[i]->id == *chat.active_room) {
+          start_idx = (i + 1u) % visible.size();
+          break;
+        }
+      }
+    }
+    const core::room_summary *best_hl = nullptr;
+    const core::room_summary *best_un = nullptr;
+    for (std::size_t off = 0; off < visible.size(); ++off) {
+      const auto *r = visible[(start_idx + off) % visible.size()];
+      if (r->highlight_count > 0 && !best_hl)
+        best_hl = r;
+      if (r->unread_count > 0 && !best_un)
+        best_un = r;
+    }
+    const core::room_summary *target = best_hl ? best_hl : best_un;
+    if (!target)
+      return {true, "All rooms caught up (0 unread)."};
+    chat.active_room = target->id;
+    return {true, "Jumped to next unread room: " + target->name + " (" + target->id.value +
+                      ", unread=" + std::to_string(target->unread_count) +
+                      ", highlights=" + std::to_string(target->highlight_count) + ")."};
+  }
+
+  if (cmd == "mode") {
+    if (args.empty()) {
+      return {true, "Agent mode: " + std::string(agent::agent_mode_name(rt.agent_cfg.mode)) +
+                        " (use /mode build|plan|explore)"};
+    }
+    const auto parsed_m = agent::parse_agent_mode(args[0]);
+    if (!parsed_m)
+      return {true, "Unknown agent mode: " + args[0] + " (expected build|plan|explore)"};
+    rt.agent_cfg.mode = *parsed_m;
+    rt.prefix_cache.pin_static_prefix(agent::build_harness_preamble(rt.agent_cfg), "[]");
+    rt.refresh_banner();
+    return {true, "Switched agent mode to '" + std::string(agent::agent_mode_name(*parsed_m)) +
+                      "'" +
+                      (*parsed_m == agent::agent_mode::build ? " (workspace writes permitted by approval policy)."
+                                                             : " (read-only safety enforced by Cordis).")};
+  }
+
+  if (cmd == "doom-loop") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "reset") {
+      const std::size_t cleared = rt.doom_guard.recent_signatures.size();
+      rt.doom_guard.reset();
+      return {true, "Reset Cordis doom_loop_guard (cleared " + std::to_string(cleared) +
+                        " recorded call signature(s))."};
+    }
+    if (sub == "limit" && args.size() >= 2) {
+      std::size_t lim = 3;
+      auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), lim);
+      if (ec != std::errc{} || ptr != args[1].data() + args[1].size() || lim < 2 || lim > 10)
+        return {true, "Doom-loop threshold must be between 2 and 10."};
+      rt.doom_guard.max_identical_calls = lim;
+      return {true, "Updated doom_loop_guard threshold to " + std::to_string(lim) +
+                        " identical consecutive calls."};
+    }
+    return {true, "Cordis doom_loop_guard: threshold=" +
+                      std::to_string(rt.doom_guard.max_identical_calls) +
+                      ", recorded_calls=" + std::to_string(rt.doom_guard.recent_signatures.size())};
   }
 
   if (cmd == "status") {
