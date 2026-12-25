@@ -5823,4 +5823,74 @@ struct room_state_drift_entry {
   return diffs;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 99: Matrix Federation `.well-known` & Server Capabilities Probe
+// ---------------------------------------------------------------------------
+
+struct federation_check_report {
+  std::string target;
+  std::string resolved_homeserver;
+  bool well_known_found = false;
+  bool versions_ok = false;
+  std::vector<std::string> spec_versions;
+  bool has_sliding_sync = false;
+  bool has_auth_media = false;
+  bool has_oidc = false;
+};
+
+[[nodiscard]] inline std::string normalize_homeserver_target(std::string_view domain_or_url) {
+  std::string out(domain_or_url);
+  while (!out.empty() && out.back() == '/')
+    out.pop_back();
+  if (!out.starts_with("http://") && !out.starts_with("https://"))
+    out = "https://" + out;
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_well_known_client_request(
+    std::string_view domain_or_url) {
+  net::http_request req;
+  req.method = "GET";
+  req.url = normalize_homeserver_target(domain_or_url) + "/.well-known/matrix/client";
+  return req;
+}
+
+[[nodiscard]] inline federation_check_report evaluate_federation_report(
+    std::string_view target, const net::http_response &well_known_resp,
+    const net::http_response &versions_resp) {
+  federation_check_report rep;
+  rep.target = std::string(target);
+  rep.resolved_homeserver = normalize_homeserver_target(target);
+  if (well_known_resp.ok()) {
+    if (const auto delegated = parse_well_known_homeserver(well_known_resp.body)) {
+      rep.well_known_found = true;
+      rep.resolved_homeserver = *delegated;
+    }
+  }
+  const auto vi = parse_server_versions_response(versions_resp);
+  rep.versions_ok = vi.ok;
+  rep.spec_versions = vi.versions;
+  for (const auto &v : vi.versions) {
+    if (v == "v1.11" || v == "v1.12" || v == "v1.13" || v == "v1.14" || v == "v1.15" ||
+        v == "v1.16") {
+      rep.has_auth_media = true;
+    }
+    if (v == "v1.13" || v == "v1.14" || v == "v1.15" || v == "v1.16")
+      rep.has_sliding_sync = true;
+    if (v == "v1.15" || v == "v1.16")
+      rep.has_oidc = true;
+  }
+  for (const auto &[feat, enabled] : vi.unstable_features) {
+    if (!enabled)
+      continue;
+    if (feat.find("msc3575") != std::string::npos || feat.find("msc4186") != std::string::npos)
+      rep.has_sliding_sync = true;
+    if (feat.find("msc3916") != std::string::npos)
+      rep.has_auth_media = true;
+    if (feat.find("msc2965") != std::string::npos || feat.find("msc3861") != std::string::npos)
+      rep.has_oidc = true;
+  }
+  return rep;
+}
+
 }  // namespace pchat::proto::matrix
