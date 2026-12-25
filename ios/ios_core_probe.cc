@@ -104,6 +104,8 @@ struct ios_engine {
   std::string agent_mode_cache;
   std::string provider_health_json_cache;
   std::string rules_summary_cache;
+  std::string privacy_media_json_cache;
+  std::string read_mode_action_cache;
 
   void init() {
     if (initialized)
@@ -601,14 +603,15 @@ void pchat_ios_select_room(size_t idx) {
       const bool had_unread = (room->unread_count > 0 || room->highlight_count > 0);
       room->unread_count = 0;
       room->highlight_count = 0;
-      if (had_unread && e.rt.matrix.connected && room->protocol == core::protocol_kind::matrix) {
+      if (had_unread && e.rt.matrix.connected && room->protocol == core::protocol_kind::matrix &&
+          e.rt.read_receipt_mode != "off") {
         if (const auto *tl = e.store.timeline_of(rid.value); tl && !tl->empty()) {
           const std::string &eid = tl->back().id.value;
           if (eid.starts_with('$') && !eid.starts_with("$local-") && !eid.starts_with("$sys-") &&
               !eid.starts_with("$init-") && !eid.starts_with("$ios-")) {
             e.worker.enqueue(runtime::cmd_matrix_room_op{
                 rid, runtime::matrix_room_op_kind::send_read_receipt, e.rt.matrix, eid, "silent",
-                true, e.rt.proxy});
+                e.rt.read_receipt_mode == "private", e.rt.proxy});
           }
         }
       }
@@ -1573,6 +1576,29 @@ const char *pchat_ios_reload_project_rules(void) {
       runtime::handle_slash_command("/rules reload", room, e.store, e.rt, e.worker, &e.wm);
   e.rules_summary_cache = res.message;
   return e.rules_summary_cache.c_str();
+}
+
+const char *pchat_ios_privacy_media_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("strip_media_exif", core::json::value(e.rt.strip_media_exif));
+  root.insert_or_assign("read_receipt_mode", core::json::value(e.rt.read_receipt_mode));
+  root.insert_or_assign("prefer_auth_media", core::json::value(e.rt.prefer_auth_media));
+  e.privacy_media_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.privacy_media_json_cache.c_str();
+}
+
+const char *pchat_ios_cycle_read_mode(void) {
+  auto &e = eng();
+  const std::string next = (e.rt.read_receipt_mode == "private")
+                               ? "off"
+                               : (e.rt.read_receipt_mode == "off" ? "public" : "private");
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const auto res = runtime::handle_slash_command("/read-mode " + next, room, e.store, e.rt,
+                                                 e.worker, &e.wm);
+  e.read_mode_action_cache = res.message;
+  return e.read_mode_action_cache.c_str();
 }
 
 }  // extern "C"

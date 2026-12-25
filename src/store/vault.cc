@@ -430,6 +430,8 @@ struct workspace_snapshot {
   std::string snippets_json;
   std::string agent_mode = "build";
   std::string custom_emojis_json;
+  bool strip_media_exif = true;
+  std::string read_receipt_mode = "private";
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -495,6 +497,8 @@ struct workspace_snapshot {
   root.insert_or_assign("snippets_json", core::json::value(s.snippets_json));
   root.insert_or_assign("agent_mode", core::json::value(s.agent_mode));
   root.insert_or_assign("custom_emojis_json", core::json::value(s.custom_emojis_json));
+  root.insert_or_assign("strip_media_exif", core::json::value(s.strip_media_exif));
+  root.insert_or_assign("read_receipt_mode", core::json::value(s.read_receipt_mode));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -566,6 +570,8 @@ struct workspace_snapshot {
   s.snippets_json = std::string(doc->string_at("snippets_json", ""));
   s.agent_mode = std::string(doc->string_at("agent_mode", "build"));
   s.custom_emojis_json = std::string(doc->string_at("custom_emojis_json", ""));
+  s.strip_media_exif = doc->bool_at("strip_media_exif", true);
+  s.read_receipt_mode = std::string(doc->string_at("read_receipt_mode", "private"));
   return s;
 }
 
