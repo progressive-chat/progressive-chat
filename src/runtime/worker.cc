@@ -1215,7 +1215,7 @@ class live_worker {
       return;
     } else if (c.op == matrix_room_op_kind::set_join_rule) {
       req = proto::matrix::build_set_join_rule_request(
-          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1);
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, c.extra_args);
     } else if (c.op == matrix_room_op_kind::set_history_visibility) {
       req = proto::matrix::build_set_history_visibility_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1);
@@ -3451,6 +3451,99 @@ struct runtime_state {
   };
   std::vector<agent_checkpoint_entry> checkpoints{};
   std::map<std::string, std::string, std::less<>> snippets{};
+  struct room_timeline_filter {
+    std::string raw_expr;
+    std::string keyword_lower;
+    std::string sender_substr_lower;
+    bool require_media = false;
+    bool require_e2ee = false;
+    bool require_agent = false;
+
+    [[nodiscard]] bool active() const noexcept {
+      return !keyword_lower.empty() || !sender_substr_lower.empty() || require_media ||
+             require_e2ee || require_agent;
+    }
+
+    [[nodiscard]] bool matches(const core::timeline_event &ev) const {
+      if (!active())
+        return true;
+      if (require_media && !ev.attachment.has_value())
+        return false;
+      if (require_e2ee && !ev.encrypted)
+        return false;
+      if (require_agent && ev.kind != core::message_kind::agent_response)
+        return false;
+      auto lower_copy = [](std::string_view sv) {
+        std::string o;
+        o.reserve(sv.size());
+        for (char c : sv) {
+          const unsigned char u = static_cast<unsigned char>(c);
+          o.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u - 'A' + 'a') : c);
+        }
+        return o;
+      };
+      if (!sender_substr_lower.empty()) {
+        if (lower_copy(ev.sender.value).find(sender_substr_lower) == std::string::npos &&
+            lower_copy(ev.sender_display_name).find(sender_substr_lower) == std::string::npos) {
+          return false;
+        }
+      }
+      if (!keyword_lower.empty()) {
+        if (lower_copy(ev.body).find(keyword_lower) == std::string::npos &&
+            lower_copy(ev.sender_display_name).find(keyword_lower) == std::string::npos) {
+          return false;
+        }
+      }
+      return true;
+    }
+  };
+  room_timeline_filter active_timeline_filter{};
+  std::string last_qr_login_payload;
+  std::map<std::string, std::vector<agent::protocols::lsp_diagnostic>, std::less<>>
+      lsp_diagnostics{};
+
+  std::size_t register_mcp_tools_in_cordis(
+      std::string_view server_name, const std::vector<agent::protocols::mcp_tool_info> &tools) {
+    ensure_cordis_defaults();
+    const std::string scope = "mcp." + std::string(server_name);
+    (void)plugins.dispose_scope(scope);
+    (void)plugins.mount_scope(scope, "MCP Server " + std::string(server_name));
+    std::size_t added = 0;
+    for (const auto &t : tools) {
+      const std::string qname = "mcp__" + std::string(server_name) + "__" + t.name;
+      if (plugins.register_tool(scope, qname, t.description,
+                                t.input_schema_json.empty() ? "{}" : t.input_schema_json,
+                                agent::tool_risk::network_egress)) {
+        ++added;
+      }
+    }
+    return added;
+  }
+
+  std::size_t ingest_lsp_diagnostics_json(std::string_view raw_json) {
+    const auto diags = agent::protocols::parse_lsp_publish_diagnostics(raw_json);
+    if (diags.empty())
+      return 0;
+    const std::string uri = diags.front().uri;
+    if (uri.empty())
+      return 0;
+    lsp_diagnostics.insert_or_assign(uri, diags);
+    return diags.size();
+  }
+
+  [[nodiscard]] std::size_t lsp_diagnostic_count() const noexcept {
+    std::size_t total = 0;
+    for (const auto &[_, vec] : lsp_diagnostics)
+      total += vec.size();
+    return total;
+  }
+
+  [[nodiscard]] std::size_t mcp_tool_count() const noexcept {
+    std::size_t total = 0;
+    for (const auto &s : mcp_servers)
+      total += s.tools.size();
+    return total;
+  }
   agent::protocols::hermes_memory_store memory{};
   agent::swarm::swarm_orchestrator swarm{};
   wm::ecosystem::ecosystem_host ecosystem{};
@@ -3902,6 +3995,12 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(checkpoints.size())));
     root.insert_or_assign("prompt_snippets",
                           core::json::value(static_cast<std::int64_t>(snippets.size())));
+    root.insert_or_assign("lsp_diagnostics",
+                          core::json::value(static_cast<std::int64_t>(lsp_diagnostic_count())));
+    root.insert_or_assign("mcp_registered_tools",
+                          core::json::value(static_cast<std::int64_t>(mcp_tool_count())));
+    root.insert_or_assign("timeline_filter_active",
+                          core::json::value(active_timeline_filter.active()));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4316,7 +4415,7 @@ struct command_reply {
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|cache | "
-            "/ecosystem list|ping <id>|theme | /mcp ping|attach|refresh|list | /lsp ping|attach|list | "
+            "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /run <exe> [args] | "
             "/join <room> | /go <query> | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
@@ -4328,7 +4427,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -5676,8 +5775,10 @@ struct command_reply {
   if (cmd == "join-rule") {
     if (args.empty()) {
       const auto *rs = chat.find_room(room.value);
-      return {true, "Usage: /join-rule <public|invite|knock|restricted|knock_restricted> (current=" +
-                        (rs ? rs->join_rule : std::string("unknown")) + ")"};
+      return {true,
+              "Usage: /join-rule <public|invite|knock|restricted|knock_restricted> "
+              "[allow_space_id...] (current=" +
+                  (rs ? rs->join_rule : std::string("unknown")) + ")"};
     }
     const std::string &rule = args[0];
     if (rule != "public" && rule != "invite" && rule != "knock" && rule != "restricted" &&
@@ -5685,13 +5786,121 @@ struct command_reply {
       return {true, "Invalid Matrix join_rule: " + rule +
                         " (expected public|invite|knock|restricted|knock_restricted)"};
     }
+    std::vector<std::string> allow_spaces;
+    for (std::size_t i = 1; i < args.size(); ++i)
+      allow_spaces.push_back(args[i]);
     if (auto *rs = chat.find_room(room.value))
       rs->join_rule = rule;
+    const std::string sp_note =
+        allow_spaces.empty() ? std::string{}
+                             : (" (allow_spaces=" + std::to_string(allow_spaces.size()) + ")");
     if (!rt.matrix.connected)
-      return {true, "Updated local m.room.join_rules to '" + rule + "'."};
+      return {true, "Updated local m.room.join_rules to '" + rule + "'" + sp_note + "."};
     worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_join_rule, rt.matrix, rule, {},
-                                      false, rt.proxy});
-    return {true, "Updating Matrix m.room.join_rules to '" + rule + "'..."};
+                                      false, rt.proxy, {}, std::move(allow_spaces)});
+    return {true, "Updating Matrix m.room.join_rules to '" + rule + "'" + sp_note + "..."};
+  }
+
+  if (cmd == "login-qr") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "generate" && args.size() >= 2) {
+      const std::string hs = args.size() >= 3 ? args[2] : std::string{};
+      const auto sess = proto::matrix::create_msc4108_qr_session(args[1], hs);
+      rt.last_qr_login_payload = proto::matrix::encode_msc4108_qr_payload(sess);
+      return {true, "Generated MSC4108 QR login (" +
+                        std::string(sess.mode == proto::matrix::qr_login_mode::reciprocate
+                                        ? "reciprocate"
+                                        : "new_device") +
+                        "): " + rt.last_qr_login_payload};
+    }
+    if (sub == "parse" && args.size() >= 2) {
+      const auto parsed_qr = proto::matrix::parse_msc4108_qr_payload(args[1]);
+      if (!parsed_qr)
+        return {true, "Invalid MSC4108 QR login payload."};
+      return {true, "Parsed MSC4108 QR v" + std::to_string(parsed_qr->version) + " mode=" +
+                        std::string(parsed_qr->mode == proto::matrix::qr_login_mode::reciprocate
+                                        ? "reciprocate"
+                                        : "new_device") +
+                        " rendezvous=" + parsed_qr->rendezvous_url +
+                        (parsed_qr->homeserver_url.empty()
+                             ? std::string{}
+                             : (" homeserver=" + parsed_qr->homeserver_url))};
+    }
+    return {true, rt.last_qr_login_payload.empty()
+                      ? "Usage: /login-qr generate <rendezvous_url> [homeserver] | parse <payload>"
+                      : ("Latest MSC4108 QR payload: " + rt.last_qr_login_payload)};
+  }
+
+  if (cmd == "filter") {
+    auto lower_s = [](std::string_view sv) {
+      std::string o;
+      o.reserve(sv.size());
+      for (char c : sv) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        o.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u - 'A' + 'a') : c);
+      }
+      return o;
+    };
+    if (args.empty() || args[0] == "status") {
+      if (!rt.active_timeline_filter.active())
+        return {true, "Room timeline filter: off. Use /filter <keyword|sender:@u|has:media|clear>."};
+      return {true, "Room timeline filter: active ['" + rt.active_timeline_filter.raw_expr + "']"};
+    }
+    if (args[0] == "clear" || args[0] == "off") {
+      rt.active_timeline_filter = {};
+      return {true, "Cleared room timeline filter."};
+    }
+    runtime_state::room_timeline_filter flt;
+    flt.raw_expr = parsed->args;
+    std::string kw;
+    for (const auto &tok : args) {
+      const std::string lt = lower_s(tok);
+      if (lt.starts_with("sender:")) {
+        flt.sender_substr_lower = lt.substr(7);
+      } else if (lt == "has:media") {
+        flt.require_media = true;
+      } else if (lt == "has:e2ee") {
+        flt.require_e2ee = true;
+      } else if (lt == "has:agent") {
+        flt.require_agent = true;
+      } else {
+        if (!kw.empty())
+          kw.push_back(' ');
+        kw += lt;
+      }
+    }
+    flt.keyword_lower = std::move(kw);
+    rt.active_timeline_filter = flt;
+    std::size_t matched = 0;
+    std::size_t total = 0;
+    if (const auto *tl = chat.timeline_of(room.value)) {
+      total = tl->size();
+      for (const auto &ev : *tl) {
+        bool ok = true;
+        if (flt.require_media && !ev.attachment.has_value())
+          ok = false;
+        if (flt.require_e2ee && !ev.encrypted)
+          ok = false;
+        if (flt.require_agent && ev.kind != core::message_kind::agent_response)
+          ok = false;
+        if (ok && !flt.sender_substr_lower.empty()) {
+          if (lower_s(ev.sender.value).find(flt.sender_substr_lower) == std::string::npos &&
+              lower_s(ev.sender_display_name).find(flt.sender_substr_lower) == std::string::npos) {
+            ok = false;
+          }
+        }
+        if (ok && !flt.keyword_lower.empty()) {
+          if (lower_s(ev.body).find(flt.keyword_lower) == std::string::npos &&
+              lower_s(ev.sender_display_name).find(flt.keyword_lower) == std::string::npos) {
+            ok = false;
+          }
+        }
+        if (ok)
+          ++matched;
+      }
+    }
+    return {true, "Timeline filter '" + flt.raw_expr + "': " + std::to_string(matched) + "/" +
+                      std::to_string(total) + " event(s) match."};
   }
 
   if (cmd == "history-vis") {
@@ -6550,9 +6759,36 @@ struct command_reply {
       std::vector<std::string> argv(args.begin() + 2, args.end());
       auto tools = agent::stdio_bridge::discover_mcp_tools(argv);
       const std::size_t count = tools.size();
+      const std::size_t reg = rt.register_mcp_tools_in_cordis(name, tools);
       std::erase_if(rt.mcp_servers, [&](const mcp_server_binding &b) { return b.server_name == name; });
       rt.mcp_servers.push_back({name, std::move(argv), std::move(tools)});
-      return {true, "Attached MCP server '" + name + "' (" + std::to_string(count) + " tool(s))"};
+      return {true, "Attached MCP server '" + name + "' (" + std::to_string(count) +
+                        " tool(s), Cordis registered=" + std::to_string(reg) + ")"};
+    }
+    if (args.size() >= 3 && args[0] == "ingest") {
+      const std::string &name = args[1];
+      const std::size_t pos = parsed->args.find(name);
+      const std::size_t jstart =
+          pos == std::string::npos ? std::string::npos : parsed->args.find(' ', pos + name.size());
+      const std::string raw_json =
+          jstart == std::string::npos ? std::string{} : parsed->args.substr(jstart + 1);
+      auto tools = agent::protocols::parse_mcp_tools_list_response(raw_json);
+      if (tools.empty())
+        return {true, "No MCP tools parsed from tools/list JSON payload."};
+      const std::size_t reg = rt.register_mcp_tools_in_cordis(name, tools);
+      const std::size_t count = tools.size();
+      bool updated = false;
+      for (auto &s : rt.mcp_servers) {
+        if (s.server_name == name) {
+          s.tools = tools;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated)
+        rt.mcp_servers.push_back({name, {}, std::move(tools)});
+      return {true, "Registered " + std::to_string(count) + " MCP tool(s) from '" + name +
+                        "' into Cordis plugin host (added=" + std::to_string(reg) + ")."};
     }
     if (!args.empty() && args[0] == "refresh") {
       if (rt.mcp_servers.empty())
@@ -6563,6 +6799,7 @@ struct command_reply {
         if (args.size() >= 2 && s.server_name != args[1])
           continue;
         s.tools = agent::stdio_bridge::discover_mcp_tools(s.argv);
+        (void)rt.register_mcp_tools_in_cordis(s.server_name, s.tools);
         total_tools += s.tools.size();
         ++refreshed_servers;
       }
@@ -6577,7 +6814,9 @@ struct command_reply {
         out += " " + s.server_name + "(" + std::to_string(s.tools.size()) + ")";
       return {true, out};
     }
-    return {true, "Usage: /mcp ping <exe> [args...] | /mcp attach <name> <exe> [args...] | /mcp refresh [name] | /mcp list"};
+    return {true,
+            "Usage: /mcp ping <exe> [args...] | /mcp attach <name> <exe> [args...] | /mcp ingest "
+            "<name> <tools_list_json> | /mcp refresh [name] | /mcp list"};
   }
 
   if (cmd == "lsp") {
@@ -6595,6 +6834,42 @@ struct command_reply {
       return {true, "Attached LSP 3.17 server for '" + lang + "' (" +
                         std::to_string(rt.lsp_servers.size()) + " active)"};
     }
+    if (args.size() >= 2 && args[0] == "ingest") {
+      const std::size_t sp = parsed->args.find(' ');
+      const std::string raw_json =
+          sp == std::string::npos ? std::string{} : parsed->args.substr(sp + 1);
+      const std::size_t n = rt.ingest_lsp_diagnostics_json(raw_json);
+      if (n == 0)
+        return {true, "No LSP 3.17 publishDiagnostics entries parsed."};
+      return {true, "Ingested " + std::to_string(n) + " LSP diagnostic(s) (total=" +
+                        std::to_string(rt.lsp_diagnostic_count()) + ")."};
+    }
+    if (!args.empty() && args[0] == "clear") {
+      rt.lsp_diagnostics.clear();
+      return {true, "Cleared all cached LSP 3.17 diagnostics."};
+    }
+    if (!args.empty() && args[0] == "diagnostics") {
+      const std::string filter = args.size() >= 2 ? args[1] : std::string{};
+      std::string out;
+      std::size_t shown = 0;
+      for (const auto &[uri, vec] : rt.lsp_diagnostics) {
+        if (!filter.empty() && uri.find(filter) == std::string::npos)
+          continue;
+        for (const auto &d : vec) {
+          const char *sev = (d.severity == 1) ? "E" : (d.severity == 2 ? "W" : "I");
+          out += " | " + uri + ":" + std::to_string(d.line + 1) + ":" +
+                 std::to_string(d.character + 1) + " [" + sev + "] " + d.message;
+          if (++shown >= 12u)
+            break;
+        }
+        if (shown >= 12u)
+          break;
+      }
+      if (shown == 0)
+        return {true, "LSP diagnostics: 0 matching entries."};
+      return {true, "LSP diagnostics (" + std::to_string(shown) + "/" +
+                        std::to_string(rt.lsp_diagnostic_count()) + ")" + out};
+    }
     if (!args.empty() && args[0] == "list") {
       if (rt.lsp_servers.empty())
         return {true, "No LSP servers attached. Use /lsp attach <lang> <executable> [args...]"};
@@ -6603,7 +6878,9 @@ struct command_reply {
         out += " " + s.language + "(" + (s.argv.empty() ? "?" : s.argv[0]) + ")";
       return {true, out};
     }
-    return {true, "Usage: /lsp ping <exe> [root] | /lsp attach <lang> <exe> [args...] | /lsp list"};
+    return {true,
+            "Usage: /lsp ping <exe> [root] | /lsp attach <lang> <exe> [args...] | /lsp ingest "
+            "<json> | /lsp diagnostics [file] | /lsp clear | /lsp list"};
   }
 
   if (cmd == "account") {

@@ -515,22 +515,23 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *media = pchat_ios_media_summary();
   const char *snapshots = pchat_ios_snapshots_json();
   const char *cpSnip = pchat_ios_checkpoints_snippets_json();
+  const char *lspMcp = pchat_ios_lsp_mcp_summary();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
                        usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
                        dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
                        workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
                        subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
                        media ? media : "", snapshots ? snapshots : "{}",
-                       cpSnip ? cpSnip : "{}", presets ? presets : "{}",
+                       cpSnip ? cpSnip : "{}", lspMcp ? lspMcp : "{}", presets ? presets : "{}",
                        devices ? devices : "{}", folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 1320)
-    info = [[info substringToIndex:1317] stringByAppendingString:@"..."];
+  if (info.length > 1360)
+    info = [[info substringToIndex:1357] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M78 Doctor, AI, E2EE & Ecosystem)";
+  alert.messageText = @"Workspace Hub (M40-M80 Doctor, AI, E2EE & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Quick Switch..."];
