@@ -345,6 +345,55 @@ class workspace_manager {
     return true;
   }
 
+  // Milestone 64: Named Quasi-WM workspace layout presets.
+  void save_preset(std::string name) {
+    if (name.empty())
+      return;
+    presets_.insert_or_assign(std::move(name), save_layout_json());
+  }
+
+  bool load_preset(std::string_view name) {
+    auto it = presets_.find(name);
+    if (it == presets_.end())
+      return false;
+    return load_layout_json(it->second);
+  }
+
+  bool remove_preset(std::string_view name) {
+    return presets_.erase(std::string(name)) > 0;
+  }
+
+  [[nodiscard]] const std::map<std::string, std::string, std::less<>> &presets() const noexcept {
+    return presets_;
+  }
+
+  [[nodiscard]] std::string serialize_presets_json() const {
+    core::json::object root;
+    core::json::object pmap;
+    for (const auto &[k, v] : presets_)
+      pmap.insert_or_assign(k, core::json::value(v));
+    root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(presets_.size())));
+    root.insert_or_assign("presets", core::json::value(std::move(pmap)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  std::size_t restore_presets_json(std::string_view raw) {
+    auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_object())
+      return 0;
+    presets_.clear();
+    std::size_t n = 0;
+    if (const auto *pmap = doc->find("presets"); pmap && pmap->is_object()) {
+      for (const auto &[k, v] : *pmap->as_object()) {
+        if (!k.empty() && v.is_string() && !v.as_string().empty()) {
+          presets_.insert_or_assign(k, std::string(v.as_string()));
+          ++n;
+        }
+      }
+    }
+    return n;
+  }
+
   bool close_pane(std::uint32_t target_pane_id) {
     if (!root_ || (!root_->is_split && root_->id == target_pane_id))
       return false;  // Keep at least one pane alive.
@@ -434,6 +483,7 @@ class workspace_manager {
   std::uint32_t focused_pane_ = 0;
   std::optional<std::uint32_t> maximized_pane_;
   std::vector<floating_pane> floating_;
+  std::map<std::string, std::string, std::less<>> presets_;
 
   std::unique_ptr<layout_node> make_leaf(applet_kind kind, std::string title,
                                          std::string target_ref) {

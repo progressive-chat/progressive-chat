@@ -160,6 +160,7 @@ struct cmd_agent_prompt {
   std::vector<lsp_server_binding> lsp_servers{};
   std::vector<ai_provider_config> fallback_providers{};
   std::string custom_system_prompt{};
+  std::string pinned_memory_context{};
 };
 
 struct cmd_matrix_oidc {
@@ -2842,6 +2843,8 @@ class live_worker {
     }
     if (!c.custom_system_prompt.empty())
       preamble += "\n[User Custom System Prompt]\n" + c.custom_system_prompt;
+    if (!c.pinned_memory_context.empty())
+      preamble += "\n[Pinned Hermes Memory]\n" + c.pinned_memory_context;
     auto tools = c.enable_tool_loop ? agent::wire::default_sandbox_tool_definitions()
                                     : std::vector<agent::wire::tool_definition>{};
     std::vector<mcp_server_binding> active_mcp_servers = c.mcp_servers;
@@ -3393,8 +3396,10 @@ struct runtime_state {
     s.matrix_oidc_client_id = matrix.oidc_client_id;
     s.matrix_oidc_token_endpoint = matrix.oidc_token_endpoint;
     s.matrix_since_token = matrix.since_token;
-    if (wm_mgr)
+    if (wm_mgr) {
       s.wm_layout_json = wm_mgr->save_layout_json();
+      s.wm_presets_json = wm_mgr->serialize_presets_json();
+    }
     s.active_harness = std::string(agent::harness_name(agent_cfg.profile));
     switch (proxy.kind) {
       case core::transport_proxy_kind::direct: s.proxy_mode = "direct"; break;
@@ -3488,6 +3493,8 @@ struct runtime_state {
     }
     if (wm_mgr && !s.wm_layout_json.empty())
       (void)wm_mgr->load_layout_json(s.wm_layout_json);
+    if (wm_mgr && !s.wm_presets_json.empty())
+      (void)wm_mgr->restore_presets_json(s.wm_presets_json);
     megolm.restore_inbound_keys(s.megolm_inbound_keys);
     radio.set_volume(s.radio_volume_pct);
     if (s.radio_muted && !radio.muted())
@@ -3754,6 +3761,11 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(browser.tabs().size())));
     root.insert_or_assign("wm_panes",
                           core::json::value(static_cast<std::int64_t>(wm_mgr ? wm_mgr->leaf_count() : 0u)));
+    root.insert_or_assign(
+        "wm_presets",
+        core::json::value(static_cast<std::int64_t>(wm_mgr ? wm_mgr->presets().size() : 0u)));
+    root.insert_or_assign("hermes_pinned_memories",
+                          core::json::value(static_cast<std::int64_t>(memory.pinned_entries().size())));
     root.insert_or_assign("provider", core::json::value(std::string(provider_name(provider.kind))));
     root.insert_or_assign("model", core::json::value(provider.model_id));
     root.insert_or_assign("usage_requests",
@@ -3952,6 +3964,46 @@ struct command_reply {
   std::string message;
 };
 
+// Milestone 63: Cross-platform Voyage sed substitution (`s/old/new/[gi]`) with live
+// Matrix m.replace or XMPP XEP-0308 dispatch across Desktop, iOS, macOS, Windows, Android.
+[[nodiscard]] inline command_reply try_handle_sed_substitution(
+    std::string_view text, const core::room_id &room, core::chat_store &chat, runtime_state &rt,
+    live_worker &worker) {
+  const auto sed = core::markdown::parse_sed(text);
+  if (!sed)
+    return {};
+  auto it = chat.timelines.find(room.value);
+  if (it == chat.timelines.end() || it->second.empty())
+    return {};
+  for (auto rev = it->second.rbegin(); rev != it->second.rend(); ++rev) {
+    if (!rev->outgoing || rev->kind == core::message_kind::redacted)
+      continue;
+    if (auto updated = core::markdown::apply_sed(rev->body, *sed)) {
+      rev->edit_history.push_back({rev->id, rev->body, rev->origin_server_ts});
+      rev->body = std::move(*updated);
+      if (auto *rs = chat.find_room(room.value)) {
+        rs->last_preview = rev->body;
+        if (rs->protocol == core::protocol_kind::xmpp && worker.xmpp_live_connected()) {
+          const std::string mtype = (rs->kind == core::room_kind::xmpp_muc) ? "groupchat" : "chat";
+          const std::string st = proto::xmpp::build_correction_stanza(
+              rs->name, "sed-" + std::to_string(rt.current_round++), rev->id.value, rev->body,
+              mtype);
+          worker.enqueue(cmd_xmpp_raw_send{room, st});
+        }
+      }
+      if (rt.matrix.connected && rev->id.value.starts_with('$') &&
+          !rev->id.value.starts_with("$local-") && !rev->id.value.starts_with("$sys-") &&
+          !rev->id.value.starts_with("$init-") && !rev->id.value.starts_with("$ios-")) {
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::send_edit, rt.matrix,
+                                          rev->id.value, rev->body, false, rt.proxy});
+      }
+      return {true, "Edited " + rev->id.value + " via sed -> " + rev->body};
+    }
+    break;
+  }
+  return {};
+}
+
 // Process incoming remote Matrix SAS v1 to_device events from /sync or Sliding Sync.
 [[nodiscard]] inline std::vector<std::string> handle_incoming_sas_events(
     std::span<const proto::matrix::incoming_sas_event> sas_events, const core::room_id &reply_room,
@@ -4097,11 +4149,11 @@ struct command_reply {
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|refresh|list | /lsp ping|attach|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /run <exe> [args] | "
-            "/join <room> | /leave | /create <name> [public] | /dm <@user> [plain] | /members | /typing [on|off] | /read [private] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
+            "/join <room> | /go <query> | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /members | /typing [on|off] | /read [private] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
-            "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip | /devtools | /plugins | "
-            "/memory save|recall | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | "
+            "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip|preset | /devtools | /plugins | "
+            "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /redact <ev_id> [reason] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
@@ -4261,6 +4313,88 @@ struct command_reply {
     worker.enqueue(
         cmd_matrix_room_op{room, matrix_room_op_kind::join_room, rt.matrix, args[0], {}, false, rt.proxy});
     return {true, "Joining Matrix room " + args[0] + "..."};
+  }
+
+  if (cmd == "go") {
+    if (args.empty())
+      return {true, "Usage: /go <room_name_alias_or_id>"};
+    std::string needle = parsed->args;
+    for (char &ch : needle)
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    core::room_summary *best = nullptr;
+    int best_score = 0;
+    for (auto &r : chat.rooms) {
+      auto low = [](std::string_view sv) {
+        std::string o(sv);
+        for (char &c : o)
+          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return o;
+      };
+      const std::string rn = low(r.name);
+      const std::string ra = low(r.canonical_alias);
+      const std::string ri = low(r.id.value);
+      const std::string rb = low(core::protocol_badge(r.protocol));
+      int score = 0;
+      if (rn == needle || ra == needle || ri == needle)
+        score = 100;
+      else if (rn.starts_with(needle) || ra.starts_with(needle) || ri.starts_with(needle))
+        score = 60;
+      else if (rn.find(needle) != std::string::npos || ra.find(needle) != std::string::npos ||
+               ri.find(needle) != std::string::npos || rb == needle)
+        score = 30;
+      if (score > best_score) {
+        best_score = score;
+        best = &r;
+      }
+    }
+    if (!best)
+      return {true, "No room matched '" + parsed->args + "'."};
+    chat.active_room = best->id;
+    const bool had_unread = (best->unread_count > 0 || best->highlight_count > 0);
+    best->unread_count = 0;
+    best->highlight_count = 0;
+    if (had_unread && rt.matrix.connected && best->protocol == core::protocol_kind::matrix) {
+      if (const auto *tl = chat.timeline_of(best->id.value); tl && !tl->empty()) {
+        const std::string &eid = tl->back().id.value;
+        if (eid.starts_with('$') && !eid.starts_with("$local-") && !eid.starts_with("$sys-") &&
+            !eid.starts_with("$init-") && !eid.starts_with("$ios-")) {
+          worker.enqueue(cmd_matrix_room_op{best->id, matrix_room_op_kind::send_read_receipt,
+                                            rt.matrix, eid, "silent", true, rt.proxy});
+        }
+      }
+    }
+    return {true, "Switched to [" + std::string(core::protocol_badge(best->protocol)) + "] " +
+                      best->name + " (" + best->id.value + ")"};
+  }
+
+  if (cmd == "link") {
+    if (args.size() >= 2 && args[0] == "parse") {
+      const auto parsed_link = proto::matrix::parse_matrix_to_permalink(args[1]);
+      if (!parsed_link.valid)
+        return {true, "Invalid matrix.to permalink: " + args[1]};
+      std::string out = "Permalink -> target=" + parsed_link.room_id_or_alias;
+      if (!parsed_link.event_id.empty())
+        out += " event=" + parsed_link.event_id;
+      if (!parsed_link.via.empty())
+        out += " via=" + parsed_link.via.front();
+      return {true, out};
+    }
+    const auto *rs = chat.find_room(room.value);
+    const std::string target =
+        (rs && !rs->canonical_alias.empty()) ? rs->canonical_alias : room.value;
+    std::string eid;
+    if (!args.empty()) {
+      if (args[0] == "last") {
+        if (const auto *tl = chat.timeline_of(room.value); tl && !tl->empty())
+          eid = tl->back().id.value;
+      } else {
+        eid = args[0];
+      }
+    }
+    std::string via;
+    if (const auto colon = target.find(':'); colon != std::string::npos)
+      via = target.substr(colon + 1);
+    return {true, "Permalink: " + proto::matrix::build_matrix_to_permalink(target, eid, via)};
   }
 
   if (cmd == "leave") {
@@ -5281,7 +5415,8 @@ struct command_reply {
         worker.enqueue(cmd_agent_prompt{
             room, rid, rt.provider, rt.agent_cfg, std::move(turns), rt.proxy,
             rt.executor.workspace(), true, false, rt.mcp_servers, rt.lsp_servers,
-            rt.build_failover_providers(), rt.custom_system_prompt});
+            rt.build_failover_providers(), rt.custom_system_prompt,
+            rt.memory.format_pinned_context()});
         return {true, "Dispatched project action '" + act->name + "' to " +
                           std::string(provider_name(rt.provider.kind)) + "."};
       }
@@ -5347,7 +5482,8 @@ struct command_reply {
         worker.enqueue(cmd_agent_prompt{
             room, rid, rt.provider, rt.agent_cfg, std::move(turns), rt.proxy,
             rt.executor.workspace(), true, false, rt.mcp_servers, rt.lsp_servers,
-            rt.build_failover_providers(), rt.custom_system_prompt});
+            rt.build_failover_providers(), rt.custom_system_prompt,
+            rt.memory.format_pinned_context()});
         return {true, "Dispatched prompt template '" + args[1] + "' -> " + *rendered};
       }
       return {true, "Rendered template '" + args[1] + "': " + *rendered};
@@ -5518,7 +5654,8 @@ struct command_reply {
     worker.enqueue(cmd_agent_prompt{
         room, rid, rt.provider, rt.agent_cfg, std::move(turns), rt.proxy,
         rt.executor.workspace(), true, false, rt.mcp_servers, rt.lsp_servers,
-        rt.build_failover_providers(), rt.custom_system_prompt});
+        rt.build_failover_providers(), rt.custom_system_prompt,
+        rt.memory.format_pinned_context()});
     return {true, "Retrying last agent prompt via " +
                       std::string(provider_name(rt.provider.kind)) + " (" + rt.provider.model_id +
                       ")..."};
@@ -6901,6 +7038,32 @@ struct command_reply {
       (void)wm_mgr->toggle_floating_visible(fid);
       return {true, "Toggled floating PiP pane #" + std::to_string(fid)};
     }
+    if (sub == "preset") {
+      const std::string act = args.size() >= 2 ? args[1] : "list";
+      if (act == "save" && args.size() >= 3) {
+        wm_mgr->save_preset(args[2]);
+        return {true, "Saved Quasi-WM layout preset '" + args[2] + "' (leaves=" +
+                          std::to_string(wm_mgr->leaf_count()) + ", total=" +
+                          std::to_string(wm_mgr->presets().size()) + ")"};
+      }
+      if (act == "load" && args.size() >= 3) {
+        const bool ok = wm_mgr->load_preset(args[2]);
+        return {true, ok ? ("Loaded Quasi-WM preset '" + args[2] + "' (leaves=" +
+                            std::to_string(wm_mgr->leaf_count()) + ")")
+                         : ("Quasi-WM preset not found: " + args[2])};
+      }
+      if ((act == "delete" || act == "remove") && args.size() >= 3) {
+        const bool ok = wm_mgr->remove_preset(args[2]);
+        return {true, ok ? ("Deleted Quasi-WM preset '" + args[2] + "'")
+                         : ("Quasi-WM preset not found: " + args[2])};
+      }
+      if (wm_mgr->presets().empty())
+        return {true, "Quasi-WM presets: 0 saved (use /wm preset save <name>)."};
+      std::string out = "Quasi-WM presets (" + std::to_string(wm_mgr->presets().size()) + "):";
+      for (const auto &[k, _] : wm_mgr->presets())
+        out += " " + k;
+      return {true, out};
+    }
     const std::string saved = wm_mgr->save_layout_json();
     return {true, "Quasi-WM layout serialized (" + std::to_string(saved.size()) +
                       " bytes, leaves=" + std::to_string(wm_mgr->leaf_count()) + ")"};
@@ -6958,6 +7121,37 @@ struct command_reply {
       rt.memory.upsert("workspace", args[1], val, 0);
       return {true, "Hermes memory saved: " + args[1] + " (total=" +
                         std::to_string(rt.memory.memory_count()) + ")"};
+    }
+    if (args.size() >= 2 && (args[0] == "pin" || args[0] == "unpin")) {
+      const bool pin_state = (args[0] == "pin");
+      const bool ok = rt.memory.set_pinned(args[1], pin_state);
+      return {true, ok ? (std::string(pin_state ? "Pinned" : "Unpinned") + " Hermes memory '" +
+                          args[1] + "' (pinned=" +
+                          std::to_string(rt.memory.pinned_entries().size()) + ")")
+                       : ("Hermes memory key not found: " + args[1])};
+    }
+    if (args.size() >= 2 && (args[0] == "delete" || args[0] == "remove")) {
+      const bool ok = rt.memory.remove(args[1]);
+      return {true, ok ? ("Deleted Hermes memory '" + args[1] + "'")
+                       : ("Hermes memory key not found: " + args[1])};
+    }
+    if (!args.empty() && args[0] == "export") {
+      const std::string md = rt.memory.export_markdown();
+      if (args.size() >= 2) {
+        const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+        if (!resolved)
+          return {true, "Memory export path escapes workspace sandbox."};
+        std::error_code ec;
+        if (resolved->has_parent_path())
+          std::filesystem::create_directories(resolved->parent_path(), ec);
+        std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+        if (!ofs)
+          return {true, "Failed writing Hermes memory export to " + resolved->string()};
+        ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
+        return {true, "Exported Hermes memory (" + std::to_string(md.size()) + " bytes) to " +
+                          resolved->string()};
+      }
+      return {true, md.size() > 320u ? (md.substr(0, 317u) + "...") : md};
     }
     const std::string q = args.size() >= 2 && args[0] == "recall" ? args[1] : "";
     const auto hits = rt.memory.recall(q, 5);

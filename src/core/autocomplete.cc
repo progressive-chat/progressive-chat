@@ -47,6 +47,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/login", "/login <homeserver> <user> <pass>"},
     {"/sync", "Trigger immediate Matrix /sync"},
     {"/join", "/join <room_id_or_alias>"},
+    {"/go", "/go <room_name_or_alias> (fuzzy quick room switcher)"},
+    {"/link", "/link [event_id] | parse <matrix.to_url>"},
     {"/leave", "Leave active Matrix room"},
     {"/dm", "/dm <@user:server> [plain]"},
     {"/members", "List joined room members"},

@@ -312,6 +312,53 @@ class hermes_memory_store {
   [[nodiscard]] const std::vector<memory_entry> &entries() const noexcept { return entries_; }
   [[nodiscard]] const std::vector<skill_descriptor> &skills() const noexcept { return skills_; }
 
+  bool set_pinned(std::string_view key, bool pinned) {
+    for (auto &m : entries_) {
+      if (m.key == key) {
+        m.pinned = pinned;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool remove(std::string_view key) {
+    const auto old = entries_.size();
+    std::erase_if(entries_, [&](const memory_entry &m) { return m.key == key; });
+    return entries_.size() < old;
+  }
+
+  [[nodiscard]] std::vector<const memory_entry *> pinned_entries() const {
+    std::vector<const memory_entry *> out;
+    for (const auto &m : entries_)
+      if (m.pinned)
+        out.push_back(&m);
+    return out;
+  }
+
+  [[nodiscard]] std::string format_pinned_context(std::size_t max_bytes = 2048) const {
+    std::string out;
+    for (const auto &m : entries_) {
+      if (!m.pinned)
+        continue;
+      const std::string line = "- [" + m.scope + "] " + m.key + ": " + m.content + "\n";
+      if (out.size() + line.size() > max_bytes)
+        break;
+      out += line;
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::string export_markdown() const {
+    std::string out = "# Hermes Persistent Memory (" + std::to_string(entries_.size()) +
+                      " entries)\n\n";
+    for (const auto &m : entries_) {
+      out += "- " + std::string(m.pinned ? "[PINNED] " : "") + "**" + m.key + "** (`" + m.scope +
+             "`): " + m.content + "\n";
+    }
+    return out;
+  }
+
   [[nodiscard]] std::string serialize_json() const {
     json::object root;
     root.insert_or_assign("next_id", json::value(static_cast<std::int64_t>(next_id_)));
@@ -324,6 +371,7 @@ class hermes_memory_store {
       o.insert_or_assign("content", json::value(m.content));
       o.insert_or_assign("updated_at", json::value(m.updated_at));
       o.insert_or_assign("recall_count", json::value(static_cast<std::int64_t>(m.recall_count)));
+      o.insert_or_assign("pinned", json::value(m.pinned));
       earr.emplace_back(std::move(o));
     }
     root.insert_or_assign("entries", json::value(std::move(earr)));
@@ -360,6 +408,7 @@ class hermes_memory_store {
         m.content = std::string(v.string_at("content", ""));
         m.updated_at = v.int_at("updated_at", 0);
         m.recall_count = static_cast<std::uint32_t>(std::max<std::int64_t>(0, v.int_at("recall_count", 0)));
+        m.pinned = v.bool_at("pinned", false);
         if (!m.key.empty()) {
           if (m.id.empty())
             m.id = "mem-" + std::to_string(next_id_++);
