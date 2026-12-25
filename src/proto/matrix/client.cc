@@ -4964,7 +4964,7 @@ enum class qr_login_mode : std::uint8_t {
   reciprocate = 0x04,
 };
 
-struct qr_login_payload {
+struct msc4108_qr_payload {
   std::uint8_t version = 0x02;
   qr_login_mode mode = qr_login_mode::new_device;
   crypto::key32 public_key{};
@@ -4972,7 +4972,7 @@ struct qr_login_payload {
   std::string homeserver_url;
 };
 
-[[nodiscard]] inline std::string encode_msc4108_qr_payload(const qr_login_payload &p) {
+[[nodiscard]] inline std::string encode_msc4108_qr_payload(const msc4108_qr_payload &p) {
   crypto::byte_vec wire;
   wire.reserve(6 + 1 + 1 + 32 + 2 + p.rendezvous_url.size() + 2 + p.homeserver_url.size());
   wire.insert(wire.end(), {'M', 'A', 'T', 'R', 'I', 'X'});
@@ -4992,7 +4992,7 @@ struct qr_login_payload {
   return "matrix-qr://" + crypto::base64url_encode(wire);
 }
 
-[[nodiscard]] inline std::optional<qr_login_payload> parse_msc4108_qr_payload(
+[[nodiscard]] inline std::optional<msc4108_qr_payload> parse_msc4108_qr_payload(
     std::string_view raw) {
   std::string_view b64 = raw;
   if (b64.starts_with("matrix-qr://"))
@@ -5011,7 +5011,7 @@ struct qr_login_payload {
       b[7] != static_cast<std::uint8_t>(qr_login_mode::reciprocate)) {
     return std::nullopt;
   }
-  qr_login_payload out;
+  msc4108_qr_payload out;
   out.version = b[6];
   out.mode = static_cast<qr_login_mode>(b[7]);
   std::copy_n(b.begin() + 8, 32, out.public_key.begin());
@@ -5033,10 +5033,10 @@ struct qr_login_payload {
   return out;
 }
 
-[[nodiscard]] inline qr_login_payload create_msc4108_qr_session(
+[[nodiscard]] inline msc4108_qr_payload create_msc4108_qr_session(
     std::string_view rendezvous_url, std::string_view homeserver_url = {}) {
   const auto kp = crypto::generate_x25519_keypair();
-  qr_login_payload p;
+  msc4108_qr_payload p;
   p.version = 0x02;
   p.mode = homeserver_url.empty() ? qr_login_mode::new_device : qr_login_mode::reciprocate;
   p.public_key = kp.public_key;
