@@ -1761,7 +1761,8 @@ const char *pchat_ios_rebuild_code_index(void) {
 
 const char *pchat_ios_e2ee_audit_json(void) {
   auto &e = eng();
-  const auto a = e.rt.evaluate_e2ee_audit(e.store, e.store.active_room);
+  const auto a =
+      e.rt.evaluate_e2ee_audit(e.store, e.store.active_room.value_or(core::room_id{}));
   core::json::object root;
   root.insert_or_assign("grade", core::json::value(a.grade));
   root.insert_or_assign("score", core::json::value(static_cast<std::int64_t>(a.score)));
