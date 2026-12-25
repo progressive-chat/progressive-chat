@@ -504,6 +504,8 @@ enum class matrix_room_op_kind : std::uint8_t {
   put_room_widget = 72,
   delete_room_widget = 73,
   fetch_room_summary = 74,
+  report_event = 75,
+  fetch_turn_server = 76,
 };
 
 struct cmd_matrix_room_op {
@@ -550,6 +552,7 @@ struct ev_notice {
   std::string space_hierarchy_parent{};
   std::vector<proto::matrix::room_widget> synced_widgets{};
   std::string synced_widgets_room{};
+  std::optional<proto::matrix::turn_server_info> turn_server{};
 };
 
 struct ev_matrix_logged_in {
@@ -1401,6 +1404,16 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::fetch_room_summary) {
       req = proto::matrix::build_msc3266_room_summary_request(
           c.session.homeserver, c.session.access_token, c.arg1);
+    } else if (c.op == matrix_room_op_kind::report_event) {
+      std::int32_t score = -100;
+      if (!c.extra_args.empty()) {
+        (void)std::from_chars(c.extra_args.front().data(),
+                              c.extra_args.front().data() + c.extra_args.front().size(), score);
+      }
+      req = proto::matrix::build_report_event_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, score, c.arg2);
+    } else if (c.op == matrix_room_op_kind::fetch_turn_server) {
+      req = proto::matrix::build_turn_server_request(c.session.homeserver, c.session.access_token);
     }
 
     const net::http_response resp =
@@ -1744,6 +1757,28 @@ class live_worker {
                           (sum->world_readable ? ", world_readable" : "") +
                           (sum->topic.empty() ? std::string{} : (" | Topic: " + sum->topic));
         push_event(ev_notice{c.reply_room, std::move(out), false});
+      }
+    } else if (c.op == matrix_room_op_kind::report_event) {
+      const std::string sc = c.extra_args.empty() ? "-100" : c.extra_args.front();
+      push_event(ev_notice{c.reply_room,
+                           "Reported Matrix event " + c.arg1 + " (score=" + sc + ")" +
+                               (c.arg2.empty() ? std::string{} : (": " + c.arg2)),
+                           false});
+    } else if (c.op == matrix_room_op_kind::fetch_turn_server) {
+      const auto info = proto::matrix::parse_turn_server_response(resp.body);
+      if (!info) {
+        push_event(ev_notice{c.reply_room, "Invalid Matrix VoIP TURN server response.", true});
+      } else {
+        std::string out = "Matrix VoIP TURN Server: " + std::to_string(info->uris.size()) +
+                          " URI(s), ttl=" + std::to_string(info->ttl) + "s, auth=" +
+                          (!info->username.empty() && !info->password.empty() ? "hmac-set" : "none");
+        for (std::size_t i = 0; i < info->uris.size() && i < 4u; ++i)
+          out += " | " + info->uris[i];
+        ev_notice ev;
+        ev.room = c.reply_room;
+        ev.text = std::move(out);
+        ev.turn_server = *info;
+        push_event(std::move(ev));
       }
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
@@ -3669,6 +3704,9 @@ struct runtime_state {
   std::size_t bidi_spoofs_neutralized = 0;
   std::map<std::string, std::vector<proto::matrix::room_widget>, std::less<>> room_widgets{};
   agent::model_routing_policy model_routing{};
+  agent::agent_task_board tasks{};
+  std::optional<proto::matrix::turn_server_info> cached_turn_server{};
+  std::size_t reported_events_count = 0;
 
   [[nodiscard]] std::string effective_agent_model() const {
     return model_routing.resolve_model(agent_cfg.mode, provider.model_id);
@@ -4013,6 +4051,7 @@ struct runtime_state {
     s.strip_media_exif = strip_media_exif;
     s.read_receipt_mode = read_receipt_mode;
     s.model_routing_json = model_routing.serialize_json();
+    s.agent_tasks_json = tasks.serialize_json();
     return s;
   }
 
@@ -4115,6 +4154,8 @@ struct runtime_state {
     }
     if (!s.model_routing_json.empty())
       (void)model_routing.restore_json(s.model_routing_json);
+    if (!s.agent_tasks_json.empty())
+      (void)tasks.restore_json(s.agent_tasks_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -4366,6 +4407,17 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(total_room_widgets())));
     root.insert_or_assign("audit_log_entries",
                           core::json::value(static_cast<std::int64_t>(agent_log.size())));
+    root.insert_or_assign("tasks_total",
+                          core::json::value(static_cast<std::int64_t>(tasks.size())));
+    root.insert_or_assign(
+        "tasks_done",
+        core::json::value(static_cast<std::int64_t>(tasks.count_status(agent::agent_task_status::done))));
+    root.insert_or_assign("reported_events",
+                          core::json::value(static_cast<std::int64_t>(reported_events_count)));
+    root.insert_or_assign(
+        "turn_uris",
+        core::json::value(static_cast<std::int64_t>(
+            cached_turn_server ? cached_turn_server->uris.size() : 0u)));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4778,7 +4830,7 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -4789,7 +4841,7 @@ struct command_reply {
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /widget list|add|remove|open | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -7822,6 +7874,164 @@ struct command_reply {
     worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_room_summary, rt.matrix,
                                       args[0], {}, false, rt.proxy});
     return {true, "Fetching MSC3266 room preview for " + args[0] + "..."};
+  }
+
+  if (cmd == "report") {
+    if (args.size() < 2)
+      return {true, "Usage: /report <event_id> <score -100..0> [reason...]"};
+    std::int32_t score = -100;
+    auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), score);
+    if (ec != std::errc{})
+      return {true, "Invalid report score (expected integer -100..0): " + args[1]};
+    score = std::clamp<std::int32_t>(score, -100, 0);
+    std::string reason;
+    for (std::size_t i = 2; i < args.size(); ++i) {
+      if (i > 2)
+        reason.push_back(' ');
+      reason += args[i];
+    }
+    ++rt.reported_events_count;
+    if (!rt.matrix.connected) {
+      return {true, "Recorded local abuse report for " + args[0] + " (score=" +
+                        std::to_string(score) + ")" +
+                        (reason.empty() ? std::string{} : (": " + reason))};
+    }
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::report_event, rt.matrix, args[0],
+                                      reason, false, rt.proxy, {}, {std::to_string(score)}});
+    return {true, "Submitting Matrix content report for " + args[0] + " (score=" +
+                      std::to_string(score) + ")..."};
+  }
+
+  if (cmd == "promote" || cmd == "demote") {
+    if (args.empty())
+      return {true, cmd == "promote" ? "Usage: /promote <@user:server> [mod|admin|<level>]"
+                                     : "Usage: /demote <@user:server>"};
+    core::power_levels pl;
+    if (auto *rs = chat.find_room(room.value))
+      pl = rs->powers;
+    std::int32_t lvl = pl.users_default;
+    if (cmd == "promote") {
+      lvl = 50;
+      if (args.size() >= 2) {
+        if (args[1] == "admin") {
+          lvl = 100;
+        } else if (args[1] == "mod" || args[1] == "moderator") {
+          lvl = 50;
+        } else {
+          auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), lvl);
+          if (ec != std::errc{})
+            return {true, "Invalid power level: " + args[1]};
+        }
+      }
+    }
+    pl.users.insert_or_assign(args[0], lvl);
+    if (auto *rs = chat.find_room(room.value))
+      rs->powers = pl;
+    if (!rt.matrix.connected) {
+      return {true, (cmd == "promote" ? "Promoted " : "Demoted ") + args[0] + " locally to PL " +
+                        std::to_string(lvl)};
+    }
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_power_level, rt.matrix,
+                                      args[0], {}, false, rt.proxy, std::move(pl)});
+    return {true, (cmd == "promote" ? "Promoting " : "Demoting ") + args[0] + " to PL " +
+                      std::to_string(lvl) + " (m.room.power_levels)..."};
+  }
+
+  if (cmd == "turn-info") {
+    if (rt.matrix.connected) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_turn_server, rt.matrix, {},
+                                        {}, false, rt.proxy});
+      return {true, "Querying Matrix VoIP TURN server (/voip/turnServer)..."};
+    }
+    if (rt.cached_turn_server && rt.cached_turn_server->has_turn()) {
+      std::string out = "Cached Matrix VoIP TURN (" +
+                        std::to_string(rt.cached_turn_server->uris.size()) + " URI(s), ttl=" +
+                        std::to_string(rt.cached_turn_server->ttl) + "s):";
+      for (const auto &u : rt.cached_turn_server->uris)
+        out += " | " + u;
+      return {true, std::move(out)};
+    }
+    return {true, "No cached TURN server (run /login + /turn-info to query /voip/turnServer)."};
+  }
+
+  if (cmd == "task") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "add") {
+      if (args.size() < 2)
+        return {true, "Usage: /task add <title...> [@owner]"};
+      std::string owner;
+      std::size_t end_idx = args.size();
+      if (args.size() >= 3 && args.back().size() > 1u && args.back().front() == '@') {
+        owner = args.back().substr(1);
+        --end_idx;
+      }
+      std::string title;
+      for (std::size_t i = 1; i < end_idx; ++i) {
+        if (i > 1)
+          title.push_back(' ');
+        title += args[i];
+      }
+      const std::uint32_t tid = rt.tasks.add(title, owner);
+      return {true, "Added task #" + std::to_string(tid) + ": " + title +
+                        (owner.empty() ? std::string{} : (" [@" + owner + "]"))};
+    }
+    if (sub == "start" || sub == "done" || sub == "fail" || sub == "pending" || sub == "remove") {
+      if (args.size() < 2)
+        return {true, "Usage: /task " + sub + " <task_id>"};
+      std::uint32_t tid = 0;
+      auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), tid);
+      if (ec != std::errc{} || tid == 0)
+        return {true, "Invalid task id: " + args[1]};
+      if (sub == "remove") {
+        return {true, rt.tasks.remove(tid) ? ("Removed task #" + std::to_string(tid))
+                                           : ("Task not found: #" + std::to_string(tid))};
+      }
+      const auto st = agent::parse_agent_task_status(sub);
+      if (!st || !rt.tasks.set_status(tid, *st))
+        return {true, "Task not found: #" + std::to_string(tid)};
+      return {true, "Task #" + std::to_string(tid) + " -> " +
+                        std::string(agent::agent_task_status_name(*st))};
+    }
+    if (sub == "clear") {
+      rt.tasks.clear();
+      return {true, "Cleared all agent tasks."};
+    }
+    if (rt.tasks.size() == 0)
+      return {true, "Agent Task Board: empty. Use /task add <title...> [@owner]."};
+    std::string out =
+        "Agent Task Board (" + std::to_string(rt.tasks.size()) + " total, " +
+        std::to_string(rt.tasks.count_status(agent::agent_task_status::done)) + " done):";
+    for (const auto &t : rt.tasks.items()) {
+      out += " | #" + std::to_string(t.id) + " [" +
+             std::string(agent::agent_task_status_name(t.status)) + "] " + t.title +
+             (t.owner.empty() ? std::string{} : (" (@" + t.owner + ")"));
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "lint-prompt") {
+    if (args.empty())
+      return {true, "Usage: /lint-prompt <text...> (scan for leaked secrets, bidi & est. cost)"};
+    const auto rep = agent::lint_prompt_text(parsed->args);
+    const std::string active_m = rt.effective_agent_model();
+    agent::client::token_usage_ledger probe;
+    probe.record(rep.est_tokens, 0, 0);
+    const double cost = probe.estimated_cost_usd(active_m);
+    const std::uint64_t micro = static_cast<std::uint64_t>(std::max(0.0, cost) * 10000.0 + 0.5);
+    std::string frac = std::to_string(micro % 10000u);
+    while (frac.size() < 4u)
+      frac.insert(frac.begin(), '0');
+    std::string out = std::string("Prompt Lint [") + (rep.safe ? "SAFE" : "BLOCKED_RISK") +
+                      ", ~" + std::to_string(rep.est_tokens) + " tok, $" +
+                      std::to_string(micro / 10000u) + "." + frac + " on " + active_m + "]";
+    if (rep.findings.empty()) {
+      out += ": clean (0 secrets, 0 bidi overrides)";
+    } else {
+      out += ":";
+      for (const auto &f : rep.findings)
+        out += " | [" + f.severity + ":" + f.kind + "] " + f.detail;
+    }
+    return {true, std::move(out)};
   }
 
   if (cmd == "audit-export") {

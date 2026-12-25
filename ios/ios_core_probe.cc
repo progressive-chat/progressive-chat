@@ -110,6 +110,8 @@ struct ios_engine {
   std::string security_posture_json_cache;
   std::string routing_cost_json_cache;
   std::string routing_action_cache;
+  std::string tasks_json_cache;
+  std::string tasks_action_cache;
 
   void init() {
     if (initialized)
@@ -241,6 +243,9 @@ struct ios_engine {
                 }
                 if (!n.synced_widgets_room.empty()) {
                   rt.room_widgets.insert_or_assign(n.synced_widgets_room, n.synced_widgets);
+                }
+                if (n.turn_server) {
+                  rt.cached_turn_server = *n.turn_server;
                 }
                 append_notice(n.room, n.text);
               },
@@ -1665,6 +1670,50 @@ const char *pchat_ios_cycle_routing_strategy(void) {
   e.routing_action_cache = "Model routing -> '" + e.rt.model_routing.strategy + "' (active=" +
                            e.rt.effective_agent_model() + ")";
   return e.routing_action_cache.c_str();
+}
+
+const char *pchat_ios_tasks_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("total",
+                        core::json::value(static_cast<std::int64_t>(e.rt.tasks.size())));
+  root.insert_or_assign(
+      "done", core::json::value(static_cast<std::int64_t>(
+                  e.rt.tasks.count_status(agent::agent_task_status::done))));
+  root.insert_or_assign(
+      "in_progress", core::json::value(static_cast<std::int64_t>(
+                         e.rt.tasks.count_status(agent::agent_task_status::in_progress))));
+  root.insert_or_assign(
+      "turn_uris",
+      core::json::value(static_cast<std::int64_t>(
+          e.rt.cached_turn_server ? e.rt.cached_turn_server->uris.size() : 0u)));
+  root.insert_or_assign("reported_events",
+                        core::json::value(static_cast<std::int64_t>(e.rt.reported_events_count)));
+  e.tasks_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.tasks_json_cache.c_str();
+}
+
+const char *pchat_ios_add_task(const char *title) {
+  auto &e = eng();
+  if (!title || !*title) {
+    e.tasks_action_cache = "Task title required.";
+    return e.tasks_action_cache.c_str();
+  }
+  const std::uint32_t id = e.rt.tasks.add(std::string(title));
+  e.tasks_action_cache = "Added task #" + std::to_string(id) + ": " + std::string(title);
+  return e.tasks_action_cache.c_str();
+}
+
+const char *pchat_ios_toggle_task(unsigned int task_id) {
+  auto &e = eng();
+  if (!e.rt.tasks.toggle_done(static_cast<std::uint32_t>(task_id))) {
+    e.tasks_action_cache = "Task not found: #" + std::to_string(task_id);
+  } else {
+    e.tasks_action_cache = "Toggled task #" + std::to_string(task_id) + " (done=" +
+                           std::to_string(e.rt.tasks.count_status(agent::agent_task_status::done)) +
+                           "/" + std::to_string(e.rt.tasks.size()) + ")";
+  }
+  return e.tasks_action_cache.c_str();
 }
 
 }  // extern "C"

@@ -405,4 +405,229 @@ struct model_routing_policy {
   }
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 92: Persistent Multi-Step Agentic Task Board (Vault v4) &
+//               Pre-Send Prompt Secret / Bidi Security Linter
+// ---------------------------------------------------------------------------
+
+enum class agent_task_status : std::uint8_t {
+  pending = 0,
+  in_progress = 1,
+  done = 2,
+  failed = 3,
+};
+
+[[nodiscard]] constexpr std::string_view agent_task_status_name(agent_task_status s) noexcept {
+  switch (s) {
+    case agent_task_status::pending:
+      return "pending";
+    case agent_task_status::in_progress:
+      return "in_progress";
+    case agent_task_status::done:
+      return "done";
+    case agent_task_status::failed:
+      return "failed";
+  }
+  return "pending";
+}
+
+[[nodiscard]] inline std::optional<agent_task_status> parse_agent_task_status(
+    std::string_view s) noexcept {
+  if (s == "pending" || s == "todo")
+    return agent_task_status::pending;
+  if (s == "in_progress" || s == "start" || s == "active")
+    return agent_task_status::in_progress;
+  if (s == "done" || s == "completed" || s == "ok")
+    return agent_task_status::done;
+  if (s == "failed" || s == "fail" || s == "error")
+    return agent_task_status::failed;
+  return std::nullopt;
+}
+
+struct agent_task_item {
+  std::uint32_t id = 0;
+  std::string title;
+  agent_task_status status = agent_task_status::pending;
+  std::string owner;
+};
+
+class agent_task_board {
+ public:
+  std::uint32_t add(std::string title, std::string owner = {}) {
+    const std::uint32_t id = next_id_++;
+    items_.push_back({id, std::move(title), agent_task_status::pending, std::move(owner)});
+    return id;
+  }
+
+  bool set_status(std::uint32_t id, agent_task_status st) noexcept {
+    for (auto &it : items_) {
+      if (it.id == id) {
+        it.status = st;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool toggle_done(std::uint32_t id) noexcept {
+    for (auto &it : items_) {
+      if (it.id == id) {
+        it.status = (it.status == agent_task_status::done) ? agent_task_status::pending
+                                                           : agent_task_status::done;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool remove(std::uint32_t id) {
+    const auto old = items_.size();
+    std::erase_if(items_, [&](const agent_task_item &t) { return t.id == id; });
+    return items_.size() < old;
+  }
+
+  void clear() { items_.clear(); }
+
+  [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+  [[nodiscard]] const std::vector<agent_task_item> &items() const noexcept { return items_; }
+
+  [[nodiscard]] std::size_t count_status(agent_task_status st) const noexcept {
+    std::size_t n = 0;
+    for (const auto &it : items_)
+      if (it.status == st)
+        ++n;
+    return n;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::array arr;
+    for (const auto &it : items_) {
+      core::json::object o;
+      o.insert_or_assign("id", core::json::value(static_cast<std::int64_t>(it.id)));
+      o.insert_or_assign("title", core::json::value(it.title));
+      o.insert_or_assign("status", core::json::value(std::string(agent_task_status_name(it.status))));
+      if (!it.owner.empty())
+        o.insert_or_assign("owner", core::json::value(it.owner));
+      arr.emplace_back(std::move(o));
+    }
+    return core::json::dump_canonical(core::json::value(std::move(arr)));
+  }
+
+  std::size_t restore_json(std::string_view raw) {
+    const auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_array())
+      return 0;
+    items_.clear();
+    next_id_ = 1;
+    for (const auto &v : *doc->as_array()) {
+      if (!v.is_object())
+        continue;
+      agent_task_item it;
+      it.id = static_cast<std::uint32_t>(std::max<std::int64_t>(1, v.int_at("id", next_id_)));
+      it.title = std::string(v.string_at("title", ""));
+      if (it.title.empty())
+        continue;
+      if (const auto st = parse_agent_task_status(v.string_at("status", "pending")))
+        it.status = *st;
+      it.owner = std::string(v.string_at("owner", ""));
+      next_id_ = std::max(next_id_, it.id + 1u);
+      items_.push_back(std::move(it));
+    }
+    return items_.size();
+  }
+
+ private:
+  std::vector<agent_task_item> items_;
+  std::uint32_t next_id_ = 1;
+};
+
+struct prompt_lint_finding {
+  std::string severity;  // "HIGH" or "WARN"
+  std::string kind;
+  std::string detail;
+};
+
+struct prompt_lint_report {
+  bool safe = true;
+  std::size_t est_tokens = 0;
+  bool has_bidi = false;
+  std::vector<prompt_lint_finding> findings;
+};
+
+[[nodiscard]] inline prompt_lint_report lint_prompt_text(std::string_view text) {
+  prompt_lint_report rep;
+  rep.est_tokens = (text.size() + 3u) / 4u;
+
+  auto is_tok_char = [](unsigned char c) noexcept {
+    return std::isalnum(c) != 0 || c == '_' || c == '-' || c == '.';
+  };
+  auto has_prefixed_token = [&](std::string_view prefix, std::size_t min_tail) -> bool {
+    std::size_t pos = 0;
+    while ((pos = text.find(prefix, pos)) != std::string_view::npos) {
+      const bool boundary_ok =
+          (pos == 0) || !is_tok_char(static_cast<unsigned char>(text[pos - 1]));
+      if (boundary_ok) {
+        std::size_t tail = 0;
+        for (std::size_t i = pos + prefix.size(); i < text.size(); ++i) {
+          if (!is_tok_char(static_cast<unsigned char>(text[i])))
+            break;
+          ++tail;
+        }
+        if (tail >= min_tail)
+          return true;
+      }
+      pos += prefix.size();
+    }
+    return false;
+  };
+
+  if (has_prefixed_token("sk-ant-", 16)) {
+    rep.findings.push_back({"HIGH", "anthropic_api_key", "Detected Anthropic sk-ant-* credential"});
+  } else if (has_prefixed_token("sk-proj-", 16) || has_prefixed_token("sk-", 20)) {
+    rep.findings.push_back({"HIGH", "openai_api_key", "Detected OpenAI-style sk-* API key"});
+  }
+  if (has_prefixed_token("ghp_", 16) || has_prefixed_token("gho_", 16) ||
+      has_prefixed_token("github_pat_", 16)) {
+    rep.findings.push_back({"HIGH", "github_token", "Detected GitHub personal access token"});
+  }
+  if (has_prefixed_token("syt_", 12)) {
+    rep.findings.push_back({"HIGH", "matrix_access_token", "Detected Matrix Synapse syt_* token"});
+  }
+  if (has_prefixed_token("AKIA", 16)) {
+    rep.findings.push_back({"HIGH", "aws_access_key", "Detected AWS AKIA* access key ID"});
+  }
+  if (text.find("-----BEGIN ") != std::string_view::npos &&
+      text.find("PRIVATE KEY-----") != std::string_view::npos) {
+    rep.findings.push_back({"HIGH", "private_key_pem", "Detected PEM private key block"});
+  }
+  if (const auto bp = text.find("Bearer "); bp != std::string_view::npos) {
+    std::size_t tail = 0;
+    for (std::size_t i = bp + 7; i < text.size(); ++i) {
+      if (!is_tok_char(static_cast<unsigned char>(text[i])))
+        break;
+      ++tail;
+    }
+    if (tail >= 20)
+      rep.findings.push_back({"HIGH", "bearer_token", "Detected inline Authorization Bearer token"});
+  }
+
+  for (std::size_t i = 0; i + 2 < text.size(); ++i) {
+    const unsigned char b0 = static_cast<unsigned char>(text[i]);
+    const unsigned char b1 = static_cast<unsigned char>(text[i + 1]);
+    const unsigned char b2 = static_cast<unsigned char>(text[i + 2]);
+    if (b0 == 0xE2u &&
+        ((b1 == 0x80u && b2 >= 0xAAu && b2 <= 0xAEu) ||
+         (b1 == 0x81u && b2 >= 0xA6u && b2 <= 0xA9u))) {
+      rep.has_bidi = true;
+      rep.findings.push_back({"WARN", "bidi_override", "Contains Unicode RLO/bidi override characters"});
+      break;
+    }
+  }
+
+  for (const auto &f : rep.findings)
+    if (f.severity == "HIGH")
+      rep.safe = false;
+  return rep;
+}
+
 }  // namespace pchat::agent
