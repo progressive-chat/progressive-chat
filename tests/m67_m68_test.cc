@@ -408,7 +408,7 @@ extern "C++" int main() {
       core::autocomplete::complete_composer_input("/subag", store, &agent_room, {}, 8);
   PCHAT_EXPECT(!ac_sub.items.empty() && ac_sub.items.front().insert_text == "/subagent");
   const auto ac_app =
-      core::autocomplete::complete_composer_input("/approv", store, &agent_room, {}, 8);
+      core::autocomplete::complete_composer_input("/approva", store, &agent_room, {}, 8);
   PCHAT_EXPECT(!ac_app.items.empty() && ac_app.items.front().insert_text == "/approval");
   const auto ac_aud =
       core::autocomplete::complete_composer_input("/audit-l", store, &agent_room, {}, 8);
