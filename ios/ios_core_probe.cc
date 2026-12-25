@@ -89,6 +89,8 @@ struct ios_engine {
   std::string memory_json_cache;
   std::string dms_json_cache;
   std::string subagents_json_cache;
+  std::string worktree_diff_cache;
+  std::string skills_hooks_json_cache;
 
   void init() {
     if (initialized)
@@ -657,7 +659,7 @@ void pchat_ios_submit_input(const char *text) {
           room, rid, e.rt.provider, e.rt.agent_cfg, std::move(turns), e.rt.proxy,
           e.rt.executor.workspace(), true, false, e.rt.mcp_servers, e.rt.lsp_servers,
           e.rt.build_failover_providers(), e.rt.custom_system_prompt,
-          e.rt.memory.format_pinned_context()});
+          e.rt.memory.format_pinned_context(), e.rt.tool_hooks});
     } else {
       reply.body = "Offline preview under " +
                    std::string(agent::harness_name(e.rt.agent_cfg.profile)) +
@@ -1275,6 +1277,40 @@ const char *pchat_ios_subagents_json(void) {
   auto &e = eng();
   e.subagents_json_cache = e.rt.swarm.to_json();
   return e.subagents_json_cache.c_str();
+}
+
+const char *pchat_ios_worktree_diff_text(void) {
+  auto &e = eng();
+  if (!e.rt.active_diff_text.empty()) {
+    e.worktree_diff_cache = e.rt.active_diff_text;
+  } else if (!e.rt.executor.last_diff().empty()) {
+    e.worktree_diff_cache = e.rt.executor.last_diff();
+  } else {
+    e.worktree_diff_cache.clear();
+  }
+  return e.worktree_diff_cache.c_str();
+}
+
+const char *pchat_ios_skills_hooks_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("skill_count",
+                        core::json::value(static_cast<std::int64_t>(e.rt.memory.skill_count())));
+  root.insert_or_assign("hook_count",
+                        core::json::value(static_cast<std::int64_t>(e.rt.tool_hooks.size())));
+  root.insert_or_assign("active_diff_worktree", core::json::value(e.rt.active_diff_worktree));
+  root.insert_or_assign(
+      "diff_bytes", core::json::value(static_cast<std::int64_t>(e.rt.active_diff_text.size())));
+  core::json::array sarr;
+  for (const auto &sk : e.rt.memory.skills())
+    sarr.emplace_back(sk.name);
+  root.insert_or_assign("skills", core::json::value(std::move(sarr)));
+  core::json::array harr;
+  for (const auto &hr : e.rt.tool_hooks.rules())
+    harr.emplace_back(hr.name + ":" + hr.action);
+  root.insert_or_assign("hooks", core::json::value(std::move(harr)));
+  e.skills_hooks_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.skills_hooks_json_cache.c_str();
 }
 
 }  // extern "C"

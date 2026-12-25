@@ -307,6 +307,44 @@ class hermes_memory_store {
     skills_.push_back(std::move(skill));
   }
 
+  [[nodiscard]] const skill_descriptor *find_skill(std::string_view name) const noexcept {
+    for (const auto &s : skills_)
+      if (s.name == name)
+        return &s;
+    return nullptr;
+  }
+
+  [[nodiscard]] skill_descriptor *find_skill_mut(std::string_view name) noexcept {
+    for (auto &s : skills_)
+      if (s.name == name)
+        return &s;
+    return nullptr;
+  }
+
+  bool remove_skill(std::string_view name) {
+    const auto old = skills_.size();
+    std::erase_if(skills_, [&](const skill_descriptor &s) { return s.name == name; });
+    return skills_.size() < old;
+  }
+
+  [[nodiscard]] std::string serialize_skills_json() const {
+    json::object root;
+    json::array sarr;
+    for (const auto &s : skills_) {
+      json::object o;
+      o.insert_or_assign("name", json::value(s.name));
+      o.insert_or_assign("description", json::value(s.description));
+      o.insert_or_assign("source_path", json::value(s.source_path));
+      o.insert_or_assign("self_evolved", json::value(s.self_evolved));
+      o.insert_or_assign("instructions", json::value(s.instructions));
+      o.insert_or_assign("usage_count", json::value(static_cast<std::int64_t>(s.usage_count)));
+      sarr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("count", json::value(static_cast<std::int64_t>(sarr.size())));
+    root.insert_or_assign("skills", json::value(std::move(sarr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
   [[nodiscard]] std::size_t memory_count() const noexcept { return entries_.size(); }
   [[nodiscard]] std::size_t skill_count() const noexcept { return skills_.size(); }
   [[nodiscard]] const std::vector<memory_entry> &entries() const noexcept { return entries_; }
@@ -383,6 +421,8 @@ class hermes_memory_store {
       o.insert_or_assign("description", json::value(s.description));
       o.insert_or_assign("source_path", json::value(s.source_path));
       o.insert_or_assign("self_evolved", json::value(s.self_evolved));
+      o.insert_or_assign("instructions", json::value(s.instructions));
+      o.insert_or_assign("usage_count", json::value(static_cast<std::int64_t>(s.usage_count)));
       sarr.emplace_back(std::move(o));
     }
     root.insert_or_assign("skills", json::value(std::move(sarr)));
@@ -426,6 +466,9 @@ class hermes_memory_store {
         s.description = std::string(v.string_at("description", ""));
         s.source_path = std::string(v.string_at("source_path", ""));
         s.self_evolved = v.bool_at("self_evolved", false);
+        s.instructions = std::string(v.string_at("instructions", ""));
+        s.usage_count =
+            static_cast<std::uint32_t>(std::max<std::int64_t>(0, v.int_at("usage_count", 0)));
         if (!s.name.empty()) {
           skills_.push_back(std::move(s));
           ++restored;

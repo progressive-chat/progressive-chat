@@ -4544,4 +4544,199 @@ struct matrix_to_link {
   return req;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 69: Matrix Spec 11.12.2 Megolm Room Key Export/Import (Element /
+// Voyage compatible PBKDF2-HMAC-SHA512 + AES-256-CTR + HMAC-SHA256) &
+// Arbitrary DevTools Room State PUT
+// ---------------------------------------------------------------------------
+
+inline constexpr std::string_view kMegolmExportHeader = "-----BEGIN MEGOLM SESSION DATA-----";
+inline constexpr std::string_view kMegolmExportFooter = "-----END MEGOLM SESSION DATA-----";
+
+[[nodiscard]] inline std::string encrypt_megolm_key_export_file(
+    const megolm_keyring &keyring, std::string_view passphrase,
+    std::string_view default_sender_key = {}, std::string_view default_claimed_ed25519 = {},
+    std::uint32_t pbkdf2_rounds = 10'000) {
+  json::array entries;
+  for (const auto &[compound, stored_b64] : keyring.exported_inbound_keys()) {
+    const std::size_t bar = compound.find('|');
+    const std::string rid = bar == std::string::npos ? std::string{} : compound.substr(0, bar);
+    const std::string sid = bar == std::string::npos ? compound : compound.substr(bar + 1);
+    std::string export_key = stored_b64;
+    if (const auto *inb = keyring.find_inbound(sid))
+      export_key = inb->export_at_index(inb->first_known_index());
+
+    json::object claimed;
+    if (!default_claimed_ed25519.empty())
+      claimed.insert_or_assign("ed25519", json::value(std::string(default_claimed_ed25519)));
+
+    json::object entry;
+    entry.insert_or_assign("algorithm", json::value("m.megolm.v1.aes-sha2"));
+    entry.insert_or_assign("forwarding_curve25519_key_chain", json::value(json::array{}));
+    entry.insert_or_assign("room_id", json::value(rid));
+    entry.insert_or_assign("sender_claimed_keys", json::value(std::move(claimed)));
+    entry.insert_or_assign("sender_key", json::value(std::string(default_sender_key)));
+    entry.insert_or_assign("session_id", json::value(sid));
+    entry.insert_or_assign("session_key", json::value(std::move(export_key)));
+    entries.emplace_back(std::move(entry));
+  }
+  const std::string plain_json = json::dump_canonical(json::value(std::move(entries)));
+
+  const std::uint32_t rounds = std::max<std::uint32_t>(1u, pbkdf2_rounds);
+  std::array<std::uint8_t, 16> salt{};
+  std::array<std::uint8_t, 16> iv{};
+  crypto::random_bytes(salt);
+  crypto::random_bytes(iv);
+  iv[8] &= 0x7Fu;  // Matrix Spec 11.12.2: clear bit 63 for 64-bit counter safety.
+
+  const std::span<const std::uint8_t> pass_bytes(
+      reinterpret_cast<const std::uint8_t *>(passphrase.data()), passphrase.size());
+  auto dk = crypto::pbkdf2_hmac_sha512(pass_bytes, salt, rounds, 64);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::copy_n(dk.begin(), 32, aes_key.begin());
+  std::copy_n(dk.begin() + 32, 32, mac_key.begin());
+  crypto::secure_zero(dk);
+
+  const std::span<const std::uint8_t> plain_bytes(
+      reinterpret_cast<const std::uint8_t *>(plain_json.data()), plain_json.size());
+  const auto ct = crypto::aes256_ctr_crypt(aes_key, iv, plain_bytes);
+
+  crypto::byte_vec wire;
+  wire.reserve(1 + 16 + 16 + 4 + ct.size() + 32);
+  wire.push_back(0x01u);  // Matrix Megolm export format v1
+  wire.insert(wire.end(), salt.begin(), salt.end());
+  wire.insert(wire.end(), iv.begin(), iv.end());
+  wire.push_back(static_cast<std::uint8_t>((rounds >> 24) & 0xFFu));
+  wire.push_back(static_cast<std::uint8_t>((rounds >> 16) & 0xFFu));
+  wire.push_back(static_cast<std::uint8_t>((rounds >> 8) & 0xFFu));
+  wire.push_back(static_cast<std::uint8_t>(rounds & 0xFFu));
+  wire.insert(wire.end(), ct.begin(), ct.end());
+
+  const auto mac = crypto::hmac_sha256(mac_key, wire);
+  wire.insert(wire.end(), mac.begin(), mac.end());
+  crypto::secure_zero(aes_key);
+  crypto::secure_zero(mac_key);
+
+  const std::string b64 = crypto::base64_encode(wire, true);
+  std::string out;
+  out.reserve(kMegolmExportHeader.size() + kMegolmExportFooter.size() + b64.size() +
+              (b64.size() / 64u) + 8u);
+  out.append(kMegolmExportHeader);
+  out.push_back('\n');
+  for (std::size_t off = 0; off < b64.size(); off += 64u) {
+    out.append(b64.data() + off, std::min<std::size_t>(64u, b64.size() - off));
+    out.push_back('\n');
+  }
+  out.append(kMegolmExportFooter);
+  out.push_back('\n');
+  return out;
+}
+
+struct megolm_import_result {
+  bool ok = false;
+  std::size_t imported = 0;
+  std::size_t total = 0;
+  std::uint32_t rounds = 0;
+  std::string error;
+};
+
+[[nodiscard]] inline megolm_import_result decrypt_and_import_megolm_key_file(
+    std::string_view armored_text, std::string_view passphrase, megolm_keyring &keyring) {
+  megolm_import_result res;
+  std::string_view body = armored_text;
+  if (const std::size_t h = body.find(kMegolmExportHeader); h != std::string_view::npos)
+    body = body.substr(h + kMegolmExportHeader.size());
+  if (const std::size_t f = body.find(kMegolmExportFooter); f != std::string_view::npos)
+    body = body.substr(0, f);
+
+  const auto wire = crypto::base64_decode(body);
+  if (!wire || wire->size() < 1u + 16u + 16u + 4u + 32u) {
+    res.error = "malformed or truncated Megolm key export";
+    return res;
+  }
+  if ((*wire)[0] != 0x01u) {
+    res.error = "unsupported Megolm export version";
+    return res;
+  }
+
+  std::array<std::uint8_t, 16> salt{};
+  std::array<std::uint8_t, 16> iv{};
+  std::copy_n(wire->begin() + 1, 16, salt.begin());
+  std::copy_n(wire->begin() + 17, 16, iv.begin());
+  const std::uint32_t rounds = (static_cast<std::uint32_t>((*wire)[33]) << 24) |
+                               (static_cast<std::uint32_t>((*wire)[34]) << 16) |
+                               (static_cast<std::uint32_t>((*wire)[35]) << 8) |
+                               static_cast<std::uint32_t>((*wire)[36]);
+  res.rounds = rounds;
+  if (rounds == 0u || rounds > 5'000'000u) {
+    res.error = "invalid PBKDF2 iteration count in Megolm key export";
+    return res;
+  }
+
+  const auto payload = std::span<const std::uint8_t>(wire->data(), wire->size() - 32u);
+  const auto given_mac = std::span<const std::uint8_t>(wire->data() + wire->size() - 32u, 32u);
+  const auto ct = std::span<const std::uint8_t>(wire->data() + 37u, wire->size() - 69u);
+
+  const std::span<const std::uint8_t> pass_bytes(
+      reinterpret_cast<const std::uint8_t *>(passphrase.data()), passphrase.size());
+  auto dk = crypto::pbkdf2_hmac_sha512(pass_bytes, salt, rounds, 64);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::array<std::uint8_t, 32> mac_key{};
+  std::copy_n(dk.begin(), 32, aes_key.begin());
+  std::copy_n(dk.begin() + 32, 32, mac_key.begin());
+  crypto::secure_zero(dk);
+
+  const auto expected_mac = crypto::hmac_sha256(mac_key, payload);
+  crypto::secure_zero(mac_key);
+  if (!crypto::constant_time_equal(expected_mac, given_mac)) {
+    crypto::secure_zero(aes_key);
+    res.error = "invalid passphrase or corrupted Megolm key export";
+    return res;
+  }
+
+  auto plain = crypto::aes256_ctr_crypt(aes_key, iv, ct);
+  crypto::secure_zero(aes_key);
+  const std::string_view plain_sv(reinterpret_cast<const char *>(plain.data()), plain.size());
+  const auto doc = json::parse(plain_sv);
+  crypto::secure_zero(plain);
+  if (!doc || !doc->is_array()) {
+    res.error = "decrypted Megolm export is not a JSON array";
+    return res;
+  }
+
+  for (const auto &item : *doc->as_array()) {
+    if (!item.is_object())
+      continue;
+    ++res.total;
+    if (item.string_at("algorithm", "") != "m.megolm.v1.aes-sha2")
+      continue;
+    const std::string_view rid = item.string_at("room_id", "");
+    const std::string_view skey = item.string_at("session_key", "");
+    if (!rid.empty() && !skey.empty() && keyring.import_inbound_key(rid, skey))
+      ++res.imported;
+  }
+  res.ok = true;
+  return res;
+}
+
+[[nodiscard]] inline net::http_request build_put_room_state_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view event_type, std::string_view state_key, std::string_view content_json) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  std::string url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/state/" +
+                    net::url_encode(event_type);
+  if (!state_key.empty())
+    url += "/" + net::url_encode(state_key);
+  net::http_request req;
+  req.method = "PUT";
+  req.url = std::move(url);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = content_json.empty() ? std::string("{}") : std::string(content_json);
+  return req;
+}
+
 }  // namespace pchat::proto::matrix
