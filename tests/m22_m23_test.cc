@@ -254,8 +254,11 @@ void test_live_stdio_mcp_and_lsp_bridge() {
   {
     std::ofstream ofs(mcp_script, std::ios::binary);
     ofs << "import sys, json\n"
-           "for line in sys.stdin:\n"
-           "  line = line.strip()\n"
+           "while True:\n"
+           "  raw = sys.stdin.buffer.readline()\n"
+           "  if not raw:\n"
+           "    break\n"
+           "  line = raw.decode('utf-8').strip()\n"
            "  if not line:\n"
            "    continue\n"
            "  req = json.loads(line)\n"
