@@ -4220,8 +4220,8 @@ struct command_reply {
             "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss|export-keys|import-keys | /trust list|observe|verify|blacklist | "
             "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | /nuance list|add | /plan show|add|done | /transcript [export <path>] | /retry | /workflow list|save|run|delete | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
-            "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
-            "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
+            "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
+            "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|refresh|list | /lsp ping|attach|list | "
@@ -4235,7 +4235,7 @@ struct command_reply {
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
-            "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
+            "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /doctor | /emoji add|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
@@ -4737,6 +4737,35 @@ struct command_reply {
     worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::upgrade_room, rt.matrix, ver, {},
                                       false, rt.proxy});
     return {true, "Upgrading Matrix room " + room.value + " to version " + ver + "..."};
+  }
+
+  if (cmd == "follow-upgrade") {
+    const auto *rs = chat.find_room(room.value);
+    if (!rs || !rs->replacement_room || rs->replacement_room->empty())
+      return {true, "Active room has no m.room.tombstone replacement room."};
+    const core::room_id repl = *rs->replacement_room;
+    if (auto *existing = chat.find_room(repl.value)) {
+      chat.active_room = repl;
+      existing->unread_count = 0;
+      existing->highlight_count = 0;
+      return {true, "Followed m.room.tombstone -> switched to " + existing->name + " (" +
+                        repl.value + ")"};
+    }
+    if (rt.matrix.connected) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::join_room, rt.matrix, repl.value,
+                                        {}, false, rt.proxy});
+      return {true, "Following m.room.tombstone -> joining replacement room " + repl.value + "..."};
+    }
+    core::room_summary nr;
+    nr.id = repl;
+    nr.account = rs->account;
+    nr.protocol = rs->protocol;
+    nr.kind = rs->kind;
+    nr.name = rs->name + " (upgraded)";
+    nr.encryption = rs->encryption;
+    chat.rooms.push_back(std::move(nr));
+    chat.active_room = repl;
+    return {true, "Followed m.room.tombstone locally -> switched to " + repl.value};
   }
 
   if (cmd == "fav" || cmd == "lowprio") {
@@ -7182,6 +7211,56 @@ struct command_reply {
       return {true, "Built IRCv3 draft/multiline batch (" + std::to_string(lines.size()) +
                         " line(s), " + std::to_string(frames.size()) + " frame(s)) for " + args[1]};
     }
+    if (sub == "topic" && args.size() >= 2) {
+      std::string topic;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          topic.push_back(' ');
+        topic += args[i];
+      }
+      const std::string wire = proto::irc::ircv3_session::build_topic(args[1], topic);
+      if (!topic.empty()) {
+        for (auto &r : chat.rooms) {
+          if (r.protocol == core::protocol_kind::irc && r.name == args[1]) {
+            r.topic_plain = topic;
+            break;
+          }
+        }
+      }
+      if (worker.irc_live_connected()) {
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "Sent IRCv3 TOPIC for " + args[1]};
+      }
+      return {true, "Built IRCv3 command: " + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "whois" && args.size() >= 2) {
+      const std::string wire = proto::irc::ircv3_session::build_whois(args[1]);
+      if (worker.irc_live_connected()) {
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "Sent IRCv3 WHOIS " + args[1]};
+      }
+      return {true, "Built IRCv3 command: " + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "part" && args.size() >= 2) {
+      std::string reason;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          reason.push_back(' ');
+        reason += args[i];
+      }
+      const std::string wire = proto::irc::ircv3_session::build_part(args[1], reason);
+      for (auto &r : chat.rooms) {
+        if (r.protocol == core::protocol_kind::irc && r.name == args[1]) {
+          r.historical = true;
+          break;
+        }
+      }
+      if (worker.irc_live_connected()) {
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "Parted IRCv3 channel " + args[1]};
+      }
+      return {true, "Built IRCv3 command: " + wire.substr(0, wire.size() - 2)};
+    }
     if (sub == "raw" && args.size() >= 2) {
       const std::size_t sp = parsed->args.find(' ');
       const std::string line = sp == std::string::npos ? args[1] : parsed->args.substr(sp + 1);
@@ -7328,6 +7407,60 @@ struct command_reply {
         return {true, "Sent XEP-0444 reaction '" + args[3] + "' for " + args[2] + " to " + args[1]};
       }
       return {true, "Built XEP-0444 reaction stanza: " + st};
+    }
+    if (sub == "join" && args.size() >= 2) {
+      const std::string nick = args.size() >= 3 ? args[2] : std::string("pchat_user");
+      const std::string st = proto::xmpp::build_muc_join(args[1], nick);
+      const std::string rid = "xmpp:" + args[1];
+      if (!chat.find_room(rid)) {
+        core::room_summary mr;
+        mr.id = core::room_id{rid};
+        mr.account = core::account_id{"xmpp-main"};
+        mr.protocol = core::protocol_kind::xmpp;
+        mr.kind = core::room_kind::xmpp_muc;
+        mr.name = args[1];
+        chat.rooms.push_back(std::move(mr));
+      }
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, st});
+        return {true, "Joined XEP-0045 MUC " + args[1] + " as " + nick};
+      }
+      return {true, "Built XEP-0045 MUC join stanza (" + rid + "): " + st};
+    }
+    if (sub == "leave" && args.size() >= 2) {
+      const std::string nick = args.size() >= 3 ? args[2] : std::string("pchat_user");
+      const std::string st = proto::xmpp::build_muc_leave(args[1], nick);
+      if (auto *r = chat.find_room("xmpp:" + args[1]))
+        r->historical = true;
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, st});
+        return {true, "Left XEP-0045 MUC " + args[1]};
+      }
+      return {true, "Built XEP-0045 MUC leave stanza: " + st};
+    }
+    if (sub == "nick" && args.size() >= 3) {
+      const std::string st = proto::xmpp::build_muc_nick_change(args[1], args[2]);
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, st});
+        return {true, "Changed XEP-0045 MUC nick in " + args[1] + " to " + args[2]};
+      }
+      return {true, "Built XEP-0045 MUC nick stanza: " + st};
+    }
+    if (sub == "subject" && args.size() >= 3) {
+      std::string subj;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          subj.push_back(' ');
+        subj += args[i];
+      }
+      const std::string st = proto::xmpp::build_muc_subject_stanza(args[1], subj);
+      if (auto *r = chat.find_room("xmpp:" + args[1]))
+        r->topic_plain = subj;
+      if (worker.xmpp_live_connected()) {
+        worker.enqueue(cmd_xmpp_raw_send{room, st});
+        return {true, "Updated XEP-0045 MUC subject in " + args[1]};
+      }
+      return {true, "Built XEP-0045 MUC subject stanza: " + st};
     }
     if (sub == "omemo-publish") {
       const std::array<std::uint32_t, 1> dev_ids = {rt.xmpp_sess.device_id()};

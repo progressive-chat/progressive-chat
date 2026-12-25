@@ -214,6 +214,32 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                                                   userInfo:nil
                                                    repeats:YES];
 
+  NSMenu *mainMenu = [[NSMenu alloc] init];
+  NSMenuItem *appMenuItem = [[NSMenuItem alloc] init];
+  [mainMenu addItem:appMenuItem];
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Progressive Chat"];
+  NSMenuItem *qsItem = [[NSMenuItem alloc] initWithTitle:@"Quick Switch (/go)..."
+                                                  action:@selector(onQuickSwitch:)
+                                           keyEquivalent:@"k"];
+  qsItem.target = self;
+  [appMenu addItem:qsItem];
+  NSMenuItem *hubItem = [[NSMenuItem alloc] initWithTitle:@"Workspace Hub"
+                                                   action:@selector(onWorkspaceHub:)
+                                            keyEquivalent:@"H"];
+  hubItem.target = self;
+  [appMenu addItem:hubItem];
+  NSMenuItem *themeItem = [[NSMenuItem alloc] initWithTitle:@"Cycle Theme"
+                                                     action:@selector(onTheme:)
+                                              keyEquivalent:@"t"];
+  themeItem.target = self;
+  [appMenu addItem:themeItem];
+  [appMenu addItem:[NSMenuItem separatorItem]];
+  [appMenu addItemWithTitle:@"Quit Progressive Chat"
+                     action:@selector(terminate:)
+              keyEquivalent:@"q"];
+  appMenuItem.submenu = appMenu;
+  [NSApp setMainMenu:mainMenu];
+
   [self refreshUI];
   [self.window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
@@ -455,6 +481,20 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   [res runModal];
 }
 
+- (void)onQuickSwitch:(id)sender {
+  (void)sender;
+  NSAlert *qAlert = [[NSAlert alloc] init];
+  qAlert.messageText = @"Quick Switch (/go)";
+  qAlert.informativeText = @"Enter room name, alias, or ID:";
+  NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+  qAlert.accessoryView = input;
+  [qAlert addButtonWithTitle:@"Jump"];
+  [qAlert addButtonWithTitle:@"Cancel"];
+  if ([qAlert runModal] == NSAlertFirstButtonReturn && input.stringValue.length > 0)
+    (void)pchat_ios_quick_switch(input.stringValue.UTF8String);
+  [self refreshUI];
+}
+
 - (void)onWorkspaceHub:(id)sender {
   (void)sender;
   const char *notif = pchat_ios_notifications_summary();
@@ -487,25 +527,18 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   if (info.length > 1240)
     info = [[info substringToIndex:1237] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M72 Doctor, AI, E2EE & Ecosystem)";
+  alert.messageText = @"Workspace Hub (M40-M74 Doctor, AI, E2EE & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Quick Switch..."];
   [alert addButtonWithTitle:@"Worktree Diff"];
+  [alert addButtonWithTitle:@"Edit History"];
   [alert addButtonWithTitle:@"Toggle DND"];
   [alert addButtonWithTitle:@"Flush Outbox"];
   [alert addButtonWithTitle:@"All Folders"];
   NSModalResponse resp = [alert runModal];
   if (resp == NSAlertSecondButtonReturn) {
-    NSAlert *qAlert = [[NSAlert alloc] init];
-    qAlert.messageText = @"Quick Switch (/go)";
-    qAlert.informativeText = @"Enter room name, alias, or ID:";
-    NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
-    qAlert.accessoryView = input;
-    [qAlert addButtonWithTitle:@"Jump"];
-    [qAlert addButtonWithTitle:@"Cancel"];
-    if ([qAlert runModal] == NSAlertFirstButtonReturn && input.stringValue.length > 0)
-      (void)pchat_ios_quick_switch(input.stringValue.UTF8String);
+    [self onQuickSwitch:nil];
   } else if (resp == NSAlertThirdButtonReturn) {
     const char *diff = pchat_ios_worktree_diff_text();
     NSString *dstr = (diff && *diff) ? [NSString stringWithUTF8String:diff]
@@ -518,10 +551,20 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     [dAlert addButtonWithTitle:@"OK"];
     [dAlert runModal];
   } else if (resp == NSAlertThirdButtonReturn + 1) {
-    pchat_ios_submit_input("/notify dnd");
+    const char *eh = pchat_ios_edit_history_json();
+    NSString *estr = (eh && *eh) ? [NSString stringWithUTF8String:eh] : @"{}";
+    if (estr.length > 1200)
+      estr = [[estr substringToIndex:1197] stringByAppendingString:@"..."];
+    NSAlert *eAlert = [[NSAlert alloc] init];
+    eAlert.messageText = @"Room Edit History (/edits)";
+    eAlert.informativeText = estr;
+    [eAlert addButtonWithTitle:@"OK"];
+    [eAlert runModal];
   } else if (resp == NSAlertThirdButtonReturn + 2) {
-    pchat_ios_submit_input("/outbox flush");
+    pchat_ios_submit_input("/notify dnd");
   } else if (resp == NSAlertThirdButtonReturn + 3) {
+    pchat_ios_submit_input("/outbox flush");
+  } else if (resp == NSAlertThirdButtonReturn + 4) {
     pchat_ios_select_folder("all");
   }
   [self refreshUI];

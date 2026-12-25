@@ -595,6 +595,52 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [self presentViewController:prompt animated:YES completion:nil];
 }
 
+- (NSArray<UIKeyCommand *> *)keyCommands {
+  return @[
+    [UIKeyCommand commandWithTitle:@"Quick Switch"
+                             image:nil
+                            action:@selector(onQuickSwitch)
+                             input:@"k"
+                     modifierFlags:UIKeyModifierCommand
+                      propertyList:nil],
+    [UIKeyCommand commandWithTitle:@"Workspace Hub"
+                             image:nil
+                            action:@selector(onShowWorkspaceHub)
+                             input:@"h"
+                     modifierFlags:(UIKeyModifierCommand | UIKeyModifierShift)
+                      propertyList:nil],
+    [UIKeyCommand commandWithTitle:@"Cycle Theme"
+                             image:nil
+                            action:@selector(onCycleTheme)
+                             input:@"t"
+                     modifierFlags:UIKeyModifierCommand
+                      propertyList:nil],
+  ];
+}
+
+- (void)onQuickSwitch {
+  UIAlertController *qAlert =
+      [UIAlertController alertControllerWithTitle:@"Quick Switch (/go)"
+                                          message:@"Enter room name, alias, or ID:"
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [qAlert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.placeholder = @"e.g. agent, progressive, irc";
+  }];
+  [qAlert addAction:[UIAlertAction actionWithTitle:@"Jump"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *act) {
+                                             (void)act;
+                                             NSString *q = qAlert.textFields.firstObject.text;
+                                             if (q.length > 0)
+                                               (void)pchat_ios_quick_switch(q.UTF8String);
+                                             [self refreshUI];
+                                           }]];
+  [qAlert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                             style:UIAlertActionStyleCancel
+                                           handler:nil]];
+  [self presentViewController:qAlert animated:YES completion:nil];
+}
+
 - (void)onShowWorkspaceHub {
   const char *notif = pchat_ios_notifications_summary();
   const char *outbox = pchat_ios_outbox_summary();
@@ -631,7 +677,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   if (summary.length > 1000)
     summary = [[summary substringToIndex:997] stringByAppendingString:@"..."];
   UIAlertController *hub =
-      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M72)"
+      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M74)"
                                           message:summary
                                    preferredStyle:UIAlertControllerStyleAlert];
   if (invList.count > 0 && [invList.firstObject isKindOfClass:[NSDictionary class]]) {
@@ -657,27 +703,26 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                           style:UIAlertActionStyleDefault
                                         handler:^(UIAlertAction *action) {
                                           (void)action;
-                                          UIAlertController *qAlert = [UIAlertController
-                                              alertControllerWithTitle:@"Quick Switch (/go)"
-                                                               message:@"Enter room name, alias, or ID:"
+                                          [self onQuickSwitch];
+                                        }]];
+  [hub addAction:[UIAlertAction actionWithTitle:@"Edit History (/edits)"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *action) {
+                                          (void)action;
+                                          const char *eh = pchat_ios_edit_history_json();
+                                          NSString *estr = (eh && *eh)
+                                                               ? [NSString stringWithUTF8String:eh]
+                                                               : @"{}";
+                                          if (estr.length > 900)
+                                            estr = [[estr substringToIndex:897] stringByAppendingString:@"..."];
+                                          UIAlertController *eAlert = [UIAlertController
+                                              alertControllerWithTitle:@"Room Edit History"
+                                                               message:estr
                                                         preferredStyle:UIAlertControllerStyleAlert];
-                                          [qAlert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-                                            tf.placeholder = @"e.g. agent, progressive, irc";
-                                          }];
-                                          [qAlert addAction:[UIAlertAction
-                                                                actionWithTitle:@"Jump"
-                                                                          style:UIAlertActionStyleDefault
-                                                                        handler:^(UIAlertAction *act) {
-                                                                          (void)act;
-                                                                          NSString *q = qAlert.textFields.firstObject.text;
-                                                                          if (q.length > 0)
-                                                                            (void)pchat_ios_quick_switch(q.UTF8String);
-                                                                          [self refreshUI];
-                                                                        }]];
-                                          [qAlert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                          [eAlert addAction:[UIAlertAction actionWithTitle:@"OK"
                                                                                      style:UIAlertActionStyleCancel
                                                                                    handler:nil]];
-                                          [self presentViewController:qAlert animated:YES completion:nil];
+                                          [self presentViewController:eAlert animated:YES completion:nil];
                                         }]];
   [hub addAction:[UIAlertAction actionWithTitle:@"Worktree Diff"
                                           style:UIAlertActionStyleDefault
