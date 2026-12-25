@@ -5227,4 +5227,162 @@ struct dehydrated_device_bundle {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 83: Matrix Room State Reconciliation & MSC2545 User Emote Packs
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_get_room_state_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/state";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+struct room_state_reconcile_result {
+  bool ok = false;
+  std::size_t state_events_applied = 0;
+  std::string room_name;
+  std::string topic_plain;
+  std::string join_rule;
+  std::uint32_t member_count = 0;
+};
+
+// Reconcile full `GET /_matrix/client/v3/rooms/{roomId}/state` array into room_summary
+// after a desync or limited timeline gap.
+[[nodiscard]] inline room_state_reconcile_result apply_room_state_reconciliation(
+    core::room_summary &room, std::string_view state_array_json) {
+  room_state_reconcile_result out;
+  const auto doc = json::parse(state_array_json);
+  if (!doc || !doc->is_array())
+    return out;
+  out.ok = true;
+  for (const auto &ev : *doc->as_array()) {
+    if (!ev.is_object())
+      continue;
+    const std::string_view etype = ev.string_at("type", "");
+    const json::value *content = ev.find("content");
+    if (!content || !content->is_object())
+      continue;
+    ++out.state_events_applied;
+    if (etype == "m.room.name") {
+      if (const std::string_view n = content->string_at("name", ""); !n.empty())
+        room.name = std::string(n);
+    } else if (etype == "m.room.topic") {
+      apply_rich_topic(room, *content);
+    } else if (etype == "m.room.avatar") {
+      room.avatar_mxc = std::string(content->string_at("url", ""));
+    } else if (etype == "m.room.encryption") {
+      if (room.encryption == core::encryption_state::none)
+        room.encryption = core::encryption_state::unverified;
+    } else if (etype == "m.room.join_rules") {
+      if (const std::string_view jr = content->string_at("join_rule", ""); !jr.empty())
+        room.join_rule = std::string(jr);
+    } else if (etype == "m.room.history_visibility") {
+      if (const std::string_view hv = content->string_at("history_visibility", ""); !hv.empty())
+        room.history_visibility = std::string(hv);
+    } else if (etype == "m.room.guest_access") {
+      if (const std::string_view ga = content->string_at("guest_access", ""); !ga.empty())
+        room.guest_access = std::string(ga);
+    } else if (etype == "m.room.server_acl") {
+      apply_room_server_acl(room, *content);
+    } else if (etype == "m.room.power_levels") {
+      room.powers = parse_power_levels(*content);
+    } else if (etype == "m.room.pinned_events") {
+      room.pinned_events.clear();
+      if (const auto *arr = content->find("pinned"); arr && arr->is_array()) {
+        for (const auto &v : *arr->as_array())
+          if (v.is_string() && !v.as_string().empty())
+            room.pinned_events.push_back(core::event_id{std::string(v.as_string())});
+      }
+    } else if (etype == "m.room.member") {
+      const std::string uid(ev.string_at("state_key", ""));
+      const std::string_view mem = content->string_at("membership", "");
+      if (!uid.empty()) {
+        if (mem == "join") {
+          const std::string_view dn = content->string_at("displayname", uid);
+          room.members.insert_or_assign(uid, std::string(dn.empty() ? std::string_view(uid) : dn));
+        } else if (mem == "leave" || mem == "ban") {
+          room.members.erase(uid);
+        }
+      }
+    }
+  }
+  room.member_count = static_cast<std::uint32_t>(room.members.size());
+  out.room_name = room.name;
+  out.topic_plain = room.topic_plain;
+  out.join_rule = room.join_rule;
+  out.member_count = room.member_count;
+  return out;
+}
+
+// MSC2545 User Emote Pack Sync (`im.ponies.user_emotes` account_data).
+[[nodiscard]] inline net::http_request build_get_user_emotes_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) +
+            "/account_data/im.ponies.user_emotes";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_put_user_emotes_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    const std::map<std::string, std::string, std::less<>> &shortcodes) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object images;
+  for (const auto &[code, mxc] : shortcodes) {
+    if (code.empty() || mxc.empty())
+      continue;
+    json::object entry;
+    entry.insert_or_assign("url", json::value(mxc));
+    json::array usage;
+    usage.emplace_back("emoticon");
+    usage.emplace_back("sticker");
+    entry.insert_or_assign("usage", json::value(std::move(usage)));
+    images.insert_or_assign(code, json::value(std::move(entry)));
+  }
+  json::object body;
+  body.insert_or_assign("images", json::value(std::move(images)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) +
+            "/account_data/im.ponies.user_emotes";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::map<std::string, std::string, std::less<>> parse_user_emotes_response(
+    const net::http_response &resp) {
+  std::map<std::string, std::string, std::less<>> out;
+  if (!resp.ok())
+    return out;
+  const auto doc = json::parse(resp.body);
+  if (!doc || !doc->is_object())
+    return out;
+  const json::value *imgs = doc->find("images");
+  if (!imgs || !imgs->is_object())
+    return out;
+  for (const auto &[code, val] : *imgs->as_object()) {
+    if (!val.is_object() || code.empty())
+      continue;
+    const std::string_view mxc = val.string_at("url", "");
+    if (!mxc.empty())
+      out.insert_or_assign(code, std::string(mxc));
+  }
+  return out;
+}
+
 }  // namespace pchat::proto::matrix

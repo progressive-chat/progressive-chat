@@ -429,6 +429,7 @@ struct workspace_snapshot {
   std::string cordis_hooks_json;
   std::string snippets_json;
   std::string agent_mode = "build";
+  std::string custom_emojis_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -493,6 +494,7 @@ struct workspace_snapshot {
   root.insert_or_assign("cordis_hooks_json", core::json::value(s.cordis_hooks_json));
   root.insert_or_assign("snippets_json", core::json::value(s.snippets_json));
   root.insert_or_assign("agent_mode", core::json::value(s.agent_mode));
+  root.insert_or_assign("custom_emojis_json", core::json::value(s.custom_emojis_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -563,6 +565,7 @@ struct workspace_snapshot {
   s.cordis_hooks_json = std::string(doc->string_at("cordis_hooks_json", ""));
   s.snippets_json = std::string(doc->string_at("snippets_json", ""));
   s.agent_mode = std::string(doc->string_at("agent_mode", "build"));
+  s.custom_emojis_json = std::string(doc->string_at("custom_emojis_json", ""));
   return s;
 }
 

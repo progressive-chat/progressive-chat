@@ -102,6 +102,8 @@ struct ios_engine {
   std::string lsp_mcp_summary_cache;
   std::string next_unread_cache;
   std::string agent_mode_cache;
+  std::string provider_health_json_cache;
+  std::string rules_summary_cache;
 
   void init() {
     if (initialized)
@@ -214,6 +216,18 @@ struct ios_engine {
                       std::ranges::find(rt.pending_delay_ids, did) == rt.pending_delay_ids.end()) {
                     rt.pending_delay_ids.push_back(did);
                   }
+                }
+                if (!n.reconciled_state_json.empty()) {
+                  if (auto *rs = store.find_room(n.room.value)) {
+                    const auto rr = proto::matrix::apply_room_state_reconciliation(
+                        *rs, n.reconciled_state_json);
+                    if (rr.ok)
+                      ++rt.reconciled_rooms_count;
+                  }
+                }
+                if (!n.synced_emotes.empty()) {
+                  for (const auto &[k, v] : n.synced_emotes)
+                    rt.custom_emoji_shortcodes.insert_or_assign(k, v);
                 }
                 append_notice(n.room, n.text);
               },
@@ -1543,6 +1557,22 @@ const char *pchat_ios_agent_mode(void) {
   auto &e = eng();
   e.agent_mode_cache = std::string(agent::agent_mode_name(e.rt.agent_cfg.mode));
   return e.agent_mode_cache.c_str();
+}
+
+const char *pchat_ios_provider_health_json(void) {
+  auto &e = eng();
+  e.provider_health_json_cache = e.rt.provider_health_json();
+  return e.provider_health_json_cache.c_str();
+}
+
+const char *pchat_ios_reload_project_rules(void) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const auto res =
+      runtime::handle_slash_command("/rules reload", room, e.store, e.rt, e.worker, &e.wm);
+  e.rules_summary_cache = res.message;
+  return e.rules_summary_cache.c_str();
 }
 
 }  // extern "C"
