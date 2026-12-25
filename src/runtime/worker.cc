@@ -3701,6 +3701,10 @@ struct runtime_state {
     scheduler_tick_result out;
     for (auto &job : scheduler.tick(now_ms)) {
       if (!job.send_as_chat_message) {
+        if (job.prompt == "/radio stop" &&
+            radio.state() != applets::radio::playback_state::stopped) {
+          radio.toggle_play_pause();
+        }
         out.cron_jobs.push_back(std::move(job));
         continue;
       }
@@ -3764,6 +3768,8 @@ struct runtime_state {
                           core::json::value(std::string(agent::harness_name(agent_cfg.profile))));
     root.insert_or_assign("cordis_log_entries",
                           core::json::value(static_cast<std::int64_t>(agent_log.entries().size())));
+    root.insert_or_assign("swarm_members",
+                          core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
         "ecosystem_abi",
         core::json::value(static_cast<std::int64_t>(wm::ecosystem::kExpectedAbiVersion)));
@@ -4170,9 +4176,9 @@ struct command_reply {
             "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss | /trust list|observe|verify|blacklist | "
             "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | /nuance list|add | /plan show|add|done | /transcript [export <path>] | /retry | /workflow list|save|run|delete | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
-            "/radio play|stop|next|prev|fav|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
+            "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
             "/xmpp demo|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|status | /tool list|read|search|write|edit|git-status|git-diff|exec | /agent tools|diff | /approve [always] | /deny | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|refresh|list | /lsp ping|attach|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /run <exe> [args] | "
@@ -6287,6 +6293,133 @@ struct command_reply {
     return {true, rt.swarm.status_summary()};
   }
 
+  if (cmd == "subagent") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "spawn") {
+      if (args.size() < 3)
+        return {true, "Usage: /subagent spawn <role> <prompt...>"};
+      std::string role_clean;
+      for (char ch : args[1]) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (std::isalnum(u) || ch == '-' || ch == '_')
+          role_clean.push_back(static_cast<char>(std::tolower(u)));
+      }
+      if (role_clean.empty())
+        role_clean = "worker";
+      std::string prompt;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          prompt.push_back(' ');
+        prompt += args[i];
+      }
+      const std::string wname = role_clean + "-" + std::to_string(rt.current_round++);
+      rt.swarm.set_parent_policy(rt.agent_cfg.approvals);
+      const bool ok = rt.swarm.spawn_worker(
+          wname, agent::swarm::parse_role(role_clean), rt.agent_cfg.profile, rt.agent_cfg.approvals,
+          rt.agent_cfg.model_id, "inherit", 120'000, prompt, 0);
+      if (!ok)
+        return {true, "Failed to spawn subagent: " + wname};
+      (void)rt.agent_log.append(rt.current_round, 0, 0, agent::cordis::log_entry_kind::user_prompt,
+                                "subagent:" + wname, prompt);
+      if (rt.provider.kind != ai_provider_kind::none) {
+        std::string budget_err;
+        if (!rt.can_dispatch_agent_prompt(budget_err))
+          return {true, "Subagent @" + wname + " spawned, but dispatch halted: " + budget_err};
+        const std::string rid = "$sub-" + wname;
+        core::timeline_event placeholder;
+        placeholder.id = core::event_id{rid};
+        placeholder.room = room;
+        placeholder.sender = core::user_id{"subagent:" + wname};
+        placeholder.sender_display_name = "Subagent @" + wname;
+        placeholder.kind = core::message_kind::agent_response;
+        placeholder.body = "Streaming response...";
+        chat.append_event(std::move(placeholder));
+        std::string sys = "You are subagent @" + wname + " (role=" + role_clean +
+                          "). Complete the delegated task concisely.";
+        if (!rt.custom_system_prompt.empty())
+          sys += "\n" + rt.custom_system_prompt;
+        std::vector<agent::wire::chat_turn> turns = {{"user", prompt, {}, {}}};
+        worker.enqueue(cmd_agent_prompt{
+            room, rid, rt.provider, rt.agent_cfg, std::move(turns), rt.proxy,
+            rt.executor.workspace(), true, false, rt.mcp_servers, rt.lsp_servers,
+            rt.build_failover_providers(), std::move(sys), rt.memory.format_pinned_context()});
+        return {true, "Spawned & dispatched subagent @" + wname + " [" + role_clean + "] -> " +
+                          rt.provider.model_id};
+      }
+      return {true, "Spawned subagent @" + wname + " [" + role_clean +
+                        "] (offline; configure /provider for live execution)."};
+    }
+    if (sub == "cancel" && args.size() >= 2) {
+      const bool ok = rt.swarm.kill_worker(args[1]);
+      return {true, ok ? ("Cancelled subagent @" + args[1])
+                       : ("Unknown subagent: " + args[1])};
+    }
+    return {true, rt.swarm.status_summary()};
+  }
+
+  if (cmd == "approval") {
+    auto policy_label = [](agent::approval_policy p) -> std::string {
+      switch (p) {
+        case agent::approval_policy::read_only_plan: return "read-only";
+        case agent::approval_policy::ask_every_tool: return "ask";
+        case agent::approval_policy::auto_read_ask_write: return "auto-read";
+        case agent::approval_policy::auto_workspace_ask_network: return "workspace-write";
+        case agent::approval_policy::full_auto_sandboxed: return "full-auto";
+      }
+      return "auto-read";
+    };
+    if (args.empty())
+      return {true, "Active Cordis approval policy: " + policy_label(rt.agent_cfg.approvals)};
+    std::optional<agent::approval_policy> next_pol;
+    if (args[0] == "read-only" || args[0] == "plan")
+      next_pol = agent::approval_policy::read_only_plan;
+    else if (args[0] == "ask")
+      next_pol = agent::approval_policy::ask_every_tool;
+    else if (args[0] == "auto-read" || args[0] == "default")
+      next_pol = agent::approval_policy::auto_read_ask_write;
+    else if (args[0] == "workspace-write" || args[0] == "write")
+      next_pol = agent::approval_policy::auto_workspace_ask_network;
+    else if (args[0] == "full-auto")
+      next_pol = agent::approval_policy::full_auto_sandboxed;
+    if (!next_pol) {
+      return {true, "Usage: /approval [read-only|ask|auto-read|workspace-write|full-auto]"};
+    }
+    const auto prev = rt.agent_cfg.approvals;
+    if (!agent::cordis::can_transition_approval_policy(agent::cordis::control_caller::human_ui,
+                                                       prev, *next_pol)) {
+      return {true, "Cordis rejected approval policy transition."};
+    }
+    rt.agent_cfg.approvals = *next_pol;
+    rt.swarm.set_parent_policy(*next_pol);
+    const std::string detail = policy_label(prev) + " -> " + policy_label(*next_pol);
+    (void)rt.agent_log.append(rt.current_round, 0, 0, agent::cordis::log_entry_kind::checkpoint,
+                              "cordis:approval", detail);
+    return {true, "Cordis approval policy updated: " + detail};
+  }
+
+  if (cmd == "audit-log") {
+    std::size_t limit = 8;
+    if (!args.empty()) {
+      std::size_t parsed_n = 8;
+      auto [ptr, ec] = std::from_chars(args[0].data(), args[0].data() + args[0].size(), parsed_n);
+      if (ec == std::errc{} && ptr == args[0].data() + args[0].size())
+        limit = std::clamp<std::size_t>(parsed_n, 1u, 50u);
+    }
+    const auto &entries = rt.agent_log.entries();
+    if (entries.empty())
+      return {true, "Cordis audit log is empty (0 entries)."};
+    const std::size_t start = entries.size() > limit ? (entries.size() - limit) : 0u;
+    std::string out = "Cordis audit log (" + std::to_string(entries.size()) + " total, showing " +
+                      std::to_string(entries.size() - start) + "):";
+    for (std::size_t i = start; i < entries.size(); ++i) {
+      const auto &e = entries[i];
+      std::string pv = e.payload.size() > 60u ? (e.payload.substr(0, 57u) + "...") : e.payload;
+      out += " | #" + std::to_string(e.seq) + " [r" + std::to_string(e.round) + " " + e.actor +
+             "] " + pv;
+    }
+    return {true, std::move(out)};
+  }
+
   if (cmd == "upload" || cmd == "attach") {
     if (args.empty())
       return {true, "Usage: /" + cmd + " <workspace_rel_path> [plain]"};
@@ -6539,6 +6672,20 @@ struct command_reply {
         else
           a.insert_or_assign("path", core::json::value(args[1]));
       }
+    } else if (args[0] == "git-log") {
+      tr.tool_name = "git_log";
+      tr.risk = agent::tool_risk::read_only;
+      if (args.size() >= 2) {
+        std::int64_t lim = 10;
+        auto [p, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), lim);
+        if (ec == std::errc{} && p == args[1].data() + args[1].size())
+          a.insert_or_assign("limit", core::json::value(lim));
+        else
+          a.insert_or_assign("path", core::json::value(args[1]));
+      }
+    } else if (args[0] == "git-branch") {
+      tr.tool_name = "git_branch";
+      tr.risk = agent::tool_risk::read_only;
     } else if (args[0] == "exec" && args.size() >= 2) {
       tr.tool_name = "run_command";
       tr.risk = agent::tool_risk::shell_exec;
@@ -6587,8 +6734,68 @@ struct command_reply {
       return {true, u.empty() ? "Progressive Browser: forward" : "Progressive Browser loading " + u};
     }
     if (sub == "bookmark") {
+      if (args.size() >= 2 && args[1] == "list") {
+        const auto &bms = rt.browser.bookmarks();
+        if (bms.empty())
+          return {true, "Progressive Browser bookmarks: none."};
+        std::string out = "Progressive Browser bookmarks (" + std::to_string(bms.size()) + "):";
+        for (std::size_t i = 0; i < bms.size(); ++i)
+          out += " [" + std::to_string(i) + "] " + bms[i];
+        return {true, std::move(out)};
+      }
+      if (args.size() >= 2 && args[1] == "add") {
+        const std::string target =
+            args.size() >= 3 ? args[2]
+                             : (rt.browser.active_tab() ? rt.browser.active_tab()->url : std::string{});
+        const bool added = rt.browser.add_bookmark(target);
+        return {true, added ? ("Bookmarked " + target + " (total=" +
+                               std::to_string(rt.browser.bookmarks().size()) + ")")
+                            : ("Bookmark skipped or already saved: " + target)};
+      }
+      if (args.size() >= 3 && args[1] == "remove") {
+        const bool removed = rt.browser.remove_bookmark(args[2]);
+        return {true, removed ? ("Removed bookmark matching '" + args[2] + "' (total=" +
+                                 std::to_string(rt.browser.bookmarks().size()) + ")")
+                              : ("Bookmark not found: " + args[2])};
+      }
       rt.browser.toggle_bookmark();
       return {true, "Progressive Browser bookmarks=" + std::to_string(rt.browser.bookmarks().size())};
+    }
+    if (sub == "find") {
+      if (args.size() < 2)
+        return {true, "Usage: /browser find <query>"};
+      std::string q;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          q.push_back(' ');
+        q += args[i];
+      }
+      const auto hits = rt.browser.find_in_active_page(q, 8);
+      if (hits.empty())
+        return {true, "Browser find '" + q + "': 0 matches in active tab."};
+      std::string out = "Browser find '" + q + "' (" + std::to_string(hits.size()) + " match(es)):";
+      for (std::size_t i = 0; i < hits.size(); ++i)
+        out += " | [" + std::to_string(i + 1u) + "] " + hits[i];
+      return {true, std::move(out)};
+    }
+    if (sub == "reader-export") {
+      if (args.size() < 2)
+        return {true, "Usage: /browser reader-export <workspace_rel_path>"};
+      const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+      if (!resolved)
+        return {true, "Browser reader-export path escapes workspace sandbox."};
+      const std::string md = rt.browser.active_reader_markdown(32768);
+      if (md.empty())
+        return {true, "Progressive Browser Reader: empty tab."};
+      std::error_code ec;
+      if (resolved->has_parent_path())
+        std::filesystem::create_directories(resolved->parent_path(), ec);
+      std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+      if (!ofs)
+        return {true, "Failed to write reader export: " + args[1]};
+      ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
+      return {true, "Exported Browser Reader Markdown (" + std::to_string(md.size()) +
+                        " bytes) to " + args[1]};
     }
     if (sub == "tab") {
       if (args.size() >= 2 && args[1] == "list")
@@ -6690,6 +6897,44 @@ struct command_reply {
       rt.radio.prev_station();
     } else if (sub == "fav") {
       rt.radio.toggle_favorite();
+    } else if (sub == "favorites") {
+      const auto favs = rt.radio.favorite_indices();
+      if (favs.empty())
+        return {true, "Progressive Radio favorites: none."};
+      std::string out = "Progressive Radio favorites (" + std::to_string(favs.size()) + "):";
+      const auto &all = rt.radio.stations();
+      for (const std::size_t idx : favs)
+        out += " [" + std::to_string(idx) + "] " + all[idx].name;
+      return {true, std::move(out)};
+    } else if (sub == "jump") {
+      if (args.size() < 2)
+        return {true, "Usage: /radio jump <index_or_name>"};
+      std::string q;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          q.push_back(' ');
+        q += args[i];
+      }
+      const auto idx = rt.radio.jump_to_station(q);
+      if (!idx)
+        return {true, "No Progressive Radio station matched '" + q + "'."};
+      const auto *st = rt.radio.current_station();
+      return {true, "Tuned Progressive Radio to [" + std::to_string(*idx) + "] " +
+                        (st ? st->name : q)};
+    } else if (sub == "sleep") {
+      if (args.size() < 2)
+        return {true, "Usage: /radio sleep <minutes>"};
+      std::int64_t mins = 0;
+      auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), mins);
+      if (ec != std::errc{} || ptr != args[1].data() + args[1].size() || mins < 1 || mins > 480)
+        return {true, "Radio sleep timer requires 1..480 minutes."};
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      const std::string jid =
+          rt.scheduler.add_one_shot("radio-sleep", now_ms + mins * 60'000, "/radio stop", room);
+      return {true, "Scheduled Progressive Radio sleep timer [" + jid + "] in " +
+                        std::to_string(mins) + " minute(s)."};
     } else if (sub == "mute") {
       rt.radio.toggle_mute();
     } else if (sub == "vol" && args.size() >= 2) {

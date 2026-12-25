@@ -368,14 +368,18 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                            pchat_ios_outbox_summary() + "\n" + pchat_ios_presence_summary() +
                            "\n" + pchat_ios_usage_summary() + " | " + pchat_ios_budget_status() +
                            "\nRoom: " + std::string(pchat_ios_room_info_json()).substr(0, 180) +
-                           "\nTemplates: " + std::string(pchat_ios_templates_json()).substr(0, 160) +
+                           "\nDMs: " + std::string(pchat_ios_dms_json()).substr(0, 140) +
+                           "\nTemplates: " + std::string(pchat_ios_templates_json()).substr(0, 140) +
                            "\nWorkspace: " + std::string(pchat_ios_workspace_plan_json()) +
-                           "\nPresets: " + std::string(pchat_ios_presets_json()).substr(0, 160) +
-                           "\nDevices: " + std::string(pchat_ios_devices_json()).substr(0, 160) +
+                           "\nWorkflows: " + std::string(pchat_ios_workflows_json()).substr(0, 140) +
+                           "\nWM Presets: " + std::string(pchat_ios_wm_presets_json()).substr(0, 140) +
+                           "\nSubagents: " + std::string(pchat_ios_subagents_json()).substr(0, 140) +
+                           "\nPresets: " + std::string(pchat_ios_presets_json()).substr(0, 140) +
+                           "\nDevices: " + std::string(pchat_ios_devices_json()).substr(0, 140) +
                            "\nFolders: " + pchat_ios_folders_json() +
                            "\n\nDoctor: " + std::string(pchat_ios_doctor_json()).substr(0, 260);
         const std::wstring wmsg = utf8_to_wide(info.c_str());
-        ::MessageBoxW(hwnd, wmsg.c_str(), L"Workspace Hub (M40-M60 Doctor, AI, Room & Plan)",
+        ::MessageBoxW(hwnd, wmsg.c_str(), L"Workspace Hub (M40-M68 Doctor, AI, Room & Ecosystem)",
                       MB_OK);
         refresh_ui(hwnd);
       }

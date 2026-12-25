@@ -88,6 +88,7 @@ struct ios_engine {
   std::string wm_presets_json_cache;
   std::string memory_json_cache;
   std::string dms_json_cache;
+  std::string subagents_json_cache;
 
   void init() {
     if (initialized)
@@ -1268,6 +1269,12 @@ const char *pchat_ios_dms_json(void) {
                         core::json::value(static_cast<std::int64_t>(unread_after)));
   e.dms_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.dms_json_cache.c_str();
+}
+
+const char *pchat_ios_subagents_json(void) {
+  auto &e = eng();
+  e.subagents_json_cache = e.rt.swarm.to_json();
+  return e.subagents_json_cache.c_str();
 }
 
 }  // extern "C"

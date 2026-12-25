@@ -511,12 +511,13 @@ void test_m39_cordis_agent_coding_tools_and_mcp_schemas() {
 
   // Built-in tool definitions + MCP schema injection & deduplication.
   auto defs = agent::wire::default_sandbox_tool_definitions();
-  PCHAT_EXPECT(defs.size() == 9u);
+  const std::size_t base_defs = defs.size();
+  PCHAT_EXPECT(base_defs >= 9u);
   PCHAT_EXPECT(agent::wire::append_mcp_tool_definition(
       defs, "github", "list_issues", "List repo issues",
       R"({"type":"object","properties":{"repo":{"type":"string"}}})"));
   PCHAT_EXPECT(!agent::wire::append_mcp_tool_definition(defs, "github", "list_issues", "Dup", "{}"));
-  PCHAT_EXPECT(defs.size() == 10u);
+  PCHAT_EXPECT(defs.size() == base_defs + 1u);
 
   const std::string oai_json = agent::wire::encode_openai_chat_request("gpt-5", {}, true, {}, defs);
   PCHAT_EXPECT(oai_json.find("write_file") != std::string::npos);

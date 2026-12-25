@@ -60,3 +60,13 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
   - Android 16 KiB pages, lock-screen media/call foreground service via pure C++26 DEX, UnifiedPush, and foldables/tablet multi-pane ergonomics.
 - **M12 — Hardening, Security Audit, MLS (RFC 9420) & v1.0 Release**
   - Fuzzing parsers (JSON, XML, Matrix, IRCv3, XMPP, Olm/Megolm), memory/sanitizer sweeps, Matrix.org client directory submission, F-Droid & reproducible multi-platform releases.
+
+---
+
+## Delivered Incremental Milestones (`M0`–`M68`, 42 CTest Suites)
+
+Continuous pure C++26 delivery has shipped **68 incremental milestones** across **42 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M0–M29**: Core model, pure C++26 Olm/Megolm E2EE, Cross-Signing, SAS v1, SSSS, Server Key Backup, Native OpenSSL 3 TLS + Tor/I2P/SOCKS5 proxies, Matrix `/sync` & Sliding Sync (MSC4186), OIDC PKCE + Refresh, MatrixRTC, IRCv3, XMPP/OMEMO 2, 8 agent harnesses, Cordis anti-CVE-2026-82533 governance, MCP/LSP/SSH/code-server bridges, Quasi-WM split tree, Voyage UI, and PCV1 Vault.
+- **M30–M49**: Live tool loop & HITL approval UI, Issue #51 non-invasive `AGENTS.md` workspace + git worktrees, multi-account isolation, FTS timeline search & room export, MSC3381 polls, MSC3440 threads, MSC1772 spaces, invites & knocks, MSC4095 link previews, MSC3245/3246 E2EE voice notes, offline outbox, message pinning, room upgrades, `m.tag` folders, and composer autocomplete.
+- **M50–M68**: `/doctor` diagnostics, server-side search, presence & aliases, event context jump, interactive spoilers, rich replies with MSC3952 `m.mentions`, device & user directory management, Spec 11.13 global + per-room push rules, room security state & header badges, MSC2545 stickers, MSC3488 location sharing, MSC4391 bot commands, Draupnir/Mjolnir policy lists, IRCv3 multiline/reply/react & XMPP XEP-0308/0424/0444, Voyage `s/old/new/g` sed editing, `/go` fuzzy switcher, `matrix.to` `/link`, `m.fully_read` read markers & unread divider, `m.direct` `/dms`, AI presets + HTTP 429/5xx failover, `/usage` & `/budget`, `/template`, `/workflow`, `/transcript`, `/retry`, Hermes pinned memory, Quasi-WM presets, `git_log`/`git_branch` sandbox tools, `/subagent` live delegation, `/approval` & `/audit-log`, and deep Progressive Browser (`bookmark`, `find`, `reader-export`) & Progressive Radio (`favorites`, `jump`, `sleep`) integration across Native Workspace Hubs.

@@ -169,6 +169,56 @@ class radio_controller {
       stations_[active_index_].favorite = !stations_[active_index_].favorite;
   }
 
+  bool select_station(std::size_t idx) {
+    if (idx >= stations_.size())
+      return false;
+    active_index_ = idx;
+    now_playing_ = {stations_[active_index_].name, "Tuned (" + stations_[active_index_].codec + ")",
+                    stations_[active_index_].name};
+    if (state_ != playback_state::stopped)
+      state_ = playback_state::playing;
+    return true;
+  }
+
+  [[nodiscard]] std::optional<std::size_t> jump_to_station(std::string_view query) {
+    if (query.empty() || stations_.empty())
+      return std::nullopt;
+    std::size_t idx = 0;
+    auto [ptr, ec] = std::from_chars(query.data(), query.data() + query.size(), idx);
+    if (ec == std::errc{} && ptr == query.data() + query.size()) {
+      if (select_station(idx))
+        return idx;
+      return std::nullopt;
+    }
+    auto lower = [](std::string_view s) {
+      std::string out;
+      out.reserve(s.size());
+      for (char c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        out.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u - 'A' + 'a') : c);
+      }
+      return out;
+    };
+    const std::string needle = lower(query);
+    for (std::size_t i = 0; i < stations_.size(); ++i) {
+      if (lower(stations_[i].name).find(needle) != std::string::npos ||
+          lower(stations_[i].tags).find(needle) != std::string::npos ||
+          lower(stations_[i].uuid).find(needle) != std::string::npos) {
+        (void)select_station(i);
+        return i;
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::vector<std::size_t> favorite_indices() const {
+    std::vector<std::size_t> out;
+    for (std::size_t i = 0; i < stations_.size(); ++i)
+      if (stations_[i].favorite)
+        out.push_back(i);
+    return out;
+  }
+
   void toggle_mute() noexcept { muted_ = !muted_; }
 
   void set_volume(int percent) noexcept {
