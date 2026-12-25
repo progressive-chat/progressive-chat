@@ -29,6 +29,7 @@ import pchat.applets.radio;
 import pchat.applets.radio.stream;
 import pchat.applets.browser;
 import pchat.agent.harness;
+import pchat.agent.cordis;
 import pchat.agent.wire;
 import pchat.agent.client;
 import pchat.agent.protocols;
@@ -106,6 +107,7 @@ struct ios_engine {
   std::string rules_summary_cache;
   std::string privacy_media_json_cache;
   std::string read_mode_action_cache;
+  std::string security_posture_json_cache;
 
   void init() {
     if (initialized)
@@ -230,6 +232,10 @@ struct ios_engine {
                 if (!n.synced_emotes.empty()) {
                   for (const auto &[k, v] : n.synced_emotes)
                     rt.custom_emoji_shortcodes.insert_or_assign(k, v);
+                }
+                if (!n.space_hierarchy_json.empty() && !n.space_hierarchy_parent.empty()) {
+                  (void)proto::matrix::ingest_space_hierarchy(
+                      store, core::space_id{n.space_hierarchy_parent}, n.space_hierarchy_json);
                 }
                 append_notice(n.room, n.text);
               },
@@ -1599,6 +1605,26 @@ const char *pchat_ios_cycle_read_mode(void) {
                                                  e.worker, &e.wm);
   e.read_mode_action_cache = res.message;
   return e.read_mode_action_cache.c_str();
+}
+
+const char *pchat_ios_security_posture_json(void) {
+  auto &e = eng();
+  const auto p = e.rt.evaluate_security_posture();
+  core::json::object root;
+  root.insert_or_assign("agent_mode",
+                        core::json::value(std::string(agent::agent_mode_name(e.rt.agent_cfg.mode))));
+  root.insert_or_assign("allowed_tools", core::json::value(static_cast<std::int64_t>(p.allowed)));
+  root.insert_or_assign("ask_tools", core::json::value(static_cast<std::int64_t>(p.ask)));
+  root.insert_or_assign("denied_tools", core::json::value(static_cast<std::int64_t>(p.denied)));
+  root.insert_or_assign("hooks",
+                        core::json::value(static_cast<std::int64_t>(e.rt.tool_hooks.size())));
+  root.insert_or_assign(
+      "bidi_spoofs_neutralized",
+      core::json::value(static_cast<std::int64_t>(e.rt.bidi_spoofs_neutralized)));
+  root.insert_or_assign("spaces",
+                        core::json::value(static_cast<std::int64_t>(e.store.spaces.size())));
+  e.security_posture_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.security_posture_json_cache.c_str();
 }
 
 }  // extern "C"

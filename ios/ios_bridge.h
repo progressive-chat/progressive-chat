@@ -110,6 +110,7 @@ const char *pchat_ios_provider_health_json(void);
 const char *pchat_ios_reload_project_rules(void);
 const char *pchat_ios_privacy_media_json(void);
 const char *pchat_ios_cycle_read_mode(void);
+const char *pchat_ios_security_posture_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

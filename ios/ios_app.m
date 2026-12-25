@@ -663,6 +663,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   const char *agentMode = pchat_ios_agent_mode();
   const char *provHealth = pchat_ios_provider_health_json();
   const char *privMedia = pchat_ios_privacy_media_json();
+  const char *secPosture = pchat_ios_security_posture_json();
   const char *threads = pchat_ios_threads_json();
   const char *pins = pchat_ios_pinned_events_json();
   const char *invites = pchat_ios_invites_json();
@@ -671,7 +672,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
       invData ? [NSJSONSerialization JSONObjectWithData:invData options:0 error:nil] : nil;
   NSArray *invList = [invDoc isKindOfClass:[NSDictionary class]] ? invDoc[@"invites"] : @[];
   NSString *summary = [NSString
-      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
+      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nSecurity Posture: %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
                        notif ? notif : "", outbox ? outbox : "", usage ? usage : "",
                        budget ? budget : "", roomInfo ? roomInfo : "{}", dms ? dms : "{}",
                        templates ? templates : "{}", wsPlan ? wsPlan : "{}",
@@ -680,13 +681,14 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                        media ? media : "", snapshots ? snapshots : "{}",
                        cpSnip ? cpSnip : "{}", lspMcp ? lspMcp : "{}",
                        agentMode ? agentMode : "build", provHealth ? provHealth : "{}",
-                       privMedia ? privMedia : "{}", presets ? presets : "{}",
-                       devices ? devices : "{}", threads ? threads : "{}", pins ? pins : "{}",
+                       privMedia ? privMedia : "{}", secPosture ? secPosture : "{}",
+                       presets ? presets : "{}", devices ? devices : "{}",
+                       threads ? threads : "{}", pins ? pins : "{}",
                        (unsigned long)invList.count];
-  if (summary.length > 1220)
-    summary = [[summary substringToIndex:1217] stringByAppendingString:@"..."];
+  if (summary.length > 1260)
+    summary = [[summary substringToIndex:1257] stringByAppendingString:@"..."];
   UIAlertController *hub =
-      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M86)"
+      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M88)"
                                           message:summary
                                    preferredStyle:UIAlertControllerStyleAlert];
   if (invList.count > 0 && [invList.firstObject isKindOfClass:[NSDictionary class]]) {
