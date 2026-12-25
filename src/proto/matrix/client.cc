@@ -5570,4 +5570,68 @@ struct msc3266_room_summary {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 91: Matrix Content Abuse Reporting (POST .../report/{eventId}) &
+//               VoIP TURN Server Discovery (GET /_matrix/client/v3/voip/turnServer)
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline net::http_request build_report_event_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view event_id, std::int32_t score = -100, std::string_view reason = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  const std::int32_t clamped = std::clamp<std::int32_t>(score, -100, 0);
+  json::object body;
+  body.insert_or_assign("score", json::value(static_cast<std::int64_t>(clamped)));
+  if (!reason.empty())
+    body.insert_or_assign("reason", json::value(std::string(reason)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/report/" +
+            net::url_encode(event_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+struct turn_server_info {
+  std::string username;
+  std::string password;
+  std::vector<std::string> uris;
+  std::uint32_t ttl = 0;
+
+  [[nodiscard]] bool has_turn() const noexcept { return !uris.empty(); }
+};
+
+[[nodiscard]] inline net::http_request build_turn_server_request(
+    std::string_view homeserver_base, std::string_view access_token) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/voip/turnServer";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline std::optional<turn_server_info> parse_turn_server_response(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  turn_server_info out;
+  out.username = std::string(doc->string_at("username", ""));
+  out.password = std::string(doc->string_at("password", ""));
+  out.ttl = static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("ttl", 0)));
+  if (const json::value *uarr = doc->find("uris"); uarr && uarr->is_array()) {
+    for (const auto &u : *uarr->as_array())
+      if (u.is_string() && !u.as_string().empty())
+        out.uris.emplace_back(u.as_string());
+  }
+  return out;
+}
+
 }  // namespace pchat::proto::matrix

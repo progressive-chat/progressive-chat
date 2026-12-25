@@ -521,10 +521,11 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *privMedia = pchat_ios_privacy_media_json();
   const char *secPosture = pchat_ios_security_posture_json();
   const char *routingCost = pchat_ios_routing_cost_json();
+  const char *tasksJson = pchat_ios_tasks_json();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nSecurity Posture: %s\nRouting/Cost: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nSecurity Posture: %s\nRouting/Cost: %s\nTasks: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
                        usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
                        dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
@@ -534,12 +535,13 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                        cpSnip ? cpSnip : "{}", lspMcp ? lspMcp : "{}",
                        agentMode ? agentMode : "build", provHealth ? provHealth : "{}",
                        privMedia ? privMedia : "{}", secPosture ? secPosture : "{}",
-                       routingCost ? routingCost : "{}", presets ? presets : "{}",
-                       devices ? devices : "{}", folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 1580)
-    info = [[info substringToIndex:1577] stringByAppendingString:@"..."];
+                       routingCost ? routingCost : "{}", tasksJson ? tasksJson : "{}",
+                       presets ? presets : "{}", devices ? devices : "{}",
+                       folders ? folders : "{}", doctor ? doctor : "{}"];
+  if (info.length > 1640)
+    info = [[info substringToIndex:1637] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M90 Doctor, AI, E2EE & Ecosystem)";
+  alert.messageText = @"Workspace Hub (M40-M92 Doctor, AI, E2EE & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Quick Switch..."];

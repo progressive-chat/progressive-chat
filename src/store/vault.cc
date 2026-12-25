@@ -433,6 +433,7 @@ struct workspace_snapshot {
   bool strip_media_exif = true;
   std::string read_receipt_mode = "private";
   std::string model_routing_json;
+  std::string agent_tasks_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -501,6 +502,7 @@ struct workspace_snapshot {
   root.insert_or_assign("strip_media_exif", core::json::value(s.strip_media_exif));
   root.insert_or_assign("read_receipt_mode", core::json::value(s.read_receipt_mode));
   root.insert_or_assign("model_routing_json", core::json::value(s.model_routing_json));
+  root.insert_or_assign("agent_tasks_json", core::json::value(s.agent_tasks_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -575,6 +577,7 @@ struct workspace_snapshot {
   s.strip_media_exif = doc->bool_at("strip_media_exif", true);
   s.read_receipt_mode = std::string(doc->string_at("read_receipt_mode", "private"));
   s.model_routing_json = std::string(doc->string_at("model_routing_json", ""));
+  s.agent_tasks_json = std::string(doc->string_at("agent_tasks_json", ""));
   return s;
 }
 
