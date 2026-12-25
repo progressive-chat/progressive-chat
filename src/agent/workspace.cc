@@ -1105,4 +1105,74 @@ class snapshot_manager {
   std::uint64_t next_id_ = 1;
 };
 
+// ---------------------------------------------------------------------------
+// 4. Milestone 84: Hierarchical Read-Only Project Rules Loader (Issue #51)
+// ---------------------------------------------------------------------------
+// Discovers personal envelope rules (`agent-base/AGENTS.md`, `agent-base/nuances.md`)
+// and repository rules (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`) in deterministic
+// priority order without mutating tracked repository files.
+
+struct project_rule_file {
+  std::string source_label;
+  std::filesystem::path path;
+  std::string content;
+};
+
+struct loaded_project_rules {
+  std::vector<project_rule_file> files;
+  std::string merged_prompt;
+};
+
+[[nodiscard]] inline loaded_project_rules load_hierarchical_project_rules(
+    const std::filesystem::path &workspace_root, std::size_t max_chars = 12'000) {
+  loaded_project_rules out;
+  std::error_code ec;
+  if (workspace_root.empty() || !std::filesystem::is_directory(workspace_root, ec))
+    return out;
+
+  const std::vector<std::pair<std::string, std::filesystem::path>> candidates = {
+      {"agent-base/AGENTS.md", workspace_root / "agent-base" / "AGENTS.md"},
+      {"agent-base/nuances.md", workspace_root / "agent-base" / "nuances.md"},
+      {"AGENTS.md", workspace_root / "AGENTS.md"},
+      {"CLAUDE.md", workspace_root / "CLAUDE.md"},
+      {".cursorrules", workspace_root / ".cursorrules"},
+      {"repo/AGENTS.md", workspace_root / "repo" / "AGENTS.md"},
+      {"repo/CLAUDE.md", workspace_root / "repo" / "CLAUDE.md"},
+  };
+
+  std::set<std::string, std::less<>> seen_paths;
+  for (const auto &[label, p] : candidates) {
+    if (!std::filesystem::is_regular_file(p, ec)) {
+      ec.clear();
+      continue;
+    }
+    const auto canon = std::filesystem::weakly_canonical(p, ec).generic_string();
+    ec.clear();
+    if (!seen_paths.insert(canon).second)
+      continue;
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs)
+      continue;
+    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' '))
+      body.pop_back();
+    if (body.empty())
+      continue;
+    if (out.merged_prompt.size() + body.size() + label.size() + 16u > max_chars) {
+      const std::size_t rem =
+          max_chars > out.merged_prompt.size() + label.size() + 24u
+              ? (max_chars - out.merged_prompt.size() - label.size() - 24u)
+              : 0u;
+      if (rem == 0u)
+        break;
+      body.resize(rem);
+    }
+    if (!out.merged_prompt.empty())
+      out.merged_prompt += "\n\n";
+    out.merged_prompt += "[RULE: " + label + "]\n" + body;
+    out.files.push_back({label, p, std::move(body)});
+  }
+  return out;
+}
+
 }  // namespace pchat::agent::workspace

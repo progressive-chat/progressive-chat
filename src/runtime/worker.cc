@@ -492,6 +492,9 @@ enum class matrix_room_op_kind : std::uint8_t {
   set_server_acl = 63,
   put_dehydrated_device = 64,
   get_dehydrated_device = 65,
+  reconcile_room_state = 66,
+  sync_user_emotes_pull = 67,
+  sync_user_emotes_push = 68,
 };
 
 struct cmd_matrix_room_op {
@@ -532,6 +535,8 @@ struct ev_notice {
   std::vector<core::timeline_event> context_events{};
   std::vector<proto::matrix::matrix_device_info> devices{};
   std::optional<proto::matrix::remote_push_rules> synced_push_rules{};
+  std::string reconciled_state_json{};
+  std::map<std::string, std::string, std::less<>> synced_emotes{};
 };
 
 struct ev_matrix_logged_in {
@@ -1345,6 +1350,22 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::get_dehydrated_device) {
       req = proto::matrix::build_get_dehydrated_device_request(
           c.session.homeserver, c.session.access_token);
+    } else if (c.op == matrix_room_op_kind::reconcile_room_state) {
+      const std::string target_room = c.arg1.empty() ? c.reply_room.value : c.arg1;
+      req = proto::matrix::build_get_room_state_request(
+          c.session.homeserver, c.session.access_token, target_room);
+    } else if (c.op == matrix_room_op_kind::sync_user_emotes_pull) {
+      req = proto::matrix::build_get_user_emotes_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value);
+    } else if (c.op == matrix_room_op_kind::sync_user_emotes_push) {
+      std::map<std::string, std::string, std::less<>> emotes;
+      if (const auto doc = core::json::parse(c.arg1); doc && doc->is_object()) {
+        for (const auto &[k, v] : *doc->as_object())
+          if (v.is_string() && !k.empty())
+            emotes.insert_or_assign(k, std::string(v.as_string()));
+      }
+      req = proto::matrix::build_put_user_emotes_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, emotes);
     }
 
     const net::http_response resp =
@@ -1615,6 +1636,24 @@ class live_worker {
           b ? ("Fetched MSC3814 dehydrated device " + b->device_id + " (" + b->algorithm + ")")
             : std::string("No MSC3814 dehydrated device returned by server."),
           false});
+    } else if (c.op == matrix_room_op_kind::reconcile_room_state) {
+      const std::string target_room = c.arg1.empty() ? c.reply_room.value : c.arg1;
+      ev_notice ev;
+      ev.room = core::room_id{target_room};
+      ev.text = "Reconciled Matrix room state for " + target_room;
+      ev.reconciled_state_json = resp.body;
+      push_event(std::move(ev));
+    } else if (c.op == matrix_room_op_kind::sync_user_emotes_pull) {
+      auto emotes = proto::matrix::parse_user_emotes_response(resp);
+      ev_notice ev;
+      ev.room = c.reply_room;
+      ev.text = "Pulled " + std::to_string(emotes.size()) +
+                " MSC2545 custom emote(s) from im.ponies.user_emotes";
+      ev.synced_emotes = std::move(emotes);
+      push_event(std::move(ev));
+    } else if (c.op == matrix_room_op_kind::sync_user_emotes_push) {
+      push_event(ev_notice{c.reply_room,
+                           "Pushed MSC2545 custom emote pack to im.ponies.user_emotes", false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3525,8 +3564,73 @@ struct runtime_state {
   std::string last_qr_login_payload;
   std::optional<proto::matrix::dehydrated_device_bundle> dehydrated_device;
   agent::doom_loop_guard doom_guard{};
+  agent::workspace::loaded_project_rules loaded_rules{};
+  std::size_t reconciled_rooms_count = 0;
+  struct provider_health_stats {
+    std::uint32_t requests = 0;
+    std::uint32_t successes = 0;
+    std::uint32_t failures = 0;
+    std::uint32_t rate_limits_429 = 0;
+    std::int64_t last_latency_ms = 0;
+    std::int64_t total_latency_ms = 0;
+    std::string last_error;
+  };
+  std::map<std::string, provider_health_stats, std::less<>> provider_health{};
   std::map<std::string, std::vector<agent::protocols::lsp_diagnostic>, std::less<>>
       lsp_diagnostics{};
+
+  void record_provider_outcome(std::string_view provider_label, bool ok, int http_status,
+                               std::int64_t latency_ms, std::string_view err = {}) {
+    if (provider_label.empty())
+      return;
+    auto &st = provider_health[std::string(provider_label)];
+    ++st.requests;
+    if (ok)
+      ++st.successes;
+    else
+      ++st.failures;
+    if (http_status == 429)
+      ++st.rate_limits_429;
+    st.last_latency_ms = std::max<std::int64_t>(0, latency_ms);
+    st.total_latency_ms += st.last_latency_ms;
+    if (!err.empty())
+      st.last_error = std::string(err);
+  }
+
+  [[nodiscard]] std::string provider_health_json() const {
+    core::json::object root;
+    core::json::object provs;
+    for (const auto &[name, st] : provider_health) {
+      core::json::object o;
+      o.insert_or_assign("requests", core::json::value(static_cast<std::int64_t>(st.requests)));
+      o.insert_or_assign("successes", core::json::value(static_cast<std::int64_t>(st.successes)));
+      o.insert_or_assign("failures", core::json::value(static_cast<std::int64_t>(st.failures)));
+      o.insert_or_assign("rate_limits_429",
+                         core::json::value(static_cast<std::int64_t>(st.rate_limits_429)));
+      o.insert_or_assign("last_latency_ms", core::json::value(st.last_latency_ms));
+      const std::int64_t avg =
+          st.requests > 0 ? (st.total_latency_ms / static_cast<std::int64_t>(st.requests)) : 0;
+      o.insert_or_assign("avg_latency_ms", core::json::value(avg));
+      if (!st.last_error.empty())
+        o.insert_or_assign("last_error", core::json::value(st.last_error));
+      provs.insert_or_assign(name, core::json::value(std::move(o)));
+    }
+    root.insert_or_assign("providers", core::json::value(std::move(provs)));
+    root.insert_or_assign("rule_files",
+                          core::json::value(static_cast<std::int64_t>(loaded_rules.files.size())));
+    root.insert_or_assign("reconciled_rooms",
+                          core::json::value(static_cast<std::int64_t>(reconciled_rooms_count)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  std::size_t reload_project_rules() {
+    loaded_rules = agent::workspace::load_hierarchical_project_rules(executor.workspace());
+    std::string combined = agent::build_harness_preamble(agent_cfg);
+    if (!loaded_rules.merged_prompt.empty())
+      combined += "\n\n" + loaded_rules.merged_prompt;
+    prefix_cache.pin_static_prefix(combined, "[]");
+    return loaded_rules.files.size();
+  }
 
   std::size_t register_mcp_tools_in_cordis(
       std::string_view server_name, const std::vector<agent::protocols::mcp_tool_info> &tools) {
@@ -3729,6 +3833,12 @@ struct runtime_state {
       s.snippets_json = core::json::dump_canonical(core::json::value(std::move(sn)));
     }
     s.agent_mode = std::string(agent::agent_mode_name(agent_cfg.mode));
+    {
+      core::json::object em;
+      for (const auto &[k, v] : custom_emoji_shortcodes)
+        em.insert_or_assign(k, core::json::value(v));
+      s.custom_emojis_json = core::json::dump_canonical(core::json::value(std::move(em)));
+    }
     return s;
   }
 
@@ -3816,6 +3926,14 @@ struct runtime_state {
     }
     if (const auto m = agent::parse_agent_mode(s.agent_mode))
       agent_cfg.mode = *m;
+    if (!s.custom_emojis_json.empty()) {
+      if (auto edoc = core::json::parse(s.custom_emojis_json); edoc && edoc->is_object()) {
+        custom_emoji_shortcodes.clear();
+        for (const auto &[k, v] : *edoc->as_object())
+          if (v.is_string() && !k.empty())
+            custom_emoji_shortcodes.insert_or_assign(k, std::string(v.as_string()));
+      }
+    }
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -4040,6 +4158,18 @@ struct runtime_state {
     root.insert_or_assign(
         "doom_loop_history",
         core::json::value(static_cast<std::int64_t>(doom_guard.recent_signatures.size())));
+    root.insert_or_assign(
+        "loaded_rule_files",
+        core::json::value(static_cast<std::int64_t>(loaded_rules.files.size())));
+    root.insert_or_assign(
+        "custom_emojis",
+        core::json::value(static_cast<std::int64_t>(custom_emoji_shortcodes.size())));
+    root.insert_or_assign(
+        "reconciled_rooms",
+        core::json::value(static_cast<std::int64_t>(reconciled_rooms_count)));
+    root.insert_or_assign(
+        "tracked_providers",
+        core::json::value(static_cast<std::int64_t>(provider_health.size())));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4455,7 +4585,7 @@ struct command_reply {
             "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
-            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
+            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
             "/join <room> | /go <query> | /next-unread | /watch <room> | /unwatch [room] | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
@@ -4466,7 +4596,7 @@ struct command_reply {
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
-            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|list | /complete <text> | "
+            "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
             "/browser tab|back|forward|reader|history|share | /radio share | /ecosystem open|events | "
             "/highlight <lang> <code> | /search <q> | /export json|txt | /vault save|load|save-history|load-history|seal | "
             "/status"};
@@ -6493,6 +6623,29 @@ struct command_reply {
       rt.custom_emoji_shortcodes.insert_or_assign(args[1], args[2]);
       return {true, "Registered MSC2545 custom shortcode '" + args[1] + "' -> " + args[2]};
     }
+    if (sub == "remove" && args.size() >= 2) {
+      const bool ok = rt.custom_emoji_shortcodes.erase(args[1]) > 0;
+      return {true, ok ? ("Removed MSC2545 custom shortcode '" + args[1] + "'.")
+                       : ("Unknown MSC2545 shortcode: " + args[1])};
+    }
+    if (sub == "sync") {
+      if (!rt.matrix.connected)
+        return {true, "Not logged in to Matrix. Run /login first to sync im.ponies.user_emotes."};
+      const std::string dir = args.size() >= 2 ? args[1] : "pull";
+      if (dir == "push") {
+        core::json::object em;
+        for (const auto &[k, v] : rt.custom_emoji_shortcodes)
+          em.insert_or_assign(k, core::json::value(v));
+        worker.enqueue(cmd_matrix_room_op{
+            room, matrix_room_op_kind::sync_user_emotes_push, rt.matrix,
+            core::json::dump_canonical(core::json::value(std::move(em))), {}, false, rt.proxy});
+        return {true, "Pushing " + std::to_string(rt.custom_emoji_shortcodes.size()) +
+                          " MSC2545 custom emote(s) to im.ponies.user_emotes..."};
+      }
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::sync_user_emotes_pull,
+                                        rt.matrix, {}, {}, false, rt.proxy});
+      return {true, "Pulling MSC2545 custom emote pack (im.ponies.user_emotes)..."};
+    }
     if (rt.custom_emoji_shortcodes.empty())
       return {true, "No MSC2545 custom shortcodes registered (built-in :emoji: always active)."};
     std::string out =
@@ -6500,6 +6653,35 @@ struct command_reply {
     for (const auto &[k, v] : rt.custom_emoji_shortcodes)
       out += " :" + k + ":(" + v + ")";
     return {true, out};
+  }
+
+  if (cmd == "reconcile") {
+    const std::string target_room = args.empty() ? room.value : args[0];
+    if (!rt.matrix.connected) {
+      return {true, "Desync monitor [" + target_room +
+                        "]: limited_gaps_seen=" + std::to_string(rt.sync_stats.limited_gaps_seen) +
+                        " (connect via /login for live GET /state reconciliation)."};
+    }
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::reconcile_room_state, rt.matrix,
+                                      target_room, {}, false, rt.proxy});
+    return {true, "Reconciling Matrix room state for " + target_room +
+                      " (limited_gaps=" + std::to_string(rt.sync_stats.limited_gaps_seen) + ")..."};
+  }
+
+  if (cmd == "rules") {
+    const std::string sub = args.empty() ? "show" : args[0];
+    if (sub == "reload" || rt.loaded_rules.files.empty())
+      (void)rt.reload_project_rules();
+    if (rt.loaded_rules.files.empty()) {
+      return {true, "Project rules: none found in " + rt.executor.workspace().string() +
+                        " (checked agent-base/AGENTS.md, AGENTS.md, CLAUDE.md, .cursorrules)."};
+    }
+    std::string out =
+        "Loaded project rules (" + std::to_string(rt.loaded_rules.files.size()) + " file(s), " +
+        std::to_string(rt.loaded_rules.merged_prompt.size()) + " chars):";
+    for (const auto &f : rt.loaded_rules.files)
+      out += " [" + f.source_label + " (" + std::to_string(f.content.size()) + "B)]";
+    return {true, std::move(out)};
   }
 
   if (cmd == "complete") {
@@ -9585,6 +9767,32 @@ struct command_reply {
   }
 
   if (cmd == "provider") {
+    if (!args.empty() && args[0] == "health") {
+      if (args.size() >= 2 && args[1] == "reset") {
+        rt.provider_health.clear();
+        return {true, "Cleared AI provider health telemetry."};
+      }
+      if (args.size() >= 5 && args[1] == "record") {
+        std::int64_t lat = 0;
+        (void)std::from_chars(args[4].data(), args[4].data() + args[4].size(), lat);
+        const bool ok = (args[3] == "ok" || args[3] == "200");
+        const int code = (args[3] == "429") ? 429 : (ok ? 200 : 500);
+        rt.record_provider_outcome(args[2], ok, code, lat, ok ? "" : args[3]);
+        return {true, "Recorded provider health for '" + args[2] + "' (" + args[3] + ", " +
+                          std::to_string(lat) + "ms)."};
+      }
+      if (rt.provider_health.empty())
+        return {true, "Provider health: no requests recorded yet."};
+      std::string out = "Provider health (" + std::to_string(rt.provider_health.size()) + "):";
+      for (const auto &[name, st] : rt.provider_health) {
+        const std::int64_t avg =
+            st.requests > 0 ? (st.total_latency_ms / static_cast<std::int64_t>(st.requests)) : 0;
+        out += " | " + name + "(req=" + std::to_string(st.requests) +
+               ", ok=" + std::to_string(st.successes) + ", 429=" +
+               std::to_string(st.rate_limits_429) + ", avg=" + std::to_string(avg) + "ms)";
+      }
+      return {true, std::move(out)};
+    }
     if (!args.empty() && (args[0] == "offline" || args[0] == "none")) {
       rt.provider.kind = ai_provider_kind::none;
       rt.provider.base_url.clear();
