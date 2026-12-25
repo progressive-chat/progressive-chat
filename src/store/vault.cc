@@ -425,6 +425,7 @@ struct workspace_snapshot {
   std::string custom_system_prompt;
   std::string prompt_templates_json;
   std::string workflows_json;
+  std::string wm_presets_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -485,6 +486,7 @@ struct workspace_snapshot {
   root.insert_or_assign("custom_system_prompt", core::json::value(s.custom_system_prompt));
   root.insert_or_assign("prompt_templates_json", core::json::value(s.prompt_templates_json));
   root.insert_or_assign("workflows_json", core::json::value(s.workflows_json));
+  root.insert_or_assign("wm_presets_json", core::json::value(s.wm_presets_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -551,6 +553,7 @@ struct workspace_snapshot {
   s.custom_system_prompt = std::string(doc->string_at("custom_system_prompt", ""));
   s.prompt_templates_json = std::string(doc->string_at("prompt_templates_json", ""));
   s.workflows_json = std::string(doc->string_at("workflows_json", ""));
+  s.wm_presets_json = std::string(doc->string_at("wm_presets_json", ""));
   return s;
 }
 

@@ -85,6 +85,8 @@ struct ios_engine {
   std::string templates_json_cache;
   std::string workspace_plan_json_cache;
   std::string workflows_json_cache;
+  std::string wm_presets_json_cache;
+  std::string memory_json_cache;
 
   void init() {
     if (initialized)
@@ -605,6 +607,11 @@ void pchat_ios_submit_input(const char *text) {
     e.append_notice(room, reply.message);
     return;
   }
+  if (const auto sed = runtime::try_handle_sed_substitution(input, room, e.store, e.rt, e.worker);
+      sed.handled) {
+    e.append_notice(room, sed.message);
+    return;
+  }
 
   const std::string local_id = "$ios-" + std::to_string(e.next_seq++);
   const std::string txn_id = "ios-" + std::to_string(e.next_seq++);
@@ -647,7 +654,8 @@ void pchat_ios_submit_input(const char *text) {
       e.worker.enqueue(runtime::cmd_agent_prompt{
           room, rid, e.rt.provider, e.rt.agent_cfg, std::move(turns), e.rt.proxy,
           e.rt.executor.workspace(), true, false, e.rt.mcp_servers, e.rt.lsp_servers,
-          e.rt.build_failover_providers(), e.rt.custom_system_prompt});
+          e.rt.build_failover_providers(), e.rt.custom_system_prompt,
+          e.rt.memory.format_pinned_context()});
     } else {
       reply.body = "Offline preview under " +
                    std::string(agent::harness_name(e.rt.agent_cfg.profile)) +
@@ -1218,6 +1226,18 @@ const char *pchat_ios_workflows_json(void) {
   auto &e = eng();
   e.workflows_json_cache = e.rt.workflows.serialize_json();
   return e.workflows_json_cache.c_str();
+}
+
+const char *pchat_ios_wm_presets_json(void) {
+  auto &e = eng();
+  e.wm_presets_json_cache = e.wm.serialize_presets_json();
+  return e.wm_presets_json_cache.c_str();
+}
+
+const char *pchat_ios_memory_json(void) {
+  auto &e = eng();
+  e.memory_json_cache = e.rt.memory.serialize_json();
+  return e.memory_json_cache.c_str();
 }
 
 }  // extern "C"

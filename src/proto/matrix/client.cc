@@ -4372,4 +4372,76 @@ struct server_capabilities_info {
   return nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 63: Matrix Permalink (matrix.to) Builder & Parser
+// ---------------------------------------------------------------------------
+
+struct matrix_to_link {
+  std::string room_id_or_alias;
+  std::string event_id;
+  std::vector<std::string> via;
+  bool valid = false;
+};
+
+[[nodiscard]] inline std::string build_matrix_to_permalink(std::string_view room_id_or_alias,
+                                                           std::string_view event_id = {},
+                                                           std::string_view via_server = {}) {
+  if (room_id_or_alias.empty())
+    return {};
+  std::string url = "https://matrix.to/#/" + net::url_encode(room_id_or_alias);
+  if (!event_id.empty())
+    url += "/" + net::url_encode(event_id);
+  if (!via_server.empty())
+    url += "?via=" + net::url_encode(via_server);
+  return url;
+}
+
+[[nodiscard]] inline matrix_to_link parse_matrix_to_permalink(std::string_view url) {
+  matrix_to_link out;
+  constexpr std::string_view kPrefix = "https://matrix.to/#/";
+  constexpr std::string_view kPrefixHttp = "http://matrix.to/#/";
+  std::string_view rest;
+  if (url.starts_with(kPrefix))
+    rest = url.substr(kPrefix.size());
+  else if (url.starts_with(kPrefixHttp))
+    rest = url.substr(kPrefixHttp.size());
+  else
+    return out;
+
+  std::string_view query;
+  if (const std::size_t q = rest.find('?'); q != std::string_view::npos) {
+    query = rest.substr(q + 1);
+    rest = rest.substr(0, q);
+  }
+  if (rest.empty())
+    return out;
+
+  if (const std::size_t slash = rest.find('/'); slash != std::string_view::npos) {
+    out.room_id_or_alias = net::url_decode(rest.substr(0, slash), false);
+    out.event_id = net::url_decode(rest.substr(slash + 1), false);
+  } else {
+    out.room_id_or_alias = net::url_decode(rest, false);
+  }
+
+  std::size_t pos = 0;
+  while (pos < query.size()) {
+    const std::size_t amp = query.find('&', pos);
+    const std::string_view pair =
+        amp == std::string_view::npos ? query.substr(pos) : query.substr(pos, amp - pos);
+    if (pair.starts_with("via=")) {
+      const std::string v = net::url_decode(pair.substr(4), false);
+      if (!v.empty())
+        out.via.push_back(v);
+    }
+    if (amp == std::string_view::npos)
+      break;
+    pos = amp + 1;
+  }
+
+  out.valid = !out.room_id_or_alias.empty() &&
+              (out.room_id_or_alias.front() == '!' || out.room_id_or_alias.front() == '#' ||
+               out.room_id_or_alias.front() == '@');
+  return out;
+}
+
 }  // namespace pchat::proto::matrix

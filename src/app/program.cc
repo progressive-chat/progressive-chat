@@ -702,27 +702,10 @@ class program {
     }
 
     // Voyage-style built-in sed substitution `s/old/new/[gi]`.
-    if (const auto sed = core::markdown::parse_sed(trimmed)) {
-      auto it = store_.timelines.find(msg.room.value);
-      if (it != store_.timelines.end() && !it->second.empty()) {
-        for (auto rev = it->second.rbegin(); rev != it->second.rend(); ++rev) {
-          if (rev->outgoing) {
-            if (auto updated = core::markdown::apply_sed(rev->body, *sed)) {
-              rev->edit_history.push_back({rev->id, rev->body, rev->origin_server_ts});
-              rev->body = std::move(*updated);
-              if (rt_.matrix.connected && rev->id.value.starts_with('$') &&
-                  !rev->id.value.starts_with("$local-") && !rev->id.value.starts_with("$sys-") &&
-                  !rev->id.value.starts_with("$init-")) {
-                worker_.enqueue(runtime::cmd_matrix_room_op{
-                    msg.room, runtime::matrix_room_op_kind::send_edit, rt_.matrix, rev->id.value,
-                    rev->body, false, rt_.proxy});
-              }
-              return;
-            }
-            break;
-          }
-        }
-      }
+    if (const auto sed_rep =
+            runtime::try_handle_sed_substitution(trimmed, msg.room, store_, rt_, worker_);
+        sed_rep.handled) {
+      return;
     }
 
     const core::moment ts = now_ms();
@@ -809,6 +792,7 @@ class program {
           append_system_notice(msg.room, std::move(budget_err));
           return;
         }
+        rt_.last_agent_prompt = msg.text;
         reply.body = "Streaming response...";
         reply.agent_meta = std::move(meta);
         store_.append_event(std::move(reply));
@@ -818,7 +802,8 @@ class program {
             msg.room, reply_id, rt_.provider, rt_.agent_cfg, std::move(turns), rt_.proxy,
             rt_.executor.workspace(), true,
             (room && room->protocol != core::protocol_kind::agent), rt_.mcp_servers,
-            rt_.lsp_servers, rt_.build_failover_providers(), rt_.custom_system_prompt});
+            rt_.lsp_servers, rt_.build_failover_providers(), rt_.custom_system_prompt,
+            rt_.memory.format_pinned_context()});
       } else {
         meta.thinking_ms = 320;
         reply.body = "Queued under " + meta.harness_profile +

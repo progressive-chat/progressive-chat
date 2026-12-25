@@ -151,6 +151,7 @@ struct memory_entry {
   std::string content;
   core::moment updated_at = 0;
   std::uint32_t recall_count = 0;
+  bool pinned = false;
 };
 
 struct skill_descriptor {
