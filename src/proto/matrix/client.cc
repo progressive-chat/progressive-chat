@@ -4151,12 +4151,25 @@ struct remote_push_rules {
 
 [[nodiscard]] inline net::http_request build_set_join_rule_request(
     std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
-    std::string_view join_rule) {
+    std::string_view join_rule, const std::vector<std::string> &allow_space_ids = {}) {
   std::string base(homeserver_base);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
   json::object body;
   body.insert_or_assign("join_rule", json::value(std::string(join_rule)));
+  if (!allow_space_ids.empty() && (join_rule == "restricted" || join_rule == "knock_restricted")) {
+    json::array allow_arr;
+    for (const auto &sid : allow_space_ids) {
+      if (sid.empty())
+        continue;
+      json::object rule_obj;
+      rule_obj.insert_or_assign("type", json::value("m.room_membership"));
+      rule_obj.insert_or_assign("room_id", json::value(sid));
+      allow_arr.emplace_back(std::move(rule_obj));
+    }
+    if (!allow_arr.empty())
+      body.insert_or_assign("allow", json::value(std::move(allow_arr)));
+  }
   net::http_request req;
   req.method = "PUT";
   req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
@@ -4940,6 +4953,96 @@ struct room_server_acl {
   content.insert_or_assign("deny", json::value(std::move(dn)));
   return build_put_room_state_request(homeserver_base, access_token, room_id, "m.room.server_acl",
                                       "", content);
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 79: MSC4108 / MSC3882 QR Code Login Rendezvous Payload Codec
+// ---------------------------------------------------------------------------
+
+enum class qr_login_mode : std::uint8_t {
+  new_device = 0x03,
+  reciprocate = 0x04,
+};
+
+struct qr_login_payload {
+  std::uint8_t version = 0x02;
+  qr_login_mode mode = qr_login_mode::new_device;
+  crypto::key32 public_key{};
+  std::string rendezvous_url;
+  std::string homeserver_url;
+};
+
+[[nodiscard]] inline std::string encode_msc4108_qr_payload(const qr_login_payload &p) {
+  crypto::byte_vec wire;
+  wire.reserve(6 + 1 + 1 + 32 + 2 + p.rendezvous_url.size() + 2 + p.homeserver_url.size());
+  wire.insert(wire.end(), {'M', 'A', 'T', 'R', 'I', 'X'});
+  wire.push_back(p.version);
+  wire.push_back(static_cast<std::uint8_t>(p.mode));
+  wire.insert(wire.end(), p.public_key.begin(), p.public_key.end());
+  const auto push_u16_str = [&](std::string_view s) {
+    const std::uint16_t len = static_cast<std::uint16_t>(std::min<std::size_t>(s.size(), 65535u));
+    wire.push_back(static_cast<std::uint8_t>((len >> 8) & 0xFFu));
+    wire.push_back(static_cast<std::uint8_t>(len & 0xFFu));
+    for (std::uint16_t i = 0; i < len; ++i)
+      wire.push_back(static_cast<std::uint8_t>(s[i]));
+  };
+  push_u16_str(p.rendezvous_url);
+  if (p.mode == qr_login_mode::reciprocate && !p.homeserver_url.empty())
+    push_u16_str(p.homeserver_url);
+  return "matrix-qr://" + crypto::base64url_encode(wire);
+}
+
+[[nodiscard]] inline std::optional<qr_login_payload> parse_msc4108_qr_payload(
+    std::string_view raw) {
+  std::string_view b64 = raw;
+  if (b64.starts_with("matrix-qr://"))
+    b64.remove_prefix(12);
+  const auto bytes_opt = crypto::base64_decode(b64);
+  if (!bytes_opt)
+    return std::nullopt;
+  const auto &b = *bytes_opt;
+  if (b.size() < 6 + 1 + 1 + 32 + 2)
+    return std::nullopt;
+  if (b[0] != 'M' || b[1] != 'A' || b[2] != 'T' || b[3] != 'R' || b[4] != 'I' || b[5] != 'X')
+    return std::nullopt;
+  if (b[6] != 0x02u)
+    return std::nullopt;
+  if (b[7] != static_cast<std::uint8_t>(qr_login_mode::new_device) &&
+      b[7] != static_cast<std::uint8_t>(qr_login_mode::reciprocate)) {
+    return std::nullopt;
+  }
+  qr_login_payload out;
+  out.version = b[6];
+  out.mode = static_cast<qr_login_mode>(b[7]);
+  std::copy_n(b.begin() + 8, 32, out.public_key.begin());
+  std::size_t off = 40;
+  const std::uint16_t rlen =
+      static_cast<std::uint16_t>((static_cast<std::uint16_t>(b[off]) << 8) | b[off + 1]);
+  off += 2;
+  if (off + rlen > b.size() || rlen == 0)
+    return std::nullopt;
+  out.rendezvous_url.assign(reinterpret_cast<const char *>(b.data() + off), rlen);
+  off += rlen;
+  if (out.mode == qr_login_mode::reciprocate && off + 2 <= b.size()) {
+    const std::uint16_t hlen =
+        static_cast<std::uint16_t>((static_cast<std::uint16_t>(b[off]) << 8) | b[off + 1]);
+    off += 2;
+    if (off + hlen <= b.size())
+      out.homeserver_url.assign(reinterpret_cast<const char *>(b.data() + off), hlen);
+  }
+  return out;
+}
+
+[[nodiscard]] inline qr_login_payload create_msc4108_qr_session(
+    std::string_view rendezvous_url, std::string_view homeserver_url = {}) {
+  const auto kp = crypto::generate_x25519_keypair();
+  qr_login_payload p;
+  p.version = 0x02;
+  p.mode = homeserver_url.empty() ? qr_login_mode::new_device : qr_login_mode::reciprocate;
+  p.public_key = kp.public_key;
+  p.rendezvous_url = std::string(rendezvous_url);
+  p.homeserver_url = std::string(homeserver_url);
+  return p;
 }
 
 }  // namespace pchat::proto::matrix

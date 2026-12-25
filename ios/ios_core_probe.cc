@@ -97,6 +97,9 @@ struct ios_engine {
   std::string snapshots_json_cache;
   std::string snapshot_action_cache;
   std::string checkpoints_snippets_json_cache;
+  std::string filter_action_cache;
+  std::string account_action_cache;
+  std::string lsp_mcp_summary_cache;
 
   void init() {
     if (initialized)
@@ -606,6 +609,8 @@ const char *pchat_ios_active_timeline_text(void) {
   if (!tl)
     return "";
   for (const auto &m : *tl) {
+    if (e.rt.active_timeline_filter.active() && !e.rt.active_timeline_filter.matches(m))
+      continue;
     e.timeline_cache += m.sender_display_name;
     if (m.encrypted)
       e.timeline_cache += " [E2EE]";
@@ -1469,6 +1474,46 @@ const char *pchat_ios_checkpoints_snippets_json(void) {
   e.checkpoints_snippets_json_cache =
       core::json::dump_canonical(core::json::value(std::move(root)));
   return e.checkpoints_snippets_json_cache.c_str();
+}
+
+const char *pchat_ios_set_room_filter(const char *expr) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const std::string cmd =
+      (expr && *expr) ? (std::string("/filter ") + expr) : std::string("/filter clear");
+  const auto res = runtime::handle_slash_command(cmd, room, e.store, e.rt, e.worker, &e.wm);
+  e.filter_action_cache = res.message;
+  return e.filter_action_cache.c_str();
+}
+
+const char *pchat_ios_switch_account(const char *alias) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const std::string cmd =
+      (alias && *alias) ? (std::string("/account switch ") + alias) : std::string("/account list");
+  const auto res = runtime::handle_slash_command(cmd, room, e.store, e.rt, e.worker, &e.wm);
+  e.account_action_cache = res.message;
+  return e.account_action_cache.c_str();
+}
+
+const char *pchat_ios_lsp_mcp_summary(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign(
+      "mcp_servers", core::json::value(static_cast<std::int64_t>(e.rt.mcp_servers.size())));
+  root.insert_or_assign(
+      "mcp_tools", core::json::value(static_cast<std::int64_t>(e.rt.mcp_tool_count())));
+  root.insert_or_assign(
+      "lsp_servers", core::json::value(static_cast<std::int64_t>(e.rt.lsp_servers.size())));
+  root.insert_or_assign(
+      "lsp_diagnostics",
+      core::json::value(static_cast<std::int64_t>(e.rt.lsp_diagnostic_count())));
+  root.insert_or_assign("timeline_filter", core::json::value(e.rt.active_timeline_filter.raw_expr));
+  root.insert_or_assign("accounts", core::json::value(e.rt.accounts.list_summary()));
+  e.lsp_mcp_summary_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.lsp_mcp_summary_cache.c_str();
 }
 
 }  // extern "C"
