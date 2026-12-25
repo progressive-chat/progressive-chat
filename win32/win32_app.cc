@@ -384,6 +384,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                            "\nAgent Mode: " + std::string(pchat_ios_agent_mode()) +
                            "\nProvider Health: " +
                            std::string(pchat_ios_provider_health_json()).substr(0, 140) +
+                           "\nPrivacy/Media: " +
+                           std::string(pchat_ios_privacy_media_json()).substr(0, 140) +
                            "\nEdits: " + std::string(pchat_ios_edit_history_json()).substr(0, 140) +
                            "\nDiff: " + ([&] {
                              const char *d = pchat_ios_worktree_diff_text();
@@ -397,7 +399,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                            "\n\nClick Yes to create a Workspace Snapshot now, or No to close.";
         const std::wstring wmsg = utf8_to_wide(info.c_str());
         if (::MessageBoxW(hwnd, wmsg.c_str(),
-                          L"Workspace Hub (M40-M84 Doctor, AI, E2EE & Ecosystem)",
+                          L"Workspace Hub (M40-M86 Doctor, AI, E2EE & Ecosystem)",
                           MB_YESNO | MB_ICONINFORMATION) == IDYES) {
           const char *sres = pchat_ios_create_snapshot("win32-hub");
           const std::wstring ws = utf8_to_wide(sres ? sres : "Snapshot created.");

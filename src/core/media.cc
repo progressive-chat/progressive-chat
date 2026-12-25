@@ -516,4 +516,64 @@ struct og_preview {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 85: O(1) BlurHash DC Average RGB Extractor & Unified EXIF/GPS Sanitizer
+// ---------------------------------------------------------------------------
+
+struct rgb_color {
+  std::uint8_t r = 0;
+  std::uint8_t g = 0;
+  std::uint8_t b = 0;
+};
+
+// Extract the DC average color of a BlurHash string in O(1) time without decoding pixels.
+[[nodiscard]] inline std::optional<rgb_color> decode_blurhash_average_rgb(
+    std::string_view hash) noexcept {
+  if (hash.size() < 6)
+    return std::nullopt;
+  const auto size_flag = decode_base83(hash.substr(0, 1));
+  if (!size_flag)
+    return std::nullopt;
+  const std::uint32_t num_y = (*size_flag / 9u) + 1u;
+  const std::uint32_t num_x = (*size_flag % 9u) + 1u;
+  if (hash.size() != 4u + 2u * num_x * num_y)
+    return std::nullopt;
+  const auto quant_max = decode_base83(hash.substr(1, 1));
+  const auto dc_val = decode_base83(hash.substr(2, 4));
+  if (!quant_max || !dc_val)
+    return std::nullopt;
+  return rgb_color{static_cast<std::uint8_t>((*dc_val >> 16) & 0xFFu),
+                   static_cast<std::uint8_t>((*dc_val >> 8) & 0xFFu),
+                   static_cast<std::uint8_t>(*dc_val & 0xFFu)};
+}
+
+struct sanitized_media_result {
+  std::vector<std::uint8_t> data;
+  std::size_t bytes_removed = 0;
+  bool stripped = false;
+  std::string format = "BIN";
+};
+
+// Unified lossless privacy sanitizer removing JPEG EXIF/GPS/XMP/COM and PNG eXIf/tEXt/iTXt/zTXt.
+[[nodiscard]] inline sanitized_media_result sanitize_image_metadata(
+    std::span<const std::uint8_t> bytes) {
+  sanitized_media_result out;
+  if (auto jpg = strip_jpeg_metadata(bytes)) {
+    out.format = "JPEG";
+    out.bytes_removed = bytes.size() > jpg->size() ? (bytes.size() - jpg->size()) : 0u;
+    out.stripped = out.bytes_removed > 0u;
+    out.data = std::move(*jpg);
+    return out;
+  }
+  if (auto png = strip_png_metadata(bytes)) {
+    out.format = "PNG";
+    out.bytes_removed = bytes.size() > png->size() ? (bytes.size() - png->size()) : 0u;
+    out.stripped = out.bytes_removed > 0u;
+    out.data = std::move(*png);
+    return out;
+  }
+  out.data.assign(bytes.begin(), bytes.end());
+  return out;
+}
+
 }  // namespace pchat::core::media

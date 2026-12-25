@@ -355,6 +355,7 @@ struct cmd_matrix_attach_send {
   bool is_voice = false;
   std::uint32_t duration_ms = 0;
   std::vector<std::uint16_t> waveform{};
+  bool strip_exif = true;
 };
 
 struct cmd_matrix_rtc_join {
@@ -402,6 +403,7 @@ struct cmd_matrix_media_upload {
   crypto::byte_vec payload;
   bool encrypt_e2ee = true;
   net::proxy_config proxy;
+  bool strip_exif = true;
 };
 
 struct cmd_stdio_probe {
@@ -1770,11 +1772,17 @@ class live_worker {
   }
 
   void do_matrix_media_upload(const cmd_matrix_media_upload &c) {
-    crypto::byte_vec body_bytes = c.payload;
+    crypto::byte_vec clean_bytes = c.payload;
+    if (c.strip_exif) {
+      auto san = core::media::sanitize_image_metadata(clean_bytes);
+      if (san.stripped)
+        clean_bytes = std::move(san.data);
+    }
+    crypto::byte_vec body_bytes = clean_bytes;
     std::string ctype = c.content_type;
     std::optional<proto::matrix::media::encrypted_file_info> enc_info;
     if (c.encrypt_e2ee) {
-      auto enc = proto::matrix::media::encrypt_matrix_attachment(c.payload, c.content_type);
+      auto enc = proto::matrix::media::encrypt_matrix_attachment(clean_bytes, c.content_type);
       body_bytes = std::move(enc.ciphertext);
       enc_info = std::move(enc.info);
       ctype = "application/octet-stream";
@@ -2372,12 +2380,13 @@ class live_worker {
   }
 
   void do_matrix_attach_send(const cmd_matrix_attach_send &c) {
-    // Strip privacy-leaking JPEG/PNG EXIF/text metadata before encryption & upload.
+    // Strip privacy-leaking JPEG/PNG EXIF/GPS/text metadata when strip_exif is enabled.
     crypto::byte_vec clean_bytes = c.payload;
-    if (auto stripped = core::media::strip_jpeg_metadata(clean_bytes))
-      clean_bytes = std::move(*stripped);
-    else if (auto stripped = core::media::strip_png_metadata(clean_bytes))
-      clean_bytes = std::move(*stripped);
+    if (c.strip_exif) {
+      auto san = core::media::sanitize_image_metadata(clean_bytes);
+      if (san.stripped)
+        clean_bytes = std::move(san.data);
+    }
 
     const auto dims = proto::matrix::media::inspect_image_dimensions(clean_bytes);
     const std::string mime = c.content_type.empty()
@@ -3505,6 +3514,8 @@ struct runtime_state {
   std::uint32_t compaction_count = 0;
   std::size_t compacted_chars_saved = 0;
   bool prefer_auth_media = true;
+  bool strip_media_exif = true;
+  std::string read_receipt_mode = "private";  // "public", "private" (MSC2285), or "off"
   struct agent_checkpoint_entry {
     std::string name;
     std::uint64_t log_seq = 0;
@@ -3839,6 +3850,8 @@ struct runtime_state {
         em.insert_or_assign(k, core::json::value(v));
       s.custom_emojis_json = core::json::dump_canonical(core::json::value(std::move(em)));
     }
+    s.strip_media_exif = strip_media_exif;
+    s.read_receipt_mode = read_receipt_mode;
     return s;
   }
 
@@ -3933,6 +3946,11 @@ struct runtime_state {
           if (v.is_string() && !k.empty())
             custom_emoji_shortcodes.insert_or_assign(k, std::string(v.as_string()));
       }
+    }
+    strip_media_exif = s.strip_media_exif;
+    if (s.read_receipt_mode == "public" || s.read_receipt_mode == "private" ||
+        s.read_receipt_mode == "off") {
+      read_receipt_mode = s.read_receipt_mode;
     }
     if (chat) {
       if (s.active_account_filter.empty())
@@ -4170,6 +4188,8 @@ struct runtime_state {
     root.insert_or_assign(
         "tracked_providers",
         core::json::value(static_cast<std::int64_t>(provider_health.size())));
+    root.insert_or_assign("strip_media_exif", core::json::value(strip_media_exif));
+    root.insert_or_assign("read_receipt_mode", core::json::value(read_receipt_mode));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4583,10 +4603,10 @@ struct command_reply {
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
             "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /subagent spawn|list|cancel | "
-            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|cache | "
+            "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
-            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
-            "/join <room> | /go <query> | /next-unread | /watch <room> | /unwatch [room] | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
+            "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
+            "/join <room> | /go <query> | /next-unread | /watch <room> | /unwatch [room] | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private|public] | /read-mode [public|private|off] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
             "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip|preset | /devtools [event|state] | /plugins | /hook list|add|remove | /skill list|save|show|use|delete | "
@@ -4749,6 +4769,32 @@ struct command_reply {
       return {true, std::string("Matrix 1.11+ Authenticated Media (MSC3916): ") +
                         (rt.prefer_auth_media ? "ON (auto-fallback to /_matrix/media/v3 on 404)"
                                               : "OFF (legacy /_matrix/media/v3)")};
+    }
+    if (sub == "strip-exif") {
+      if (args.size() >= 2 && (args[1] == "on" || args[1] == "true"))
+        rt.strip_media_exif = true;
+      else if (args.size() >= 2 && (args[1] == "off" || args[1] == "false"))
+        rt.strip_media_exif = false;
+      return {true, std::string("Media EXIF/GPS metadata stripping: ") +
+                        (rt.strip_media_exif ? "ON (JPEG APP1/COM & PNG eXIf/tEXt stripped)"
+                                             : "OFF (raw upload)")};
+    }
+    if (sub == "blurhash") {
+      if (args.size() < 2)
+        return {true, "Usage: /media blurhash <blurhash_string>"};
+      const auto rgb = core::media::decode_blurhash_average_rgb(args[1]);
+      if (!rgb)
+        return {true, "Invalid BlurHash string: " + args[1]};
+      static constexpr char kHex[] = "0123456789ABCDEF";
+      std::string hex = "#";
+      hex.push_back(kHex[(rgb->r >> 4) & 0xFu]);
+      hex.push_back(kHex[rgb->r & 0xFu]);
+      hex.push_back(kHex[(rgb->g >> 4) & 0xFu]);
+      hex.push_back(kHex[rgb->g & 0xFu]);
+      hex.push_back(kHex[(rgb->b >> 4) & 0xFu]);
+      hex.push_back(kHex[rgb->b & 0xFu]);
+      return {true, "BlurHash DC average color: " + hex + " (rgb=" + std::to_string(rgb->r) +
+                        "," + std::to_string(rgb->g) + "," + std::to_string(rgb->b) + ")"};
     }
     if (sub == "list") {
       std::string out;
@@ -6873,8 +6919,21 @@ struct command_reply {
     return {true, std::string("Sending Matrix typing=") + (on ? "true" : "false") + "..."};
   }
 
+  if (cmd == "read-mode") {
+    if (args.empty()) {
+      return {true, "MSC2285 default read receipt mode: " + rt.read_receipt_mode +
+                        " (use /read-mode public|private|off)"};
+    }
+    if (args[0] != "public" && args[0] != "private" && args[0] != "off")
+      return {true, "Invalid read receipt mode: " + args[0] + " (expected public|private|off)"};
+    rt.read_receipt_mode = args[0];
+    return {true, "Set MSC2285 default read receipt mode to '" + rt.read_receipt_mode + "'."};
+  }
+
   if (cmd == "read") {
-    const bool priv = !args.empty() && args[0] == "private";
+    const bool explicit_priv = !args.empty() && args[0] == "private";
+    const bool explicit_pub = !args.empty() && args[0] == "public";
+    const bool priv = explicit_priv ? true : (explicit_pub ? false : (rt.read_receipt_mode == "private"));
     std::string target_ev;
     if (const auto *tl = chat.timeline_of(room.value); tl && !tl->empty())
       target_ev = tl->back().id.value;
@@ -6886,6 +6945,8 @@ struct command_reply {
       rs->unread_count = 0;
       rs->highlight_count = 0;
     }
+    if (!explicit_priv && !explicit_pub && rt.read_receipt_mode == "off")
+      return {true, "Marked " + room.value + " read locally (read_receipt_mode=off; no network receipt sent)."};
     if (!rt.matrix.connected)
       return {true, "Marked " + room.value + " read locally."};
     if (target_ev.empty())
@@ -7370,12 +7431,14 @@ struct command_reply {
     const std::string mime = proto::matrix::media::guess_mimetype_from_filename(fname);
     if (cmd == "attach") {
       worker.enqueue(cmd_matrix_attach_send{room, room, rt.matrix, fname, mime, std::move(bytes),
-                                            e2ee, {}, rt.proxy});
+                                            e2ee, {}, rt.proxy, false, 0, {}, rt.strip_media_exif});
       return {true, "Attaching & sending " + fname +
-                        (e2ee ? " (EXIF-stripped + E2EE AES-256-CTR)..." : " (plain)...")};
+                        (e2ee ? (rt.strip_media_exif ? " (EXIF-stripped + E2EE AES-256-CTR)..."
+                                                     : " (raw + E2EE AES-256-CTR)...")
+                              : " (plain)...")};
     }
     worker.enqueue(cmd_matrix_media_upload{room, rt.matrix, fname, mime, std::move(bytes), e2ee,
-                                           rt.proxy});
+                                           rt.proxy, rt.strip_media_exif});
     return {true, "Uploading " + args[0] + (e2ee ? " (E2EE AES-256-CTR)..." : " (plain)...")};
   }
 
@@ -7508,6 +7571,25 @@ struct command_reply {
                         std::to_string(rt.executor.terminal().lines().size()) + " lines)."};
     }
     return {true, "Terminal buffer lines=" + std::to_string(rt.executor.terminal().lines().size())};
+  }
+
+  if (cmd == "patch-preview") {
+    if (args.size() < 2)
+      return {true, "Usage: /patch-preview <workspace_rel_path> <old_text>|<new_text>"};
+    const std::string &rel = args[0];
+    const std::size_t p1 = parsed->args.find(rel);
+    const std::size_t sp =
+        p1 == std::string::npos ? std::string::npos : parsed->args.find(' ', p1 + rel.size());
+    const std::string rest = sp == std::string::npos ? std::string{} : parsed->args.substr(sp + 1);
+    const std::size_t bar = rest.find('|');
+    if (bar == std::string::npos || bar == 0)
+      return {true, "Usage: /patch-preview <workspace_rel_path> <old_text>|<new_text>"};
+    const std::string old_txt = rest.substr(0, bar);
+    const std::string new_txt = rest.substr(bar + 1);
+    const auto res = rt.executor.preview_apply_patch(rel, old_txt, new_txt);
+    if (!res.ok)
+      return {true, "Dry-run patch preview failed: " + res.error};
+    return {true, res.output + "\n" + res.diff_text};
   }
 
   if (cmd == "diff") {

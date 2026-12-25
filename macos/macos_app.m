@@ -518,10 +518,11 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *lspMcp = pchat_ios_lsp_mcp_summary();
   const char *agentMode = pchat_ios_agent_mode();
   const char *provHealth = pchat_ios_provider_health_json();
+  const char *privMedia = pchat_ios_privacy_media_json();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
                        usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
                        dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
@@ -530,12 +531,12 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                        media ? media : "", snapshots ? snapshots : "{}",
                        cpSnip ? cpSnip : "{}", lspMcp ? lspMcp : "{}",
                        agentMode ? agentMode : "build", provHealth ? provHealth : "{}",
-                       presets ? presets : "{}", devices ? devices : "{}",
-                       folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 1440)
-    info = [[info substringToIndex:1437] stringByAppendingString:@"..."];
+                       privMedia ? privMedia : "{}", presets ? presets : "{}",
+                       devices ? devices : "{}", folders ? folders : "{}", doctor ? doctor : "{}"];
+  if (info.length > 1480)
+    info = [[info substringToIndex:1477] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M84 Doctor, AI, E2EE & Ecosystem)";
+  alert.messageText = @"Workspace Hub (M40-M86 Doctor, AI, E2EE & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Quick Switch..."];
@@ -547,6 +548,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   [alert addButtonWithTitle:@"Flush Outbox"];
   [alert addButtonWithTitle:@"All Folders"];
   [alert addButtonWithTitle:@"Next Unread"];
+  [alert addButtonWithTitle:@"Cycle Read Mode"];
   NSModalResponse resp = [alert runModal];
   if (resp == NSAlertSecondButtonReturn) {
     [self onQuickSwitch:nil];
@@ -593,6 +595,8 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     pchat_ios_select_folder("all");
   } else if (resp == NSAlertThirdButtonReturn + 7) {
     (void)pchat_ios_jump_next_unread();
+  } else if (resp == NSAlertThirdButtonReturn + 8) {
+    (void)pchat_ios_cycle_read_mode();
   }
   [self refreshUI];
 }
