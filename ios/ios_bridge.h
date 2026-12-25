@@ -116,6 +116,8 @@ const char *pchat_ios_cycle_routing_strategy(void);
 const char *pchat_ios_tasks_json(void);
 const char *pchat_ios_add_task(const char *title);
 const char *pchat_ios_toggle_task(unsigned int task_id);
+const char *pchat_ios_index_retention_json(void);
+const char *pchat_ios_rebuild_code_index(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

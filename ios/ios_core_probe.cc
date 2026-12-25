@@ -112,6 +112,8 @@ struct ios_engine {
   std::string routing_action_cache;
   std::string tasks_json_cache;
   std::string tasks_action_cache;
+  std::string index_retention_json_cache;
+  std::string index_rebuild_cache;
 
   void init() {
     if (initialized)
@@ -246,6 +248,12 @@ struct ios_engine {
                 }
                 if (n.turn_server) {
                   rt.cached_turn_server = *n.turn_server;
+                }
+                if (!n.pushers.empty()) {
+                  rt.cached_pushers = n.pushers;
+                }
+                if (!n.threepids.empty()) {
+                  rt.cached_threepids = n.threepids;
                 }
                 append_notice(n.room, n.text);
               },
@@ -1714,6 +1722,37 @@ const char *pchat_ios_toggle_task(unsigned int task_id) {
                            "/" + std::to_string(e.rt.tasks.size()) + ")";
   }
   return e.tasks_action_cache.c_str();
+}
+
+const char *pchat_ios_index_retention_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("files_scanned",
+                        core::json::value(static_cast<std::int64_t>(e.rt.code_index.files_scanned)));
+  root.insert_or_assign("modules",
+                        core::json::value(static_cast<std::int64_t>(e.rt.code_index.modules_found)));
+  root.insert_or_assign("symbols",
+                        core::json::value(static_cast<std::int64_t>(e.rt.code_index.symbols.size())));
+  root.insert_or_assign("imports",
+                        core::json::value(static_cast<std::int64_t>(e.rt.code_index.imports_found)));
+  root.insert_or_assign("retention_rooms",
+                        core::json::value(static_cast<std::int64_t>(e.rt.room_retentions.size())));
+  root.insert_or_assign("pushers",
+                        core::json::value(static_cast<std::int64_t>(e.rt.cached_pushers.size())));
+  root.insert_or_assign("threepids",
+                        core::json::value(static_cast<std::int64_t>(e.rt.cached_threepids.size())));
+  e.index_retention_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.index_retention_json_cache.c_str();
+}
+
+const char *pchat_ios_rebuild_code_index(void) {
+  auto &e = eng();
+  e.rt.code_index = agent::workspace::build_workspace_code_index(e.rt.executor.workspace());
+  e.index_rebuild_cache = "Code Index rebuilt: files=" +
+                          std::to_string(e.rt.code_index.files_scanned) +
+                          ", modules=" + std::to_string(e.rt.code_index.modules_found) +
+                          ", symbols=" + std::to_string(e.rt.code_index.symbols.size());
+  return e.index_rebuild_cache.c_str();
 }
 
 }  // extern "C"

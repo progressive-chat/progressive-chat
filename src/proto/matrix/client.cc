@@ -5634,4 +5634,154 @@ struct turn_server_info {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 93: MSC1763 Room Retention (`m.room.retention`), Push Gateways
+//               (`/_matrix/client/v3/pushers`) & Account 3PID Audit (`/3pid`)
+// ---------------------------------------------------------------------------
+
+struct room_retention_policy {
+  std::uint64_t min_lifetime_ms = 0;
+  std::uint64_t max_lifetime_ms = 0;
+  bool configured = false;
+};
+
+[[nodiscard]] inline net::http_request build_set_room_retention_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::uint64_t min_lifetime_ms, std::uint64_t max_lifetime_ms) {
+  json::object content;
+  if (min_lifetime_ms > 0)
+    content.insert_or_assign("min_lifetime",
+                             json::value(static_cast<std::int64_t>(min_lifetime_ms)));
+  if (max_lifetime_ms > 0)
+    content.insert_or_assign("max_lifetime",
+                             json::value(static_cast<std::int64_t>(max_lifetime_ms)));
+  return build_put_room_state_request(homeserver_base, access_token, room_id,
+                                      "m.room.retention", "", content);
+}
+
+[[nodiscard]] inline room_retention_policy parse_room_retention_content(std::string_view raw_json) {
+  room_retention_policy out;
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  const auto mn = doc->int_at("min_lifetime", 0);
+  const auto mx = doc->int_at("max_lifetime", 0);
+  if (mn > 0)
+    out.min_lifetime_ms = static_cast<std::uint64_t>(mn);
+  if (mx > 0)
+    out.max_lifetime_ms = static_cast<std::uint64_t>(mx);
+  out.configured = (out.min_lifetime_ms > 0 || out.max_lifetime_ms > 0);
+  return out;
+}
+
+struct matrix_pusher_info {
+  std::string app_id;
+  std::string pushkey;
+  std::string kind;
+  std::string app_display_name;
+  std::string device_display_name;
+  std::string url;
+};
+
+[[nodiscard]] inline net::http_request build_get_pushers_request(std::string_view homeserver_base,
+                                                                 std::string_view access_token) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/pushers";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline std::vector<matrix_pusher_info> parse_pushers_response(
+    std::string_view raw_json) {
+  std::vector<matrix_pusher_info> out;
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  const json::value *arr = doc->find("pushers");
+  if (!arr || !arr->is_array())
+    return out;
+  for (const auto &p : *arr->as_array()) {
+    if (!p.is_object())
+      continue;
+    matrix_pusher_info info;
+    info.app_id = std::string(p.string_at("app_id", ""));
+    info.pushkey = std::string(p.string_at("pushkey", ""));
+    if (info.app_id.empty() || info.pushkey.empty())
+      continue;
+    info.kind = std::string(p.string_at("kind", "http"));
+    info.app_display_name = std::string(p.string_at("app_display_name", info.app_id));
+    info.device_display_name = std::string(p.string_at("device_display_name", ""));
+    if (const json::value *data = p.find("data"); data && data->is_object())
+      info.url = std::string(data->string_at("url", ""));
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
+[[nodiscard]] inline net::http_request build_delete_pusher_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view app_id,
+    std::string_view pushkey) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("app_id", json::value(std::string(app_id)));
+  body.insert_or_assign("kind", json::value(nullptr));
+  body.insert_or_assign("pushkey", json::value(std::string(pushkey)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/pushers/set";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+struct matrix_threepid_info {
+  std::string medium;
+  std::string address;
+  std::int64_t added_at = 0;
+  std::int64_t validated_at = 0;
+};
+
+[[nodiscard]] inline net::http_request build_get_threepids_request(
+    std::string_view homeserver_base, std::string_view access_token) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/account/3pid";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline std::vector<matrix_threepid_info> parse_threepids_response(
+    std::string_view raw_json) {
+  std::vector<matrix_threepid_info> out;
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  const json::value *arr = doc->find("threepids");
+  if (!arr || !arr->is_array())
+    return out;
+  for (const auto &t : *arr->as_array()) {
+    if (!t.is_object())
+      continue;
+    matrix_threepid_info info;
+    info.medium = std::string(t.string_at("medium", ""));
+    info.address = std::string(t.string_at("address", ""));
+    if (info.medium.empty() || info.address.empty())
+      continue;
+    info.added_at = t.int_at("added_at", 0);
+    info.validated_at = t.int_at("validated_at", 0);
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
 }  // namespace pchat::proto::matrix

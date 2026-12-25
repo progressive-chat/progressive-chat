@@ -1175,4 +1175,174 @@ struct loaded_project_rules {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 94: Pure C++26 Zero-Dependency Workspace Symbol & Module Indexer
+// ---------------------------------------------------------------------------
+
+struct indexed_symbol {
+  std::string kind;  // "module", "struct", "class", "enum", "func"
+  std::string name;
+  std::string rel_path;
+  std::uint32_t line = 0;
+};
+
+struct workspace_code_index {
+  std::size_t files_scanned = 0;
+  std::size_t modules_found = 0;
+  std::size_t imports_found = 0;
+  std::vector<indexed_symbol> symbols;
+
+  [[nodiscard]] std::vector<indexed_symbol> search(std::string_view query,
+                                                   std::size_t limit = 16) const {
+    std::vector<indexed_symbol> exact_hits;
+    std::vector<indexed_symbol> sub_hits;
+    std::string qlow(query);
+    for (char &c : qlow)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (qlow.empty())
+      return {};
+    for (const auto &s : symbols) {
+      std::string nlow = s.name;
+      for (char &c : nlow)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (nlow == qlow)
+        exact_hits.push_back(s);
+      else if (nlow.find(qlow) != std::string::npos)
+        sub_hits.push_back(s);
+    }
+    std::vector<indexed_symbol> out;
+    out.reserve(std::min(limit, exact_hits.size() + sub_hits.size()));
+    for (auto &h : exact_hits) {
+      if (out.size() >= limit)
+        break;
+      out.push_back(std::move(h));
+    }
+    for (auto &h : sub_hits) {
+      if (out.size() >= limit)
+        break;
+      out.push_back(std::move(h));
+    }
+    return out;
+  }
+};
+
+[[nodiscard]] inline workspace_code_index build_workspace_code_index(
+    const std::filesystem::path &root, std::size_t max_files = 512) {
+  workspace_code_index idx;
+  std::error_code ec;
+  if (root.empty() || !std::filesystem::is_directory(root, ec))
+    return idx;
+
+  auto is_ident_char = [](unsigned char c) noexcept {
+    return std::isalnum(c) != 0 || c == '_' || c == '.';
+  };
+  auto extract_ident = [&](std::string_view sv) -> std::string {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t'))
+      sv.remove_prefix(1);
+    std::size_t n = 0;
+    while (n < sv.size() && is_ident_char(static_cast<unsigned char>(sv[n])))
+      ++n;
+    return std::string(sv.substr(0, n));
+  };
+  auto is_source_ext = [](std::string_view ext) noexcept {
+    return ext == ".cc" || ext == ".cpp" || ext == ".cxx" || ext == ".h" || ext == ".hpp" ||
+           ext == ".m" || ext == ".mm" || ext == ".py" || ext == ".ts" || ext == ".js" ||
+           ext == ".go" || ext == ".rs";
+  };
+
+  std::filesystem::recursive_directory_iterator it(
+      root, std::filesystem::directory_options::skip_permission_denied, ec);
+  std::filesystem::recursive_directory_iterator end;
+  for (; it != end && !ec && idx.files_scanned < max_files; it.increment(ec)) {
+    const auto &entry = *it;
+    const std::string fname = entry.path().filename().string();
+    if (entry.is_directory(ec)) {
+      if (fname == ".git" || fname == "build" || fname == "node_modules" || fname == ".cache" ||
+          fname == "vendor" || fname == "dist" || fname == "out") {
+        it.disable_recursion_pending();
+      }
+      continue;
+    }
+    if (!entry.is_regular_file(ec))
+      continue;
+    const std::string ext = entry.path().extension().string();
+    if (!is_source_ext(ext))
+      continue;
+    std::ifstream ifs(entry.path(), std::ios::binary);
+    if (!ifs)
+      continue;
+    ++idx.files_scanned;
+    const std::string rel = std::filesystem::relative(entry.path(), root, ec).generic_string();
+    ec.clear();
+
+    std::string line;
+    std::uint32_t lineno = 0;
+    while (std::getline(ifs, line)) {
+      ++lineno;
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      const auto first = line.find_first_not_of(" \t");
+      if (first == std::string::npos)
+        continue;
+      std::string_view sv(line.data() + first, line.size() - first);
+      if (sv.starts_with("//") || sv.starts_with("#") || sv.starts_with("*"))
+        continue;
+
+      if (sv.starts_with("export module ")) {
+        const std::string mod = extract_ident(sv.substr(14));
+        if (!mod.empty()) {
+          ++idx.modules_found;
+          idx.symbols.push_back({"module", mod, rel, lineno});
+        }
+        continue;
+      }
+      if (sv.starts_with("import ")) {
+        ++idx.imports_found;
+        continue;
+      }
+      const bool is_fwd_decl =
+          (sv.back() == ';' && sv.find('{') == std::string_view::npos);
+      if (sv.starts_with("enum class ")) {
+        if (!is_fwd_decl) {
+          const std::string name = extract_ident(sv.substr(11));
+          if (!name.empty())
+            idx.symbols.push_back({"enum", name, rel, lineno});
+        }
+        continue;
+      }
+      if (sv.starts_with("struct ") && !is_fwd_decl) {
+        const std::string name = extract_ident(sv.substr(7));
+        if (!name.empty())
+          idx.symbols.push_back({"struct", name, rel, lineno});
+        continue;
+      }
+      if (sv.starts_with("class ") && !is_fwd_decl) {
+        const std::string name = extract_ident(sv.substr(6));
+        if (!name.empty())
+          idx.symbols.push_back({"class", name, rel, lineno});
+        continue;
+      }
+      if (sv.starts_with("def ") && ext == ".py") {
+        const std::string name = extract_ident(sv.substr(4));
+        if (!name.empty())
+          idx.symbols.push_back({"func", name, rel, lineno});
+        continue;
+      }
+      if (sv.starts_with("function ") && (ext == ".js" || ext == ".ts")) {
+        const std::string name = extract_ident(sv.substr(9));
+        if (!name.empty())
+          idx.symbols.push_back({"func", name, rel, lineno});
+        continue;
+      }
+      if (sv.starts_with("func ") && ext == ".go") {
+        const std::string name = extract_ident(sv.substr(5));
+        if (!name.empty())
+          idx.symbols.push_back({"func", name, rel, lineno});
+        continue;
+      }
+    }
+  }
+  return idx;
+}
+
 }  // namespace pchat::agent::workspace
