@@ -97,6 +97,9 @@ const char *pchat_ios_edit_history_json(void);
 int pchat_ios_export_megolm_keys(const char *rel_path, const char *passphrase);
 const char *pchat_ios_shortcuts_summary(void);
 const char *pchat_ios_snapshots_json(void);
+const char *pchat_ios_create_snapshot(const char *label);
+const char *pchat_ios_rewind_snapshot(const char *snapshot_id);
+const char *pchat_ios_checkpoints_snippets_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

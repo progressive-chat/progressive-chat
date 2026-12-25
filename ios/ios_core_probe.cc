@@ -95,6 +95,8 @@ struct ios_engine {
   std::string media_summary_cache;
   std::string edit_history_json_cache;
   std::string snapshots_json_cache;
+  std::string snapshot_action_cache;
+  std::string checkpoints_snippets_json_cache;
 
   void init() {
     if (initialized)
@@ -1414,6 +1416,59 @@ const char *pchat_ios_snapshots_json(void) {
                         core::json::value(static_cast<std::int64_t>(e.rt.compaction_count)));
   e.snapshots_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.snapshots_json_cache.c_str();
+}
+
+const char *pchat_ios_create_snapshot(const char *label) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const std::string cmd =
+      (label && *label) ? (std::string("/snapshot create ") + label) : std::string("/snapshot create");
+  const auto res = runtime::handle_slash_command(cmd, room, e.store, e.rt, e.worker, &e.wm);
+  e.snapshot_action_cache = res.message;
+  e.append_notice(room, res.message);
+  return e.snapshot_action_cache.c_str();
+}
+
+const char *pchat_ios_rewind_snapshot(const char *snapshot_id) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  std::string target = (snapshot_id && *snapshot_id) ? std::string(snapshot_id) : std::string{};
+  if (target.empty()) {
+    if (e.rt.snapshots.entries().empty()) {
+      e.snapshot_action_cache = "No workspace snapshots available to rewind.";
+      return e.snapshot_action_cache.c_str();
+    }
+    target = e.rt.snapshots.entries().back().id;
+  }
+  const auto res =
+      runtime::handle_slash_command("/rewind " + target, room, e.store, e.rt, e.worker, &e.wm);
+  e.snapshot_action_cache = res.message;
+  e.append_notice(room, res.message);
+  return e.snapshot_action_cache.c_str();
+}
+
+const char *pchat_ios_checkpoints_snippets_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::array cps;
+  for (const auto &cp : e.rt.checkpoints) {
+    core::json::object o;
+    o.insert_or_assign("name", core::json::value(cp.name));
+    o.insert_or_assign("round", core::json::value(static_cast<std::int64_t>(cp.round)));
+    o.insert_or_assign("snapshot_id", core::json::value(cp.snapshot_id));
+    cps.emplace_back(std::move(o));
+  }
+  core::json::array sns;
+  for (const auto &[k, _] : e.rt.snippets)
+    sns.emplace_back(k);
+  root.insert_or_assign("checkpoints", core::json::value(std::move(cps)));
+  root.insert_or_assign("snippets", core::json::value(std::move(sns)));
+  root.insert_or_assign("prefer_auth_media", core::json::value(e.rt.prefer_auth_media));
+  e.checkpoints_snippets_json_cache =
+      core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.checkpoints_snippets_json_cache.c_str();
 }
 
 }  // extern "C"

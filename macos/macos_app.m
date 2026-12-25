@@ -514,27 +514,30 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *skillsHooks = pchat_ios_skills_hooks_json();
   const char *media = pchat_ios_media_summary();
   const char *snapshots = pchat_ios_snapshots_json();
+  const char *cpSnip = pchat_ios_checkpoints_snippets_json();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
                        usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
                        dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
                        workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
                        subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
                        media ? media : "", snapshots ? snapshots : "{}",
-                       presets ? presets : "{}", devices ? devices : "{}",
-                       folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 1280)
-    info = [[info substringToIndex:1277] stringByAppendingString:@"..."];
+                       cpSnip ? cpSnip : "{}", presets ? presets : "{}",
+                       devices ? devices : "{}", folders ? folders : "{}", doctor ? doctor : "{}"];
+  if (info.length > 1320)
+    info = [[info substringToIndex:1317] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M76 Doctor, AI, E2EE & Ecosystem)";
+  alert.messageText = @"Workspace Hub (M40-M78 Doctor, AI, E2EE & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Quick Switch..."];
   [alert addButtonWithTitle:@"Worktree Diff"];
   [alert addButtonWithTitle:@"Edit History"];
+  [alert addButtonWithTitle:@"Snapshot Now"];
+  [alert addButtonWithTitle:@"Rewind Latest"];
   [alert addButtonWithTitle:@"Toggle DND"];
   [alert addButtonWithTitle:@"Flush Outbox"];
   [alert addButtonWithTitle:@"All Folders"];
@@ -563,10 +566,24 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     [eAlert addButtonWithTitle:@"OK"];
     [eAlert runModal];
   } else if (resp == NSAlertThirdButtonReturn + 2) {
-    pchat_ios_submit_input("/notify dnd");
+    const char *res = pchat_ios_create_snapshot("macos-hub");
+    NSAlert *sAlert = [[NSAlert alloc] init];
+    sAlert.messageText = @"Workspace Snapshot";
+    sAlert.informativeText = (res && *res) ? [NSString stringWithUTF8String:res] : @"Snapshot done.";
+    [sAlert addButtonWithTitle:@"OK"];
+    [sAlert runModal];
   } else if (resp == NSAlertThirdButtonReturn + 3) {
-    pchat_ios_submit_input("/outbox flush");
+    const char *res = pchat_ios_rewind_snapshot(NULL);
+    NSAlert *rAlert = [[NSAlert alloc] init];
+    rAlert.messageText = @"Workspace Rewind";
+    rAlert.informativeText = (res && *res) ? [NSString stringWithUTF8String:res] : @"Rewind done.";
+    [rAlert addButtonWithTitle:@"OK"];
+    [rAlert runModal];
   } else if (resp == NSAlertThirdButtonReturn + 4) {
+    pchat_ios_submit_input("/notify dnd");
+  } else if (resp == NSAlertThirdButtonReturn + 5) {
+    pchat_ios_submit_input("/outbox flush");
+  } else if (resp == NSAlertThirdButtonReturn + 6) {
     pchat_ios_select_folder("all");
   }
   [self refreshUI];

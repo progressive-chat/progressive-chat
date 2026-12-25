@@ -427,6 +427,7 @@ struct workspace_snapshot {
   std::string workflows_json;
   std::string wm_presets_json;
   std::string cordis_hooks_json;
+  std::string snippets_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -489,6 +490,7 @@ struct workspace_snapshot {
   root.insert_or_assign("workflows_json", core::json::value(s.workflows_json));
   root.insert_or_assign("wm_presets_json", core::json::value(s.wm_presets_json));
   root.insert_or_assign("cordis_hooks_json", core::json::value(s.cordis_hooks_json));
+  root.insert_or_assign("snippets_json", core::json::value(s.snippets_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -557,6 +559,7 @@ struct workspace_snapshot {
   s.workflows_json = std::string(doc->string_at("workflows_json", ""));
   s.wm_presets_json = std::string(doc->string_at("wm_presets_json", ""));
   s.cordis_hooks_json = std::string(doc->string_at("cordis_hooks_json", ""));
+  s.snippets_json = std::string(doc->string_at("snippets_json", ""));
   return s;
 }
 
