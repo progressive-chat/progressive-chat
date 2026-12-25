@@ -471,21 +471,22 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *workflows = pchat_ios_workflows_json();
   const char *wmPresets = pchat_ios_wm_presets_json();
   const char *subagents = pchat_ios_subagents_json();
+  const char *skillsHooks = pchat_ios_skills_hooks_json();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
                        usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
                        dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
                        workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
-                       subagents ? subagents : "{}", presets ? presets : "{}",
-                       devices ? devices : "{}", folders ? folders : "{}",
-                       doctor ? doctor : "{}"];
-  if (info.length > 1160)
-    info = [[info substringToIndex:1157] stringByAppendingString:@"..."];
+                       subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
+                       presets ? presets : "{}", devices ? devices : "{}",
+                       folders ? folders : "{}", doctor ? doctor : "{}"];
+  if (info.length > 1200)
+    info = [[info substringToIndex:1197] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M68 Doctor, AI, Room & Ecosystem)";
+  alert.messageText = @"Workspace Hub (M40-M70 Doctor, AI, E2EE & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Toggle DND"];

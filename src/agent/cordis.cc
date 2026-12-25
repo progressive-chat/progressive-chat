@@ -369,4 +369,123 @@ class session_log {
   std::uint64_t next_seq_ = 1;
 };
 
+// ---------------------------------------------------------------------------
+// 5. Milestone 70: User-Defined Cordis Pre/Post-Tool Hook Registry (Vault v4)
+// ---------------------------------------------------------------------------
+
+struct tool_hook_rule {
+  std::string name;
+  hook_event event = hook_event::pre_tool_use;
+  std::string tool_pattern = "*";  // Supports '*' wildcard (e.g., "write_*", "run_command", "*")
+  std::string action = "audit";    // "allow", "deny", or "audit"
+  std::string note;
+};
+
+struct hook_eval_result {
+  bool blocked = false;
+  std::string block_reason;
+  std::vector<std::string> matched_hooks;
+};
+
+[[nodiscard]] inline bool match_tool_glob(std::string_view pattern, std::string_view text) noexcept {
+  std::size_t p = 0, t = 0, star_p = std::string_view::npos, star_t = 0;
+  while (t < text.size()) {
+    if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t])) {
+      ++p;
+      ++t;
+    } else if (p < pattern.size() && pattern[p] == '*') {
+      star_p = p++;
+      star_t = t;
+    } else if (star_p != std::string_view::npos) {
+      p = star_p + 1;
+      t = ++star_t;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.size() && pattern[p] == '*')
+    ++p;
+  return p == pattern.size();
+}
+
+class tool_hook_registry {
+ public:
+  void upsert(tool_hook_rule rule) {
+    if (rule.name.empty())
+      return;
+    for (auto &r : rules_) {
+      if (r.name == rule.name) {
+        r = std::move(rule);
+        return;
+      }
+    }
+    rules_.push_back(std::move(rule));
+  }
+
+  bool remove(std::string_view name) {
+    const auto old = rules_.size();
+    std::erase_if(rules_, [&](const tool_hook_rule &r) { return r.name == name; });
+    return rules_.size() < old;
+  }
+
+  [[nodiscard]] hook_eval_result evaluate(hook_event ev, std::string_view tool_name) const {
+    hook_eval_result out;
+    for (const auto &r : rules_) {
+      if (r.event != ev)
+        continue;
+      if (!match_tool_glob(r.tool_pattern, tool_name))
+        continue;
+      out.matched_hooks.push_back(r.name + ":" + r.action);
+      if (r.action == "deny" && !out.blocked) {
+        out.blocked = true;
+        out.block_reason = "Blocked by Cordis hook '" + r.name + "'" +
+                           (r.note.empty() ? std::string{} : (": " + r.note));
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return rules_.size(); }
+  [[nodiscard]] const std::vector<tool_hook_rule> &rules() const noexcept { return rules_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::array arr;
+    for (const auto &r : rules_) {
+      json::object o;
+      o.insert_or_assign("name", json::value(r.name));
+      o.insert_or_assign("event",
+                         json::value(r.event == hook_event::post_tool_use ? "post" : "pre"));
+      o.insert_or_assign("pattern", json::value(r.tool_pattern));
+      o.insert_or_assign("action", json::value(r.action));
+      o.insert_or_assign("note", json::value(r.note));
+      arr.emplace_back(std::move(o));
+    }
+    return json::dump_canonical(json::value(std::move(arr)));
+  }
+
+  std::size_t restore_json(std::string_view raw) {
+    auto doc = json::parse(raw);
+    if (!doc || !doc->is_array())
+      return 0;
+    rules_.clear();
+    for (const auto &v : *doc->as_array()) {
+      if (!v.is_object())
+        continue;
+      tool_hook_rule r;
+      r.name = std::string(v.string_at("name", ""));
+      r.event = v.string_at("event", "pre") == "post" ? hook_event::post_tool_use
+                                                      : hook_event::pre_tool_use;
+      r.tool_pattern = std::string(v.string_at("pattern", "*"));
+      r.action = std::string(v.string_at("action", "audit"));
+      r.note = std::string(v.string_at("note", ""));
+      if (!r.name.empty())
+        rules_.push_back(std::move(r));
+    }
+    return rules_.size();
+  }
+
+ private:
+  std::vector<tool_hook_rule> rules_;
+};
+
 }  // namespace pchat::agent::cordis

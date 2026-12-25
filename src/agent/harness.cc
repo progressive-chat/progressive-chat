@@ -159,6 +159,8 @@ struct skill_descriptor {
   std::string description;
   std::string source_path;
   bool self_evolved = false;  // Hermes-style agent-refined skill
+  std::string instructions;   // Prompt/procedure template (supports {{input}})
+  std::uint32_t usage_count = 0;
 };
 
 struct agent_session_config {

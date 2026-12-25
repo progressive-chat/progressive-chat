@@ -161,6 +161,7 @@ struct cmd_agent_prompt {
   std::vector<ai_provider_config> fallback_providers{};
   std::string custom_system_prompt{};
   std::string pinned_memory_context{};
+  agent::cordis::tool_hook_registry tool_hooks{};
 };
 
 struct cmd_matrix_oidc {
@@ -483,6 +484,7 @@ enum class matrix_room_op_kind : std::uint8_t {
   set_read_markers = 56,
   put_direct_chats = 57,
   sync_room_push_rule = 58,
+  put_room_state = 59,
 };
 
 struct cmd_matrix_room_op {
@@ -1286,6 +1288,11 @@ class live_worker {
         lvl = core::notification_level::mentions_only;
       req = proto::matrix::build_room_push_rule_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, lvl);
+    } else if (c.op == matrix_room_op_kind::put_room_state) {
+      const std::string body_json = c.extra_args.empty() ? std::string("{}") : c.extra_args.front();
+      req = proto::matrix::build_put_room_state_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, c.arg2,
+          body_json);
     }
 
     const net::http_response resp =
@@ -1520,6 +1527,13 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::sync_room_push_rule) {
       push_event(ev_notice{c.reply_room,
                            "Synced Matrix push rule for " + c.reply_room.value + " (" + c.arg1 + ")",
+                           false});
+    } else if (c.op == matrix_room_op_kind::put_room_state) {
+      const auto eid = proto::matrix::parse_send_event_id(resp);
+      push_event(ev_notice{c.reply_room,
+                           "Sent Matrix state event " + c.arg1 +
+                               (c.arg2.empty() ? std::string{} : (" [" + c.arg2 + "]")) +
+                               (eid ? (" -> " + *eid) : std::string{}),
                            false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
@@ -3151,6 +3165,14 @@ class live_worker {
         else
           tr.risk = agent::tool_risk::read_only;
 
+        const auto pre_h = c.tool_hooks.evaluate(agent::hook_event::pre_tool_use, tr.tool_name);
+        if (pre_h.blocked) {
+          push_event(ev_agent_tool_event{c.room, tr.tool_name, false, pre_h.block_reason, {}, {}});
+          conversation.push_back(
+              {"tool", "ERROR: " + pre_h.block_reason, tr.call_id, tr.tool_name});
+          continue;
+        }
+
         const auto res = exec.execute(c.harness, tr);
         if (res.verdict == agent::permission_verdict::require_user_confirmation) {
           push_event(ev_tool_approval_needed{c.room, tr, tr.arguments_json});
@@ -3349,6 +3371,7 @@ struct runtime_state {
   agent::cordis::control_plane_auth control_auth = agent::cordis::control_plane_auth::create();
   agent::cordis::prefix_cache_planner prefix_cache{};
   agent::cordis::session_log agent_log{};
+  agent::cordis::tool_hook_registry tool_hooks{};
   agent::protocols::hermes_memory_store memory{};
   agent::swarm::swarm_orchestrator swarm{};
   wm::ecosystem::ecosystem_host ecosystem{};
@@ -3500,6 +3523,7 @@ struct runtime_state {
     s.custom_system_prompt = custom_system_prompt;
     s.prompt_templates_json = templates.serialize_json();
     s.workflows_json = workflows.serialize_json();
+    s.cordis_hooks_json = tool_hooks.serialize_json();
     return s;
   }
 
@@ -3575,6 +3599,8 @@ struct runtime_state {
       (void)templates.restore_json(s.prompt_templates_json);
     if (!s.workflows_json.empty())
       (void)workflows.restore_json(s.workflows_json);
+    if (!s.cordis_hooks_json.empty())
+      (void)tool_hooks.restore_json(s.cordis_hooks_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -3768,6 +3794,10 @@ struct runtime_state {
                           core::json::value(std::string(agent::harness_name(agent_cfg.profile))));
     root.insert_or_assign("cordis_log_entries",
                           core::json::value(static_cast<std::int64_t>(agent_log.entries().size())));
+    root.insert_or_assign("cordis_hooks",
+                          core::json::value(static_cast<std::int64_t>(tool_hooks.size())));
+    root.insert_or_assign("hermes_skills",
+                          core::json::value(static_cast<std::int64_t>(memory.skill_count())));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4173,7 +4203,7 @@ struct command_reply {
   if (cmd == "help") {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
-            "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss | /trust list|observe|verify|blacklist | "
+            "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss|export-keys|import-keys | /trust list|observe|verify|blacklist | "
             "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | /nuance list|add | /plan show|add|done | /transcript [export <path>] | /retry | /workflow list|save|run|delete | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join <#ch>|connect <host> | "
@@ -4185,9 +4215,9 @@ struct command_reply {
             "/join <room> | /go <query> | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
-            "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip|preset | /devtools | /plugins | "
+            "/term [demo] | /diff | /lang en|ru | /wm equalize|save|pip|preset | /devtools [event|state] | /plugins | /hook list|add|remove | /skill list|save|show|use|delete | "
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | "
-            "/react <ev_id> <emoji> | /edit <ev_id> <text> | /redact <ev_id> [reason] | /avatar <mxc> [room] | "
+            "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
             "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|list | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
@@ -6696,6 +6726,14 @@ struct command_reply {
       return {true, "Unknown /tool subcommand: " + args[0]};
     }
     tr.arguments_json = core::json::dump_canonical(core::json::value(std::move(a)));
+    const auto pre_h = rt.tool_hooks.evaluate(agent::hook_event::pre_tool_use, tr.tool_name);
+    if (!pre_h.matched_hooks.empty()) {
+      (void)rt.agent_log.append(rt.current_round, 0, 0, agent::cordis::log_entry_kind::tool_call,
+                                "cordis:pre_hook",
+                                tr.tool_name + " -> " + pre_h.matched_hooks.front());
+    }
+    if (pre_h.blocked)
+      return {true, "Tool " + tr.tool_name + " blocked: " + pre_h.block_reason};
     const auto res = rt.executor.execute(rt.agent_cfg, tr);
     if (res.verdict == agent::permission_verdict::require_user_confirmation) {
       rt.pending_approval = {true, room, tr, tr.arguments_json};
@@ -6704,6 +6742,12 @@ struct command_reply {
     }
     if (!res.ok)
       return {true, "Tool " + tr.tool_name + " blocked/failed: " + res.error};
+    const auto post_h = rt.tool_hooks.evaluate(agent::hook_event::post_tool_use, tr.tool_name);
+    if (!post_h.matched_hooks.empty()) {
+      (void)rt.agent_log.append(rt.current_round, 0, 0, agent::cordis::log_entry_kind::tool_result,
+                                "cordis:post_hook",
+                                tr.tool_name + " -> " + post_h.matched_hooks.front());
+    }
     std::string out = res.output;
     if (out.size() > 240)
       out = out.substr(0, 237) + "...";
@@ -7410,6 +7454,58 @@ struct command_reply {
 
   if (cmd == "devtools") {
     rt.ensure_cordis_defaults();
+    if (args.size() >= 2 && args[0] == "event") {
+      const auto *tl = chat.timeline_of(room.value);
+      if (!tl)
+        return {true, "Room " + room.value + " has no timeline events."};
+      for (const auto &ev : *tl) {
+        if (ev.id.value == args[1]) {
+          core::json::object o;
+          o.insert_or_assign("event_id", core::json::value(ev.id.value));
+          o.insert_or_assign("room_id", core::json::value(ev.room.value));
+          o.insert_or_assign("sender", core::json::value(ev.sender.value));
+          o.insert_or_assign("display_name", core::json::value(ev.sender_display_name));
+          o.insert_or_assign("body", core::json::value(ev.body));
+          o.insert_or_assign("ts", core::json::value(ev.origin_server_ts));
+          o.insert_or_assign("encrypted", core::json::value(ev.encrypted));
+          o.insert_or_assign("outgoing", core::json::value(ev.outgoing));
+          o.insert_or_assign("spoiler", core::json::value(ev.spoiler));
+          o.insert_or_assign("edit_count",
+                             core::json::value(static_cast<std::int64_t>(ev.edit_history.size())));
+          o.insert_or_assign("reactions",
+                             core::json::value(static_cast<std::int64_t>(ev.reactions.size())));
+          if (ev.thread_root)
+            o.insert_or_assign("thread_root", core::json::value(ev.thread_root->value));
+          if (ev.reply_to)
+            o.insert_or_assign("reply_to", core::json::value(ev.reply_to->value));
+          return {true, "DevTools Event: " + core::json::dump_canonical(core::json::value(std::move(o)))};
+        }
+      }
+      return {true, "Event not found in " + room.value + ": " + args[1]};
+    }
+    if (args.size() >= 3 && args[0] == "state") {
+      const std::string event_type = args[1];
+      std::string state_key;
+      const std::size_t brace = parsed->args.find('{');
+      if (brace == std::string::npos)
+        return {true, "Usage: /devtools state <event_type> [key=<state_key>] <json_object>"};
+      if (args.size() >= 4 && args[2].starts_with("key="))
+        state_key = args[2].substr(4);
+      const std::string raw_json = parsed->args.substr(brace);
+      const auto doc = core::json::parse(raw_json);
+      if (!doc || !doc->is_object())
+        return {true, "Invalid state JSON object: " + raw_json};
+      const std::string canon = core::json::dump_canonical(*doc);
+      if (rt.matrix.connected) {
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::put_room_state, rt.matrix,
+                                          event_type, state_key, false, rt.proxy, {}, {canon}});
+        return {true, "Sending Matrix state event " + event_type +
+                          (state_key.empty() ? std::string{} : (" [" + state_key + "]")) + "..."};
+      }
+      return {true, "Validated Matrix state event " + event_type +
+                        (state_key.empty() ? std::string{} : (" [" + state_key + "]")) +
+                        " (offline): " + canon};
+    }
     const auto *rs = chat.find_room(room.value);
     const auto *tl = chat.timeline_of(room.value);
     const std::size_t ev_count = tl ? tl->size() : 0;
@@ -7420,9 +7516,145 @@ struct command_reply {
                 " harness=" + std::string(agent::harness_name(rt.agent_cfg.profile)) +
                 " cordis_scopes=" + std::to_string(rt.plugins.scope_count()) +
                 " tools=" + std::to_string(rt.plugins.tool_count()) +
+                " hooks=" + std::to_string(rt.tool_hooks.size()) +
+                " skills=" + std::to_string(rt.memory.skill_count()) +
                 " kv_cache_hit=" + std::to_string(static_cast<int>(rt.prefix_cache.hit_rate() * 100.0)) +
                 "% log_entries=" + std::to_string(rt.agent_log.size()) +
                 " memories=" + std::to_string(rt.memory.memory_count())};
+  }
+
+  if (cmd == "hook") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "add") {
+      if (args.size() < 5)
+        return {true, "Usage: /hook add <name> <pre|post> <tool_glob> <allow|deny|audit> [note...]"};
+      const std::string &ev_str = args[2];
+      const std::string &act = args[4];
+      if ((ev_str != "pre" && ev_str != "post") ||
+          (act != "allow" && act != "deny" && act != "audit")) {
+        return {true, "Usage: /hook add <name> <pre|post> <tool_glob> <allow|deny|audit> [note...]"};
+      }
+      std::string note;
+      for (std::size_t i = 5; i < args.size(); ++i) {
+        if (i > 5)
+          note.push_back(' ');
+        note += args[i];
+      }
+      agent::cordis::tool_hook_rule r;
+      r.name = args[1];
+      r.event = (ev_str == "post") ? agent::hook_event::post_tool_use : agent::hook_event::pre_tool_use;
+      r.tool_pattern = args[3];
+      r.action = act;
+      r.note = std::move(note);
+      rt.tool_hooks.upsert(std::move(r));
+      (void)rt.agent_log.append(rt.current_round, 0, 0, agent::cordis::log_entry_kind::checkpoint,
+                                "cordis:hook", "add " + args[1] + " " + ev_str + " " + args[3] + "=" + act);
+      return {true, "Saved Cordis " + ev_str + "-hook '" + args[1] + "' (" + args[3] + " -> " +
+                        act + ", total=" + std::to_string(rt.tool_hooks.size()) + ")"};
+    }
+    if (sub == "remove" && args.size() >= 2) {
+      const bool ok = rt.tool_hooks.remove(args[1]);
+      return {true, ok ? ("Removed Cordis hook '" + args[1] + "'")
+                       : ("Cordis hook not found: " + args[1])};
+    }
+    if (rt.tool_hooks.size() == 0)
+      return {true, "Cordis hooks: none configured. Use /hook add <name> <pre|post> <glob> <allow|deny|audit>."};
+    std::string out = "Cordis hooks (" + std::to_string(rt.tool_hooks.size()) + "):";
+    for (const auto &r : rt.tool_hooks.rules()) {
+      out += " | " + r.name + "[" +
+             std::string(r.event == agent::hook_event::post_tool_use ? "post" : "pre") + ":" +
+             r.tool_pattern + "->" + r.action + "]";
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "skill") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "save") {
+      if (args.size() < 3)
+        return {true, "Usage: /skill save <name> <instructions...>"};
+      std::string instr;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          instr.push_back(' ');
+        instr += args[i];
+      }
+      agent::skill_descriptor sk;
+      sk.name = args[1];
+      sk.description = instr.size() > 80u ? (instr.substr(0, 77u) + "...") : instr;
+      sk.source_path = "hermes:vault";
+      sk.self_evolved = true;
+      sk.instructions = std::move(instr);
+      rt.memory.register_skill(std::move(sk));
+      return {true, "Saved Hermes skill '" + args[1] + "' (total=" +
+                        std::to_string(rt.memory.skill_count()) + ")"};
+    }
+    if (sub == "show" && args.size() >= 2) {
+      const auto *sk = rt.memory.find_skill(args[1]);
+      if (!sk)
+        return {true, "Hermes skill not found: " + args[1]};
+      return {true, "Hermes skill '" + sk->name + "' (uses=" + std::to_string(sk->usage_count) +
+                        "): " + (sk->instructions.empty() ? sk->description : sk->instructions)};
+    }
+    if (sub == "delete" && args.size() >= 2) {
+      const bool ok = rt.memory.remove_skill(args[1]);
+      return {true, ok ? ("Deleted Hermes skill '" + args[1] + "'")
+                       : ("Hermes skill not found: " + args[1])};
+    }
+    if (sub == "use" && args.size() >= 2) {
+      auto *sk = rt.memory.find_skill_mut(args[1]);
+      if (!sk)
+        return {true, "Hermes skill not found: " + args[1]};
+      ++sk->usage_count;
+      std::string user_input;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          user_input.push_back(' ');
+        user_input += args[i];
+      }
+      std::string prompt = sk->instructions.empty() ? sk->description : sk->instructions;
+      bool replaced = false;
+      const std::string_view token = "{{input}}";
+      std::size_t pos = 0;
+      while ((pos = prompt.find(token, pos)) != std::string::npos) {
+        prompt.replace(pos, token.size(), user_input);
+        pos += user_input.size();
+        replaced = true;
+      }
+      if (!replaced && !user_input.empty())
+        prompt += "\nInput: " + user_input;
+      if (rt.provider.kind != ai_provider_kind::none) {
+        std::string budget_err;
+        if (!rt.can_dispatch_agent_prompt(budget_err))
+          return {true, budget_err};
+        rt.last_agent_prompt = prompt;
+        const std::string rid = "$skill-" + std::to_string(rt.current_round++);
+        core::timeline_event placeholder;
+        placeholder.id = core::event_id{rid};
+        placeholder.room = room;
+        placeholder.sender = core::user_id{"agent:" + rt.agent_cfg.model_id};
+        placeholder.sender_display_name = "Skill:" + sk->name;
+        placeholder.kind = core::message_kind::agent_response;
+        placeholder.body = "Streaming response...";
+        chat.append_event(std::move(placeholder));
+        std::vector<agent::wire::chat_turn> turns = {{"user", prompt, {}, {}}};
+        worker.enqueue(cmd_agent_prompt{
+            room, rid, rt.provider, rt.agent_cfg, std::move(turns), rt.proxy,
+            rt.executor.workspace(), true, false, rt.mcp_servers, rt.lsp_servers,
+            rt.build_failover_providers(), rt.custom_system_prompt,
+            rt.memory.format_pinned_context(), rt.tool_hooks});
+        return {true, "Invoked Hermes skill '" + sk->name + "' (uses=" +
+                          std::to_string(sk->usage_count) + ") via " + rt.provider.model_id};
+      }
+      return {true, "Hermes skill '" + sk->name + "' expanded (uses=" +
+                        std::to_string(sk->usage_count) + "): " + prompt};
+    }
+    if (rt.memory.skill_count() == 0)
+      return {true, "Hermes skills: none saved. Use /skill save <name> <instructions...>."};
+    std::string out = "Hermes skills (" + std::to_string(rt.memory.skill_count()) + "):";
+    for (const auto &sk : rt.memory.skills())
+      out += " | " + sk.name + "(uses=" + std::to_string(sk.usage_count) + ")";
+    return {true, std::move(out)};
   }
 
   if (cmd == "plugins") {
@@ -7631,6 +7863,27 @@ struct command_reply {
     return {true, "Edited event " + args[0] + " locally."};
   }
 
+  if (cmd == "edits") {
+    if (args.empty())
+      return {true, "Usage: /edits <event_id>"};
+    const auto *tl = chat.timeline_of(room.value);
+    if (!tl)
+      return {true, "Room " + room.value + " has no timeline events."};
+    for (const auto &ev : *tl) {
+      if (ev.id.value == args[0]) {
+        if (ev.edit_history.empty())
+          return {true, "Event " + args[0] + " has 0 edits. Current: " + ev.body};
+        std::string out = "Edit history for " + args[0] + " (" +
+                          std::to_string(ev.edit_history.size()) + " prior revision(s)):";
+        for (std::size_t i = 0; i < ev.edit_history.size(); ++i)
+          out += " [v" + std::to_string(i + 1u) + "] " + ev.edit_history[i].body;
+        out += " -> [current] " + ev.body;
+        return {true, std::move(out)};
+      }
+    }
+    return {true, "Event not found: " + args[0]};
+  }
+
   if (cmd == "redact") {
     if (args.empty())
       return {true, "Usage: /redact <event_id> [reason]"};
@@ -7835,6 +8088,44 @@ struct command_reply {
 
   if (cmd == "e2ee") {
     const std::string sub = args.empty() ? "test" : args[0];
+    if (sub == "export-keys") {
+      if (args.size() < 3)
+        return {true, "Usage: /e2ee export-keys <workspace_rel_path> <passphrase>"};
+      const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+      if (!resolved)
+        return {true, "Key export path escapes workspace sandbox."};
+      rt.ensure_e2ee_identity();
+      const std::string armored = proto::matrix::encrypt_megolm_key_export_file(
+          rt.megolm, args[2], rt.e2ee_account->curve25519_b64(), rt.e2ee_account->ed25519_b64());
+      std::error_code ec;
+      if (resolved->has_parent_path())
+        std::filesystem::create_directories(resolved->parent_path(), ec);
+      std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+      if (!ofs)
+        return {true, "Failed to write Megolm key export file: " + args[1]};
+      ofs.write(armored.data(), static_cast<std::streamsize>(armored.size()));
+      return {true, "Exported " + std::to_string(rt.megolm.inbound_count()) +
+                        " Megolm room key(s) (Matrix 11.12.2 AES-256-CTR + HMAC-SHA256) to " +
+                        args[1]};
+    }
+    if (sub == "import-keys") {
+      if (args.size() < 3)
+        return {true, "Usage: /e2ee import-keys <workspace_rel_path> <passphrase>"};
+      const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+      if (!resolved)
+        return {true, "Key import path escapes workspace sandbox."};
+      std::ifstream ifs(*resolved, std::ios::binary);
+      if (!ifs)
+        return {true, "Cannot open Megolm key export file: " + args[1]};
+      const std::string armored((std::istreambuf_iterator<char>(ifs)),
+                                std::istreambuf_iterator<char>());
+      const auto res =
+          proto::matrix::decrypt_and_import_megolm_key_file(armored, args[2], rt.megolm);
+      if (!res.ok)
+        return {true, "Megolm key import failed: " + res.error};
+      return {true, "Imported " + std::to_string(res.imported) + "/" + std::to_string(res.total) +
+                        " Megolm room key(s) (PBKDF2 rounds=" + std::to_string(res.rounds) + ")"};
+    }
     if (sub == "upload") {
       if (!rt.matrix.connected)
         return {true, "Not logged in to Matrix. Run /login or /oidc first."};

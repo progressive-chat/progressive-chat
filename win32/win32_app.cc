@@ -374,12 +374,13 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                            "\nWorkflows: " + std::string(pchat_ios_workflows_json()).substr(0, 140) +
                            "\nWM Presets: " + std::string(pchat_ios_wm_presets_json()).substr(0, 140) +
                            "\nSubagents: " + std::string(pchat_ios_subagents_json()).substr(0, 140) +
+                           "\nSkills/Hooks: " + std::string(pchat_ios_skills_hooks_json()).substr(0, 140) +
                            "\nPresets: " + std::string(pchat_ios_presets_json()).substr(0, 140) +
                            "\nDevices: " + std::string(pchat_ios_devices_json()).substr(0, 140) +
                            "\nFolders: " + pchat_ios_folders_json() +
                            "\n\nDoctor: " + std::string(pchat_ios_doctor_json()).substr(0, 260);
         const std::wstring wmsg = utf8_to_wide(info.c_str());
-        ::MessageBoxW(hwnd, wmsg.c_str(), L"Workspace Hub (M40-M68 Doctor, AI, Room & Ecosystem)",
+        ::MessageBoxW(hwnd, wmsg.c_str(), L"Workspace Hub (M40-M70 Doctor, AI, E2EE & Ecosystem)",
                       MB_OK);
         refresh_ui(hwnd);
       }
