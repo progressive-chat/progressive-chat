@@ -32,6 +32,7 @@ import pchat.core.autocomplete;
 import pchat.store.vault;
 import pchat.proto.matrix.client;
 import pchat.proto.matrix.media;
+import pchat.agent.cordis;
 import pchat.runtime.worker;
 
 using namespace pchat;
