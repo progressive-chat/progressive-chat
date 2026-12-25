@@ -1191,6 +1191,50 @@ struct workspace_code_index {
   std::size_t modules_found = 0;
   std::size_t imports_found = 0;
   std::vector<indexed_symbol> symbols;
+  // Milestone 96: Module & local-header dependency graph edges.
+  std::map<std::string, std::string, std::less<>> file_to_module;
+  std::map<std::string, std::vector<std::string>, std::less<>> module_imports;
+
+  struct dependency_view {
+    std::string target;
+    std::vector<std::string> imports;
+    std::vector<std::string> imported_by;
+  };
+
+  [[nodiscard]] dependency_view inspect_dependencies(std::string_view target_query) const {
+    dependency_view out;
+    std::string resolved(target_query);
+    if (const auto fm = file_to_module.find(resolved); fm != file_to_module.end()) {
+      resolved = fm->second;
+    } else if (!module_imports.contains(resolved)) {
+      // Allow matching by file path suffix or module name substring.
+      for (const auto &[path, mod] : file_to_module) {
+        if (path.ends_with(resolved) || mod == resolved) {
+          resolved = mod;
+          break;
+        }
+      }
+      if (!module_imports.contains(resolved)) {
+        for (const auto &[node, _] : module_imports) {
+          if (node.ends_with(resolved)) {
+            resolved = node;
+            break;
+          }
+        }
+      }
+    }
+    out.target = resolved;
+    if (const auto it = module_imports.find(resolved); it != module_imports.end())
+      out.imports = it->second;
+    for (const auto &[node, deps] : module_imports) {
+      if (node == resolved)
+        continue;
+      if (std::ranges::find(deps, resolved) != deps.end())
+        out.imported_by.push_back(node);
+    }
+    std::ranges::sort(out.imported_by);
+    return out;
+  }
 
   [[nodiscard]] std::vector<indexed_symbol> search(std::string_view query,
                                                    std::size_t limit = 16) const {
@@ -1277,6 +1321,14 @@ struct workspace_code_index {
 
     std::string line;
     std::uint32_t lineno = 0;
+    std::string file_module;
+    std::vector<std::string> file_deps;
+    auto push_dep = [&](std::string dep) {
+      if (dep.empty())
+        return;
+      if (std::ranges::find(file_deps, dep) == file_deps.end())
+        file_deps.push_back(std::move(dep));
+    };
     while (std::getline(ifs, line)) {
       ++lineno;
       if (!line.empty() && line.back() == '\r')
@@ -1285,6 +1337,12 @@ struct workspace_code_index {
       if (first == std::string::npos)
         continue;
       std::string_view sv(line.data() + first, line.size() - first);
+      if (sv.starts_with("#include \"")) {
+        const auto q2 = sv.find('"', 10);
+        if (q2 != std::string_view::npos && q2 > 10)
+          push_dep(std::string(sv.substr(10, q2 - 10)));
+        continue;
+      }
       if (sv.starts_with("//") || sv.starts_with("#") || sv.starts_with("*"))
         continue;
 
@@ -1292,12 +1350,17 @@ struct workspace_code_index {
         const std::string mod = extract_ident(sv.substr(14));
         if (!mod.empty()) {
           ++idx.modules_found;
+          file_module = mod;
+          idx.file_to_module.insert_or_assign(rel, mod);
           idx.symbols.push_back({"module", mod, rel, lineno});
         }
         continue;
       }
       if (sv.starts_with("import ")) {
         ++idx.imports_found;
+        const std::string imp = extract_ident(sv.substr(7));
+        if (!imp.empty() && imp != "std")
+          push_dep(imp);
         continue;
       }
       const bool is_fwd_decl =
@@ -1341,6 +1404,9 @@ struct workspace_code_index {
         continue;
       }
     }
+    const std::string node_key = file_module.empty() ? rel : file_module;
+    std::ranges::sort(file_deps);
+    idx.module_imports.insert_or_assign(node_key, std::move(file_deps));
   }
   return idx;
 }

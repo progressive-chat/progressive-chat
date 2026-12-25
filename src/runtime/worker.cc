@@ -510,6 +510,8 @@ enum class matrix_room_op_kind : std::uint8_t {
   fetch_pushers = 78,
   delete_pusher = 79,
   fetch_threepids = 80,
+  get_account_data = 81,
+  put_account_data = 82,
 };
 
 struct cmd_matrix_room_op {
@@ -559,6 +561,8 @@ struct ev_notice {
   std::optional<proto::matrix::turn_server_info> turn_server{};
   std::vector<proto::matrix::matrix_pusher_info> pushers{};
   std::vector<proto::matrix::matrix_threepid_info> threepids{};
+  std::string account_data_type{};
+  std::string account_data_json{};
 };
 
 struct ev_matrix_logged_in {
@@ -1439,6 +1443,15 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::fetch_threepids) {
       req =
           proto::matrix::build_get_threepids_request(c.session.homeserver, c.session.access_token);
+    } else if (c.op == matrix_room_op_kind::get_account_data) {
+      req = proto::matrix::build_account_data_get_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, c.arg1);
+    } else if (c.op == matrix_room_op_kind::put_account_data) {
+      core::json::object obj;
+      if (const auto doc = core::json::parse(c.arg2); doc && doc->is_object())
+        obj = *doc->as_object();
+      req = proto::matrix::build_account_data_put_request(
+          c.session.homeserver, c.session.access_token, c.session.user.value, c.arg1, obj);
     }
 
     const net::http_response resp =
@@ -1838,6 +1851,16 @@ class live_worker {
       ev.text = std::move(out);
       ev.threepids = std::move(tp);
       push_event(std::move(ev));
+    } else if (c.op == matrix_room_op_kind::get_account_data) {
+      std::string preview = resp.body.size() > 160u ? (resp.body.substr(0, 157u) + "...") : resp.body;
+      ev_notice ev;
+      ev.room = c.reply_room;
+      ev.text = "Account-Data [" + c.arg1 + "]: " + preview;
+      ev.account_data_type = c.arg1;
+      ev.account_data_json = resp.body;
+      push_event(std::move(ev));
+    } else if (c.op == matrix_room_op_kind::put_account_data) {
+      push_event(ev_notice{c.reply_room, "Updated Matrix account_data '" + c.arg1 + "'", false});
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3770,6 +3793,134 @@ struct runtime_state {
   std::vector<proto::matrix::matrix_threepid_info> cached_threepids{};
   agent::workspace::workspace_code_index code_index{};
   std::string last_bench_summary{};
+  std::map<std::string, std::string, std::less<>> cached_account_data{};
+
+  struct e2ee_audit_summary {
+    bool room_encrypted = false;
+    std::size_t inbound_sessions = 0;
+    std::size_t outbound_sessions = 0;
+    std::size_t verified_devices = 0;
+    std::size_t tofu_devices = 0;
+    std::size_t blacklisted_devices = 0;
+    bool has_backup = false;
+    bool has_dehydrated = false;
+    int score = 0;
+    std::string grade = "F";
+  };
+
+  [[nodiscard]] e2ee_audit_summary evaluate_e2ee_audit(const core::chat_store &chat,
+                                                       const core::room_id &room) const {
+    e2ee_audit_summary out;
+    if (const auto *rs = chat.find_room(room.value))
+      out.room_encrypted = (rs->encryption != core::encryption_state::none);
+    out.inbound_sessions = megolm.inbound_count();
+    out.outbound_sessions = megolm.outbound_count();
+    for (const auto &[_, d] : device_trust.all()) {
+      if (d.trust == store::device_trust_state::verified)
+        ++out.verified_devices;
+      else if (d.trust == store::device_trust_state::tofu_trusted)
+        ++out.tofu_devices;
+      else if (d.trust == store::device_trust_state::blacklisted)
+        ++out.blacklisted_devices;
+    }
+    out.has_backup = !key_backup_version.empty();
+    out.has_dehydrated = dehydrated_device.has_value();
+    int sc = 0;
+    if (out.room_encrypted)
+      sc += 35;
+    if (out.inbound_sessions > 0 || out.outbound_sessions > 0)
+      sc += 15;
+    if (out.verified_devices > 0 && out.blacklisted_devices == 0)
+      sc += 20;
+    if (out.has_backup)
+      sc += 15;
+    if (out.has_dehydrated)
+      sc += 15;
+    if (out.blacklisted_devices > 0)
+      sc -= 30;
+    out.score = std::clamp(sc, 0, 100);
+    if (out.score >= 90)
+      out.grade = "A+";
+    else if (out.score >= 75)
+      out.grade = "A";
+    else if (out.score >= 60)
+      out.grade = "B";
+    else if (out.score >= 45)
+      out.grade = "C";
+    else if (out.score >= 25)
+      out.grade = "D";
+    else
+      out.grade = "F";
+    return out;
+  }
+
+  struct tool_sim_result {
+    std::string tool_name;
+    std::string risk_name;
+    std::string verdict;
+    std::string reason;
+    std::vector<std::string> matched_hooks;
+    bool from_human_room = false;
+  };
+
+  [[nodiscard]] tool_sim_result simulate_tool_policy(std::string_view tool_name,
+                                                     bool from_human_room = false) const {
+    tool_sim_result res;
+    res.tool_name = std::string(tool_name);
+    res.from_human_room = from_human_room;
+    agent::tool_risk risk = agent::tool_risk::workspace_write;
+    res.risk_name = "workspace_write";
+    if (tool_name == "list_dir" || tool_name == "read_file" || tool_name == "search_files" ||
+        tool_name == "git_status" || tool_name == "git_diff" || tool_name == "git_log" ||
+        tool_name == "git_branch" || tool_name.starts_with("lsp_")) {
+      risk = agent::tool_risk::read_only;
+      res.risk_name = "read_only";
+    } else if (tool_name == "exec_command" || tool_name == "run_command" || tool_name == "shell") {
+      risk = agent::tool_risk::shell_exec;
+      res.risk_name = "shell_exec";
+    } else if (tool_name == "send_message" || tool_name == "matrix_send") {
+      risk = agent::tool_risk::chat_send;
+      res.risk_name = "chat_send";
+    } else if (tool_name.starts_with("mcp__") || tool_name == "http_fetch") {
+      risk = agent::tool_risk::network_egress;
+      res.risk_name = "network_egress";
+    }
+
+    const auto hk = tool_hooks.evaluate(agent::hook_event::pre_tool_use, tool_name);
+    res.matched_hooks = hk.matched_hooks;
+    if (hk.blocked) {
+      res.verdict = "DENY";
+      res.reason = hk.block_reason;
+      return res;
+    }
+    const std::string active_m = effective_agent_model();
+    if (usage.budget_exceeded(active_m)) {
+      res.verdict = "DENY";
+      res.reason = "Blocked by /budget guardrail (" + usage.budget_status(active_m) + ")";
+      return res;
+    }
+    agent::tool_request req;
+    req.tool_name = std::string(tool_name);
+    req.risk = risk;
+    req.originates_from_human_room = from_human_room;
+    const auto pv = agent::evaluate_permission(agent_cfg, req);
+    if (pv == agent::permission_verdict::allow) {
+      res.verdict = "ALLOW";
+      res.reason = "Permitted by active mode & approval policy";
+    } else if (pv == agent::permission_verdict::deny) {
+      res.verdict = "DENY";
+      res.reason = (agent_cfg.mode == agent::agent_mode::plan ||
+                    agent_cfg.mode == agent::agent_mode::explore)
+                       ? ("Read-only mode '" + std::string(agent::agent_mode_name(agent_cfg.mode)) +
+                          "' blocks non-read tool")
+                       : "Denied by Cordis approval policy";
+    } else {
+      res.verdict = "ASK";
+      res.reason = from_human_room ? "Human-room untrusted origin requires HITL confirmation"
+                                   : "Requires HITL user confirmation";
+    }
+    return res;
+  }
 
   [[nodiscard]] std::string run_core_micro_benchmark() {
     volatile std::size_t sink = 0;
@@ -4541,6 +4692,13 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(cached_pushers.size())));
     root.insert_or_assign("cached_threepids",
                           core::json::value(static_cast<std::int64_t>(cached_threepids.size())));
+    const auto e2ee_a = evaluate_e2ee_audit(chat, chat.active_room);
+    root.insert_or_assign("e2ee_grade", core::json::value(e2ee_a.grade));
+    root.insert_or_assign("e2ee_score", core::json::value(static_cast<std::int64_t>(e2ee_a.score)));
+    root.insert_or_assign("dep_graph_nodes",
+                          core::json::value(static_cast<std::int64_t>(code_index.module_imports.size())));
+    root.insert_or_assign("account_data_keys",
+                          core::json::value(static_cast<std::int64_t>(cached_account_data.size())));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4953,7 +5111,7 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /bench-core | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /simulate-tool <tool> [human] | /bench-core | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -4964,7 +5122,7 @@ struct command_reply {
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -8272,6 +8430,126 @@ struct command_reply {
     return {true, rt.run_core_micro_benchmark()};
   }
 
+  if (cmd == "account-data") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "get") {
+      if (args.size() < 2)
+        return {true, "Usage: /account-data get <event_type>"};
+      if (rt.matrix.connected) {
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::get_account_data, rt.matrix,
+                                          args[1], {}, false, rt.proxy});
+        return {true, "Fetching Matrix account_data '" + args[1] + "'..."};
+      }
+      if (const auto it = rt.cached_account_data.find(args[1]); it != rt.cached_account_data.end())
+        return {true, "Cached account_data [" + args[1] + "]: " + it->second};
+      return {true, "No cached account_data for '" + args[1] + "' (connect with /login first)."};
+    }
+    if (sub == "set") {
+      if (args.size() < 3)
+        return {true, "Usage: /account-data set <event_type> <json_object>"};
+      const std::string &etype = args[1];
+      const auto pos = parsed->args.find(etype);
+      std::string raw_json;
+      if (pos != std::string::npos) {
+        std::size_t jpos = pos + etype.size();
+        while (jpos < parsed->args.size() && parsed->args[jpos] == ' ')
+          ++jpos;
+        raw_json = parsed->args.substr(jpos);
+      }
+      const auto doc = core::json::parse(raw_json);
+      if (!doc || !doc->is_object())
+        return {true, "Invalid JSON object for /account-data set: " + raw_json};
+      const std::string canonical = core::json::dump_canonical(*doc);
+      rt.cached_account_data.insert_or_assign(etype, canonical);
+      if (!rt.matrix.connected)
+        return {true, "Saved local account_data [" + etype + "]: " + canonical};
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::put_account_data, rt.matrix,
+                                        etype, canonical, false, rt.proxy});
+      return {true, "Updating Matrix account_data '" + etype + "'..."};
+    }
+    std::string out = "Cached Account-Data keys (" + std::to_string(rt.cached_account_data.size()) + "):";
+    for (const auto &[k, _] : rt.cached_account_data)
+      out += " " + k;
+    if (rt.cached_account_data.empty())
+      out += " none (use /account-data get <type> | set <type> <json>)";
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "net-diag") {
+    auto proxy_label = [](core::transport_proxy_kind k) -> const char * {
+      switch (k) {
+        case core::transport_proxy_kind::direct: return "direct";
+        case core::transport_proxy_kind::tor: return "tor";
+        case core::transport_proxy_kind::socks5: return "socks5";
+        case core::transport_proxy_kind::http: return "http";
+        case core::transport_proxy_kind::i2p: return "i2p";
+        case core::transport_proxy_kind::yggdrasil: return "yggdrasil";
+      }
+      return "direct";
+    };
+    const std::size_t turn_n = rt.cached_turn_server ? rt.cached_turn_server->uris.size() : 0u;
+    std::string out = "Net Diagnostics | Matrix=" +
+                      std::string(rt.matrix.connected ? "connected" : "offline") +
+                      (rt.matrix.homeserver.empty() ? std::string{} : ("(" + rt.matrix.homeserver + ")")) +
+                      " | IRC=" + (worker.irc_live_connected() ? "connected" : "offline") +
+                      " | XMPP=" + (worker.xmpp_live_connected() ? "connected" : "offline") +
+                      " | Proxy=" + std::string(proxy_label(rt.proxy.kind)) +
+                      (!rt.proxy.proxy_host.empty()
+                           ? ("(" + rt.proxy.proxy_host + ":" + std::to_string(rt.proxy.proxy_port) + ")")
+                           : std::string{}) +
+                      " | TURN=" + std::to_string(turn_n) + "uri" +
+                      " | Outbox=" + std::to_string(rt.outbox.size());
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "deps") {
+    if (rt.code_index.files_scanned == 0)
+      rt.code_index = agent::workspace::build_workspace_code_index(rt.executor.workspace());
+    if (args.empty()) {
+      std::size_t edges = 0;
+      for (const auto &[_, ds] : rt.code_index.module_imports)
+        edges += ds.size();
+      return {true, "Module Dependency Graph: nodes=" +
+                        std::to_string(rt.code_index.module_imports.size()) +
+                        ", edges=" + std::to_string(edges) +
+                        " (use /deps <module_or_file> to inspect imports & reverse dependents)"};
+    }
+    const auto dv = rt.code_index.inspect_dependencies(args[0]);
+    std::string out = "Dependencies [" + dv.target + "]: imports(" +
+                      std::to_string(dv.imports.size()) + ")=";
+    if (dv.imports.empty()) {
+      out += "none";
+    } else {
+      for (std::size_t i = 0; i < dv.imports.size(); ++i)
+        out += (i ? "," : "") + dv.imports[i];
+    }
+    out += " | imported_by(" + std::to_string(dv.imported_by.size()) + ")=";
+    if (dv.imported_by.empty()) {
+      out += "none";
+    } else {
+      for (std::size_t i = 0; i < dv.imported_by.size(); ++i)
+        out += (i ? "," : "") + dv.imported_by[i];
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "simulate-tool") {
+    if (args.empty())
+      return {true, "Usage: /simulate-tool <tool_name> [human]"};
+    const bool from_human = (args.size() >= 2 && (args[1] == "human" || args[1] == "room"));
+    const auto sim = rt.simulate_tool_policy(args[0], from_human);
+    std::string out = "Cordis Tool Simulation [" + sim.tool_name + ", risk=" + sim.risk_name +
+                      ", origin=" + (sim.from_human_room ? "human" : "agent") +
+                      ", mode=" + std::string(agent::agent_mode_name(rt.agent_cfg.mode)) +
+                      "] -> " + sim.verdict + " (" + sim.reason + ")";
+    if (!sim.matched_hooks.empty()) {
+      out += " | hooks=";
+      for (std::size_t i = 0; i < sim.matched_hooks.size(); ++i)
+        out += (i ? "," : "") + sim.matched_hooks[i];
+    }
+    return {true, std::move(out)};
+  }
+
   if (cmd == "audit-export") {
     if (args.empty())
       return {true, "Usage: /audit-export <workspace_rel_path.jsonl>"};
@@ -10301,6 +10579,18 @@ struct command_reply {
 
   if (cmd == "e2ee") {
     const std::string sub = args.empty() ? "test" : args[0];
+    if (sub == "audit") {
+      const auto a = rt.evaluate_e2ee_audit(chat, room);
+      return {true, "E2EE Security Audit [Grade=" + a.grade + ", score=" + std::to_string(a.score) +
+                        "/100]: room_e2ee=" + (a.room_encrypted ? "yes" : "no") +
+                        ", megolm=" + std::to_string(a.inbound_sessions) + "in/" +
+                        std::to_string(a.outbound_sessions) + "out, devices=" +
+                        std::to_string(a.verified_devices) + "ver/" +
+                        std::to_string(a.tofu_devices) + "tofu/" +
+                        std::to_string(a.blacklisted_devices) + "blocked, backup=" +
+                        (a.has_backup ? "yes" : "no") + ", dehydrated=" +
+                        (a.has_dehydrated ? "yes" : "no")};
+    }
     if (sub == "dehydrate") {
       const std::string act = args.size() >= 2 ? args[1] : "status";
       if (act == "create") {
