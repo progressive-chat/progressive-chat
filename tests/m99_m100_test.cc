@@ -217,10 +217,10 @@ extern "C++" int main() {
     PCHAT_EXPECT(wk_req.url == "https://progressive.chat/.well-known/matrix/client");
 
     net::http_response wk_resp;
-    wk_resp.status_code = 200;
+    wk_resp.status = 200;
     wk_resp.body = R"({"m.homeserver":{"base_url":"https://matrix.progressive.chat/"}})";
     net::http_response ver_resp;
-    ver_resp.status_code = 200;
+    ver_resp.status = 200;
     ver_resp.body =
         R"({"versions":["v1.11","v1.15"],"unstable_features":{"org.matrix.msc4186":true}})";
     const auto rep =
