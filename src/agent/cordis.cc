@@ -364,6 +364,54 @@ class session_log {
   [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
   [[nodiscard]] const std::vector<log_entry> &entries() const noexcept { return entries_; }
 
+  // Milestone 90: Aggregated audit summary across append-only Cordis session log entries.
+  struct summary_stats {
+    std::size_t total_entries = 0;
+    std::size_t user_prompts = 0;
+    std::size_t reasoning_steps = 0;
+    std::size_t assistant_replies = 0;
+    std::size_t tool_calls = 0;
+    std::size_t tool_results = 0;
+    std::size_t checkpoints = 0;
+    std::size_t distinct_rounds = 0;
+    std::size_t payload_bytes = 0;
+    std::map<std::string, std::size_t, std::less<>> actor_counts;
+  };
+
+  [[nodiscard]] summary_stats summarize() const {
+    summary_stats out;
+    out.total_entries = entries_.size();
+    std::set<std::uint32_t> rounds;
+    for (const auto &e : entries_) {
+      rounds.insert(e.round);
+      out.payload_bytes += e.payload.size();
+      if (!e.actor.empty())
+        ++out.actor_counts[e.actor];
+      switch (e.kind) {
+        case log_entry_kind::user_prompt:
+          ++out.user_prompts;
+          break;
+        case log_entry_kind::reasoning:
+          ++out.reasoning_steps;
+          break;
+        case log_entry_kind::assistant_text:
+          ++out.assistant_replies;
+          break;
+        case log_entry_kind::tool_call:
+          ++out.tool_calls;
+          break;
+        case log_entry_kind::tool_result:
+          ++out.tool_results;
+          break;
+        case log_entry_kind::checkpoint:
+          ++out.checkpoints;
+          break;
+      }
+    }
+    out.distinct_rounds = rounds.size();
+    return out;
+  }
+
  private:
   std::vector<log_entry> entries_;
   std::uint64_t next_seq_ = 1;

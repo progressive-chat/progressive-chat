@@ -500,6 +500,10 @@ enum class matrix_room_op_kind : std::uint8_t {
   sync_user_emotes_push = 68,
   fetch_space_hierarchy = 69,
   set_canonical_alias = 70,
+  fetch_room_widgets = 71,
+  put_room_widget = 72,
+  delete_room_widget = 73,
+  fetch_room_summary = 74,
 };
 
 struct cmd_matrix_room_op {
@@ -544,6 +548,8 @@ struct ev_notice {
   std::map<std::string, std::string, std::less<>> synced_emotes{};
   std::string space_hierarchy_json{};
   std::string space_hierarchy_parent{};
+  std::vector<proto::matrix::room_widget> synced_widgets{};
+  std::string synced_widgets_room{};
 };
 
 struct ev_matrix_logged_in {
@@ -1380,6 +1386,21 @@ class live_worker {
     } else if (c.op == matrix_room_op_kind::set_canonical_alias) {
       req = proto::matrix::build_set_canonical_alias_request(
           c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, c.extra_args);
+    } else if (c.op == matrix_room_op_kind::fetch_room_widgets) {
+      const std::string target = c.arg1.empty() ? c.reply_room.value : c.arg1;
+      req = proto::matrix::build_get_room_state_request(
+          c.session.homeserver, c.session.access_token, target);
+    } else if (c.op == matrix_room_op_kind::put_room_widget) {
+      const std::string wname = c.extra_args.empty() ? c.arg1 : c.extra_args.front();
+      req = proto::matrix::build_put_widget_state_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1, c.arg2, wname,
+          "m.custom", c.session.user.value);
+    } else if (c.op == matrix_room_op_kind::delete_room_widget) {
+      req = proto::matrix::build_delete_widget_state_request(
+          c.session.homeserver, c.session.access_token, c.reply_room.value, c.arg1);
+    } else if (c.op == matrix_room_op_kind::fetch_room_summary) {
+      req = proto::matrix::build_msc3266_room_summary_request(
+          c.session.homeserver, c.session.access_token, c.arg1);
     }
 
     const net::http_response resp =
@@ -1689,6 +1710,41 @@ class live_worker {
                            "Updated m.room.canonical_alias for " + c.reply_room.value +
                                (c.arg1.empty() ? " (cleared)" : (" -> " + c.arg1)),
                            false});
+    } else if (c.op == matrix_room_op_kind::fetch_room_widgets) {
+      const std::string target = c.arg1.empty() ? c.reply_room.value : c.arg1;
+      auto widgets = proto::matrix::parse_room_widgets_from_state(resp.body);
+      std::string out = "Matrix room widgets [" + target + "] (" +
+                        std::to_string(widgets.size()) + "):";
+      for (const auto &w : widgets)
+        out += " | " + w.id + " (" + w.name + ": " + w.url + ")";
+      if (widgets.empty())
+        out += " none";
+      ev_notice ev;
+      ev.room = c.reply_room;
+      ev.text = std::move(out);
+      ev.synced_widgets = std::move(widgets);
+      ev.synced_widgets_room = target;
+      push_event(std::move(ev));
+    } else if (c.op == matrix_room_op_kind::put_room_widget) {
+      push_event(ev_notice{c.reply_room,
+                           "Saved Matrix room widget '" + c.arg1 + "' (" + c.arg2 + ")", false});
+    } else if (c.op == matrix_room_op_kind::delete_room_widget) {
+      push_event(ev_notice{c.reply_room, "Removed Matrix room widget '" + c.arg1 + "'", false});
+    } else if (c.op == matrix_room_op_kind::fetch_room_summary) {
+      const auto sum = proto::matrix::parse_msc3266_room_summary(resp.body);
+      if (!sum) {
+        push_event(ev_notice{c.reply_room,
+                             "Invalid MSC3266 room summary response for " + c.arg1, true});
+      } else {
+        std::string out = "MSC3266 Room Preview [" + sum->name +
+                          (sum->canonical_alias.empty() ? std::string{} : (" " + sum->canonical_alias)) +
+                          "]: id=" + sum->room_id + ", members=" +
+                          std::to_string(sum->num_joined_members) + ", join=" + sum->join_rule +
+                          (sum->room_type.empty() ? std::string{} : (", type=" + sum->room_type)) +
+                          (sum->world_readable ? ", world_readable" : "") +
+                          (sum->topic.empty() ? std::string{} : (" | Topic: " + sum->topic));
+        push_event(ev_notice{c.reply_room, std::move(out), false});
+      }
     } else if (c.op == matrix_room_op_kind::leave_room) {
       push_event(ev_notice{c.reply_room, "Left Matrix room " + c.reply_room.value, false});
     } else if (c.op == matrix_room_op_kind::list_public_rooms) {
@@ -3611,6 +3667,19 @@ struct runtime_state {
   agent::workspace::loaded_project_rules loaded_rules{};
   std::size_t reconciled_rooms_count = 0;
   std::size_t bidi_spoofs_neutralized = 0;
+  std::map<std::string, std::vector<proto::matrix::room_widget>, std::less<>> room_widgets{};
+  agent::model_routing_policy model_routing{};
+
+  [[nodiscard]] std::string effective_agent_model() const {
+    return model_routing.resolve_model(agent_cfg.mode, provider.model_id);
+  }
+
+  [[nodiscard]] std::size_t total_room_widgets() const noexcept {
+    std::size_t n = 0;
+    for (const auto &[_, list] : room_widgets)
+      n += list.size();
+    return n;
+  }
   struct security_posture_summary {
     std::size_t allowed = 0;
     std::size_t ask = 0;
@@ -3943,6 +4012,7 @@ struct runtime_state {
     }
     s.strip_media_exif = strip_media_exif;
     s.read_receipt_mode = read_receipt_mode;
+    s.model_routing_json = model_routing.serialize_json();
     return s;
   }
 
@@ -4043,6 +4113,8 @@ struct runtime_state {
         s.read_receipt_mode == "off") {
       read_receipt_mode = s.read_receipt_mode;
     }
+    if (!s.model_routing_json.empty())
+      (void)model_routing.restore_json(s.model_routing_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -4288,6 +4360,12 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(posture.allowed)));
     root.insert_or_assign("audit_denied_tools",
                           core::json::value(static_cast<std::int64_t>(posture.denied)));
+    root.insert_or_assign("routing_strategy", core::json::value(model_routing.strategy));
+    root.insert_or_assign("routed_model", core::json::value(effective_agent_model()));
+    root.insert_or_assign("room_widgets_count",
+                          core::json::value(static_cast<std::int64_t>(total_room_widgets())));
+    root.insert_or_assign("audit_log_entries",
+                          core::json::value(static_cast<std::int64_t>(agent_log.size())));
     root.insert_or_assign("swarm_members",
                           core::json::value(static_cast<std::int64_t>(swarm.member_count())));
     root.insert_or_assign(
@@ -4696,11 +4774,11 @@ struct command_reply {
     return {true,
             "Commands: /login <hs> <user> <pass> | /oidc <hs>|exchange <code>|refresh | /sync | /slidingsync [lo hi] | /autosync on|off [sliding|v3] | "
             "/history | /watch <room> | /e2ee init|test|sas|qr|upload|share|backup|xsign|ssss|export-keys|import-keys | /trust list|observe|verify|blacklist | "
-            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | /nuance list|add | /plan show|add|done | /transcript [export <path>] | /retry | /workflow list|save|run|delete | "
+            "/proxy direct|socks5|tor|http|i2p | /provider openai|anthropic|gemini|agyremote|local|offline <url> <key> [model] | /preset list|save|use|delete|failover | /model [id] | /route [show|auto|manual|tier|set|reset] | /cost [in] [out] | /usage [reset] | /system [text|clear] | /budget [usd|off] | /context-stats | /action list|run <name> | /template list|save|run|delete | /nuance list|add | /plan show|add|done | /transcript [export <path>] | /retry | /workflow list|save|run|delete | "
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -4711,7 +4789,7 @@ struct command_reply {
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /widget list|add|remove|open | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -6973,7 +7051,7 @@ struct command_reply {
   }
 
   if (cmd == "members") {
-    if (rt.matrix.connected && !room.empty() && room.value.starts_with('!')) {
+    if (args.empty() && rt.matrix.connected && !room.empty() && room.value.starts_with('!')) {
       worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_members, rt.matrix, {}, {},
                                         false, rt.proxy});
       return {true, "Fetching joined members for " + room.value + "..."};
@@ -6982,14 +7060,40 @@ struct command_reply {
       if (rs->members.empty())
         return {true, "Room " + room.value + " has 0 cached members (member_count=" +
                           std::to_string(rs->member_count) + ")."};
-      std::string out = "Members (" + std::to_string(rs->members.size()) + "):";
-      std::size_t shown = 0;
-      for (const auto &[uid, dname] : rs->members) {
-        if (shown++ >= 8)
-          break;
-        out += " " + dname + "(" + uid + ")";
+      std::string filter_lower;
+      if (!args.empty()) {
+        filter_lower = args[0];
+        for (char &ch : filter_lower)
+          ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
       }
-      return {true, out};
+      std::string matches;
+      std::size_t matched = 0;
+      for (const auto &[uid, dname] : rs->members) {
+        if (!filter_lower.empty()) {
+          std::string ulow = uid;
+          std::string dlow = dname;
+          for (char &ch : ulow)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          for (char &ch : dlow)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (ulow.find(filter_lower) == std::string::npos &&
+              dlow.find(filter_lower) == std::string::npos) {
+            continue;
+          }
+        }
+        ++matched;
+        if (matched <= 12u) {
+          const std::int32_t pl = rs->powers.level_of(uid);
+          const char *badge = pl >= 100 ? "[ADMIN] " : (pl >= 50 ? "[MOD] " : "");
+          matches += " " + std::string(badge) + dname + "(" + uid + ")";
+        }
+      }
+      if (!filter_lower.empty()) {
+        return {true, "Members matching '" + args[0] + "' (" + std::to_string(matched) + "/" +
+                          std::to_string(rs->members.size()) + "):" +
+                          (matched == 0 ? " none" : matches)};
+      }
+      return {true, "Members (" + std::to_string(rs->members.size()) + "):" + matches};
     }
     return {true, "Room not found: " + room.value};
   }
@@ -7521,6 +7625,203 @@ struct command_reply {
     for (const auto &[tname, verdict] : p.verdicts)
       out += " | " + tname + ":" + verdict;
     return {true, std::move(out)};
+  }
+
+  if (cmd == "audit-summary") {
+    const auto s = rt.agent_log.summarize();
+    std::string out = "Cordis Audit Summary: entries=" + std::to_string(s.total_entries) +
+                      ", rounds=" + std::to_string(s.distinct_rounds) +
+                      ", prompts=" + std::to_string(s.user_prompts) +
+                      ", reasoning=" + std::to_string(s.reasoning_steps) +
+                      ", replies=" + std::to_string(s.assistant_replies) +
+                      ", tool_calls=" + std::to_string(s.tool_calls) +
+                      ", tool_results=" + std::to_string(s.tool_results) +
+                      ", checkpoints=" + std::to_string(s.checkpoints) +
+                      ", bytes=" + std::to_string(s.payload_bytes);
+    if (!s.actor_counts.empty()) {
+      out += " | actors:";
+      std::size_t shown = 0;
+      for (const auto &[actor, cnt] : s.actor_counts) {
+        if (shown++ >= 6u)
+          break;
+        out += " " + actor + "=" + std::to_string(cnt);
+      }
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "route") {
+    const std::string sub = args.empty() ? "show" : args[0];
+    if (sub == "auto") {
+      rt.model_routing.strategy = "auto";
+      return {true, "Model routing set to AUTO (explore->fast, build->balanced, plan->reasoning). "
+                    "Active model: " + rt.effective_agent_model()};
+    }
+    if (sub == "manual") {
+      rt.model_routing.strategy = "manual";
+      return {true, "Model routing set to MANUAL. Active model: " + rt.effective_agent_model()};
+    }
+    if (sub == "reset") {
+      rt.model_routing = agent::model_routing_policy{};
+      return {true, "Reset model routing policy to defaults (strategy=manual)."};
+    }
+    if (sub == "tier" && args.size() >= 2) {
+      const auto t = agent::parse_model_tier(args[1]);
+      if (!t)
+        return {true, "Unknown routing tier: " + args[1] + " (use fast|balanced|reasoning)"};
+      rt.model_routing.strategy = "tier";
+      rt.model_routing.active_tier = *t;
+      return {true, "Model routing forced to tier '" + std::string(agent::model_tier_name(*t)) +
+                        "' -> " + rt.effective_agent_model()};
+    }
+    if (sub == "set" && args.size() >= 3) {
+      const auto t = agent::parse_model_tier(args[1]);
+      if (!t)
+        return {true, "Unknown routing tier: " + args[1] + " (use fast|balanced|reasoning)"};
+      rt.model_routing.set_tier_model(*t, args[2]);
+      return {true, "Mapped routing tier '" + std::string(agent::model_tier_name(*t)) + "' -> " +
+                        args[2] + " (active=" + rt.effective_agent_model() + ")"};
+    }
+    return {true, "Model Routing [strategy=" + rt.model_routing.strategy +
+                      ", tier=" +
+                      std::string(agent::model_tier_name(
+                          rt.model_routing.effective_tier(rt.agent_cfg.mode))) +
+                      ", active=" + rt.effective_agent_model() +
+                      "] | fast=" + rt.model_routing.fast_model +
+                      " | balanced=" + rt.model_routing.balanced_model +
+                      " | reasoning=" + rt.model_routing.reasoning_model};
+  }
+
+  if (cmd == "cost") {
+    std::uint64_t in_tok = 10'000;
+    std::uint64_t out_tok = 2'000;
+    if (!args.empty()) {
+      std::uint64_t parsed_in = 0;
+      if (std::from_chars(args[0].data(), args[0].data() + args[0].size(), parsed_in).ec ==
+              std::errc{} &&
+          parsed_in > 0) {
+        in_tok = parsed_in;
+      }
+    }
+    if (args.size() >= 2) {
+      std::uint64_t parsed_out = 0;
+      if (std::from_chars(args[1].data(), args[1].data() + args[1].size(), parsed_out).ec ==
+              std::errc{} &&
+          parsed_out > 0) {
+        out_tok = parsed_out;
+      }
+    }
+    agent::token_usage_ledger probe;
+    probe.record(in_tok, out_tok, 0);
+    auto fmt_usd = [](double v) {
+      const std::uint64_t micro = static_cast<std::uint64_t>(std::max(0.0, v) * 10000.0 + 0.5);
+      std::string frac = std::to_string(micro % 10000u);
+      while (frac.size() < 4u)
+        frac.insert(frac.begin(), '0');
+      return "$" + std::to_string(micro / 10000u) + "." + frac;
+    };
+    const std::string active_m = rt.effective_agent_model();
+    return {true, "Cost Estimate [" + std::to_string(in_tok) + " in / " + std::to_string(out_tok) +
+                      " out]: active(" + active_m + ")=" + fmt_usd(probe.estimated_cost_usd(active_m)) +
+                      " | fast(" + rt.model_routing.fast_model + ")=" +
+                      fmt_usd(probe.estimated_cost_usd(rt.model_routing.fast_model)) +
+                      " | balanced(" + rt.model_routing.balanced_model + ")=" +
+                      fmt_usd(probe.estimated_cost_usd(rt.model_routing.balanced_model)) +
+                      " | reasoning(" + rt.model_routing.reasoning_model + ")=" +
+                      fmt_usd(probe.estimated_cost_usd(rt.model_routing.reasoning_model)) +
+                      " | Session: " + rt.usage.budget_status(active_m)};
+  }
+
+  if (cmd == "widget") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "add") {
+      if (args.size() < 3)
+        return {true, "Usage: /widget add <id> <https://url> [name...]"};
+      const std::string &wid = args[1];
+      const std::string &wurl = args[2];
+      if (!wurl.starts_with("https://") && !wurl.starts_with("http://"))
+        return {true, "Rejected unsafe widget URL (only http:// or https:// allowed)."};
+      std::string wname;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          wname.push_back(' ');
+        wname += args[i];
+      }
+      if (wname.empty())
+        wname = wid;
+      auto &list = rt.room_widgets[room.value];
+      proto::matrix::room_widget entry{wid, "m.custom", wurl, wname, rt.matrix.user.value};
+      bool replaced = false;
+      for (auto &ex : list) {
+        if (ex.id == wid) {
+          ex = entry;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced)
+        list.push_back(entry);
+      if (rt.matrix.connected) {
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::put_room_widget, rt.matrix,
+                                          wid, wurl, false, rt.proxy, {}, {wname}});
+        return {true, "Saving Matrix room widget '" + wid + "' (" + wname + ") -> " + wurl + "..."};
+      }
+      return {true, "Saved local Matrix widget '" + wid + "' (" + wname + ") -> " + wurl};
+    }
+    if (sub == "remove" || sub == "delete") {
+      if (args.size() < 2)
+        return {true, "Usage: /widget remove <id>"};
+      const std::string &wid = args[1];
+      if (auto it = rt.room_widgets.find(room.value); it != rt.room_widgets.end()) {
+        std::erase_if(it->second, [&](const proto::matrix::room_widget &w) { return w.id == wid; });
+      }
+      if (rt.matrix.connected) {
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::delete_room_widget, rt.matrix,
+                                          wid, {}, false, rt.proxy});
+        return {true, "Removing Matrix room widget '" + wid + "'..."};
+      }
+      return {true, "Removed local Matrix widget '" + wid + "'"};
+    }
+    if (sub == "open") {
+      if (args.size() < 2)
+        return {true, "Usage: /widget open <id>"};
+      const std::string &wid = args[1];
+      if (auto it = rt.room_widgets.find(room.value); it != rt.room_widgets.end()) {
+        for (const auto &w : it->second) {
+          if (w.id == wid) {
+            const std::string fetch_url = rt.browser.begin_navigate(w.url);
+            if (!fetch_url.empty())
+              worker.enqueue(cmd_browser_fetch{room, fetch_url, rt.proxy});
+            return {true, "Opened Matrix widget '" + w.name + "' in Progressive Browser: " + w.url};
+          }
+        }
+      }
+      return {true, "Matrix widget not found in room " + room.value + ": " + wid};
+    }
+    if (rt.matrix.connected && !room.empty() && room.value.starts_with('!')) {
+      worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_room_widgets, rt.matrix,
+                                        room.value, {}, false, rt.proxy});
+      return {true, "Fetching Matrix room widgets for " + room.value + "..."};
+    }
+    std::string out = "Local room widgets [" + room.value + "]";
+    if (auto it = rt.room_widgets.find(room.value); it != rt.room_widgets.end() && !it->second.empty()) {
+      out += " (" + std::to_string(it->second.size()) + "):";
+      for (const auto &w : it->second)
+        out += " | " + w.id + " (" + w.name + ": " + w.url + ")";
+    } else {
+      out += " (0): none";
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "room-preview") {
+    if (args.empty())
+      return {true, "Usage: /room-preview <room_id_or_alias> (MSC3266 room summary preview)"};
+    if (!rt.matrix.connected)
+      return {true, "Not logged in to Matrix. Run /login first to fetch MSC3266 room preview."};
+    worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::fetch_room_summary, rt.matrix,
+                                      args[0], {}, false, rt.proxy});
+    return {true, "Fetching MSC3266 room preview for " + args[0] + "..."};
   }
 
   if (cmd == "audit-export") {

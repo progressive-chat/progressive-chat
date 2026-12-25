@@ -7,6 +7,7 @@ export module pchat.agent.harness;
 
 import std;
 import pchat.core.types;
+import pchat.core.json;
 
 export namespace pchat::agent {
 
@@ -290,5 +291,118 @@ struct agent_session_config {
     base += " [MODE: EXPLORE -- fast read-only codebase reconnaissance and search.]";
   return base;
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 90: Smart Multi-Tier Agent Model Routing Policy (Vault v4)
+// ---------------------------------------------------------------------------
+
+enum class model_tier : std::uint8_t {
+  fast = 0,
+  balanced = 1,
+  reasoning = 2,
+};
+
+[[nodiscard]] constexpr std::string_view model_tier_name(model_tier t) noexcept {
+  switch (t) {
+    case model_tier::fast:
+      return "fast";
+    case model_tier::balanced:
+      return "balanced";
+    case model_tier::reasoning:
+      return "reasoning";
+  }
+  return "balanced";
+}
+
+[[nodiscard]] inline std::optional<model_tier> parse_model_tier(std::string_view s) noexcept {
+  if (s == "fast" || s == "flash" || s == "haiku" || s == "mini")
+    return model_tier::fast;
+  if (s == "balanced" || s == "default" || s == "sonnet" || s == "build")
+    return model_tier::balanced;
+  if (s == "reasoning" || s == "reason" || s == "pro" || s == "opus" || s == "deep")
+    return model_tier::reasoning;
+  return std::nullopt;
+}
+
+struct model_routing_policy {
+  // "manual" (respect explicit /model), "tier" (force active_tier), or "auto" (route by agent_mode).
+  std::string strategy = "manual";
+  model_tier active_tier = model_tier::balanced;
+  std::string fast_model = "gemini-2.5-flash";
+  std::string balanced_model = "claude-sonnet-4-6";
+  std::string reasoning_model = "deepseek-reasoner";
+
+  [[nodiscard]] const std::string &model_for_tier(model_tier t) const noexcept {
+    switch (t) {
+      case model_tier::fast:
+        return fast_model;
+      case model_tier::balanced:
+        return balanced_model;
+      case model_tier::reasoning:
+        return reasoning_model;
+    }
+    return balanced_model;
+  }
+
+  void set_tier_model(model_tier t, std::string model) {
+    switch (t) {
+      case model_tier::fast:
+        fast_model = std::move(model);
+        break;
+      case model_tier::balanced:
+        balanced_model = std::move(model);
+        break;
+      case model_tier::reasoning:
+        reasoning_model = std::move(model);
+        break;
+    }
+  }
+
+  [[nodiscard]] model_tier effective_tier(agent_mode mode) const noexcept {
+    if (strategy == "auto") {
+      if (mode == agent_mode::explore)
+        return model_tier::fast;
+      if (mode == agent_mode::plan)
+        return model_tier::reasoning;
+      return model_tier::balanced;
+    }
+    return active_tier;
+  }
+
+  [[nodiscard]] std::string resolve_model(agent_mode mode, std::string_view fallback_model) const {
+    if (strategy == "manual")
+      return std::string(fallback_model);
+    const std::string &picked = model_for_tier(effective_tier(mode));
+    return picked.empty() ? std::string(fallback_model) : picked;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object o;
+    o.insert_or_assign("strategy", core::json::value(strategy));
+    o.insert_or_assign("active_tier", core::json::value(std::string(model_tier_name(active_tier))));
+    o.insert_or_assign("fast_model", core::json::value(fast_model));
+    o.insert_or_assign("balanced_model", core::json::value(balanced_model));
+    o.insert_or_assign("reasoning_model", core::json::value(reasoning_model));
+    return core::json::dump_canonical(core::json::value(std::move(o)));
+  }
+
+  bool restore_json(std::string_view raw) {
+    const auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_object())
+      return false;
+    const std::string_view st = doc->string_at("strategy", "manual");
+    if (st == "manual" || st == "tier" || st == "auto")
+      strategy = std::string(st);
+    if (const auto t = parse_model_tier(doc->string_at("active_tier", "balanced")))
+      active_tier = *t;
+    if (const auto fm = doc->string_at("fast_model", ""); !fm.empty())
+      fast_model = std::string(fm);
+    if (const auto bm = doc->string_at("balanced_model", ""); !bm.empty())
+      balanced_model = std::string(bm);
+    if (const auto rm = doc->string_at("reasoning_model", ""); !rm.empty())
+      reasoning_model = std::string(rm);
+    return true;
+  }
+};
 
 }  // namespace pchat::agent
