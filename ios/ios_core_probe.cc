@@ -192,6 +192,7 @@ struct ios_engine {
   std::string release_gate_v16_json_cache;
   std::string release_gate_v17_json_cache;
   std::string release_gate_v18_json_cache;
+  std::string release_gate_v19_json_cache;
   std::string release_manifest_json_cache;
   std::string sbs_diff_json_cache;
   std::string connect_wizard_json_cache;
@@ -2243,6 +2244,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_release_gate_v17_json() + "\n";
       out += std::string("Release Gate v18 (M272 SOTA Matrix Wave 4, 144 CTests, 80-Pillar): ") +
              pchat_ios_release_gate_v18_json() + "\n";
+      out += std::string("Release Gate v19 (M280 Live Native GUI Wave, 148 CTests, 84-Pillar): ") +
+             pchat_ios_release_gate_v19_json() + "\n";
       out += std::string("Reproducible Release Manifest (M239, 8 Targets): ") +
              pchat_ios_release_manifest_json() + "\n";
       out += std::string("PQ Hybrid E2EE (M159-M160, FIPS 203): ") +
@@ -2999,6 +3002,12 @@ const char *pchat_ios_release_gate_v18_json(void) {
   return e.release_gate_v18_json_cache.c_str();
 }
 
+const char *pchat_ios_release_gate_v19_json(void) {
+  auto &e = eng();
+  e.release_gate_v19_json_cache = e.rt.serialize_release_gate_v19_json(e.store);
+  return e.release_gate_v19_json_cache.c_str();
+}
+
 const char *pchat_ios_release_manifest_json(void) {
   auto &e = eng();
   e.release_manifest_json_cache = e.rt.build_release_manifest().serialize_json();
@@ -3620,7 +3629,11 @@ const char *pchat_ios_login_modal_action(const char *action, const char *arg) {
   auto &e = eng();
   const std::string_view act = action ? std::string_view(action) : std::string_view{};
   const std::string_view val = arg ? std::string_view(arg) : std::string_view{};
-  (void)e.login_modal.apply_action(act, val);
+  if (act == "submit_password") {
+    (void)e.rt.login_and_bootstrap_sync_driver(e.login_modal, e.store, true, val);
+  } else {
+    (void)e.login_modal.apply_action(act, val);
+  }
   e.login_modal_json_cache = e.login_modal.serialize_json();
   return e.login_modal_json_cache.c_str();
 }

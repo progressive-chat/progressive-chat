@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M272`, 144 CTest Suites, 130.1K+ LOC, SOTA Matrix Wave 4)
+## Delivered Incremental Milestones (`M0`--`M280`, 148 CTest Suites, 132.4K+ LOC, Live Native GUI Wave)
 
-Continuous pure C++26 delivery has surpassed **130,113 lines of pure C++26/ObjC** across **272 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **144 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **132,490 lines of pure C++26/ObjC** across **280 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **148 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M279--M280 (Live Login -> `live_matrix_sync_driver` Bootstrap & 84-Pillar Gate v19)**: **End-to-end `login_and_bootstrap_sync_driver` wiring `matrix_login_modal_model` over real loopback TCP Matrix v3 `/login` -> autonomous `live_matrix_sync_driver` + encrypted disk room/media cache open + initial `/sync` ingestion & zero-password-retention** + **84-Pillar Live Native GUI Gate v19** (`/release-gate v19 [json]`, `/release-report v19 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v19_json`, **148th CTest**).
+
+- **M277--M278 (Native macOS AppKit, iOS UIKit & Windows Win32 7-Tab Matrix SOTA GUI Upgrades)**: **Upgraded all 3 native shells (`macos/macos_app.m`, `ios/ios_app.m`, `win32/win32_app.cc`) with a 7th Workspace Inspector tab (`Matrix SOTA`), interactive SAS 7-Emoji + 4S Base58 Recovery Key prompts, Matrix SOTA control sheets/shortcuts (`Cmd+M` / `Ctrl+R`/`B`/`J`), Room Settings MSC3414 Encrypted State & Join Rule toggles, MatrixRTC Call Bar Join/SFrame Ratchet, Thread Drawer, and native Password/OIDC Login dialogs** (**147th CTest**).
+
+- **M275--M276 (Voyage SDL3+Skia Live Interactive Overlays, Trust Shields & SFrame Call Rekey)**: **Wired clickable `room_settings_overlay` (MSC3414 EncState, Join Rules, History Vis, Retention, Verify/Block Device) and right-docked `thread_drawer_overlay` into `src/ui/window.cc` & `src/app/program.cc`, added per-message E2EE Trust Shield badges (`[Verified]`/`[Unverified]`/`[!KeyMismatch]`/`[!Unencrypted]`/`[Recovering]`) + 5-min bubble clustering + `(edited)` markers, added clickable `Rekey #N` SFrame forward-secrecy ratchet button to `call_status_bar`, and added `Apply 4S Key` to `sas_modal_overlay`** (**146th CTest**).
+
+- **M273--M274 (Live Native GUI State Models & Shared Cross-Platform C ABI)**: **Implemented `sas_verification_modal_model`, `rtc_call_bar_model` (auto SFrame epoch ratchet on participant leave), `matrix_login_modal_model` (Password/OIDC PKCE with zero plaintext password JSON exposure), and `build_grouped_timeline` (5-min clustering + Trust Shield classification) in `pchat.wm.layout`, plus 7 shared C ABI endpoints (`pchat_ios_sas_modal_*`, `pchat_ios_rtc_bar_*`, `pchat_ios_login_modal_*`, `pchat_ios_timeline_grouped_json`) & Inspector Tab 6** (**145th CTest**).
 
 - **M271–M272 (SOTA Matrix Wave 4 Gate v18 & 13-Step Live Tuwunel Superset Interop)**: **Upgraded Live Docker Tuwunel Interop CI covering Steps 12–13 (live MSC1772 Space creation + `m.space.child` + `m.space.parent` + `GET /v1/rooms/.../hierarchy` + live MSC4143 MatrixRTC `m.call.member` join/sync/leave on real Tuwunel)** + **80-Pillar SOTA Matrix Gate v18** (`/release-gate v18 [json]`, `/release-report v18 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v18_json`, **144th CTest**).
 
