@@ -2807,13 +2807,13 @@ class device_state_crdt {
             continue;
           for (const auto &t : *tval.as_array())
             if (t.is_string())
-              dst.add(elem, std::string(*t.as_string()));
+              dst.add(elem, std::string(t.as_string()));
         }
       }
       if (const auto *rems = obj->find("removes"); rems && rems->is_array()) {
         for (const auto &r : *rems->as_array())
           if (r.is_string())
-            dst.insert_raw_remove(std::string(*r.as_string()));
+            dst.insert_raw_remove(std::string(r.as_string()));
       }
     };
 
