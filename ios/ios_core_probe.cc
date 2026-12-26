@@ -198,6 +198,10 @@ struct ios_engine {
   std::string eco_v2_default_token;
   wm::rich_canvas::connect_wizard_model connect_wizard{};
   wm::rich_canvas::agent_run_stepper_model agent_stepper{};
+  wm::rich_canvas::thread_drawer_model thread_drawer{};
+  proto::matrix::e2ee_auto_manager e2ee_auto{};
+  std::string thread_drawer_json_cache;
+  std::string e2ee_auto_json_cache;
   std::string room_roster_json_cache;
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
@@ -3350,6 +3354,30 @@ const char *pchat_ios_ecosystem_v3_ipc(const char *jsonrpc_req, const char *toke
   e.eco_v2_ipc_cache = e.eco_v2_hub.dispatch_jsonrpc(
       jsonrpc_req ? std::string_view(jsonrpc_req) : std::string_view{}, tok);
   return e.eco_v2_ipc_cache.c_str();
+}
+
+const char *pchat_ios_thread_drawer_json(void) {
+  auto &e = eng();
+  e.thread_drawer_json_cache = e.thread_drawer.serialize_json();
+  return e.thread_drawer_json_cache.c_str();
+}
+
+const char *pchat_ios_open_thread(const char *room_id, const char *root_event_id) {
+  auto &e = eng();
+  const std::string_view rid =
+      (room_id && *room_id)
+          ? std::string_view(room_id)
+          : (e.store.active_room ? std::string_view(e.store.active_room->value) : std::string_view{});
+  const std::string_view eid = root_event_id ? std::string_view(root_event_id) : std::string_view{};
+  e.thread_drawer.open_from_store(e.store, rid, eid);
+  e.thread_drawer_json_cache = e.thread_drawer.serialize_json();
+  return e.thread_drawer_json_cache.c_str();
+}
+
+const char *pchat_ios_e2ee_auto_status_json(void) {
+  auto &e = eng();
+  e.e2ee_auto_json_cache = e.e2ee_auto.serialize_json();
+  return e.e2ee_auto_json_cache.c_str();
 }
 
 }  // extern "C"

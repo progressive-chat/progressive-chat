@@ -3697,4 +3697,158 @@ class agent_run_stepper_model {
   std::vector<agent_run_step> steps_;
 };
 
+// ============================================================================
+// M246: Live MSC3440/MSC4180 Thread Drawer Model & Room Typing/Receipt/Delivery
+//       Status Model for SOTA Matrix UX across Voyage Skia & Native Shells
+// ============================================================================
+
+struct thread_reply_item {
+  std::string event_id;
+  std::string sender;
+  std::string body;
+  bool encrypted = false;
+};
+
+class thread_drawer_model {
+ public:
+  void open_thread(std::string room_id, std::string root_event_id, std::string root_sender,
+                   std::string root_body, std::uint32_t unread_count = 0u,
+                   std::uint32_t highlight_count = 0u) {
+    open_ = true;
+    room_id_ = std::move(room_id);
+    root_event_id_ = std::move(root_event_id);
+    root_sender_ = std::move(root_sender);
+    root_body_ = std::move(root_body);
+    unread_count_ = unread_count;
+    highlight_count_ = highlight_count;
+    replies_.clear();
+  }
+
+  void open_from_store(const core::chat_store &store, std::string_view room_id,
+                       std::string_view root_event_id, std::uint32_t unread_count = 0u,
+                       std::uint32_t highlight_count = 0u) {
+    const auto evs = store.thread_events(room_id, root_event_id);
+    if (evs.empty()) {
+      open_thread(std::string(room_id), std::string(root_event_id), "thread", "(empty thread)",
+                  unread_count, highlight_count);
+      return;
+    }
+    const auto *root = evs.front();
+    open_thread(std::string(room_id), std::string(root_event_id),
+                root->sender_display_name.empty() ? root->sender.value : root->sender_display_name,
+                root->body, unread_count, highlight_count);
+    for (std::size_t i = 1u; i < evs.size(); ++i) {
+      const auto *r = evs[i];
+      replies_.push_back({r->id.value,
+                          r->sender_display_name.empty() ? r->sender.value : r->sender_display_name,
+                          r->body, r->encrypted});
+    }
+  }
+
+  void append_reply(thread_reply_item item) { replies_.push_back(std::move(item)); }
+  void mark_read() noexcept {
+    unread_count_ = 0u;
+    highlight_count_ = 0u;
+  }
+  void close() noexcept { open_ = false; }
+
+  [[nodiscard]] bool is_open() const noexcept { return open_; }
+  [[nodiscard]] const std::string &room_id() const noexcept { return room_id_; }
+  [[nodiscard]] const std::string &root_event_id() const noexcept { return root_event_id_; }
+  [[nodiscard]] std::size_t reply_count() const noexcept { return replies_.size(); }
+  [[nodiscard]] std::uint32_t unread_count() const noexcept { return unread_count_; }
+  [[nodiscard]] std::uint32_t highlight_count() const noexcept { return highlight_count_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("open", core::json::value(open_));
+    root.insert_or_assign("room_id", core::json::value(room_id_));
+    root.insert_or_assign("root_event_id", core::json::value(root_event_id_));
+    root.insert_or_assign("root_sender", core::json::value(root_sender_));
+    root.insert_or_assign("root_body", core::json::value(root_body_));
+    root.insert_or_assign("reply_count", core::json::value(static_cast<std::int64_t>(replies_.size())));
+    root.insert_or_assign("unread_count", core::json::value(static_cast<std::int64_t>(unread_count_)));
+    root.insert_or_assign("highlight_count",
+                          core::json::value(static_cast<std::int64_t>(highlight_count_)));
+    core::json::array arr;
+    for (const auto &r : replies_) {
+      core::json::object o;
+      o.insert_or_assign("event_id", core::json::value(r.event_id));
+      o.insert_or_assign("sender", core::json::value(r.sender));
+      o.insert_or_assign("body", core::json::value(r.body));
+      o.insert_or_assign("encrypted", core::json::value(r.encrypted));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("replies", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  bool open_ = false;
+  std::string room_id_;
+  std::string root_event_id_;
+  std::string root_sender_;
+  std::string root_body_;
+  std::uint32_t unread_count_ = 0u;
+  std::uint32_t highlight_count_ = 0u;
+  std::vector<thread_reply_item> replies_;
+};
+
+[[nodiscard]] constexpr std::string_view format_delivery_badge(core::delivery_state st,
+                                                               bool outgoing) noexcept {
+  switch (st) {
+    case core::delivery_state::local_echo:
+      return "[Sending...]";
+    case core::delivery_state::offline_queued:
+      return "[Offline queued]";
+    case core::delivery_state::retrying:
+      return "[Retrying...]";
+    case core::delivery_state::failed:
+      return "[!Failed]";
+    case core::delivery_state::synced:
+      return outgoing ? "[Sent]" : "";
+  }
+  return "";
+}
+
+class room_live_status_model {
+ public:
+  void set_typing_users(std::vector<std::string> users) { typing_users_ = std::move(users); }
+
+  void record_read_receipt(std::string_view event_id, std::string user_id) {
+    if (!event_id.empty() && !user_id.empty())
+      read_receipts_[std::string(event_id)].insert(std::move(user_id));
+  }
+
+  [[nodiscard]] std::size_t read_by_count(std::string_view event_id) const noexcept {
+    const auto it = read_receipts_.find(event_id);
+    return it == read_receipts_.end() ? 0u : it->second.size();
+  }
+
+  [[nodiscard]] std::string format_typing_banner() const {
+    if (typing_users_.empty())
+      return {};
+    if (typing_users_.size() == 1u)
+      return typing_users_[0] + " is typing...";
+    if (typing_users_.size() == 2u)
+      return typing_users_[0] + " and " + typing_users_[1] + " are typing...";
+    return typing_users_[0] + ", " + typing_users_[1] + " and " +
+           std::to_string(typing_users_.size() - 2u) + " more are typing...";
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("typing_count",
+                          core::json::value(static_cast<std::int64_t>(typing_users_.size())));
+    root.insert_or_assign("typing_banner", core::json::value(format_typing_banner()));
+    root.insert_or_assign("tracked_receipt_events",
+                          core::json::value(static_cast<std::int64_t>(read_receipts_.size())));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::vector<std::string> typing_users_;
+  std::map<std::string, std::set<std::string, std::less<>>, std::less<>> read_receipts_;
+};
+
 }  // namespace pchat::wm::rich_canvas

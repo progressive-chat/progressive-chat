@@ -394,8 +394,12 @@ struct message_row_node : scene::Node {
     std::string header = theme::sanitize_bidi_overrides(ev.sender_display_name);
     if (ev.encrypted)
       header += " [E2EE]";
-    if (ev.delivery == core::delivery_state::offline_queued)
-      header += " [Offline queued]";
+    if (ev.thread_root && !ev.thread_root->empty())
+      header += " [THREAD]";
+    if (const auto badge = wm::rich_canvas::format_delivery_badge(ev.delivery, ev.outgoing);
+        !badge.empty()) {
+      header += " " + std::string(badge);
+    }
     sender_line.setText(header);
     sender_line.setColour(ev.outgoing ? pal.accent : theme::mxid_color_for(ev.sender.value));
 

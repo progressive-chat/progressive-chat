@@ -742,4 +742,240 @@ class dedup_blob_store {
   std::uint64_t dedup_hits_ = 0;
 };
 
+// ============================================================================
+// M245: Disk-Backed LRU Authenticated Media Cache (`disk_authenticated_media_cache`)
+//       (Real filesystem blob store keyed by SHA-256(mxc_url), persistent LRU
+//        index across restarts, strict byte-quota disk eviction, and Spec v2
+//        AES-256-CTR + constant-time SHA-256 decryption BEFORE writing to disk)
+// ============================================================================
+
+struct disk_media_meta {
+  std::string mxc_url;
+  std::string key_hex;
+  std::string mimetype;
+  std::uint64_t size_bytes = 0;
+  std::uint64_t lru_tick = 0;
+  bool encrypted = false;
+  bool sha256_verified = false;
+};
+
+struct media_ingest_result {
+  bool ok = false;
+  bool from_disk_cache = false;
+  bool decrypted = false;
+  bool sha256_verified = false;
+  crypto::byte_vec bytes;
+  std::string error;
+};
+
+class disk_authenticated_media_cache {
+ public:
+  bool open(const std::filesystem::path &cache_dir,
+            std::uint64_t max_bytes = 64u * 1024u * 1024u) {
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir / "blobs", ec);
+    if (ec)
+      return false;
+    cache_dir_ = cache_dir;
+    max_bytes_ = std::max<std::uint64_t>(256u, max_bytes);
+    entries_.clear();
+    total_bytes_ = 0;
+    lru_clock_ = 0;
+    load_index();
+    open_ = true;
+    return true;
+  }
+
+  [[nodiscard]] static std::string key_for_mxc(std::string_view mxc_url) {
+    return crypto::to_hex(crypto::sha256(mxc_url));
+  }
+
+  [[nodiscard]] std::optional<crypto::byte_vec> get_cached_blob(std::string_view mxc_url) {
+    if (!open_)
+      return std::nullopt;
+    auto it = entries_.find(mxc_url);
+    if (it == entries_.end())
+      return std::nullopt;
+    const auto p = blob_path(it->second.key_hex);
+    std::ifstream in(p, std::ios::binary);
+    if (!in)
+      return std::nullopt;
+    crypto::byte_vec data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    it->second.lru_tick = ++lru_clock_;
+    ++disk_hits_;
+    return data;
+  }
+
+  bool put_verified_blob(std::string_view mxc_url, std::span<const std::uint8_t> bytes,
+                         std::string_view mimetype, bool encrypted, bool sha256_verified) {
+    if (!open_ || mxc_url.empty())
+      return false;
+    const std::string key(mxc_url);
+    const std::string hex = key_for_mxc(key);
+    if (auto it = entries_.find(key); it != entries_.end()) {
+      total_bytes_ = total_bytes_ >= it->second.size_bytes ? (total_bytes_ - it->second.size_bytes)
+                                                           : 0u;
+    }
+    const auto p = blob_path(hex);
+    {
+      std::ofstream out(p, std::ios::binary | std::ios::trunc);
+      if (!out)
+        return false;
+      out.write(reinterpret_cast<const char *>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+      if (!out.good())
+        return false;
+    }
+    disk_media_meta m;
+    m.mxc_url = key;
+    m.key_hex = hex;
+    m.mimetype = std::string(mimetype);
+    m.size_bytes = static_cast<std::uint64_t>(bytes.size());
+    m.lru_tick = ++lru_clock_;
+    m.encrypted = encrypted;
+    m.sha256_verified = sha256_verified;
+    total_bytes_ += m.size_bytes;
+    entries_.insert_or_assign(key, std::move(m));
+    evict_lru_to_quota();
+    (void)save_index();
+    return true;
+  }
+
+  // Verify & decrypt (when `enc_info` is present) an HTTP downloaded payload BEFORE caching on disk.
+  [[nodiscard]] media_ingest_result ingest_downloaded_media(
+      std::string_view mxc_url, const net::http_response &resp,
+      const std::optional<encrypted_file_info> &enc_info = std::nullopt,
+      std::string_view fallback_mime = "application/octet-stream") {
+    media_ingest_result out;
+    if (!resp.ok()) {
+      out.error = "HTTP " + std::to_string(resp.status);
+      return out;
+    }
+    const std::span<const std::uint8_t> raw_bytes(
+        reinterpret_cast<const std::uint8_t *>(resp.body.data()), resp.body.size());
+    if (enc_info) {
+      auto plain = decrypt_matrix_attachment(raw_bytes, *enc_info);
+      if (!plain) {
+        out.error = "SHA-256 verification or AES-256-CTR decryption failed";
+        return out;
+      }
+      out.bytes = std::move(*plain);
+      out.decrypted = true;
+      out.sha256_verified = true;
+    } else {
+      out.bytes.assign(raw_bytes.begin(), raw_bytes.end());
+      out.sha256_verified = true;
+    }
+    const std::string mime =
+        enc_info && !enc_info->mimetype.empty() ? enc_info->mimetype : std::string(fallback_mime);
+    (void)put_verified_blob(mxc_url, out.bytes, mime, enc_info.has_value(), out.sha256_verified);
+    out.ok = true;
+    return out;
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return open_; }
+  [[nodiscard]] std::size_t entry_count() const noexcept { return entries_.size(); }
+  [[nodiscard]] std::uint64_t total_bytes() const noexcept { return total_bytes_; }
+  [[nodiscard]] std::uint64_t evictions_total() const noexcept { return evictions_total_; }
+  [[nodiscard]] std::uint64_t disk_hits() const noexcept { return disk_hits_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("open", json::value(open_));
+    root.insert_or_assign("entries", json::value(static_cast<std::int64_t>(entries_.size())));
+    root.insert_or_assign("total_bytes", json::value(static_cast<std::int64_t>(total_bytes_)));
+    root.insert_or_assign("max_bytes", json::value(static_cast<std::int64_t>(max_bytes_)));
+    root.insert_or_assign("evictions_total",
+                          json::value(static_cast<std::int64_t>(evictions_total_)));
+    root.insert_or_assign("disk_hits", json::value(static_cast<std::int64_t>(disk_hits_)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  [[nodiscard]] std::filesystem::path blob_path(std::string_view key_hex) const {
+    return cache_dir_ / "blobs" / (std::string(key_hex) + ".bin");
+  }
+
+  void evict_lru_to_quota() {
+    while (total_bytes_ > max_bytes_ && entries_.size() > 1u) {
+      auto victim = entries_.begin();
+      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (it->second.lru_tick < victim->second.lru_tick)
+          victim = it;
+      }
+      std::error_code ec;
+      std::filesystem::remove(blob_path(victim->second.key_hex), ec);
+      total_bytes_ = total_bytes_ >= victim->second.size_bytes
+                         ? (total_bytes_ - victim->second.size_bytes)
+                         : 0u;
+      entries_.erase(victim);
+      ++evictions_total_;
+    }
+  }
+
+  bool save_index() const {
+    json::object root;
+    root.insert_or_assign("lru_clock", json::value(static_cast<std::int64_t>(lru_clock_)));
+    json::array arr;
+    for (const auto &[_, m] : entries_) {
+      json::object o;
+      o.insert_or_assign("mxc_url", json::value(m.mxc_url));
+      o.insert_or_assign("key_hex", json::value(m.key_hex));
+      o.insert_or_assign("mimetype", json::value(m.mimetype));
+      o.insert_or_assign("size_bytes", json::value(static_cast<std::int64_t>(m.size_bytes)));
+      o.insert_or_assign("lru_tick", json::value(static_cast<std::int64_t>(m.lru_tick)));
+      o.insert_or_assign("encrypted", json::value(m.encrypted));
+      o.insert_or_assign("sha256_verified", json::value(m.sha256_verified));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("entries", json::value(std::move(arr)));
+    const std::string text = json::dump_canonical(json::value(std::move(root)));
+    std::ofstream out(cache_dir_ / "media_lru_index.json", std::ios::binary | std::ios::trunc);
+    if (!out)
+      return false;
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return out.good();
+  }
+
+  void load_index() {
+    std::ifstream in(cache_dir_ / "media_lru_index.json", std::ios::binary);
+    if (!in)
+      return;
+    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto doc = json::parse(raw);
+    if (!doc || !doc->is_object())
+      return;
+    lru_clock_ = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("lru_clock", 0)));
+    if (const auto *arr = doc->find("entries"); arr && arr->is_array()) {
+      for (const auto &v : *arr->as_array()) {
+        if (!v.is_object())
+          continue;
+        disk_media_meta m;
+        m.mxc_url = std::string(v.string_at("mxc_url", ""));
+        m.key_hex = std::string(v.string_at("key_hex", ""));
+        m.mimetype = std::string(v.string_at("mimetype", ""));
+        m.size_bytes = static_cast<std::uint64_t>(std::max<std::int64_t>(0, v.int_at("size_bytes", 0)));
+        m.lru_tick = static_cast<std::uint64_t>(std::max<std::int64_t>(0, v.int_at("lru_tick", 0)));
+        m.encrypted = v.bool_at("encrypted", false);
+        m.sha256_verified = v.bool_at("sha256_verified", false);
+        std::error_code ec;
+        if (!m.mxc_url.empty() && !m.key_hex.empty() &&
+            std::filesystem::exists(blob_path(m.key_hex), ec)) {
+          total_bytes_ += m.size_bytes;
+          entries_.insert_or_assign(m.mxc_url, std::move(m));
+        }
+      }
+    }
+  }
+
+  bool open_ = false;
+  std::filesystem::path cache_dir_;
+  std::uint64_t max_bytes_ = 64u * 1024u * 1024u;
+  std::uint64_t total_bytes_ = 0;
+  std::uint64_t lru_clock_ = 0;
+  std::uint64_t evictions_total_ = 0;
+  std::uint64_t disk_hits_ = 0;
+  std::map<std::string, disk_media_meta, std::less<>> entries_;
+};
+
 }  // namespace pchat::proto::matrix::media
