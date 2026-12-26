@@ -167,6 +167,8 @@ class program {
   wm::rich_canvas::timeline_viewport_state timeline_vp_{};
   wm::rich_canvas::composer_context_state composer_ctx_{};
   agent::workspace::workspace_file_tree file_tree_{};
+  std::string active_preview_file_{};
+  std::vector<std::string> active_preview_lines_{};
   std::string last_vp_room_id_{};
   std::string playing_voice_event_id_{};
   float voice_playhead_ = 0.0f;
@@ -1207,6 +1209,8 @@ class program {
                   wm_.reset_single(wm::applet_kind::chat_timeline, "Chat", active);
                 else if (r.preset_index == 1)
                   wm_.apply_chat_agent_radio_preset(active, "agent:pchat-core");
+                else if (r.preset_index == 2)
+                  wm_.apply_ide_workspace_preset(active);
                 else
                   wm_.apply_chat_preset(active);
               },
@@ -1677,6 +1681,22 @@ class program {
               },
               [&](const clear_attachments_req &) { attach_tray_.clear(); },
               [&](const toggle_attachment_e2ee &) { attach_tray_.toggle_all_e2ee(); },
+              [&](const open_workspace_file_req &r) {
+                if (file_tree_.total_entries() == 0u)
+                  file_tree_.scan(rt_.executor.workspace());
+                active_preview_file_ = r.rel_path;
+                active_preview_lines_.clear();
+                if (const auto pv = file_tree_.preview_file(r.rel_path, ui::kMaxCodeLines)) {
+                  std::size_t pos = 0;
+                  while (pos < pv->size() && active_preview_lines_.size() < ui::kMaxCodeLines) {
+                    const std::size_t nl = pv->find('\n', pos);
+                    active_preview_lines_.push_back(nl == std::string::npos
+                                                        ? pv->substr(pos)
+                                                        : pv->substr(pos, nl - pos));
+                    pos = (nl == std::string::npos) ? pv->size() : nl + 1u;
+                  }
+                }
+              },
           },
           req);
     }
@@ -1803,13 +1823,24 @@ class program {
     }
 
     ui::diff_view dview;
+    if (file_tree_.total_entries() == 0u)
+      file_tree_.scan(rt_.executor.workspace());
+    for (const auto &fe : file_tree_.visible_entries("")) {
+      if (!fe.is_dir && dview.quick_files.size() < 4u)
+        dview.quick_files.emplace_back(fe.rel_path, fe.badge);
+    }
+    dview.preview_file_path = active_preview_file_;
     const bool has_shadow_rev = rt_.shadow_review.active() && !rt_.shadow_review.hunks().empty();
     const bool has_wt_diff = !rt_.active_diff_worktree.empty();
+    const bool show_file_preview =
+        !has_shadow_rev && !active_preview_file_.empty() && !active_preview_lines_.empty();
     dview.worktree_name =
         has_shadow_rev ? ("shadow:" + rt_.shadow_review.label()) : rt_.active_diff_worktree;
-    dview.path = has_shadow_rev ? "shadow-review"
-                                : (has_wt_diff ? ("worktree/" + rt_.active_diff_worktree)
-                                               : rt_.executor.last_diff_path());
+    dview.path = show_file_preview
+                     ? active_preview_file_
+                     : (has_shadow_rev ? "shadow-review"
+                                       : (has_wt_diff ? ("worktree/" + rt_.active_diff_worktree)
+                                                      : rt_.executor.last_diff_path()));
     if (has_shadow_rev) {
       for (const auto &hk : rt_.shadow_review.hunks()) {
         if (hk.decision == agent::workspace::hunk_decision::pending) {
@@ -1821,7 +1852,9 @@ class program {
         }
       }
     }
-    {
+    if (show_file_preview) {
+      dview.lines = active_preview_lines_;
+    } else {
       const std::string raw_diff =
           has_shadow_rev ? rt_.shadow_review.format_unified_diff()
                          : (has_wt_diff ? rt_.active_diff_text : rt_.executor.last_diff());

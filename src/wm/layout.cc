@@ -160,6 +160,20 @@ class workspace_manager {
     }
   }
 
+  // M211: Live Split-IDE Workspace Preset (Chat | Code/File Viewer + VT100 Terminal).
+  void apply_ide_workspace_preset(std::string room_ref = {}) {
+    reset_single(applet_kind::chat_timeline, "Room", std::move(room_ref));
+    const std::uint32_t left_id = root_->id;
+    const auto right_id = split_pane(left_id, split_axis::horizontal, 0.46f,
+                                     applet_kind::code_diff, "Code / Files", "workspace://files");
+    if (right_id) {
+      (void)add_tab(*right_id, applet_kind::file_tree, "Explorer", "workspace://tree");
+      (void)split_pane(*right_id, split_axis::vertical, 0.62f, applet_kind::terminal_pty,
+                       "VT100 Terminal", "term://local");
+      focused_pane_ = *right_id;
+    }
+  }
+
   [[nodiscard]] std::optional<std::uint32_t> split_pane(std::uint32_t target_pane_id,
                                                         split_axis axis, float ratio,
                                                         applet_kind new_kind,

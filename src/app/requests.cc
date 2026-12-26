@@ -287,6 +287,9 @@ struct stage_attachment_req {
 };
 struct clear_attachments_req {};
 struct toggle_attachment_e2ee {};
+struct open_workspace_file_req {
+  std::string rel_path;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -325,7 +328,7 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              set_agent_mode_req, create_snapshot_req, workspace_rescan_files,
                              toggle_voice_play_req, toggle_members_panel, insert_mention_req,
                              toggle_attach_tray, stage_attachment_req, clear_attachments_req,
-                             toggle_attachment_e2ee>;
+                             toggle_attachment_e2ee, open_workspace_file_req>;
 
 class request_queue {
  public:

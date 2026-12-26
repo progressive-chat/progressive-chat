@@ -186,6 +186,7 @@ struct ios_engine {
   std::string room_roster_json_cache;
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
+  std::string file_preview_cache;
   wm::rich_canvas::composer_attachment_tray attach_tray{};
   std::string emoji_picker_json_cache;
   std::string workspace_files_json_cache;
@@ -3125,6 +3126,14 @@ const char *pchat_ios_markdown_preview_json(const char *draft) {
       wm::rich_canvas::analyze_markdown_draft(draft ? std::string_view(draft) : std::string_view{})
           .serialize_json();
   return e.md_preview_json_cache.c_str();
+}
+
+const char *pchat_ios_preview_workspace_file(const char *rel_path) {
+  auto &e = eng();
+  e.file_tree.scan(e.rt.executor.workspace());
+  const auto pv = e.file_tree.preview_file(rel_path ? std::string_view(rel_path) : std::string_view{}, 40u);
+  e.file_preview_cache = pv ? *pv : std::string{};
+  return e.file_preview_cache.c_str();
 }
 
 }  // extern "C"

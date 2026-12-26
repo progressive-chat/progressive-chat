@@ -214,6 +214,7 @@ int pchat_ios_stage_attachment(const char *filename, uint64_t size_bytes, int en
 void pchat_ios_clear_attachments(void);
 const char *pchat_ios_attachment_tray_json(void);
 const char *pchat_ios_markdown_preview_json(const char *draft);
+const char *pchat_ios_preview_workspace_file(const char *rel_path);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

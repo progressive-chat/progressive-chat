@@ -1344,6 +1344,8 @@ struct diff_view {
   bool has_shadow_hunks = false;
   std::uint32_t first_pending_hunk_id = 0;
   std::size_t pending_hunk_count = 0;
+  std::string preview_file_path;
+  std::vector<std::pair<std::string, std::string>> quick_files;  // (rel_path, badge)
 };
 
 struct directory_room_item {
@@ -1424,6 +1426,7 @@ struct wm_pane_node : scene::Node {
   label_button diff_hunk_accept_btn{};
   label_button diff_hunk_reject_btn{};
   label_button diff_hunk_commit_btn{};
+  std::array<label_button, 4> file_quick_btns{};
   label_button radio_prev_btn{};
   label_button radio_play_btn{};
   label_button radio_next_btn{};
@@ -1486,6 +1489,8 @@ struct wm_pane_node : scene::Node {
     diff_hunk_accept_btn.setVisible(false);
     diff_hunk_reject_btn.setVisible(false);
     diff_hunk_commit_btn.setVisible(false);
+    for (auto &fb : file_quick_btns)
+      fb.setVisible(false);
     radio_prev_btn.setVisible(false);
     radio_play_btn.setVisible(false);
     radio_next_btn.setVisible(false);
@@ -2056,6 +2061,46 @@ struct wm_pane_node : scene::Node {
                               {.anchor = scene::anchor::kTopLeft, .x = 136.0f, .y = 184.0f, .width = 72.0f, .height = 24.0f},
                               "Discard", pal.highlight_bg, 0xFFFFFFFFu);
       }
+      // M212: Clickable Workspace File Strip inside Code/Diff pane.
+      if (!diff.quick_files.empty() && pane.bounds.h >= 244.0f) {
+        for (std::size_t fi = 0; fi < 4u && fi < diff.quick_files.size(); ++fi) {
+          const float fx = 16.0f + static_cast<float>(fi) * 102.0f;
+          if (fx + 96.0f <= pane.bounds.w - 10.0f) {
+            const auto &[rp, bdg] = diff.quick_files[fi];
+            const auto slash = rp.find_last_of('/');
+            std::string nm = (slash == std::string::npos) ? rp : rp.substr(slash + 1u);
+            if (nm.size() > 10u)
+              nm = nm.substr(0, 8u) + "..";
+            const bool active_f = (diff.preview_file_path == rp);
+            file_quick_btns[fi].sync(
+                q, app::open_workspace_file_req{rp},
+                {.anchor = scene::anchor::kTopLeft, .x = fx, .y = 214.0f, .width = 96.0f, .height = 22.0f},
+                "[" + bdg + "] " + nm, active_f ? pal.accent_fill : pal.surface_raised,
+                active_f ? pal.on_accent : pal.text_primary, 4.0f);
+          }
+        }
+      }
+    } else if (kind == wm::applet_kind::file_tree) {
+      applet_subtitle.setText("Workspace File Explorer (" +
+                              std::to_string(diff.quick_files.size()) + " files)");
+      applet_detail.setText(diff.preview_file_path.empty()
+                                ? "Click any file below to open in Code Viewer"
+                                : ("Previewing: " + diff.preview_file_path));
+      for (std::size_t fi = 0; fi < 4u && fi < diff.quick_files.size(); ++fi) {
+        const auto &[rp, bdg] = diff.quick_files[fi];
+        std::string lbl = "[" + bdg + "] " + rp;
+        if (lbl.size() > 44u)
+          lbl = lbl.substr(0, 41u) + "...";
+        file_quick_btns[fi].sync(
+            q, app::open_workspace_file_req{rp},
+            {.anchor = scene::anchor::kTopLeft,
+             .x = 16.0f,
+             .y = 92.0f + static_cast<float>(fi) * 28.0f,
+             .width = std::max(pane.bounds.w - 32.0f, 120.0f),
+             .height = 24.0f},
+            lbl, (diff.preview_file_path == rp) ? pal.accent_fill : pal.surface_raised,
+            (diff.preview_file_path == rp) ? pal.on_accent : pal.text_primary, 4.0f);
+      }
     } else {
       applet_subtitle.setText(std::string(wm::applet_kind_name(kind)));
       applet_detail.setText("Use the pane header buttons to split, maximize, or close.");
@@ -2097,6 +2142,8 @@ struct wm_pane_node : scene::Node {
     f(diff_hunk_accept_btn);
     f(diff_hunk_reject_btn);
     f(diff_hunk_commit_btn);
+    for (auto &fb : file_quick_btns)
+      f(fb);
     f(radio_prev_btn);
     f(radio_play_btn);
     f(radio_next_btn);
@@ -2892,6 +2939,7 @@ struct swarm_ecosystem_overlay : scene::Node {
   std::array<label_button, 3> mode_btns{};
   label_button btn_snapshot{};
   label_button btn_rescan{};
+  label_button btn_ide_preset{};
   label_button btn_spawn{};
   label_button btn_ping_browser{};
   label_button btn_ping_radio{};
@@ -2984,9 +3032,17 @@ struct swarm_ecosystem_overlay : scene::Node {
                      .origin = scene::anchor::kBottomLeft,
                      .x = 350.0f,
                      .y = -52.0f,
-                     .width = 86.0f,
+                     .width = 74.0f,
                      .height = 26.0f},
-                    "Rescan FS", pal.toolbar, pal.accent);
+                    "Rescan", pal.toolbar, pal.accent);
+    btn_ide_preset.sync(q, app::wm_apply_preset{2},
+                        {.anchor = scene::anchor::kBottomLeft,
+                         .origin = scene::anchor::kBottomLeft,
+                         .x = 430.0f,
+                         .y = -52.0f,
+                         .width = 74.0f,
+                         .height = 26.0f},
+                        "IDE Split", pal.accent_fill, pal.on_accent);
 
     btn_spawn.sync(q, app::swarm_spawn_demo{},
                    {.anchor = scene::anchor::kBottomLeft,
@@ -3036,6 +3092,7 @@ struct swarm_ecosystem_overlay : scene::Node {
       f(m);
     f(btn_snapshot);
     f(btn_rescan);
+    f(btn_ide_preset);
     f(btn_spawn);
     f(btn_ping_browser);
     f(btn_ping_radio);
