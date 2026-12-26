@@ -6914,6 +6914,11 @@ struct runtime_state {
   proto::matrix::multi_account_sync_scheduler sync_scheduler{};
   std::optional<crypto::pq_hybrid_keypair> pq_identity{};
   std::uint64_t pq_handshakes_verified = 0;
+  std::optional<crypto::pq_hybrid_sig_keypair> pq_sig_identity{};
+  std::optional<crypto::pq_hybrid_signature> last_pq_signature{};
+  std::string last_pq_signature_msg{};
+  std::uint64_t pq_sigs_issued = 0;
+  std::uint64_t pq_sigs_verified = 0;
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   bool session_autosave = false;
@@ -7706,6 +7711,13 @@ struct runtime_state {
     root.insert_or_assign("pq_identity_ready", core::json::value(pq_identity.has_value()));
     root.insert_or_assign("pq_handshakes_verified",
                           core::json::value(static_cast<std::int64_t>(pq_handshakes_verified)));
+    root.insert_or_assign("pq_hybrid_sig_scheme",
+                          core::json::value(std::string("Ed25519+XMSS-SHAKE-128")));
+    root.insert_or_assign("pq_sig_identity_ready", core::json::value(pq_sig_identity.has_value()));
+    root.insert_or_assign("pq_sigs_issued",
+                          core::json::value(static_cast<std::int64_t>(pq_sigs_issued)));
+    root.insert_or_assign("pq_sigs_verified",
+                          core::json::value(static_cast<std::int64_t>(pq_sigs_verified)));
     root.insert_or_assign("webrtc_datachannels",
                           core::json::value(static_cast<std::int64_t>(dc_mux.channel_count())));
     root.insert_or_assign("twcc_estimated_bps",
@@ -15592,10 +15604,70 @@ struct command_reply {
                         " | implicit_reject=OK | ss=" +
                         crypto::to_hex(enc->shared_secret).substr(0, 16) + "..."};
     }
+    if (sub == "pq-sign") {
+      if (!rt.pq_sig_identity) {
+        std::array<std::uint8_t, 32> seed{};
+        for (std::size_t i = 0; i < 32u; ++i)
+          seed[i] = static_cast<std::uint8_t>(0x31u + i);
+        rt.pq_sig_identity = crypto::pq_hybrid_sig_keygen(seed, 4u);
+      }
+      std::string payload = "progressive-chat-cross-signing-attestation";
+      if (args.size() >= 2) {
+        payload.clear();
+        for (std::size_t i = 1; i < args.size(); ++i) {
+          if (i > 1)
+            payload.push_back(' ');
+          payload += args[i];
+        }
+      }
+      const auto bytes = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size());
+      auto sig = crypto::pq_hybrid_sign(*rt.pq_sig_identity, bytes);
+      if (!sig)
+        return {true, "PQ Hybrid Sign FAILED: XMSS Merkle tree exhausted (rotate keypair)"};
+      const std::uint32_t leaf = sig->xmss_sig.leaf_index;
+      const auto rem = rt.pq_sig_identity->xmss.remaining_signatures();
+      rt.last_pq_signature = std::move(*sig);
+      rt.last_pq_signature_msg = payload;
+      ++rt.pq_sigs_issued;
+      return {true, "PQ Hybrid Signature Issued (Ed25519+XMSS-SHAKE-128) | leaf=" +
+                        std::to_string(leaf) + " remaining=" + std::to_string(rem) +
+                        " root=" + crypto::to_hex(rt.pq_sig_identity->xmss.pk.root)};
+    }
+    if (sub == "pq-verify") {
+      if (!rt.pq_sig_identity || !rt.last_pq_signature)
+        return {true, "PQ Hybrid Verify: no signature issued yet (run /e2ee pq-sign <msg> first)"};
+      std::string payload = rt.last_pq_signature_msg;
+      if (args.size() >= 2) {
+        payload.clear();
+        for (std::size_t i = 1; i < args.size(); ++i) {
+          if (i > 1)
+            payload.push_back(' ');
+          payload += args[i];
+        }
+      }
+      const auto bytes = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size());
+      const bool ok = crypto::pq_hybrid_verify(rt.pq_sig_identity->ed25519.public_key,
+                                               rt.pq_sig_identity->xmss.pk, bytes,
+                                               *rt.last_pq_signature);
+      if (ok)
+        ++rt.pq_sigs_verified;
+      return {true, "PQ Hybrid Signature Verify (Ed25519+XMSS-SHAKE-128): " +
+                        std::string(ok ? "VERIFIED" : "REJECTED") +
+                        " | leaf=" + std::to_string(rt.last_pq_signature->xmss_sig.leaf_index)};
+    }
     if (sub == "pq-status") {
+      const std::uint32_t rem =
+          rt.pq_sig_identity ? rt.pq_sig_identity->xmss.remaining_signatures() : 0u;
       return {true, "PQ Hybrid E2EE: scheme=X25519+ML-KEM-768 (FIPS 203) identity=" +
                         std::string(rt.pq_identity ? "READY" : "NONE") +
-                        " verified_handshakes=" + std::to_string(rt.pq_handshakes_verified)};
+                        " verified_handshakes=" + std::to_string(rt.pq_handshakes_verified) +
+                        " | sig_scheme=Ed25519+XMSS-SHAKE-128 sig_identity=" +
+                        std::string(rt.pq_sig_identity ? "READY" : "NONE") +
+                        " sigs_issued=" + std::to_string(rt.pq_sigs_issued) +
+                        " sigs_verified=" + std::to_string(rt.pq_sigs_verified) +
+                        " xmss_remaining=" + std::to_string(rem)};
     }
     if (sub == "invisible-crypto") {
       const std::string mode = args.size() >= 2 ? args[1] : "status";

@@ -172,6 +172,7 @@ struct ios_engine {
   std::string svl_codegraph_json_cache;
   std::string a11y_keymap_json_cache;
   std::string release_gate_v5_json_cache;
+  std::string pq_sig_json_cache;
 
   void init() {
     if (initialized)
@@ -2135,6 +2136,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_release_gate_v5_json() + "\n";
       out += std::string("PQ Hybrid E2EE (M159-M160, FIPS 203): ") +
              pchat_ios_pq_e2ee_json() + "\n";
+      out += std::string("PQ Hybrid Signatures (M169-M170, Ed25519+XMSS-SHAKE-128): ") +
+             pchat_ios_pq_sig_json() + "\n";
       out += std::string("Sync Scheduler (M157, 85 MSCs): ") + pchat_ios_sync_sched_json() + "\n";
       out += std::string("WebRTC SCTP & Simulcast (M161-M162): ") + pchat_ios_webrtc_data_json() + "\n";
       out += std::string("Storage & BM25 (M163-M164): ") + pchat_ios_storage_bm25_json() + "\n";
@@ -2653,6 +2656,28 @@ const char *pchat_ios_release_gate_v5_json(void) {
   auto &e = eng();
   e.release_gate_v5_json_cache = e.rt.serialize_release_gate_v5_json(e.store);
   return e.release_gate_v5_json_cache.c_str();
+}
+
+const char *pchat_ios_pq_sig_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("scheme", core::json::value(std::string("Ed25519+XMSS-SHAKE-128")));
+  root.insert_or_assign("wots_chains",
+                        core::json::value(static_cast<std::int64_t>(crypto::kWotsLen)));
+  root.insert_or_assign("node_bytes",
+                        core::json::value(static_cast<std::int64_t>(crypto::kXmssN)));
+  root.insert_or_assign("sig_identity_ready",
+                        core::json::value(e.rt.pq_sig_identity.has_value()));
+  root.insert_or_assign("sigs_issued",
+                        core::json::value(static_cast<std::int64_t>(e.rt.pq_sigs_issued)));
+  root.insert_or_assign("sigs_verified",
+                        core::json::value(static_cast<std::int64_t>(e.rt.pq_sigs_verified)));
+  root.insert_or_assign(
+      "xmss_remaining",
+      core::json::value(static_cast<std::int64_t>(
+          e.rt.pq_sig_identity ? e.rt.pq_sig_identity->xmss.remaining_signatures() : 0u)));
+  e.pq_sig_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.pq_sig_json_cache.c_str();
 }
 
 }  // extern "C"
