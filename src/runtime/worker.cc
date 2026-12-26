@@ -8975,7 +8975,7 @@ struct runtime_state {
       core::chat_store cs;
       core::room_summary sp;
       sp.id = core::room_id{"!sp:local"};
-      sp.is_space = true;
+      sp.kind = core::room_kind::space;
       cs.rooms.push_back(sp);
       core::room_summary ch;
       ch.id = core::room_id{"!ch:local"};

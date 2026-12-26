@@ -231,7 +231,7 @@ extern "C++" int main() {
   {
     core::room_summary sp;
     sp.id = core::room_id{"!sp_root:loop"};
-    sp.is_space = true;
+    sp.kind = core::room_kind::space;
     chat.rooms.push_back(sp);
   }
   PCHAT_EXPECT(proto::matrix::space_hierarchy_manager::can_join_restricted_room(
