@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M280`, 148 CTest Suites, 132.4K+ LOC, Live Native GUI Wave)
+## Delivered Incremental Milestones (`M0`--`M288`, 152 CTest Suites, 134.7K+ LOC, Live Native GUI Wave 2)
 
-Continuous pure C++26 delivery has surpassed **132,490 lines of pure C++26/ObjC** across **280 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **148 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **134,700 lines of pure C++26/ObjC** across **288 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **152 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M287--M288 (Live Native GUI Wave 2 Parity & 88-Pillar Gate v20)**: **88-Pillar Live Native GUI Wave 2 Release Gate v20** (`/release-gate v20 [json]`, `/release-report v20 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v20_json`, **152nd CTest**).
+
+- **M285--M286 (Win32 Owner-Draw GDI Bubbles, Tray/DragDrop & Voyage Skia Login/Space Overlays)**: **Replaced flat Win32 timeline with owner-draw `LBS_OWNERDRAWVARIABLE` GDI rounded message bubbles, circular MXID avatars, Trust Shields, double-click `+1` react, dynamic `shell32.dll` `WM_DROPFILES` drag-and-drop, System Tray balloon notifications, and native Win32 Matrix Login dialog (`Ctrl+O`), plus Voyage SDL3+Skia `matrix_login_overlay`, `space_hierarchy_overlay`, and `disk_media_cache` LRU badge wiring** (**151st CTest**).
+
+- **M283--M284 (Real Native macOS AppKit & iOS UIKit Message Bubble Cells, DragDrop & Swipe Actions)**: **Replaced flat text timelines in `macos/macos_app.m` and `ios/ios_app.m` with native view-based `NSTableView` and Auto-Layout `PChatBubbleCell` (`UITableView`) Voyage message bubbles, MXID avatars, E2EE Trust Shield colors, base64 cached `NSImage`/`UIImage` rendering, inline macOS `+1`/`Reply`/`Thr` buttons, iOS leading/trailing swipe actions, Finder `PChatDropRootView` drag-and-drop, iOS Files App `UIDocumentPickerViewController`, and macOS Dock unread badge** (**150th CTest**).
+
+- **M281--M282 (Native Message Bubble Cells, OS Drag-and-Drop Staging, Notification Queue & 9 C ABI Endpoints)**: **Implemented `native_bubble_cell` / `build_native_bubble_cells`, `drag_drop_staging_model` (safe path/MIME sanitizer), `native_notification_queue` (DND + dedup + ack) in `pchat.wm.layout`, and 9 shared C ABI functions (`pchat_ios_bubble_*`, `pchat_ios_drop_file`, `pchat_ios_pending_notifications_json`, `pchat_ios_media_bytes_base64`)** (**149th CTest**).
 
 - **M279--M280 (Live Login -> `live_matrix_sync_driver` Bootstrap & 84-Pillar Gate v19)**: **End-to-end `login_and_bootstrap_sync_driver` wiring `matrix_login_modal_model` over real loopback TCP Matrix v3 `/login` -> autonomous `live_matrix_sync_driver` + encrypted disk room/media cache open + initial `/sync` ingestion & zero-password-retention** + **84-Pillar Live Native GUI Gate v19** (`/release-gate v19 [json]`, `/release-report v19 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v19_json`, **148th CTest**).
 
