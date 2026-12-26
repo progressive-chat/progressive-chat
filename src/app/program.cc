@@ -2136,11 +2136,11 @@ class program {
             } else {
               media_badges.insert_or_assign(mc->mxc_url, "Error: " + mc->error);
             }
-          } else if (const auto disk_blob = rt_.disk_media_cache.get_cached_blob(att.mxc_url);
+          } else if (const auto disk_blob = rt_.disk_media_cache.get_cached_blob(ev.attachment->mxc_url);
                      disk_blob && !disk_blob->empty()) {
             media_badges.insert_or_assign(
-                att.mxc_url, "Disk LRU " + std::to_string((disk_blob->size() + 1023u) / 1024u) +
-                                 " KiB | E2EE OK");
+                ev.attachment->mxc_url, "Disk LRU " + std::to_string((disk_blob->size() + 1023u) / 1024u) +
+                                            " KiB | E2EE OK");
           }
         }
       }
