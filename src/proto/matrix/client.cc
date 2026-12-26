@@ -8961,4 +8961,393 @@ struct msc_negotiation_summary {
   return json::dump_canonical(json::value(std::move(root)));
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 145: MSC3967, MSC3827, MSC3939, MSC4027, MSC4126, MSC4142
+// Milestone 146: MSC4190, MSC4326, MSC4230, MSC3903, MSC4178, MSC4193
+//                (Bringing total implemented Matrix MSCs in `src/` to 80!)
+// ---------------------------------------------------------------------------
+
+// MSC3967: Omit UIA `auth` when uploading initial cross-signing keys.
+[[nodiscard]] inline net::http_request build_cross_signing_upload_request_msc3967(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view master_key_json, bool is_first_upload,
+    std::string_view uia_session = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  if (const auto mk = json::parse(master_key_json); mk && mk->is_object())
+    body.insert_or_assign("master_key", *mk);
+  if (!is_first_upload && !uia_session.empty()) {
+    json::object auth;
+    auth.insert_or_assign("type", json::value(std::string("m.login.password")));
+    auth.insert_or_assign("session", json::value(std::string(uia_session)));
+    body.insert_or_assign("auth", json::value(std::move(auth)));
+  }
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/keys/device_signing/upload";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC3827: Filtering `/publicRooms` by `room_types` (Spaces vs regular rooms).
+[[nodiscard]] inline net::http_request build_filtered_public_rooms_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    const std::vector<std::optional<std::string>> &room_types,
+    std::string_view search_term = {}, std::uint32_t limit = 30) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("limit", json::value(static_cast<std::int64_t>(limit)));
+  json::object flt;
+  if (!search_term.empty())
+    flt.insert_or_assign("generic_search_term", json::value(std::string(search_term)));
+  if (!room_types.empty()) {
+    json::array rts;
+    for (const auto &rt : room_types) {
+      if (rt.has_value())
+        rts.emplace_back(*rt);
+      else
+        rts.emplace_back(nullptr);
+    }
+    flt.insert_or_assign("room_types", json::value(std::move(rts)));
+  }
+  body.insert_or_assign("filter", json::value(std::move(flt)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/publicRooms";
+  if (!access_token.empty())
+    req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC3939: Account lock & admin user state inspection.
+struct msc3939_user_lock_state {
+  std::string user_id;
+  bool locked = false;
+  bool deactivated = false;
+};
+
+[[nodiscard]] inline std::optional<msc3939_user_lock_state> parse_msc3939_user_lock_state(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  msc3939_user_lock_state st;
+  st.user_id = std::string(doc->string_at("user_id", ""));
+  st.locked = doc->bool_at("locked", false) || doc->bool_at("org.matrix.msc3939.locked", false);
+  st.deactivated = doc->bool_at("deactivated", false);
+  return st;
+}
+
+// MSC4027: Animated media thumbnails (`animated=true` on authenticated v1 media endpoint).
+[[nodiscard]] inline net::http_request build_animated_thumbnail_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view server_name,
+    std::string_view media_id, std::uint32_t width, std::uint32_t height, bool animated = true) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v1/media/thumbnail/" + net::url_encode(server_name) + "/" +
+            net::url_encode(media_id) + "?width=" + std::to_string(width) +
+            "&height=" + std::to_string(height) + "&method=scale&animated=" +
+            (animated ? "true" : "false");
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+// MSC4126: Rich event context including thread summary metadata.
+struct msc4126_context_summary {
+  std::string target_event_id;
+  std::size_t before_count = 0;
+  std::size_t after_count = 0;
+  std::string thread_latest_event_id;
+  std::uint32_t thread_reply_count = 0;
+  bool thread_participated = false;
+  bool ok = false;
+};
+
+[[nodiscard]] inline msc4126_context_summary parse_msc4126_rich_context(std::string_view raw_json) {
+  msc4126_context_summary out;
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  if (const auto *ev = doc->find("event"); ev && ev->is_object()) {
+    out.target_event_id = std::string(ev->string_at("event_id", ""));
+    if (const auto *u = ev->find("unsigned"); u && u->is_object()) {
+      if (const auto *rels = u->find("m.relations"); rels && rels->is_object()) {
+        if (const auto *th = rels->find("m.thread"); th && th->is_object()) {
+          out.thread_reply_count =
+              static_cast<std::uint32_t>(std::max<std::int64_t>(0, th->int_at("count", 0)));
+          out.thread_participated = th->bool_at("current_user_participated", false);
+          if (const auto *lat = th->find("latest_event"); lat && lat->is_object())
+            out.thread_latest_event_id = std::string(lat->string_at("event_id", ""));
+        }
+      }
+    }
+    out.ok = !out.target_event_id.empty();
+  }
+  if (const auto *eb = doc->find("events_before"); eb && eb->is_array())
+    out.before_count = eb->as_array()->size();
+  if (const auto *ea = doc->find("events_after"); ea && ea->is_array())
+    out.after_count = ea->as_array()->size();
+  return out;
+}
+
+// MSC4142: Room membership summary counts (joined, invited, knocked, banned).
+struct msc4142_member_summary {
+  std::uint32_t joined = 0;
+  std::uint32_t invited = 0;
+  std::uint32_t knocked = 0;
+  std::uint32_t banned = 0;
+  std::vector<std::string> heroes;
+};
+
+[[nodiscard]] inline msc4142_member_summary parse_msc4142_member_summary(std::string_view raw_json) {
+  msc4142_member_summary out;
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  out.joined = static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("m.joined_member_count", 0)));
+  out.invited = static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("m.invited_member_count", 0)));
+  out.knocked = static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("org.matrix.msc4142.knocked_member_count", 0)));
+  out.banned = static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("org.matrix.msc4142.banned_member_count", 0)));
+  if (const auto *h = doc->find("m.heroes"); h && h->is_array()) {
+    for (const auto &v : *h->as_array())
+      if (v.is_string())
+        out.heroes.emplace_back(v.as_string());
+  }
+  return out;
+}
+
+// MSC4190 + MSC4326 (Matrix v1.17): Appservice Device Management & Device Masquerading.
+[[nodiscard]] inline net::http_request build_msc4190_create_device_request(
+    std::string_view homeserver_base, std::string_view as_token, std::string_view user_id,
+    std::string_view device_id, std::string_view display_name = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("device_id", json::value(std::string(device_id)));
+  if (!display_name.empty())
+    body.insert_or_assign("display_name", json::value(std::string(display_name)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/devices?user_id=" + net::url_encode(user_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(as_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_msc4190_delete_device_request(
+    std::string_view homeserver_base, std::string_view as_token, std::string_view user_id,
+    std::string_view device_id) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "DELETE";
+  req.url = base + "/_matrix/client/v3/devices/" + net::url_encode(device_id) +
+            "?user_id=" + net::url_encode(user_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(as_token)});
+  return req;
+}
+
+inline void attach_msc4326_device_masquerade(net::http_request &req, std::string_view user_id,
+                                             std::string_view device_id) {
+  const char sep = (req.url.find('?') == std::string::npos) ? '?' : '&';
+  req.url += sep + std::string("user_id=") + net::url_encode(user_id) +
+             "&device_id=" + net::url_encode(device_id) +
+             "&org.matrix.msc4326.device_id=" + net::url_encode(device_id);
+}
+
+// MSC4230: Encrypted Event Authenticity Shield Classification.
+enum class msc4230_shield_state : std::uint8_t {
+  verified_green = 0,
+  tofu_grey = 1,
+  unverified_warning = 2,
+  authenticity_broken_red = 3,
+};
+
+[[nodiscard]] constexpr msc4230_shield_state evaluate_msc4230_shield(
+    bool decrypted_ok, bool sender_cross_signed, bool device_verified, bool key_mismatch) noexcept {
+  if (!decrypted_ok || key_mismatch)
+    return msc4230_shield_state::authenticity_broken_red;
+  if (sender_cross_signed && device_verified)
+    return msc4230_shield_state::verified_green;
+  if (sender_cross_signed)
+    return msc4230_shield_state::tofu_grey;
+  return msc4230_shield_state::unverified_warning;
+}
+
+// MSC3903: QR Rendezvous Channel v2 (ECDH-v1).
+struct msc3903_rendezvous_v2 {
+  std::string algorithm = "org.matrix.msc3903.rendezvous.v2.ecdh-v1";
+  std::string key_b64;
+  std::string transport_url;
+  std::string intent = "login.start";
+};
+
+[[nodiscard]] inline std::string encode_msc3903_rendezvous_v2_json(const msc3903_rendezvous_v2 &r) {
+  json::object root;
+  root.insert_or_assign("algorithm", json::value(r.algorithm));
+  root.insert_or_assign("key", json::value(r.key_b64));
+  root.insert_or_assign("intent", json::value(r.intent));
+  json::object tr;
+  tr.insert_or_assign("type", json::value(std::string("http.v1")));
+  tr.insert_or_assign("uri", json::value(r.transport_url));
+  root.insert_or_assign("transport", json::value(std::move(tr)));
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+[[nodiscard]] inline std::optional<msc3903_rendezvous_v2> parse_msc3903_rendezvous_v2_json(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  msc3903_rendezvous_v2 out;
+  out.algorithm = std::string(doc->string_at("algorithm", ""));
+  out.key_b64 = std::string(doc->string_at("key", ""));
+  out.intent = std::string(doc->string_at("intent", "login.start"));
+  if (const auto *tr = doc->find("transport"); tr && tr->is_object())
+    out.transport_url = std::string(tr->string_at("uri", ""));
+  if (out.key_b64.empty() || out.transport_url.empty())
+    return std::nullopt;
+  return out;
+}
+
+// MSC4178: Media / Voice Note Transcriptions (`m.transcription`).
+struct transcription_segment {
+  std::uint32_t start_ms = 0;
+  std::uint32_t end_ms = 0;
+  std::string text;
+};
+
+struct msc4178_transcription {
+  std::string language = "en";
+  std::string full_text;
+  std::vector<transcription_segment> segments;
+};
+
+[[nodiscard]] inline std::string encode_msc4178_transcription_json(const msc4178_transcription &tr) {
+  json::object inner;
+  inner.insert_or_assign("language", json::value(tr.language));
+  inner.insert_or_assign("text", json::value(tr.full_text));
+  if (!tr.segments.empty()) {
+    json::array segs;
+    for (const auto &s : tr.segments) {
+      json::object o;
+      o.insert_or_assign("start_ms", json::value(static_cast<std::int64_t>(s.start_ms)));
+      o.insert_or_assign("end_ms", json::value(static_cast<std::int64_t>(s.end_ms)));
+      o.insert_or_assign("text", json::value(s.text));
+      segs.emplace_back(std::move(o));
+    }
+    inner.insert_or_assign("segments", json::value(std::move(segs)));
+  }
+  json::object root;
+  root.insert_or_assign("m.transcription", json::value(std::move(inner)));
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+[[nodiscard]] inline std::optional<msc4178_transcription> parse_msc4178_transcription_json(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const json::value *in = doc->find("m.transcription");
+  if (!in || !in->is_object())
+    return std::nullopt;
+  msc4178_transcription out;
+  out.language = std::string(in->string_at("language", "en"));
+  out.full_text = std::string(in->string_at("text", ""));
+  if (const auto *segs = in->find("segments"); segs && segs->is_array()) {
+    for (const auto &s : *segs->as_array()) {
+      if (!s.is_object())
+        continue;
+      out.segments.push_back(
+          {static_cast<std::uint32_t>(std::max<std::int64_t>(0, s.int_at("start_ms", 0))),
+           static_cast<std::uint32_t>(std::max<std::int64_t>(0, s.int_at("end_ms", 0))),
+           std::string(s.string_at("text", ""))});
+    }
+  }
+  return out;
+}
+
+// MSC4193: Room Knock Reason & Expiry Metadata.
+struct msc4193_knock_metadata {
+  std::string user_id;
+  std::string reason;
+  core::moment expires_at_ms = 0;
+
+  [[nodiscard]] bool is_expired(core::moment now_ms) const noexcept {
+    return expires_at_ms > 0 && now_ms >= expires_at_ms;
+  }
+};
+
+[[nodiscard]] inline std::string encode_msc4193_knock_json(const msc4193_knock_metadata &km) {
+  json::object o;
+  if (!km.reason.empty())
+    o.insert_or_assign("reason", json::value(km.reason));
+  if (km.expires_at_ms > 0)
+    o.insert_or_assign("org.matrix.msc4193.expires_at", json::value(km.expires_at_ms));
+  return json::dump_canonical(json::value(std::move(o)));
+}
+
+[[nodiscard]] inline msc4193_knock_metadata parse_msc4193_knock_json(std::string_view uid,
+                                                                     std::string_view raw_json) {
+  msc4193_knock_metadata out;
+  out.user_id = std::string(uid);
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  out.reason = std::string(doc->string_at("reason", ""));
+  out.expires_at_ms = doc->int_at("org.matrix.msc4193.expires_at", 0);
+  return out;
+}
+
+inline constexpr std::array<msc_registry_entry, 12> kExtendedMscsM145M146 = {{
+    {"MSC3827", "v1.4", "Spaces", "org.matrix.msc3827", "Filter /publicRooms by room_types"},
+    {"MSC3903", "v1.x", "Auth", "org.matrix.msc3903.rendezvous.v2", "QR Rendezvous channel v2"},
+    {"MSC3939", "v1.x", "Safety", "org.matrix.msc3939", "Account lock & admin user state"},
+    {"MSC3967", "v1.x", "E2EE", "org.matrix.msc3967", "No UIA on initial cross-signing upload"},
+    {"MSC4027", "v1.x", "Media", "org.matrix.msc4027", "Animated media thumbnail parameter"},
+    {"MSC4126", "v1.x", "Threads", "org.matrix.msc4126", "Rich /context event & thread summary"},
+    {"MSC4142", "v1.x", "Rooms", "org.matrix.msc4142", "Room membership summary counts"},
+    {"MSC4178", "v1.x", "Media", "m.transcription", "Voice/audio transcription attachments"},
+    {"MSC4190", "v1.17", "Auth", "org.matrix.msc4190", "Appservice device management API"},
+    {"MSC4193", "v1.x", "Rooms", "org.matrix.msc4193", "Room knock reason & expiry metadata"},
+    {"MSC4230", "v1.x", "E2EE", "org.matrix.msc4230", "Encrypted event authenticity shield"},
+    {"MSC4326", "v1.17", "Auth", "org.matrix.msc4326", "Appservice device masquerading"},
+}};
+
+[[nodiscard]] constexpr std::size_t total_implemented_msc_count() noexcept {
+  return kImplementedMscs.size() + kExtendedMscsM145M146.size();
+}
+
+[[nodiscard]] inline std::string serialize_full_80_msc_catalog_json() {
+  json::object root;
+  root.insert_or_assign("total_implemented",
+                        json::value(static_cast<std::int64_t>(total_implemented_msc_count())));
+  root.insert_or_assign("core_wave_count",
+                        json::value(static_cast<std::int64_t>(kImplementedMscs.size())));
+  root.insert_or_assign("extended_count",
+                        json::value(static_cast<std::int64_t>(kExtendedMscsM145M146.size())));
+  json::array all;
+  for (const auto &e : kImplementedMscs)
+    all.emplace_back(std::string(e.msc));
+  for (const auto &e : kExtendedMscsM145M146)
+    all.emplace_back(std::string(e.msc));
+  root.insert_or_assign("mscs", json::value(std::move(all)));
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
 }  // namespace pchat::proto::matrix

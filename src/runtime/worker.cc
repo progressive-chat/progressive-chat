@@ -7279,6 +7279,9 @@ struct runtime_state {
     root.insert_or_assign(
         "msc_implemented_count",
         core::json::value(static_cast<std::int64_t>(proto::matrix::kImplementedMscs.size())));
+    root.insert_or_assign(
+        "msc_total_implemented",
+        core::json::value(static_cast<std::int64_t>(proto::matrix::total_implemented_msc_count())));
     root.insert_or_assign("release_gate_v3_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_v3_passed)));
     root.insert_or_assign("release_gate_v3_total", core::json::value(static_cast<std::int64_t>(20)));
@@ -16629,6 +16632,62 @@ struct command_reply {
     for (const auto &c : rep.cases)
       out += " | " + c.name + ":" + (c.passed ? "OK" : "FAIL");
     return {true, std::move(out)};
+  }
+
+  if (cmd == "public-rooms") {
+    const std::string kind = args.empty() ? "all" : args[0];
+    std::string q;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        q.push_back(' ');
+      q += args[i];
+    }
+    std::vector<std::optional<std::string>> types;
+    if (kind == "spaces")
+      types.emplace_back(std::string("m.space"));
+    else if (kind == "rooms")
+      types.emplace_back(std::nullopt);
+    const auto req = proto::matrix::build_filtered_public_rooms_request(
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+        rt.matrix.access_token, types, q);
+    return {true, "MSC3827 publicRooms filter [" + kind + "]: " + req.url + " | body=" + req.body};
+  }
+
+  if (cmd == "transcribe") {
+    if (args.size() < 2)
+      return {true, "Usage: /transcribe <lang> <text...>"};
+    std::string txt;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        txt.push_back(' ');
+      txt += args[i];
+    }
+    proto::matrix::msc4178_transcription tr{args[0], txt, {{0, 2500, txt}}};
+    return {true, "MSC4178 transcription: " + proto::matrix::encode_msc4178_transcription_json(tr)};
+  }
+
+  if (cmd == "as-device") {
+    if (args.size() < 3)
+      return {true, "Usage: /as-device create|delete <@user:server> <device_id>"};
+    const std::string hs =
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver;
+    if (args[0] == "delete") {
+      const auto req = proto::matrix::build_msc4190_delete_device_request(
+          hs, rt.matrix.access_token, args[1], args[2]);
+      return {true, "MSC4190 delete device -> " + req.method + " " + req.url};
+    }
+    auto req = proto::matrix::build_msc4190_create_device_request(
+        hs, rt.matrix.access_token, args[1], args[2], "AppserviceDevice");
+    proto::matrix::attach_msc4326_device_masquerade(req, args[1], args[2]);
+    return {true, "MSC4190+MSC4326 create/masquerade -> " + req.method + " " + req.url};
+  }
+
+  if (cmd == "msc-all") {
+    if (!args.empty() && args[0] == "json")
+      return {true, proto::matrix::serialize_full_80_msc_catalog_json()};
+    return {true, "Progressive Chat Matrix MSC Catalog (M146): " +
+                      std::to_string(proto::matrix::total_implemented_msc_count()) +
+                      " MSCs implemented in pure C++26 (Matrix v1.16-v1.20)"};
   }
 
   if (cmd == "msc-matrix") {

@@ -257,6 +257,10 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/math", "/math <$inline$ or $$display$$ LaTeX> (MSC2191 data-mx-maths)"},
     {"/media-preview", "/media-preview [allow|bundled|off|status] (MSC4278 preview controls)"},
     {"/msc-matrix", "/msc-matrix [json|check <versions_json>] (68-MSC Matrix v1.20 compliance)"},
+    {"/public-rooms", "/public-rooms <spaces|rooms|all> [query...] (MSC3827 room_types filter)"},
+    {"/transcribe", "/transcribe <lang> <text...> (MSC4178 m.transcription)"},
+    {"/as-device", "/as-device create|delete <@user:server> <dev> (MSC4190+MSC4326)"},
+    {"/msc-all", "/msc-all [json] (Full 80-MSC Matrix v1.20 pure C++26 catalog)"},
 };
 
 struct emoji_entry {

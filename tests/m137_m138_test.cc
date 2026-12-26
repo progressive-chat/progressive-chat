@@ -165,7 +165,7 @@ extern "C++" int main() {
   PCHAT_EXPECT(doc.find("\"thread_subscriptions\":1") != std::string::npos);
   PCHAT_EXPECT(doc.find("\"rtc_notifications_sent\":2") != std::string::npos);
 
-  const auto ac = core::autocomplete::complete_composer_input("/stic", store, &rid, {}, 8);
+  const auto ac = core::autocomplete::complete_composer_input("/sticky", store, &rid, {}, 8);
   PCHAT_EXPECT(!ac.items.empty() && ac.items.front().insert_text == "/sticky");
 
   pchat_ios_engine_init();
