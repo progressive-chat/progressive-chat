@@ -59,6 +59,11 @@ struct parsed_message {
   std::optional<std::string> retract_id;    // XEP-0424
   std::vector<std::string> reactions;       // XEP-0444
   std::optional<std::string> reaction_to;   // XEP-0444 target id
+  std::optional<std::string> occupant_id;   // XEP-0421 Anonymous Occupant ID
+  std::optional<std::string> fasten_to_id;  // XEP-0422 Message Fastening target
+  std::optional<std::string> moderated_id;  // XEP-0425 Moderated stanza ID
+  std::string moderated_by;                 // XEP-0425 Moderator JID / occupant-id
+  std::string moderated_reason;             // XEP-0425 Moderation reason
   bool omemo_encrypted = false;             // XEP-0384
   bool is_carbon = false;                   // XEP-0280
 };
@@ -112,8 +117,30 @@ struct stream_management_state {
       out.replaces_id = std::string(c.attr("id"));
     } else if (c.name == "reply" && c.attr("xmlns") == "urn:xmpp:reply:0") {
       out.reply_to_id = std::string(c.attr("id"));
-    } else if (c.name == "retract" && c.attr("xmlns") == "urn:xmpp:message-retract:1") {
+    } else if (c.name == "retract" &&
+               (c.attr("xmlns") == "urn:xmpp:message-retract:1" ||
+                c.attr("xmlns") == "urn:xmpp:message-retract:0")) {
       out.retract_id = std::string(c.attr("id"));
+      if (const auto *mod = c.child("moderated");
+          mod && (mod->attr("xmlns") == "urn:xmpp:message-moderate:1" ||
+                  mod->attr("xmlns") == "urn:xmpp:message-moderate:0")) {
+        out.moderated_id = out.retract_id;
+        out.moderated_by = std::string(mod->attr("by"));
+      }
+      if (const auto *rsn = c.child("reason"))
+        out.moderated_reason = rsn->text;
+    } else if (c.name == "apply-to" && c.attr("xmlns") == "urn:xmpp:fasten:0") {
+      out.fasten_to_id = std::string(c.attr("id"));
+      if (const auto *mod = c.child("moderated");
+          mod && (mod->attr("xmlns") == "urn:xmpp:message-moderate:1" ||
+                  mod->attr("xmlns") == "urn:xmpp:message-moderate:0")) {
+        out.moderated_id = out.fasten_to_id;
+        out.moderated_by = std::string(mod->attr("by"));
+        if (const auto *rsn = mod->child("reason"))
+          out.moderated_reason = rsn->text;
+      }
+    } else if (c.name == "occupant-id" && c.attr("xmlns") == "urn:xmpp:occupant-id:0") {
+      out.occupant_id = std::string(c.attr("id"));
     } else if (c.name == "reactions" && c.attr("xmlns") == "urn:xmpp:reactions:0") {
       out.reaction_to = std::string(c.attr("id"));
       for (const auto &r : c.children)

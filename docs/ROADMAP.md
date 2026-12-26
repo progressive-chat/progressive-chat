@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M148`, 82 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M150`, 83 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **148 incremental milestones** across **82 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **150 incremental milestones** across **83 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M149–M150**: **XMPP Deep Parity (28 XEPs) + Pure C++26 NIST AES-256-GCM & FIPS SHA-1** — **XEP-0369 MIX** (join/leave/setnick & IQ result parser), **XEP-0421** Anonymous Occupant IDs, **XEP-0422** Message Fastening, **XEP-0425** MUC/MIX Message Moderation, **XEP-0461+XEP-0428** Replies with Fallback Stripping, **XEP-0482** Call Invites, **XEP-0392** Consistent Color Generation (SHA-1 YCbCr->RGB), **XEP-0388 SASL2 + XEP-0386 Bind 2 + XEP-0484 FAST** token auth (`HT-SHA-256-NONE`), **XEP-0198** Stream Management `<enable>`/`<enabled>`/`<resumed>`/`<r/>`/unacked replay, **XEP-0363** HTTP Upload slot parser, and **XEP-0454** real AES-256-GCM `aesgcm://` media encryption/decryption + `/xmpp mix|sm|fast|upload|aesgcm|moderate|call|color|parity`, `/doctor`, and C ABI `pchat_ios_xmpp_parity_json` (83rd CTest).
 
 - **M147–M148**: **IRCv3 Deep Parity (25 Specs) & Pure C++26 SASL SCRAM-SHA-256** — full `CHATHISTORY` pagination (`LATEST`/`BEFORE`/`AFTER`/`BETWEEN`/`AROUND`/`TARGETS`), `netjoin`/`netsplit` batch collapsing, Soju bouncer (`soju.im/bouncer-networks` `LISTNETWORKS`/`ADDNETWORK`/`DELNETWORK`), `labeled-response` tracking, `cap-notify` (`CAP NEW`/`DEL`), `draft/message-redaction` & `draft/message-edit`, `extended-join`/`account-notify`/`away-notify`/`chghost`/`setname`/`multi-prefix` (`~&@%+`), `MONITOR +/-/L/S` online buddy tracker, RFC 5802/7677 `SCRAM-SHA-256` over pure C++26 `pbkdf2_hmac_sha256`, `/irc networks|monitor|scram|redact|edit|history|parity`, `/doctor` telemetry, and C ABI `pchat_ios_irc_v3_json` (82nd CTest).
 

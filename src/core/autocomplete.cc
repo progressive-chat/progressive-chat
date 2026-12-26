@@ -215,7 +215,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/mod-sweep", "/mod-sweep [dry-run|apply] (audit/ban room members matching /policy lists)"},
     {"/sas", "Start Matrix SAS v1 device verification"},
     {"/irc", "/irc connect|say|join|part|topic|whois|react|reply|multiline|history|networks|monitor|scram|redact|edit|parity"},
-    {"/xmpp", "/xmpp connect|say|join|leave|nick|subject|correct|retract|react|carbons|mam"},
+    {"/xmpp", "/xmpp connect|say|join|leave|nick|subject|correct|retract|react|carbons|mam|mix|sm|fast|upload|aesgcm|moderate|call|color|parity"},
     {"/lang", "/lang en|ru"},
     {"/status", "Show engine and transport status"},
     {"/thread-export", "/thread-export <root_event_id> <rel_path.md> (export MSC3440 thread)"},
