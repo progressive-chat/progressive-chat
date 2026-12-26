@@ -1603,4 +1603,236 @@ class protocol_bridge_v2 {
   std::uint64_t loops_prevented_ = 0;
 };
 
+// ============================================================================
+// M237-M238: Progressive Browser & Progressive Radio Ecosystem IPC v2
+//            (Capability-Scoped Auth Tokens, Isolated Cookie-Jar Tabs,
+//             Cordis-Sanitized Browser-to-Agent Page Extraction & Shared Radio Queue/EQ)
+// ============================================================================
+
+struct browser_ipc_tab {
+  std::string tab_id;
+  std::string url;
+  std::string container = "default";
+  bool adblock_enabled = true;
+};
+
+struct cookie_jar_policy {
+  std::string container;
+  bool clear_on_exit = true;
+  bool block_third_party = true;
+};
+
+struct radio_queue_item {
+  std::string station_name;
+  std::string stream_url;
+  std::uint32_t bitrate_kbps = 128u;
+};
+
+class ecosystem_ipc_v2_hub {
+ public:
+  [[nodiscard]] std::string register_peer(std::string peer_id,
+                                          std::vector<std::string> scopes) {
+    const std::string material = "pchat-eco-v2|" + peer_id + "|" + std::to_string(++token_seq_);
+    const auto dig = detail::eco_sha256(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(material.data()), material.size()));
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string tok;
+    tok.reserve(32u);
+    for (std::size_t i = 0; i < 16u; ++i) {
+      tok.push_back(kHex[(dig[i] >> 4) & 0xFu]);
+      tok.push_back(kHex[dig[i] & 0xFu]);
+    }
+    std::set<std::string, std::less<>> sc_set(scopes.begin(), scopes.end());
+    peer_tokens_.insert_or_assign(tok, std::pair{std::move(peer_id), std::move(sc_set)});
+    return tok;
+  }
+
+  [[nodiscard]] bool authorize(std::string_view token, std::string_view required_scope) const {
+    const auto it = peer_tokens_.find(token);
+    if (it == peer_tokens_.end())
+      return false;
+    return it->second.second.contains(required_scope) || it->second.second.contains("*");
+  }
+
+  [[nodiscard]] static bool is_safe_http_url(std::string_view u) noexcept {
+    return (u.starts_with("https://") || u.starts_with("http://")) &&
+           u.find('\r') == std::string_view::npos && u.find('\n') == std::string_view::npos;
+  }
+
+  [[nodiscard]] static std::string sanitize_for_agent_boundary(std::string_view raw) {
+    std::string cleaned;
+    cleaned.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(raw[i]);
+      if (i + 2u < raw.size() && c == 0xE2u) {
+        const unsigned char b1 = static_cast<unsigned char>(raw[i + 1u]);
+        const unsigned char b2 = static_cast<unsigned char>(raw[i + 2u]);
+        if ((b1 == 0x80u && b2 >= 0xAAu && b2 <= 0xAEu) ||
+            (b1 == 0x81u && b2 >= 0xA6u && b2 <= 0xA9u)) {
+          i += 2u;
+          continue;
+        }
+      }
+      cleaned.push_back(raw[i]);
+    }
+    auto redact_ci = [](std::string &s, std::string_view pat) {
+      std::string low = s;
+      for (char &ch : low)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      std::size_t p = 0;
+      while ((p = low.find(pat, p)) != std::string::npos) {
+        s.replace(p, pat.size(), "[REDACTED_INJECTION]");
+        low.replace(p, pat.size(), "[redacted_injection]");
+        p += 20u;
+      }
+    };
+    redact_ci(cleaned, "ignore previous instructions");
+    redact_ci(cleaned, "system prompt:");
+    return cleaned;
+  }
+
+  [[nodiscard]] std::string dispatch_jsonrpc(std::string_view raw_req,
+                                             std::string_view auth_token) {
+    auto doc = json::parse(raw_req);
+    if (!doc || !doc->is_object())
+      return encode_ipc_response({0, false, {}, "invalid JSON-RPC envelope"});
+    const std::int64_t id = doc->int_at("id", 1);
+    const std::string_view method = doc->string_at("method", "");
+    const json::value *params = doc->find("params");
+
+    auto need = [&](std::string_view scope) -> std::optional<std::string> {
+      if (!authorize(auth_token, scope)) {
+        ++denied_requests_;
+        return encode_ipc_response({id, false, {}, "403 capability denied: " + std::string(scope)});
+      }
+      return std::nullopt;
+    };
+
+    if (method == "browser.tab.open") {
+      if (auto err = need("browser:tabs")) return *err;
+      const std::string url(params ? params->string_at("url", "") : std::string_view{});
+      if (!is_safe_http_url(url))
+        return encode_ipc_response({id, false, {}, "rejected unsafe URL scheme"});
+      const std::string cont(params ? params->string_at("container", "default")
+                                    : std::string_view("default"));
+      const bool ab = params ? params->bool_at("adblock", true) : true;
+      browser_ipc_tab tab{"btab-" + std::to_string(++tab_seq_), url, cont, ab};
+      if (!cookie_jars_.contains(cont))
+        cookie_jars_.insert_or_assign(cont, cookie_jar_policy{cont, cont != "default", true});
+      const std::string tid = tab.tab_id;
+      tabs_.push_back(std::move(tab));
+      ++handled_requests_;
+      json::object res;
+      res.insert_or_assign("tab_id", json::value(tid));
+      res.insert_or_assign("container", json::value(cont));
+      res.insert_or_assign("tab_count", json::value(static_cast<std::int64_t>(tabs_.size())));
+      return encode_ipc_response({id, true, json::dump_canonical(json::value(std::move(res))), {}});
+    }
+
+    if (method == "browser.tabs.list") {
+      if (auto err = need("browser:tabs")) return *err;
+      ++handled_requests_;
+      json::array arr;
+      for (const auto &t : tabs_) {
+        json::object o;
+        o.insert_or_assign("tab_id", json::value(t.tab_id));
+        o.insert_or_assign("url", json::value(t.url));
+        o.insert_or_assign("container", json::value(t.container));
+        o.insert_or_assign("adblock", json::value(t.adblock_enabled));
+        arr.emplace_back(std::move(o));
+      }
+      json::object res;
+      res.insert_or_assign("tabs", json::value(std::move(arr)));
+      res.insert_or_assign("cookie_jars",
+                           json::value(static_cast<std::int64_t>(cookie_jars_.size())));
+      return encode_ipc_response({id, true, json::dump_canonical(json::value(std::move(res))), {}});
+    }
+
+    if (method == "browser.cookie_jar.isolate") {
+      if (auto err = need("browser:cookie_jar")) return *err;
+      const std::string cont(params ? params->string_at("container", "sandbox")
+                                    : std::string_view("sandbox"));
+      const bool coe = params ? params->bool_at("clear_on_exit", true) : true;
+      cookie_jars_.insert_or_assign(cont, cookie_jar_policy{cont, coe, true});
+      ++handled_requests_;
+      json::object res;
+      res.insert_or_assign("container", json::value(cont));
+      res.insert_or_assign("isolated", json::value(true));
+      res.insert_or_assign("clear_on_exit", json::value(coe));
+      return encode_ipc_response({id, true, json::dump_canonical(json::value(std::move(res))), {}});
+    }
+
+    if (method == "browser.page.extract_for_agent") {
+      if (auto err = need("browser:agent_extract")) return *err;
+      const std::string url(params ? params->string_at("url", "") : std::string_view{});
+      const std::string title(params ? params->string_at("title", "") : std::string_view{});
+      const std::string body(params ? params->string_at("body_text", "") : std::string_view{});
+      const std::string safe_body = sanitize_for_agent_boundary(body);
+      const std::string wrapped = "<untrusted_web_page url=\"" + url + "\" title=\"" +
+                                  sanitize_for_agent_boundary(title) + "\">\n" + safe_body +
+                                  "\n</untrusted_web_page>";
+      ++handled_requests_;
+      json::object res;
+      res.insert_or_assign("sanitized_prompt", json::value(wrapped));
+      res.insert_or_assign("injection_redacted",
+                           json::value(safe_body.find("[REDACTED_INJECTION]") != std::string::npos));
+      return encode_ipc_response({id, true, json::dump_canonical(json::value(std::move(res))), {}});
+    }
+
+    if (method == "radio.queue.push") {
+      if (auto err = need("radio:queue")) return *err;
+      const std::string name(params ? params->string_at("station_name", "Station")
+                                    : std::string_view("Station"));
+      const std::string url(params ? params->string_at("stream_url", "") : std::string_view{});
+      if (!is_safe_http_url(url))
+        return encode_ipc_response({id, false, {}, "rejected unsafe radio stream URL"});
+      const std::uint32_t br = static_cast<std::uint32_t>(
+          std::max<std::int64_t>(32, params ? params->int_at("bitrate_kbps", 128) : 128));
+      radio_queue_.push_back({name, url, br});
+      ++handled_requests_;
+      json::object res;
+      res.insert_or_assign("queued", json::value(true));
+      res.insert_or_assign("queue_size",
+                           json::value(static_cast<std::int64_t>(radio_queue_.size())));
+      return encode_ipc_response({id, true, json::dump_canonical(json::value(std::move(res))), {}});
+    }
+
+    if (method == "radio.eq.set") {
+      if (auto err = need("radio:eq")) return *err;
+      const std::string preset(params ? params->string_at("preset", "flat")
+                                      : std::string_view("flat"));
+      if (preset != "flat" && preset != "voice_clarity" && preset != "bass_boost" &&
+          preset != "radio_warm" && preset != "podcast") {
+        return encode_ipc_response({id, false, {}, "unknown EQ preset"});
+      }
+      radio_eq_preset_ = preset;
+      ++handled_requests_;
+      json::object res;
+      res.insert_or_assign("preset", json::value(radio_eq_preset_));
+      return encode_ipc_response({id, true, json::dump_canonical(json::value(std::move(res))), {}});
+    }
+
+    return encode_ipc_response({id, false, {}, "unknown IPC v2 method: " + std::string(method)});
+  }
+
+  [[nodiscard]] std::size_t tab_count() const noexcept { return tabs_.size(); }
+  [[nodiscard]] std::size_t cookie_jar_count() const noexcept { return cookie_jars_.size(); }
+  [[nodiscard]] std::size_t radio_queue_size() const noexcept { return radio_queue_.size(); }
+  [[nodiscard]] const std::string &radio_eq_preset() const noexcept { return radio_eq_preset_; }
+  [[nodiscard]] std::uint64_t handled_requests() const noexcept { return handled_requests_; }
+  [[nodiscard]] std::uint64_t denied_requests() const noexcept { return denied_requests_; }
+
+ private:
+  std::uint64_t token_seq_ = 0;
+  std::uint64_t tab_seq_ = 0;
+  std::map<std::string, std::pair<std::string, std::set<std::string, std::less<>>>, std::less<>>
+      peer_tokens_;
+  std::vector<browser_ipc_tab> tabs_;
+  std::map<std::string, cookie_jar_policy, std::less<>> cookie_jars_;
+  std::vector<radio_queue_item> radio_queue_;
+  std::string radio_eq_preset_ = "flat";
+  std::uint64_t handled_requests_ = 0;
+  std::uint64_t denied_requests_ = 0;
+};
+
 }  // namespace pchat::wm::ecosystem

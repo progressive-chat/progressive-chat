@@ -190,6 +190,9 @@ struct ios_engine {
   std::string connect_wizard_json_cache;
   std::string agent_stepper_json_cache;
   std::string msc100_json_cache;
+  std::string eco_v2_ipc_cache;
+  wm::ecosystem::ecosystem_ipc_v2_hub eco_v2_hub{};
+  std::string eco_v2_default_token;
   wm::rich_canvas::connect_wizard_model connect_wizard{};
   wm::rich_canvas::agent_run_stepper_model agent_stepper{};
   std::string room_roster_json_cache;
@@ -3314,6 +3317,20 @@ const char *pchat_ios_msc100_summary_json(void) {
                                                   proto::xmpp::kImplementedXmppXeps.size())));
   e.msc100_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.msc100_json_cache.c_str();
+}
+
+const char *pchat_ios_ecosystem_v3_ipc(const char *jsonrpc_req, const char *token) {
+  auto &e = eng();
+  if (e.eco_v2_default_token.empty()) {
+    e.eco_v2_default_token = e.eco_v2_hub.register_peer(
+        "progressive-browser",
+        {"browser:tabs", "browser:cookie_jar", "browser:agent_extract", "radio:queue", "radio:eq"});
+  }
+  const std::string_view tok =
+      (token && *token) ? std::string_view(token) : std::string_view(e.eco_v2_default_token);
+  e.eco_v2_ipc_cache = e.eco_v2_hub.dispatch_jsonrpc(
+      jsonrpc_req ? std::string_view(jsonrpc_req) : std::string_view{}, tok);
+  return e.eco_v2_ipc_cache.c_str();
 }
 
 }  // extern "C"

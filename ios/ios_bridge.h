@@ -230,6 +230,7 @@ const char *pchat_ios_connect_wizard_apply(const char *preset_id);
 const char *pchat_ios_agent_stepper_json(void);
 const char *pchat_ios_agent_stepper_step(const char *phase, const char *detail);
 const char *pchat_ios_msc100_summary_json(void);
+const char *pchat_ios_ecosystem_v3_ipc(const char *jsonrpc_req, const char *token);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
