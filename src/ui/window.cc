@@ -259,6 +259,8 @@ struct canvas_overlay_view {
   std::string staged_attach_summary;
   bool agent_run_active = false;
   std::string agent_run_hud;
+  std::set<std::string, std::less<>> verified_senders;
+  std::set<std::string, std::less<>> mismatched_senders;
 };
 
 struct quick_switcher_hit_view {
@@ -338,7 +340,7 @@ struct message_row_node : scene::Node {
             const canvas_overlay_view &canvas, bool show_inline_hitl,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
-            float y, float width, app::request_queue *q) {
+            float y, float width, app::request_queue *q, bool compact_continuation = false) {
     const bool is_agent = (ev.kind == core::message_kind::agent_response);
     const bool has_trace = ev.agent_meta.has_value();
     const bool trace_expanded = has_trace && ev.agent_meta->thinking_expanded;
@@ -391,9 +393,15 @@ struct message_row_node : scene::Node {
                      .background = pal.accent,
                      .visible = is_quote});
 
-    std::string header = theme::sanitize_bidi_overrides(ev.sender_display_name);
-    if (ev.encrypted)
-      header += " [E2EE]";
+    const auto shield = wm::rich_canvas::classify_event_trust_shield(
+        ev, canvas.verified_senders, canvas.mismatched_senders);
+    const std::string_view shield_lbl = wm::rich_canvas::trust_shield_badge(shield);
+    std::string header = compact_continuation
+                             ? ("  " + std::string(shield_lbl))
+                             : (theme::sanitize_bidi_overrides(ev.sender_display_name) + " " +
+                                std::string(shield_lbl));
+    if (!ev.edit_history.empty())
+      header += " (edited)";
     if (ev.thread_root && !ev.thread_root->empty())
       header += " [THREAD]";
     if (const auto badge = wm::rich_canvas::format_delivery_badge(ev.delivery, ev.outgoing);
@@ -401,7 +409,11 @@ struct message_row_node : scene::Node {
       header += " " + std::string(badge);
     }
     sender_line.setText(header);
-    sender_line.setColour(ev.outgoing ? pal.accent : theme::mxid_color_for(ev.sender.value));
+    const scene::Colour sender_col =
+        (shield == wm::rich_canvas::message_trust_shield::key_mismatch)
+            ? pal.highlight_bg
+            : (ev.outgoing ? pal.accent : theme::mxid_color_for(ev.sender.value));
+    sender_line.setColour(sender_col);
 
     if (box_w >= 200.0f && !ev.id.empty()) {
       react_btn.sync(q, app::toggle_reaction{ev.room, ev.id, "+1"},
@@ -1848,8 +1860,22 @@ struct wm_pane_node : scene::Node {
                                (has_rich ? 56.0f : 0.0f) + (has_foot ? 16.0f : 0.0f);
             if (y + step > top_y + usable_h)
               break;
+            bool compact_cont = false;
+            if (i > start) {
+              const auto &prev = *visible_evs[i - 1u];
+              const bool same_s =
+                  (prev.sender.value == ev.sender.value) && (prev.outgoing == ev.outgoing);
+              const bool normal_k = (ev.kind != core::message_kind::redacted &&
+                                     ev.kind != core::message_kind::state &&
+                                     prev.kind != core::message_kind::redacted &&
+                                     prev.kind != core::message_kind::state);
+              const core::moment dt = (ev.origin_server_ts >= prev.origin_server_ts)
+                                          ? (ev.origin_server_ts - prev.origin_server_ts)
+                                          : 300'001;
+              compact_cont = same_s && normal_k && dt <= 300'000;
+            }
             messages[slot].sync(pal, ev, canvas, is_last_ev, media_badges, decoded_images, y,
-                                pane.bounds.w, q);
+                                pane.bounds.w, q, compact_cont);
             y += step;
           }
           // M197: Floating Timeline Scroll & Jump-to-Latest controls.
@@ -2292,6 +2318,7 @@ struct call_status_bar : scene::Node {
   label_button sim_h_btn{};
   label_button sim_f_btn{};
   label_button grid_btn{};
+  label_button ratchet_btn{};
   label_button leave_btn{};
 
   call_status_bar() {
@@ -2350,11 +2377,24 @@ struct call_status_bar : scene::Node {
                      .height = 24.0f},
                     "Grid", call.grid_open ? pal.accent_fill : pal.toolbar,
                     call.grid_open ? pal.on_accent : pal.thought_green, 4.0f);
+      if (w >= 640.0f) {
+        ratchet_btn.sync(q, app::call_ratchet_sframe{},
+                         {.anchor = scene::anchor::kCentreRight,
+                          .origin = scene::anchor::kCentreRight,
+                          .x = -336.0f,
+                          .width = 74.0f,
+                          .height = 24.0f},
+                         "Rekey #" + std::to_string(call.e2ee_epoch), pal.toolbar, pal.accent,
+                         4.0f);
+      } else {
+        ratchet_btn.setVisible(false);
+      }
     } else {
       sim_q_btn.setVisible(false);
       sim_h_btn.setVisible(false);
       sim_f_btn.setVisible(false);
       grid_btn.setVisible(false);
+      ratchet_btn.setVisible(false);
     }
     mute_btn.sync(q, app::call_toggle_mute{},
                   {.anchor = scene::anchor::kCentreRight,
@@ -2388,6 +2428,7 @@ struct call_status_bar : scene::Node {
     f(sim_h_btn);
     f(sim_f_btn);
     f(grid_btn);
+    f(ratchet_btn);
     f(mute_btn);
     f(cam_btn);
     f(leave_btn);
@@ -2700,6 +2741,7 @@ struct e2ee_panel_view {
   std::string ed25519_short;
   std::string cross_signing_short;
   std::string recovery_key_short;
+  std::string recovery_key_full;
   std::string sas_preview;
   bool sas_active = false;
   std::string sas_status;
@@ -2935,6 +2977,7 @@ struct sas_modal_overlay : scene::Node {
   };
   label_button btn_match{};
   label_button btn_mismatch{};
+  label_button btn_apply_4s{};
   label_button btn_close{};
 
   sas_modal_overlay() {
@@ -3009,6 +3052,18 @@ struct sas_modal_overlay : scene::Node {
                        .width = vm.mismatch_btn.w,
                        .height = vm.mismatch_btn.h},
                       "Mismatch", pal.highlight_bg, 0xFFFFFFFFu);
+    if (!info.recovery_key_full.empty()) {
+      btn_apply_4s.sync(q, app::sas_apply_recovery_key_req{info.recovery_key_full},
+                        {.anchor = scene::anchor::kTopRight,
+                         .origin = scene::anchor::kTopRight,
+                         .x = -16.0f,
+                         .y = 14.0f,
+                         .width = 104.0f,
+                         .height = 24.0f},
+                        "Apply 4S Key", pal.toolbar, pal.accent, 4.0f);
+    } else {
+      btn_apply_4s.setVisible(false);
+    }
     btn_close.sync(q, app::toggle_e2ee_panel{},
                    {.anchor = scene::anchor::kTopLeft,
                     .x = vm.cancel_btn.x - vm.panel_bounds.x,
@@ -3030,6 +3085,7 @@ struct sas_modal_overlay : scene::Node {
       f(l);
     f(btn_match);
     f(btn_mismatch);
+    f(btn_apply_4s);
     f(btn_close);
   }
 };
@@ -4611,6 +4667,261 @@ struct connect_wizard_overlay : scene::Node {
   }
 };
 
+// M275: Live Interactive Room Settings & E2EE Device Shield Drawer Overlay.
+struct room_settings_view {
+  bool visible = false;
+  std::string room_id;
+  std::string room_name;
+  std::string rich_topic;
+  bool e2ee_enabled = true;
+  bool encrypted_state = false;
+  std::string join_rule = "invite";
+  std::string history_vis = "shared";
+  std::uint32_t retention_days = 0u;
+  std::size_t verified_devices = 0u;
+  std::size_t unverified_devices = 0u;
+  std::size_t blacklisted_devices = 0u;
+  std::string first_unverified_device_id;
+};
+
+struct room_settings_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> accent_bar{0u};
+  nodes::Text heading{"Room Settings & E2EE Shield", 14.0f, 0u, true};
+  nodes::Text line_room{"", 12.0f, 0u, false};
+  nodes::Text line_topic{"", 11.5f, 0u, false};
+  nodes::Text line_policy{"", 11.5f, 0u, false};
+  nodes::Text line_shield{"", 11.5f, 0u, true};
+  label_button btn_enc_state{};
+  label_button btn_join_rule{};
+  label_button btn_history{};
+  label_button btn_retention{};
+  label_button btn_verify_dev{};
+  label_button btn_block_dev{};
+  label_button btn_close{};
+
+  room_settings_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    accent_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    line_room.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 40.0f});
+    line_topic.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 60.0f});
+    line_policy.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 82.0f});
+    line_shield.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 104.0f});
+  }
+
+  void sync(const theme::palette &pal, const room_settings_view &v, float win_w,
+            app::request_queue *q) {
+    if (!v.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float pw = std::min(460.0f, std::max(320.0f, win_w - 32.0f));
+    this->apply({.anchor = scene::anchor::kTopRight,
+                 .origin = scene::anchor::kTopRight,
+                 .x = -16.0f,
+                 .y = 54.0f,
+                 .width = pw,
+                 .height = 236.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    accent_bar.setColour(v.blacklisted_devices > 0u ? pal.highlight_bg : pal.thought_green);
+    heading.setColour(pal.text_primary);
+    line_room.setText(v.room_name + " (" + v.room_id + ")");
+    line_room.setColour(pal.text_primary);
+    std::string tp = v.rich_topic.empty() ? "No topic" : v.rich_topic;
+    if (tp.size() > 54u)
+      tp = tp.substr(0, 51u) + "...";
+    line_topic.setText("Topic: " + tp);
+    line_topic.setColour(pal.text_secondary);
+    line_policy.setText("Join: " + v.join_rule + " | History: " + v.history_vis +
+                        " | Ret: " + std::to_string(v.retention_days) + "d | EncState: " +
+                        (v.encrypted_state ? "ON" : "OFF"));
+    line_policy.setColour(pal.accent);
+    line_shield.setText("Devices: " + std::to_string(v.verified_devices) + " verified, " +
+                        std::to_string(v.unverified_devices) + " unverified, " +
+                        std::to_string(v.blacklisted_devices) + " blocked");
+    line_shield.setColour(v.unverified_devices == 0u && v.blacklisted_devices == 0u
+                              ? pal.thought_green
+                              : pal.highlight_bg);
+
+    btn_enc_state.sync(q, app::room_settings_action_req{"toggle_enc_state", ""},
+                       {.anchor = scene::anchor::kBottomLeft,
+                        .origin = scene::anchor::kBottomLeft,
+                        .x = 16.0f,
+                        .y = -52.0f,
+                        .width = 96.0f,
+                        .height = 26.0f},
+                       v.encrypted_state ? "EncState:ON" : "EncState:OFF",
+                       v.encrypted_state ? pal.thought_green : pal.toolbar,
+                       v.encrypted_state ? 0xFF000000u : pal.text_primary, 4.0f);
+    btn_join_rule.sync(q, app::room_settings_action_req{"cycle_join_rule", ""},
+                       {.anchor = scene::anchor::kBottomLeft,
+                        .origin = scene::anchor::kBottomLeft,
+                        .x = 118.0f,
+                        .y = -52.0f,
+                        .width = 88.0f,
+                        .height = 26.0f},
+                       "Join Rule", pal.toolbar, pal.accent, 4.0f);
+    btn_history.sync(q, app::room_settings_action_req{"cycle_history_vis", ""},
+                     {.anchor = scene::anchor::kBottomLeft,
+                      .origin = scene::anchor::kBottomLeft,
+                      .x = 212.0f,
+                      .y = -52.0f,
+                      .width = 76.0f,
+                      .height = 26.0f},
+                     "History", pal.toolbar, pal.text_primary, 4.0f);
+    btn_retention.sync(
+        q, app::room_settings_action_req{"set_retention_days", v.retention_days == 30u ? "0" : "30"},
+        {.anchor = scene::anchor::kBottomLeft,
+         .origin = scene::anchor::kBottomLeft,
+         .x = 294.0f,
+         .y = -52.0f,
+         .width = 74.0f,
+         .height = 26.0f},
+        v.retention_days == 30u ? "Ret:0d" : "Ret:30d", pal.toolbar, pal.text_secondary, 4.0f);
+
+    if (!v.first_unverified_device_id.empty()) {
+      btn_verify_dev.sync(q, app::room_settings_action_req{"verify_device", v.first_unverified_device_id},
+                          {.anchor = scene::anchor::kBottomLeft,
+                           .origin = scene::anchor::kBottomLeft,
+                           .x = 16.0f,
+                           .y = -14.0f,
+                           .width = 110.0f,
+                           .height = 28.0f},
+                          "Verify Dev", pal.thought_green, 0xFF000000u, 4.0f);
+      btn_block_dev.sync(q, app::room_settings_action_req{"blacklist_device", v.first_unverified_device_id},
+                         {.anchor = scene::anchor::kBottomLeft,
+                          .origin = scene::anchor::kBottomLeft,
+                          .x = 132.0f,
+                          .y = -14.0f,
+                          .width = 104.0f,
+                          .height = 28.0f},
+                         "Block Dev", pal.highlight_bg, 0xFFFFFFFFu, 4.0f);
+    } else {
+      btn_verify_dev.setVisible(false);
+      btn_block_dev.setVisible(false);
+    }
+    btn_close.sync(q, app::toggle_room_settings{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -14.0f,
+                    .y = -14.0f,
+                    .width = 68.0f,
+                    .height = 28.0f},
+                   "Close", pal.accent_fill, pal.on_accent, 4.0f);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(accent_bar);
+    f(heading);
+    f(line_room);
+    f(line_topic);
+    f(line_policy);
+    f(line_shield);
+    f(btn_enc_state);
+    f(btn_join_rule);
+    f(btn_history);
+    f(btn_retention);
+    f(btn_verify_dev);
+    f(btn_block_dev);
+    f(btn_close);
+  }
+};
+
+// M275: Right-Docked Live MSC3440 Thread Drawer Overlay.
+struct thread_drawer_view {
+  bool visible = false;
+  std::string room_id;
+  std::string root_event_id;
+  std::string root_sender;
+  std::string root_body;
+  std::size_t reply_count = 0u;
+  std::vector<std::string> reply_lines;
+};
+
+struct thread_drawer_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> accent_bar{0u};
+  nodes::Text heading{"Thread", 13.5f, 0u, true};
+  nodes::Text root_line{"", 12.0f, 0u, true};
+  std::array<nodes::Text, 5> replies = {
+      nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false},
+  };
+  label_button btn_close{};
+
+  thread_drawer_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    accent_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 14.0f, .y = 12.0f});
+    root_line.apply({.anchor = scene::anchor::kTopLeft, .x = 14.0f, .y = 36.0f});
+  }
+
+  void sync(const theme::palette &pal, const thread_drawer_view &v, float win_w, float win_h,
+            app::request_queue *q) {
+    if (!v.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float dw = std::min(340.0f, std::max(240.0f, win_w * 0.32f));
+    const float dh = std::min(320.0f, std::max(180.0f, win_h - 120.0f));
+    this->apply({.anchor = scene::anchor::kBottomRight,
+                 .origin = scene::anchor::kBottomRight,
+                 .x = -14.0f,
+                 .y = -60.0f,
+                 .width = dw,
+                 .height = dh,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    accent_bar.setColour(pal.accent);
+    heading.setText("Thread (" + std::to_string(v.reply_count) + " replies)");
+    heading.setColour(pal.text_primary);
+    std::string rb = v.root_sender + ": " + v.root_body;
+    if (rb.size() > 44u)
+      rb = rb.substr(0, 41u) + "...";
+    root_line.setText(rb);
+    root_line.setColour(pal.accent);
+    for (std::size_t i = 0; i < replies.size(); ++i) {
+      if (i < v.reply_lines.size()) {
+        std::string ln = v.reply_lines[i];
+        if (ln.size() > 44u)
+          ln = ln.substr(0, 41u) + "...";
+        replies[i].apply({.anchor = scene::anchor::kTopLeft,
+                          .x = 14.0f,
+                          .y = 62.0f + static_cast<float>(i) * 24.0f,
+                          .visible = true});
+        replies[i].setText(ln);
+        replies[i].setColour(pal.text_primary);
+      } else {
+        replies[i].setVisible(false);
+      }
+    }
+    btn_close.sync(q, app::clear_thread_filter{},
+                   {.anchor = scene::anchor::kTopRight,
+                    .origin = scene::anchor::kTopRight,
+                    .x = -12.0f,
+                    .y = 10.0f,
+                    .width = 56.0f,
+                    .height = 22.0f},
+                   "Close", pal.toolbar, pal.text_secondary, 4.0f);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(accent_bar);
+    f(heading);
+    f(root_line);
+    for (auto &r : replies)
+      f(r);
+    f(btn_close);
+  }
+};
+
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
   nodes::Box<> top_chrome{0u};
@@ -4623,6 +4934,7 @@ struct voyage_window : scene::Node {
   label_button search_btn{};
   label_button accounts_btn{};
   label_button rooms_btn{};
+  label_button room_settings_btn{};
   label_button swarm_btn{};
   label_button e2ee_btn{};
   label_button call_btn{};
@@ -4669,6 +4981,8 @@ struct voyage_window : scene::Node {
   call_grid_overlay call_grid_view{};
   connect_wizard_overlay connect_overlay{};
   sas_modal_overlay sas_overlay{};
+  room_settings_overlay room_settings_ov{};
+  thread_drawer_overlay thread_drawer_ov{};
 
   voyage_window() {
     this->apply({.fill = true});
@@ -4694,7 +5008,9 @@ struct voyage_window : scene::Node {
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             const std::map<std::string, std::string, std::less<>> &custom_emoji,
             std::string_view agents_hint_text, const core::i18n::catalog &i18n, bool drawer_open,
-            float width, float height, app::request_queue *q) {
+            float width, float height, app::request_queue *q,
+            const room_settings_view &room_settings_info = {},
+            const thread_drawer_view &thread_info = {}) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -4756,9 +5072,24 @@ struct voyage_window : scene::Node {
                      canvas_info.voice_recording ? "REC" : "Mic",
                      canvas_info.voice_recording ? pal.highlight_bg : pal.surface_raised,
                      canvas_info.voice_recording ? 0xFFFFFFFFu : pal.text_primary);
+      if (w >= 1190.0f) {
+        room_settings_btn.sync(q, app::toggle_room_settings{},
+                               {.anchor = scene::anchor::kTopRight,
+                                .origin = scene::anchor::kTopRight,
+                                .x = -904.0f,
+                                .y = 8.0f,
+                                .width = 50.0f,
+                                .height = 28.0f},
+                               "Room",
+                               room_settings_info.visible ? pal.accent_fill : pal.surface_raised,
+                               room_settings_info.visible ? pal.on_accent : pal.thought_green);
+      } else {
+        room_settings_btn.setVisible(false);
+      }
     } else {
       keymap_btn.setVisible(false);
       voice_btn.setVisible(false);
+      room_settings_btn.setVisible(false);
     }
 
     if (w >= 880.0f) {
@@ -5066,6 +5397,8 @@ struct voyage_window : scene::Node {
     call_grid_view.sync(pal, call_info, w, h, q);
     connect_overlay.sync(pal, connect_info, w, h, q);
     sas_overlay.sync(pal, e2ee_info, w, h, q);
+    room_settings_ov.sync(pal, room_settings_info, w, q);
+    thread_drawer_ov.sync(pal, thread_info, w, h, q);
   }
 
   void forEachChild(auto &&f) {
@@ -5102,6 +5435,7 @@ struct voyage_window : scene::Node {
     f(search_btn);
     f(accounts_btn);
     f(rooms_btn);
+    f(room_settings_btn);
     f(swarm_btn);
     f(e2ee_btn);
     f(call_btn);
@@ -5127,6 +5461,8 @@ struct voyage_window : scene::Node {
     f(call_grid_view);
     f(connect_overlay);
     f(sas_overlay);
+    f(room_settings_ov);
+    f(thread_drawer_ov);
   }
 };
 

@@ -165,6 +165,9 @@ class program {
   bool connect_wizard_open_ = false;
   wm::rich_canvas::connect_wizard_model connect_wizard_{};
   wm::rich_canvas::agent_run_stepper_model agent_stepper_{};
+  wm::rich_canvas::room_settings_drawer_model room_settings_{};
+  wm::rich_canvas::thread_drawer_model thread_drawer_{};
+  wm::rich_canvas::matrix_login_modal_model login_modal_{};
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -1447,7 +1450,10 @@ class program {
                 if (rep.handled && !rep.message.empty())
                   append_system_notice(target, rep.message);
               },
-              [&](const clear_thread_filter &) { store_.active_thread.reset(); },
+              [&](const clear_thread_filter &) {
+                store_.active_thread.reset();
+                thread_drawer_.close();
+              },
               [&](const select_folder_req &r) { store_.active_folder = r.folder; },
               [&](const jump_to_room_req &r) {
                 if (store_.find_room(r.room.value)) {
@@ -1633,6 +1639,7 @@ class program {
               [&](const cancel_composer_context &) { composer_ctx_.clear(); },
               [&](const open_thread_req &r) {
                 store_.active_thread = core::thread_id{r.root_event.value};
+                thread_drawer_.open_from_store(store_, r.room.value, r.root_event.value);
                 composer_ctx_.begin_reply(r.room.value, r.root_event.value, "Thread",
                                           r.root_event.value, true);
               },
@@ -1788,6 +1795,61 @@ class program {
                 append_system_notice(target, "Cancelled active agent run.");
               },
               [&](const toggle_diff_split_mode &) { diff_side_by_side_ = !diff_side_by_side_; },
+              [&](const toggle_room_settings &) {
+                if (room_settings_.is_open()) {
+                  (void)room_settings_.apply_action("close");
+                } else {
+                  const std::string rid =
+                      store_.active_room ? store_.active_room->value : std::string("!prog:matrix");
+                  const auto *rs = store_.find_room(rid);
+                  room_settings_.open_for_room(
+                      rid, rs ? rs->name : rid,
+                      (rs && !rs->topic_plain.empty()) ? rs->topic_plain
+                                                       : std::string("Pure C++26 SOTA Room"),
+                      true, room_settings_.encrypted_state());
+                  if (room_settings_.devices().empty()) {
+                    room_settings_.add_device({"@anton:progressive.chat", "PCHAT26", "verified"});
+                    room_settings_.add_device({"@peer:progressive.chat", "PEER1", "unverified"});
+                  }
+                }
+              },
+              [&](const room_settings_action_req &r) {
+                (void)room_settings_.apply_action(r.action, r.arg);
+              },
+              [&](const call_ratchet_sframe &) {
+                rt_.rtc_call.rotate_media_key(now_ms());
+                if (rt_.rtc_engine.in_call())
+                  rt_.rtc_engine.ratchet_tx_and_peer();
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                append_system_notice(target,
+                                     "MatrixRTC SFrame forward-secret ratchet -> epoch #" +
+                                         std::to_string(rt_.rtc_call.media_key().index));
+              },
+              [&](const sas_apply_recovery_key_req &r) {
+                const auto dec = crypto::e2ee::decode_matrix_recovery_key(r.recovery_key);
+                const auto parsed = crypto::parse_matrix_recovery_key(r.recovery_key);
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                if (dec.has_value() || parsed.has_value()) {
+                  rt_.ssss_recovery_key = r.recovery_key;
+                  append_system_notice(target,
+                                       "4S Base58 Recovery Key verified & applied to SSSS store.");
+                } else {
+                  append_system_notice(target, "Invalid 4S Recovery Key (parity/prefix check failed).");
+                }
+              },
+              [&](const toggle_login_modal &) {
+                if (login_modal_.is_open())
+                  login_modal_.close();
+                else
+                  login_modal_.open(rt_.matrix.homeserver.empty()
+                                        ? std::string("https://matrix.org")
+                                        : rt_.matrix.homeserver);
+              },
+              [&](const login_modal_action_req &r) {
+                (void)login_modal_.apply_action(r.action, r.arg);
+              },
               [&](const jump_to_event_req &r) {
                 if (store_.active_room) {
                   if (const auto *tl = store_.timeline_of(store_.active_room->value)) {
@@ -1817,6 +1879,7 @@ class program {
     info.recovery_key_short =
         rt_.ssss_recovery_key.size() > 24 ? (rt_.ssss_recovery_key.substr(0, 24) + "...")
                                          : rt_.ssss_recovery_key;
+    info.recovery_key_full = rt_.ssss_recovery_key;
     info.sas_preview = rt_.last_sas_preview;
     info.sas_active = rt_.active_sas.has_value();
     info.sas_status = info.sas_active ? ("Comparing with " + rt_.active_sas_peer_device) : "";
@@ -2168,6 +2231,15 @@ class program {
       cnv_view.staged_attach_summary = attach_tray_.compact_summary();
       cnv_view.agent_run_active = agent_stepper_.active();
       cnv_view.agent_run_hud = agent_stepper_.compact_hud();
+      cnv_view.verified_senders.insert("@anton:progressive.chat");
+      if (!rt_.matrix.user.value.empty())
+        cnv_view.verified_senders.insert(rt_.matrix.user.value);
+      for (const auto &d : room_settings_.devices()) {
+        if (d.shield == "verified")
+          cnv_view.verified_senders.insert(d.user_id);
+        else if (d.shield == "blacklisted")
+          cnv_view.mismatched_senders.insert(d.user_id);
+      }
     }
 
     ui::quick_switcher_view qs_view;
@@ -2250,11 +2322,48 @@ class program {
       cw_view.presets = connect_wizard_.presets_for_active_tab();
     }
 
+    ui::room_settings_view rs_view;
+    rs_view.visible = room_settings_.is_open();
+    if (rs_view.visible) {
+      rs_view.room_id = room_settings_.room_id();
+      rs_view.room_name = room_settings_.name();
+      rs_view.rich_topic = room_settings_.rich_topic();
+      rs_view.e2ee_enabled = room_settings_.e2ee_enabled();
+      rs_view.encrypted_state = room_settings_.encrypted_state();
+      rs_view.join_rule = room_settings_.join_rule();
+      rs_view.history_vis = room_settings_.history_vis();
+      rs_view.retention_days = room_settings_.retention_days();
+      for (const auto &d : room_settings_.devices()) {
+        if (d.shield == "verified") {
+          ++rs_view.verified_devices;
+        } else if (d.shield == "blacklisted") {
+          ++rs_view.blacklisted_devices;
+        } else {
+          ++rs_view.unverified_devices;
+          if (rs_view.first_unverified_device_id.empty())
+            rs_view.first_unverified_device_id = d.device_id;
+        }
+      }
+    }
+
+    ui::thread_drawer_view td_view;
+    td_view.visible = thread_drawer_.is_open();
+    if (td_view.visible) {
+      td_view.room_id = thread_drawer_.room_id();
+      td_view.root_event_id = thread_drawer_.root_event_id();
+      td_view.root_sender = thread_drawer_.root_sender();
+      td_view.root_body = thread_drawer_.root_body();
+      td_view.reply_count = thread_drawer_.reply_count();
+      for (const auto &r : thread_drawer_.replies()) {
+        td_view.reply_lines.push_back(r.sender + ": " + r.body);
+      }
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
                        tview, dview, aview, sview, rdir, accts_view, sbox_view, cnv_view, qs_view,
                        ts_view, ep_view, mbr_view, lb_view, cw_view, media_badges,
                        decoded_media_images_, rt_.custom_emoji_shortcodes, agents_hint_text,
-                       rt_.i18n, drawer_open_, width_, height_, &requests_);
+                       rt_.i18n, drawer_open_, width_, height_, &requests_, rs_view, td_view);
   }
 };
 

@@ -317,6 +317,20 @@ struct connect_wizard_apply_preset {
 };
 struct agent_run_cancel_req {};
 struct toggle_diff_split_mode {};
+struct toggle_room_settings {};
+struct room_settings_action_req {
+  std::string action;
+  std::string arg;
+};
+struct call_ratchet_sframe {};
+struct sas_apply_recovery_key_req {
+  std::string recovery_key;
+};
+struct toggle_login_modal {};
+struct login_modal_action_req {
+  std::string action;
+  std::string arg;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -360,7 +374,10 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              lightbox_rotate_req, lightbox_step_req, close_media_lightbox_req,
                              toggle_call_grid_req, jump_to_event_req, toggle_connect_wizard,
                              connect_wizard_select_tab, connect_wizard_apply_preset,
-                             agent_run_cancel_req, toggle_diff_split_mode>;
+                             agent_run_cancel_req, toggle_diff_split_mode,
+                             toggle_room_settings, room_settings_action_req,
+                             call_ratchet_sframe, sas_apply_recovery_key_req,
+                             toggle_login_modal, login_modal_action_req>;
 
 class request_queue {
  public:

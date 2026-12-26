@@ -3755,6 +3755,9 @@ class thread_drawer_model {
   [[nodiscard]] bool is_open() const noexcept { return open_; }
   [[nodiscard]] const std::string &room_id() const noexcept { return room_id_; }
   [[nodiscard]] const std::string &root_event_id() const noexcept { return root_event_id_; }
+  [[nodiscard]] const std::string &root_sender() const noexcept { return root_sender_; }
+  [[nodiscard]] const std::string &root_body() const noexcept { return root_body_; }
+  [[nodiscard]] const std::vector<thread_reply_item> &replies() const noexcept { return replies_; }
   [[nodiscard]] std::size_t reply_count() const noexcept { return replies_.size(); }
   [[nodiscard]] std::uint32_t unread_count() const noexcept { return unread_count_; }
   [[nodiscard]] std::uint32_t highlight_count() const noexcept { return highlight_count_; }
@@ -3925,10 +3928,17 @@ class room_settings_drawer_model {
   }
 
   [[nodiscard]] bool is_open() const noexcept { return open_; }
+  [[nodiscard]] const std::string &room_id() const noexcept { return room_id_; }
+  [[nodiscard]] const std::string &name() const noexcept { return name_; }
+  [[nodiscard]] const std::string &rich_topic() const noexcept { return rich_topic_; }
+  [[nodiscard]] bool e2ee_enabled() const noexcept { return e2ee_enabled_; }
   [[nodiscard]] bool encrypted_state() const noexcept { return encrypted_state_; }
   [[nodiscard]] const std::string &join_rule() const noexcept { return join_rule_; }
   [[nodiscard]] const std::string &history_vis() const noexcept { return history_vis_; }
   [[nodiscard]] std::uint32_t retention_days() const noexcept { return retention_days_; }
+  [[nodiscard]] const std::vector<room_settings_device> &devices() const noexcept {
+    return devices_;
+  }
 
   [[nodiscard]] std::string serialize_json() const {
     std::size_t ver = 0, unver = 0, blk = 0;
