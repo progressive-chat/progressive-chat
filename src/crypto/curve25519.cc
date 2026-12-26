@@ -485,4 +485,470 @@ struct ed25519_keypair {
   return constant_time_equal(check, sig.subspan<0, 32>());
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 159: Pure C++26 FIPS 203 ML-KEM-768 (Kyber-768) & X25519+ML-KEM-768
+//                Hybrid Post-Quantum Key Encapsulation (X-Wing Style, 0% Rust)
+// ---------------------------------------------------------------------------
+
+inline constexpr std::size_t kMlkem768EkBytes = 1184u;
+inline constexpr std::size_t kMlkem768DkBytes = 2400u;
+inline constexpr std::size_t kMlkem768CtBytes = 1088u;
+inline constexpr std::size_t kMlkem768SsBytes = 32u;
+
+struct mlkem768_keypair {
+  std::array<std::uint8_t, kMlkem768EkBytes> ek{};
+  std::array<std::uint8_t, kMlkem768DkBytes> dk{};
+};
+
+struct mlkem768_encaps_result {
+  key32 shared_secret{};
+  std::array<std::uint8_t, kMlkem768CtBytes> ciphertext{};
+};
+
+namespace pq_detail {
+
+inline constexpr std::int32_t kQ = 3329;
+inline constexpr std::size_t kK = 3u;
+using poly = std::array<std::uint16_t, 256u>;
+
+[[nodiscard]] consteval std::uint8_t bitrev7(std::uint8_t x) noexcept {
+  std::uint8_t r = 0;
+  for (int i = 0; i < 7; ++i)
+    r = static_cast<std::uint8_t>((r << 1) | ((x >> i) & 1u));
+  return r;
+}
+
+[[nodiscard]] consteval std::uint16_t pow_mod_q(std::uint32_t base, std::uint32_t exp) noexcept {
+  std::uint32_t res = 1u;
+  base %= 3329u;
+  while (exp > 0u) {
+    if (exp & 1u)
+      res = (res * base) % 3329u;
+    base = (base * base) % 3329u;
+    exp >>= 1u;
+  }
+  return static_cast<std::uint16_t>(res);
+}
+
+[[nodiscard]] consteval std::array<std::uint16_t, 128u> build_zetas() noexcept {
+  std::array<std::uint16_t, 128u> out{};
+  for (std::size_t i = 0; i < 128u; ++i)
+    out[i] = pow_mod_q(17u, bitrev7(static_cast<std::uint8_t>(i)));
+  return out;
+}
+
+[[nodiscard]] consteval std::array<std::uint16_t, 128u> build_gammas() noexcept {
+  std::array<std::uint16_t, 128u> out{};
+  for (std::size_t i = 0; i < 128u; ++i)
+    out[i] = pow_mod_q(17u, 2u * bitrev7(static_cast<std::uint8_t>(i)) + 1u);
+  return out;
+}
+
+inline constexpr auto kZetas = build_zetas();
+inline constexpr auto kGammas = build_gammas();
+
+[[nodiscard]] inline std::uint16_t mod_q(std::int32_t x) noexcept {
+  const std::int32_t r = x % kQ;
+  return static_cast<std::uint16_t>(r < 0 ? r + kQ : r);
+}
+
+[[nodiscard]] inline poly ntt(poly a) noexcept {
+  std::size_t i = 1u;
+  for (std::size_t len = 128u; len >= 2u; len >>= 1u) {
+    for (std::size_t start = 0; start < 256u; start += 2u * len) {
+      const std::int32_t z = kZetas[i++];
+      for (std::size_t j = start; j < start + len; ++j) {
+        const std::int32_t t = (z * static_cast<std::int32_t>(a[j + len])) % kQ;
+        a[j + len] = mod_q(static_cast<std::int32_t>(a[j]) - t);
+        a[j] = mod_q(static_cast<std::int32_t>(a[j]) + t);
+      }
+    }
+  }
+  return a;
+}
+
+[[nodiscard]] inline poly intt(poly a) noexcept {
+  std::size_t i = 127u;
+  for (std::size_t len = 2u; len <= 128u; len <<= 1u) {
+    for (std::size_t start = 0; start < 256u; start += 2u * len) {
+      const std::int32_t z = kZetas[i--];
+      for (std::size_t j = start; j < start + len; ++j) {
+        const std::int32_t t = a[j];
+        a[j] = mod_q(t + static_cast<std::int32_t>(a[j + len]));
+        a[j + len] = mod_q(z * (static_cast<std::int32_t>(a[j + len]) - t));
+      }
+    }
+  }
+  for (auto &c : a)
+    c = static_cast<std::uint16_t>((static_cast<std::uint32_t>(c) * 3303u) % 3329u);
+  return a;
+}
+
+[[nodiscard]] inline poly mul_ntt(const poly &a, const poly &b) noexcept {
+  poly c{};
+  for (std::size_t i = 0; i < 128u; ++i) {
+    const std::int32_t g = kGammas[i];
+    const std::int32_t a0 = a[2u * i];
+    const std::int32_t a1 = a[2u * i + 1u];
+    const std::int32_t b0 = b[2u * i];
+    const std::int32_t b1 = b[2u * i + 1u];
+    c[2u * i] = mod_q(a0 * b0 + ((a1 * b1) % kQ) * g);
+    c[2u * i + 1u] = mod_q(a0 * b1 + a1 * b0);
+  }
+  return c;
+}
+
+[[nodiscard]] inline std::uint16_t compress_d(std::uint16_t x, std::uint32_t d) noexcept {
+  const std::uint32_t num = (static_cast<std::uint32_t>(x) << d) + 1664u;
+  return static_cast<std::uint16_t>((num / 3329u) & ((1u << d) - 1u));
+}
+
+[[nodiscard]] inline std::uint16_t decompress_d(std::uint16_t y, std::uint32_t d) noexcept {
+  const std::uint32_t num = static_cast<std::uint32_t>(y) * 3329u + (1u << (d - 1u));
+  return static_cast<std::uint16_t>(num >> d);
+}
+
+inline void byte_encode(const poly &f, std::uint32_t d, std::uint8_t *dst) noexcept {
+  const std::size_t nbytes = 32u * d;
+  std::fill_n(dst, nbytes, std::uint8_t{0});
+  for (std::size_t i = 0; i < 256u; ++i) {
+    for (std::uint32_t b = 0; b < d; ++b) {
+      if ((f[i] >> b) & 1u) {
+        const std::size_t idx = i * d + b;
+        dst[idx / 8u] = static_cast<std::uint8_t>(dst[idx / 8u] | (1u << (idx % 8u)));
+      }
+    }
+  }
+}
+
+[[nodiscard]] inline poly byte_decode(const std::uint8_t *src, std::uint32_t d) noexcept {
+  poly f{};
+  const std::uint16_t m = (d == 12u) ? 3329u : static_cast<std::uint16_t>(1u << d);
+  for (std::size_t i = 0; i < 256u; ++i) {
+    std::uint16_t v = 0;
+    for (std::uint32_t b = 0; b < d; ++b) {
+      const std::size_t idx = i * d + b;
+      v = static_cast<std::uint16_t>(v | (((src[idx / 8u] >> (idx % 8u)) & 1u) << b));
+    }
+    f[i] = static_cast<std::uint16_t>(v % m);
+  }
+  return f;
+}
+
+[[nodiscard]] inline poly sample_ntt(std::span<const std::uint8_t, 32> rho, std::uint8_t j,
+                                     std::uint8_t i) {
+  std::array<std::uint8_t, 34u> seed{};
+  std::copy(rho.begin(), rho.end(), seed.begin());
+  seed[32] = j;
+  seed[33] = i;
+  const auto stream = shake128(seed, 1008u);
+  poly a{};
+  std::size_t cnt = 0;
+  std::size_t p = 0;
+  while (cnt < 256u && p + 2u < stream.size()) {
+    const std::uint16_t d1 =
+        static_cast<std::uint16_t>(stream[p] | ((stream[p + 1u] & 0x0Fu) << 8));
+    const std::uint16_t d2 =
+        static_cast<std::uint16_t>((stream[p + 1u] >> 4) | (static_cast<std::uint16_t>(stream[p + 2u]) << 4));
+    p += 3u;
+    if (d1 < 3329u)
+      a[cnt++] = d1;
+    if (d2 < 3329u && cnt < 256u)
+      a[cnt++] = d2;
+  }
+  return a;
+}
+
+[[nodiscard]] inline poly sample_cbd2(std::span<const std::uint8_t, 32> sigma, std::uint8_t nonce) {
+  std::array<std::uint8_t, 33u> in{};
+  std::copy(sigma.begin(), sigma.end(), in.begin());
+  in[32] = nonce;
+  const auto buf = shake256(in, 128u);
+  poly f{};
+  for (std::size_t i = 0; i < 256u; ++i) {
+    const std::uint8_t nib = static_cast<std::uint8_t>(buf[i / 2u] >> (4u * (i & 1u)));
+    const std::int32_t x = (nib & 1u) + ((nib >> 1) & 1u);
+    const std::int32_t y = ((nib >> 2) & 1u) + ((nib >> 3) & 1u);
+    f[i] = mod_q(x - y);
+  }
+  return f;
+}
+
+inline void kpke_encrypt(std::span<const std::uint8_t, kMlkem768EkBytes> ek,
+                         std::span<const std::uint8_t, 32> m,
+                         std::span<const std::uint8_t, 32> r,
+                         std::array<std::uint8_t, kMlkem768CtBytes> &ct_out) {
+  std::array<poly, kK> t{};
+  for (std::size_t i = 0; i < kK; ++i)
+    t[i] = byte_decode(ek.data() + i * 384u, 12u);
+  std::array<std::uint8_t, 32u> rho{};
+  std::copy_n(ek.data() + 1152u, 32u, rho.begin());
+
+  std::array<std::array<poly, kK>, kK> a_mat{};
+  for (std::size_t i = 0; i < kK; ++i)
+    for (std::size_t j = 0; j < kK; ++j)
+      a_mat[i][j] = sample_ntt(rho, static_cast<std::uint8_t>(j), static_cast<std::uint8_t>(i));
+
+  std::array<poly, kK> y{};
+  std::array<poly, kK> e1{};
+  for (std::size_t i = 0; i < kK; ++i) {
+    y[i] = ntt(sample_cbd2(r, static_cast<std::uint8_t>(i)));
+    e1[i] = sample_cbd2(r, static_cast<std::uint8_t>(kK + i));
+  }
+  const poly e2 = sample_cbd2(r, static_cast<std::uint8_t>(2u * kK));
+
+  for (std::size_t i = 0; i < kK; ++i) {
+    poly acc{};
+    for (std::size_t j = 0; j < kK; ++j) {
+      const poly prod = mul_ntt(a_mat[j][i], y[j]);
+      for (std::size_t c = 0; c < 256u; ++c)
+        acc[c] = mod_q(static_cast<std::int32_t>(acc[c]) + static_cast<std::int32_t>(prod[c]));
+    }
+    const poly inv = intt(acc);
+    poly u_comp{};
+    for (std::size_t c = 0; c < 256u; ++c) {
+      const std::uint16_t u =
+          mod_q(static_cast<std::int32_t>(inv[c]) + static_cast<std::int32_t>(e1[i][c]));
+      u_comp[c] = compress_d(u, 10u);
+    }
+    byte_encode(u_comp, 10u, ct_out.data() + i * 320u);
+  }
+
+  const poly m_bits = byte_decode(m.data(), 1u);
+  poly vacc{};
+  for (std::size_t j = 0; j < kK; ++j) {
+    const poly prod = mul_ntt(t[j], y[j]);
+    for (std::size_t c = 0; c < 256u; ++c)
+      vacc[c] = mod_q(static_cast<std::int32_t>(vacc[c]) + static_cast<std::int32_t>(prod[c]));
+  }
+  const poly vinv = intt(vacc);
+  poly v_comp{};
+  for (std::size_t c = 0; c < 256u; ++c) {
+    const std::uint16_t mu = decompress_d(m_bits[c], 1u);
+    const std::uint16_t v =
+        mod_q(static_cast<std::int32_t>(vinv[c]) + static_cast<std::int32_t>(e2[c]) +
+              static_cast<std::int32_t>(mu));
+    v_comp[c] = compress_d(v, 4u);
+  }
+  byte_encode(v_comp, 4u, ct_out.data() + 960u);
+}
+
+[[nodiscard]] inline key32 kpke_decrypt(std::span<const std::uint8_t, 1152> dk_pke,
+                                        std::span<const std::uint8_t, kMlkem768CtBytes> ct) {
+  std::array<poly, kK> u{};
+  std::array<poly, kK> s{};
+  for (std::size_t i = 0; i < kK; ++i) {
+    const poly uc = byte_decode(ct.data() + i * 320u, 10u);
+    for (std::size_t c = 0; c < 256u; ++c)
+      u[i][c] = decompress_d(uc[c], 10u);
+    s[i] = byte_decode(dk_pke.data() + i * 384u, 12u);
+  }
+  const poly vc = byte_decode(ct.data() + 960u, 4u);
+  poly acc{};
+  for (std::size_t i = 0; i < kK; ++i) {
+    const poly prod = mul_ntt(s[i], ntt(u[i]));
+    for (std::size_t c = 0; c < 256u; ++c)
+      acc[c] = mod_q(static_cast<std::int32_t>(acc[c]) + static_cast<std::int32_t>(prod[c]));
+  }
+  const poly inv = intt(acc);
+  poly w{};
+  for (std::size_t c = 0; c < 256u; ++c) {
+    const std::uint16_t v = decompress_d(vc[c], 4u);
+    w[c] = compress_d(mod_q(static_cast<std::int32_t>(v) - static_cast<std::int32_t>(inv[c])), 1u);
+  }
+  key32 m{};
+  byte_encode(w, 1u, m.data());
+  return m;
+}
+
+}  // namespace pq_detail
+
+// FIPS 203 Section 7.2 Encapsulation Key Modulus Check (every 12-bit coeff must be < 3329).
+[[nodiscard]] inline bool mlkem768_validate_ek(
+    std::span<const std::uint8_t, kMlkem768EkBytes> ek) noexcept {
+  for (std::size_t p = 0; p < 1152u; p += 3u) {
+    const std::uint16_t c0 = static_cast<std::uint16_t>(ek[p] | ((ek[p + 1u] & 0x0Fu) << 8));
+    const std::uint16_t c1 =
+        static_cast<std::uint16_t>((ek[p + 1u] >> 4) | (static_cast<std::uint16_t>(ek[p + 2u]) << 4));
+    if (c0 >= 3329u || c1 >= 3329u)
+      return false;
+  }
+  return true;
+}
+
+// FIPS 203 Algorithm 16: ML-KEM-768 KeyGen_internal(d, z).
+[[nodiscard]] inline mlkem768_keypair mlkem768_keygen_deterministic(
+    std::span<const std::uint8_t, 32> d, std::span<const std::uint8_t, 32> z) {
+  std::array<std::uint8_t, 33u> d_k{};
+  std::copy(d.begin(), d.end(), d_k.begin());
+  d_k[32] = 3u;  // FIPS 203 domain separator k = 3
+  const auto g = sha3_512(d_k);
+  std::array<std::uint8_t, 32u> rho{};
+  std::array<std::uint8_t, 32u> sigma{};
+  std::copy_n(g.begin(), 32u, rho.begin());
+  std::copy_n(g.begin() + 32, 32u, sigma.begin());
+
+  std::array<std::array<pq_detail::poly, 3u>, 3u> a_mat{};
+  for (std::size_t i = 0; i < 3u; ++i)
+    for (std::size_t j = 0; j < 3u; ++j)
+      a_mat[i][j] = pq_detail::sample_ntt(rho, static_cast<std::uint8_t>(j),
+                                          static_cast<std::uint8_t>(i));
+
+  std::array<pq_detail::poly, 3u> s{};
+  std::array<pq_detail::poly, 3u> e{};
+  for (std::size_t i = 0; i < 3u; ++i) {
+    s[i] = pq_detail::ntt(pq_detail::sample_cbd2(sigma, static_cast<std::uint8_t>(i)));
+    e[i] = pq_detail::ntt(pq_detail::sample_cbd2(sigma, static_cast<std::uint8_t>(3u + i)));
+  }
+
+  mlkem768_keypair kp;
+  for (std::size_t i = 0; i < 3u; ++i) {
+    pq_detail::poly t = e[i];
+    for (std::size_t j = 0; j < 3u; ++j) {
+      const auto prod = pq_detail::mul_ntt(a_mat[i][j], s[j]);
+      for (std::size_t c = 0; c < 256u; ++c)
+        t[c] = pq_detail::mod_q(static_cast<std::int32_t>(t[c]) + static_cast<std::int32_t>(prod[c]));
+    }
+    pq_detail::byte_encode(t, 12u, kp.ek.data() + i * 384u);
+    pq_detail::byte_encode(s[i], 12u, kp.dk.data() + i * 384u);
+  }
+  std::copy(rho.begin(), rho.end(), kp.ek.data() + 1152u);
+  std::copy(kp.ek.begin(), kp.ek.end(), kp.dk.data() + 1152u);
+  const auto h_ek = sha3_256(kp.ek);
+  std::copy(h_ek.begin(), h_ek.end(), kp.dk.data() + 2336u);
+  std::copy(z.begin(), z.end(), kp.dk.data() + 2368u);
+  return kp;
+}
+
+// FIPS 203 Algorithm 17: ML-KEM-768 Encaps_internal(ek, m).
+[[nodiscard]] inline std::optional<mlkem768_encaps_result> mlkem768_encaps_deterministic(
+    std::span<const std::uint8_t, kMlkem768EkBytes> ek, std::span<const std::uint8_t, 32> m) {
+  if (!mlkem768_validate_ek(ek))
+    return std::nullopt;
+  const auto h_ek = sha3_256(ek);
+  std::array<std::uint8_t, 64u> mh{};
+  std::copy(m.begin(), m.end(), mh.begin());
+  std::copy(h_ek.begin(), h_ek.end(), mh.begin() + 32);
+  const auto kr = sha3_512(mh);
+
+  mlkem768_encaps_result out;
+  std::copy_n(kr.begin(), 32u, out.shared_secret.begin());
+  std::array<std::uint8_t, 32u> r{};
+  std::copy_n(kr.begin() + 32, 32u, r.begin());
+  pq_detail::kpke_encrypt(ek, m, r, out.ciphertext);
+  return out;
+}
+
+// FIPS 203 Algorithm 18: ML-KEM-768 Decaps_internal(dk, c) with constant-time implicit rejection.
+[[nodiscard]] inline key32 mlkem768_decaps(
+    std::span<const std::uint8_t, kMlkem768DkBytes> dk,
+    std::span<const std::uint8_t, kMlkem768CtBytes> ct) {
+  const auto dk_pke = dk.subspan<0, 1152>();
+  const auto ek = dk.subspan<1152, kMlkem768EkBytes>();
+  const auto h = dk.subspan<2336, 32>();
+  const auto z = dk.subspan<2368, 32>();
+
+  const key32 m_p = pq_detail::kpke_decrypt(dk_pke, ct);
+  std::array<std::uint8_t, 64u> mh{};
+  std::copy(m_p.begin(), m_p.end(), mh.begin());
+  std::copy(h.begin(), h.end(), mh.begin() + 32);
+  const auto kr = sha3_512(mh);
+
+  key32 k_p{};
+  std::array<std::uint8_t, 32u> r_p{};
+  std::copy_n(kr.begin(), 32u, k_p.begin());
+  std::copy_n(kr.begin() + 32, 32u, r_p.begin());
+
+  byte_vec zc;
+  zc.reserve(32u + kMlkem768CtBytes);
+  zc.insert(zc.end(), z.begin(), z.end());
+  zc.insert(zc.end(), ct.begin(), ct.end());
+  const auto k_bar = shake256(zc, 32u);
+
+  std::array<std::uint8_t, kMlkem768CtBytes> c_p{};
+  pq_detail::kpke_encrypt(ek, m_p, r_p, c_p);
+
+  const bool eq = constant_time_equal(ct, c_p);
+  const std::uint8_t mask = eq ? 0xFFu : 0x00u;
+  key32 out{};
+  for (std::size_t i = 0; i < 32u; ++i)
+    out[i] = static_cast<std::uint8_t>((k_p[i] & mask) | (k_bar[i] & static_cast<std::uint8_t>(~mask)));
+  return out;
+}
+
+// X-Wing Style Hybrid Post-Quantum KEM: X25519 + FIPS 203 ML-KEM-768 Combiner.
+struct pq_hybrid_keypair {
+  mlkem768_keypair mlkem{};
+  x25519_keypair x25519{};
+};
+
+struct pq_hybrid_encaps_result {
+  key32 shared_secret{};
+  std::array<std::uint8_t, kMlkem768CtBytes> mlkem_ct{};
+  key32 x25519_ct{};
+};
+
+[[nodiscard]] inline key32 combine_pq_hybrid_ss(std::span<const std::uint8_t, 32> ss_pq,
+                                                std::span<const std::uint8_t, 32> ss_x25519,
+                                                std::span<const std::uint8_t, 32> x25519_ct,
+                                                std::span<const std::uint8_t, 32> x25519_pk) {
+  static constexpr std::array<std::uint8_t, 6> kXWingLabel = {0x5cu, 0x2eu, 0x2fu, 0x2fu, 0x5eu, 0x5cu};
+  byte_vec buf;
+  buf.reserve(6u + 128u);
+  buf.insert(buf.end(), kXWingLabel.begin(), kXWingLabel.end());
+  buf.insert(buf.end(), ss_pq.begin(), ss_pq.end());
+  buf.insert(buf.end(), ss_x25519.begin(), ss_x25519.end());
+  buf.insert(buf.end(), x25519_ct.begin(), x25519_ct.end());
+  buf.insert(buf.end(), x25519_pk.begin(), x25519_pk.end());
+  return sha3_256(buf);
+}
+
+[[nodiscard]] inline pq_hybrid_keypair pq_hybrid_keygen(std::span<const std::uint8_t, 32> seed) {
+  const auto expanded = shake256(seed, 96u);
+  std::array<std::uint8_t, 32u> d{};
+  std::array<std::uint8_t, 32u> z{};
+  std::array<std::uint8_t, 32u> xsk{};
+  std::copy_n(expanded.begin(), 32u, d.begin());
+  std::copy_n(expanded.begin() + 32, 32u, z.begin());
+  std::copy_n(expanded.begin() + 64, 32u, xsk.begin());
+  pq_hybrid_keypair kp;
+  kp.mlkem = mlkem768_keygen_deterministic(d, z);
+  kp.x25519.secret = xsk;
+  kp.x25519.public_key = x25519_public_from_secret(kp.x25519.secret);
+  return kp;
+}
+
+[[nodiscard]] inline std::optional<pq_hybrid_encaps_result> pq_hybrid_encaps(
+    std::span<const std::uint8_t, kMlkem768EkBytes> mlkem_ek,
+    std::span<const std::uint8_t, 32> x25519_pk, std::span<const std::uint8_t, 32> eph_seed) {
+  const auto expanded = shake256(eph_seed, 64u);
+  std::array<std::uint8_t, 32u> m{};
+  std::array<std::uint8_t, 32u> eph_xsk{};
+  std::copy_n(expanded.begin(), 32u, m.begin());
+  std::copy_n(expanded.begin() + 32, 32u, eph_xsk.begin());
+
+  const auto pq = mlkem768_encaps_deterministic(mlkem_ek, m);
+  if (!pq)
+    return std::nullopt;
+  const auto ss_x = x25519_ecdh(eph_xsk, x25519_pk);
+  if (!ss_x)
+    return std::nullopt;
+
+  pq_hybrid_encaps_result out;
+  out.mlkem_ct = pq->ciphertext;
+  out.x25519_ct = x25519_public_from_secret(eph_xsk);
+  out.shared_secret = combine_pq_hybrid_ss(pq->shared_secret, *ss_x, out.x25519_ct, x25519_pk);
+  return out;
+}
+
+[[nodiscard]] inline std::optional<key32> pq_hybrid_decaps(
+    const pq_hybrid_keypair &kp, std::span<const std::uint8_t, kMlkem768CtBytes> mlkem_ct,
+    std::span<const std::uint8_t, 32> x25519_ct) {
+  const key32 ss_pq = mlkem768_decaps(kp.mlkem.dk, mlkem_ct);
+  const auto ss_x = x25519_ecdh(kp.x25519.secret, x25519_ct);
+  if (!ss_x)
+    return std::nullopt;
+  return combine_pq_hybrid_ss(ss_pq, *ss_x, x25519_ct, kp.x25519.public_key);
+}
+
 }  // namespace pchat::crypto
