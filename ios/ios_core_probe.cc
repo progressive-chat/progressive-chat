@@ -203,6 +203,7 @@ struct ios_engine {
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string e2ee_auto_json_cache;
+  std::string sota_pipeline_json_cache;
   std::string room_roster_json_cache;
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
@@ -3387,6 +3388,12 @@ const char *pchat_ios_e2ee_auto_status_json(void) {
   auto &e = eng();
   e.e2ee_auto_json_cache = e.e2ee_auto.serialize_json();
   return e.e2ee_auto_json_cache.c_str();
+}
+
+const char *pchat_ios_sota_pipeline_json(void) {
+  auto &e = eng();
+  e.sota_pipeline_json_cache = e.rt.serialize_sota_pipeline_json();
+  return e.sota_pipeline_json_cache.c_str();
 }
 
 }  // extern "C"

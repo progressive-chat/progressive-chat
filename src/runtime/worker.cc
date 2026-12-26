@@ -4873,6 +4873,10 @@ struct runtime_state {
   std::string last_release_gate_v14_verdict = "PENDING";
   std::size_t last_release_gate_v15_passed = 0;
   std::string last_release_gate_v15_verdict = "PENDING";
+  proto::matrix::e2ee_auto_manager e2ee_auto{};
+  proto::matrix::local_echo_reconciler echo_reconciler{};
+  store::wal::disk_room_index_store disk_index{};
+  proto::matrix::media::disk_authenticated_media_cache disk_media_cache{};
   std::uint64_t chaos_federation_runs = 0;
   proto::matrix::media::dedup_blob_store media_dedup{};
   std::uint64_t packets_dissected = 0;
@@ -7836,6 +7840,72 @@ struct runtime_state {
     return md;
   }
 
+  // ============================================================================
+  // M249-M250: Live SOTA Matrix Sync Pipeline Integration (`ingest_sync_sota`
+  //            uniting `e2ee_auto_manager`, `local_echo_reconciler`,
+  //            `disk_room_index_store` & `disk_authenticated_media_cache`)
+  // ============================================================================
+
+  struct sota_sync_result {
+    proto::matrix::sync_outcome sync{};
+    std::size_t device_list_updates = 0;
+    std::size_t echoes_reconciled = 0;
+    std::size_t disk_events_persisted = 0;
+  };
+
+  sota_sync_result ingest_sync_sota(core::chat_store &chat, const core::account_id &account,
+                                    std::string_view self_user_id, std::string_view raw_sync_json) {
+    sota_sync_result out;
+    out.device_list_updates = e2ee_auto.on_sync_device_lists(raw_sync_json);
+    out.sync = proto::matrix::ingest_sync_response(
+        chat, account, self_user_id, raw_sync_json, &sync_stats, &megolm,
+        e2ee_account ? &*e2ee_account : nullptr);
+    out.echoes_reconciled = echo_reconciler.reconcile_sync_json(raw_sync_json, chat);
+
+    if (disk_index.is_open() && out.sync.ok) {
+      if (!out.sync.next_batch.empty())
+        disk_index.set_sync_tokens(out.sync.next_batch, {});
+      for (const auto &r : chat.rooms) {
+        const std::string pb = proto::matrix::extract_room_prev_batch(raw_sync_json, r.id.value);
+        if (!pb.empty())
+          disk_index.set_room_prev_batch(r.id.value, pb, false);
+        if (const auto *tl = chat.timeline_of(r.id.value)) {
+          for (const auto &ev : *tl) {
+            if (!ev.id.empty() && !ev.id.value.starts_with("~local_")) {
+              if (disk_index.append_room_event(ev))
+                ++out.disk_events_persisted;
+            }
+          }
+        }
+      }
+      (void)disk_index.save_index();
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::string serialize_sota_pipeline_json() const {
+    core::json::object root;
+    root.insert_or_assign("e2ee_tracked_devices",
+                          core::json::value(static_cast<std::int64_t>(e2ee_auto.tracked_device_count())));
+    root.insert_or_assign("e2ee_dirty_users",
+                          core::json::value(static_cast<std::int64_t>(e2ee_auto.dirty_user_count())));
+    root.insert_or_assign("e2ee_utd_pending",
+                          core::json::value(static_cast<std::int64_t>(e2ee_auto.utd_pending_count())));
+    root.insert_or_assign("e2ee_rotations_total",
+                          core::json::value(static_cast<std::int64_t>(e2ee_auto.rotations_total())));
+    root.insert_or_assign("echo_pending",
+                          core::json::value(static_cast<std::int64_t>(echo_reconciler.pending_count())));
+    root.insert_or_assign("echo_reconciled",
+                          core::json::value(static_cast<std::int64_t>(echo_reconciler.reconciled_total())));
+    root.insert_or_assign("disk_index_open", core::json::value(disk_index.is_open()));
+    root.insert_or_assign("disk_index_rooms",
+                          core::json::value(static_cast<std::int64_t>(disk_index.room_count())));
+    root.insert_or_assign("disk_media_open", core::json::value(disk_media_cache.is_open()));
+    root.insert_or_assign("disk_media_entries",
+                          core::json::value(static_cast<std::int64_t>(disk_media_cache.entry_count())));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
   [[nodiscard]] std::string serialize_ipc_status_json() const {
     core::json::object root;
     root.insert_or_assign("transport",
@@ -9722,6 +9792,18 @@ struct runtime_state {
     root.insert_or_assign("sota_matrix_e2ee_auto", core::json::value(true));
     root.insert_or_assign("sota_matrix_disk_index", core::json::value(true));
     root.insert_or_assign("sota_matrix_auth_media_lru", core::json::value(true));
+    root.insert_or_assign("e2ee_auto_tracked_devices",
+                          core::json::value(static_cast<std::int64_t>(e2ee_auto.tracked_device_count())));
+    root.insert_or_assign("e2ee_auto_utd_pending",
+                          core::json::value(static_cast<std::int64_t>(e2ee_auto.utd_pending_count())));
+    root.insert_or_assign("echo_pending",
+                          core::json::value(static_cast<std::int64_t>(echo_reconciler.pending_count())));
+    root.insert_or_assign("echo_reconciled",
+                          core::json::value(static_cast<std::int64_t>(echo_reconciler.reconciled_total())));
+    root.insert_or_assign("disk_index_rooms",
+                          core::json::value(static_cast<std::int64_t>(disk_index.room_count())));
+    root.insert_or_assign("disk_media_entries",
+                          core::json::value(static_cast<std::int64_t>(disk_media_cache.entry_count())));
     root.insert_or_assign("chaos_federation_runs",
                           core::json::value(static_cast<std::int64_t>(chaos_federation_runs)));
     root.insert_or_assign(
@@ -20088,6 +20170,69 @@ struct command_reply {
                       std::to_string(r.pq_dr_replays_blocked) + ")" +
                       " crdt_zk=" + (r.crdt_gossip_converged ? "OK" : "FAIL") +
                       " bridge_loops_blocked=" + std::to_string(r.bridge_loops_blocked)};
+  }
+
+  if (cmd == "sota-sync-status") {
+    return {true, rt.serialize_sota_pipeline_json()};
+  }
+
+  if (cmd == "disk-store") {
+    if (!args.empty() && args[0] == "open") {
+      if (args.size() < 3)
+        return {true, "Usage: /disk-store open <rel_dir> <passphrase>"};
+      const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+      if (!resolved)
+        return {true, "Disk store path escapes workspace sandbox."};
+      const bool ok = rt.disk_index.open(*resolved, args[2]);
+      return {true, ok ? ("Disk Room Index opened: " + rt.disk_index.serialize_json())
+                       : "Failed to open Disk Room Index."};
+    }
+    if (!args.empty() && args[0] == "save") {
+      const bool ok = rt.disk_index.save_index();
+      return {true, ok ? ("Disk Room Index saved: " + rt.disk_index.serialize_json())
+                       : "Disk Room Index not open."};
+    }
+    return {true, "Disk Room Index (M243): " + rt.disk_index.serialize_json()};
+  }
+
+  if (cmd == "media-cache") {
+    if (!args.empty() && args[0] == "open") {
+      if (args.size() < 2)
+        return {true, "Usage: /media-cache open <rel_dir> [max_kb]"};
+      const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+      if (!resolved)
+        return {true, "Media cache path escapes workspace sandbox."};
+      std::uint64_t max_bytes = 64u * 1024u * 1024u;
+      if (args.size() >= 3) {
+        std::uint64_t kb = 0;
+        const auto r = std::from_chars(args[2].data(), args[2].data() + args[2].size(), kb);
+        if (r.ec == std::errc{} && kb > 0u)
+          max_bytes = kb * 1024u;
+      }
+      const bool ok = rt.disk_media_cache.open(*resolved, max_bytes);
+      return {true, ok ? ("Disk Media Cache opened: " + rt.disk_media_cache.serialize_json())
+                       : "Failed to open Disk Media Cache."};
+    }
+    return {true, "Disk Authenticated Media Cache (M245): " + rt.disk_media_cache.serialize_json()};
+  }
+
+  if (cmd == "echo") {
+    if (!args.empty() && args[0] == "send" && args.size() >= 2) {
+      std::string text;
+      for (std::size_t i = 1u; i < args.size(); ++i) {
+        if (i > 1u)
+          text += " ";
+        text += args[i];
+      }
+      const std::string self_u = rt.matrix.user.empty() ? std::string("@me:local") : rt.matrix.user.value;
+      const auto e = rt.echo_reconciler.enqueue_echo(room.value, self_u, text, 1735200000000, chat);
+      if (rt.disk_index.is_open())
+        (void)rt.disk_index.outbox().enqueue(e.txn_id, room.value, text, 1735200000000);
+      return {true, "Local echo queued: id=" + e.local_event_id + " txn=" + e.txn_id};
+    }
+    return {true, "Local-Echo Reconciler: pending=" +
+                      std::to_string(rt.echo_reconciler.pending_count()) +
+                      " reconciled=" + std::to_string(rt.echo_reconciler.reconciled_total())};
   }
 
   if (cmd == "release-manifest") {

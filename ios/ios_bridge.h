@@ -237,6 +237,7 @@ const char *pchat_ios_ecosystem_v3_ipc(const char *jsonrpc_req, const char *toke
 const char *pchat_ios_thread_drawer_json(void);
 const char *pchat_ios_open_thread(const char *room_id, const char *root_event_id);
 const char *pchat_ios_e2ee_auto_status_json(void);
+const char *pchat_ios_sota_pipeline_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
