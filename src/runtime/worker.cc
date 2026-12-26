@@ -7282,6 +7282,15 @@ struct runtime_state {
     root.insert_or_assign(
         "msc_total_implemented",
         core::json::value(static_cast<std::int64_t>(proto::matrix::total_implemented_msc_count())));
+    root.insert_or_assign(
+        "ircv3_specs_implemented",
+        core::json::value(static_cast<std::int64_t>(proto::irc::kImplementedIrcV3Specs.size())));
+    root.insert_or_assign(
+        "irc_bouncer_networks",
+        core::json::value(static_cast<std::int64_t>(irc_sess.bouncer_networks().size())));
+    root.insert_or_assign(
+        "irc_monitored_online",
+        core::json::value(static_cast<std::int64_t>(irc_sess.monitored_online().size())));
     root.insert_or_assign("release_gate_v3_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_v3_passed)));
     root.insert_or_assign("release_gate_v3_total", core::json::value(static_cast<std::int64_t>(20)));
@@ -13229,15 +13238,130 @@ struct command_reply {
       return {true, "Sent IRCv3 PRIVMSG to " + args[1]};
     }
     if (sub == "history" && args.size() >= 2) {
-      const std::uint32_t limit = args.size() >= 3 ? parse_port_or(args[2], 50) : 50u;
-      const std::string wire =
-          proto::irc::ircv3_session::build_chathistory_latest(args[1], limit);
+      std::string wire;
+      std::string summary;
+      if (args[1] == "targets" && args.size() >= 4) {
+        const std::uint32_t limit = args.size() >= 5 ? parse_port_or(args[4], 50) : 50u;
+        wire = proto::irc::ircv3_session::build_chathistory_targets(args[2], args[3], limit);
+        summary = "CHATHISTORY TARGETS " + args[2] + " " + args[3];
+      } else if (args.size() >= 4 && (args[2] == "before" || args[2] == "after" ||
+                                      args[2] == "around")) {
+        const std::uint32_t limit = args.size() >= 5 ? parse_port_or(args[4], 50) : 50u;
+        if (args[2] == "before")
+          wire = proto::irc::ircv3_session::build_chathistory_before(args[1], args[3], limit);
+        else if (args[2] == "after")
+          wire = proto::irc::ircv3_session::build_chathistory_after(args[1], args[3], limit);
+        else
+          wire = proto::irc::ircv3_session::build_chathistory_around(args[1], args[3], limit);
+        summary = "CHATHISTORY " + args[2] + " " + args[1] + " " + args[3];
+      } else if (args.size() >= 5 && args[2] == "between") {
+        const std::uint32_t limit = args.size() >= 6 ? parse_port_or(args[5], 50) : 50u;
+        wire =
+            proto::irc::ircv3_session::build_chathistory_between(args[1], args[3], args[4], limit);
+        summary = "CHATHISTORY BETWEEN " + args[1] + " " + args[3] + ".." + args[4];
+      } else {
+        const std::uint32_t limit = args.size() >= 3 ? parse_port_or(args[2], 50) : 50u;
+        wire = proto::irc::ircv3_session::build_chathistory_latest(args[1], limit);
+        summary = "CHATHISTORY LATEST " + args[1] + " (" + std::to_string(limit) + ")";
+      }
       if (worker.irc_live_connected()) {
         worker.enqueue(cmd_irc_raw_send{room, wire});
-        return {true, "Requested IRCv3 CHATHISTORY LATEST " + args[1] + " (" +
-                          std::to_string(limit) + ")"};
+        return {true, "Requested IRCv3 " + summary};
       }
       return {true, "Built IRCv3 request: " + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "networks") {
+      const std::string op = args.size() >= 2 ? args[1] : "list";
+      if (op == "add" && args.size() >= 4) {
+        const std::uint16_t port = args.size() >= 5 ? parse_port_or(args[4], 6697) : 6697;
+        const std::string nick = args.size() >= 6 ? args[5] : std::string{};
+        const std::string wire =
+            proto::irc::ircv3_session::build_soju_add_network(args[2], args[3], port, nick, true);
+        if (worker.irc_live_connected())
+          worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "Soju bouncer ADDNETWORK: " + wire.substr(0, wire.size() - 2)};
+      }
+      if (op == "del" && args.size() >= 3) {
+        const std::string wire = proto::irc::ircv3_session::build_soju_del_network(args[2]);
+        if (worker.irc_live_connected())
+          worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "Soju bouncer DELNETWORK: " + wire.substr(0, wire.size() - 2)};
+      }
+      const std::string wire = proto::irc::ircv3_session::build_soju_list_networks();
+      if (worker.irc_live_connected())
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+      return {true, "Soju bouncer networks=" + std::to_string(rt.irc_sess.bouncer_networks().size()) +
+                        " | wire=" + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "monitor") {
+      const std::string op = args.size() >= 2 ? args[1] : "status";
+      if ((op == "add" || op == "del") && args.size() >= 3) {
+        std::vector<std::string> nicks(args.begin() + 2, args.end());
+        const std::string wire = (op == "add")
+                                     ? proto::irc::ircv3_session::build_monitor_add(nicks)
+                                     : proto::irc::ircv3_session::build_monitor_remove(nicks);
+        if (worker.irc_live_connected())
+          worker.enqueue(cmd_irc_raw_send{room, wire});
+        return {true, "IRCv3 MONITOR: " + wire.substr(0, wire.size() - 2)};
+      }
+      const std::string wire = (op == "list") ? proto::irc::ircv3_session::build_monitor_list()
+                                              : proto::irc::ircv3_session::build_monitor_status();
+      if (worker.irc_live_connected())
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+      return {true, "IRCv3 MONITOR online=" + std::to_string(rt.irc_sess.monitored_online().size()) +
+                        " offline=" + std::to_string(rt.irc_sess.monitored_offline().size()) +
+                        " | wire=" + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "scram") {
+      const std::string user = args.size() >= 2 ? args[1] : "anton";
+      const std::string pass = args.size() >= 3 ? args[2] : "progressive-scram-26";
+      proto::irc::scram_sha256_client cli;
+      proto::irc::scram_sha256_server_sim srv(pass, "c2FsdF9wY2hhdF8yNg==", 4096, "srv77");
+      const std::string c1 = cli.start(user, pass, "cli77");
+      const auto s1 = srv.handle_client_first(c1);
+      if (!s1)
+        return {true, "SASL SCRAM-SHA-256 error: " + s1.error()};
+      const auto c2 = cli.process_server_first(*s1);
+      if (!c2)
+        return {true, "SASL SCRAM-SHA-256 error: " + c2.error()};
+      const auto s2 = srv.handle_client_final(*c2);
+      if (!s2)
+        return {true, "SASL SCRAM-SHA-256 server reject: " + s2.error()};
+      const bool ok = cli.verify_server_final(*s2);
+      return {true, "SASL SCRAM-SHA-256 (RFC 7677) user=" + user +
+                        " mutual_auth=" + (ok ? "VERIFIED" : "FAILED") +
+                        " server_sig=" + cli.expected_server_signature_b64().substr(0, 12) + "..."};
+    }
+    if (sub == "redact" && args.size() >= 3) {
+      std::string reason;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          reason.push_back(' ');
+        reason += args[i];
+      }
+      const std::string wire = proto::irc::ircv3_session::build_redact(args[1], args[2], reason);
+      if (worker.irc_live_connected())
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+      return {true, "IRCv3 REDACT: " + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "edit" && args.size() >= 4) {
+      std::string text;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          text.push_back(' ');
+        text += args[i];
+      }
+      const std::string wire = proto::irc::ircv3_session::build_edit(args[1], args[2], text);
+      if (worker.irc_live_connected())
+        worker.enqueue(cmd_irc_raw_send{room, wire});
+      return {true, "IRCv3 +draft/edit: " + wire.substr(0, wire.size() - 2)};
+    }
+    if (sub == "parity") {
+      if (args.size() >= 2 && args[1] == "json")
+        return {true, proto::irc::serialize_ircv3_parity_json(&rt.irc_sess)};
+      return {true, "IRCv3 Deep Parity (M147+M148): " +
+                        std::to_string(proto::irc::kImplementedIrcV3Specs.size()) +
+                        " specs implemented (incl. SCRAM-SHA-256, Soju, MONITOR, REDACT, CHATHISTORY)"};
     }
     if (sub == "typing" && args.size() >= 2) {
       const bool active = args.size() < 3 || (args[2] != "off" && args[2] != "done");
