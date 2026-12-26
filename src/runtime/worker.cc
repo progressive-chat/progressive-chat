@@ -9003,9 +9003,9 @@ struct runtime_state {
       (void)acct.generate_one_time_keys(1u);
       const auto b = proto::matrix::encrypt_dehydrated_device_pickle("DH18", acct, dk);
       const auto rec_a = proto::matrix::decrypt_dehydrated_device_pickle(b, dk);
-      auto aid = crypto::e2ee::mls_identity::generate("@a:local");
-      auto bid = crypto::e2ee::mls_identity::generate("@b:local");
-      auto ag = crypto::e2ee::mls_group::create("!m18:local", aid);
+      auto aid = crypto::mls::mls_identity::generate("@a:local");
+      auto bid = crypto::mls::mls_identity::generate("@b:local");
+      auto ag = crypto::mls::mls_group::create("!m18:local", aid);
       const bool added = ag.stage_add(bid.make_key_package());
       const auto cm = ag.commit();
       const bool ok = rec_a.has_value() && rec_a->one_time_keys.size() == 1u && added && cm.ok &&

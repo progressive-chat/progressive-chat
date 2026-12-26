@@ -12006,7 +12006,7 @@ struct dehydrated_catchup_result {
 // MSC4244 MLS-Matrix Wire Builders & Parsers (KeyPackage, Welcome, Commit, Application).
 [[nodiscard]] inline net::http_request build_mls_key_package_upload_request(
     std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
-    std::string_view device_id, const crypto::e2ee::mls_key_package &kp) {
+    std::string_view device_id, const crypto::mls::mls_key_package &kp) {
   std::string base(homeserver_base);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
@@ -12028,7 +12028,7 @@ struct dehydrated_catchup_result {
   return req;
 }
 
-[[nodiscard]] inline std::optional<crypto::e2ee::mls_key_package> parse_mls_key_package_json(
+[[nodiscard]] inline std::optional<crypto::mls::mls_key_package> parse_mls_key_package_json(
     std::string_view raw_json) {
   auto doc = json::parse(raw_json);
   if (!doc || !doc->is_object())
@@ -12041,7 +12041,7 @@ struct dehydrated_catchup_result {
       sig->size() != 64u) {
     return std::nullopt;
   }
-  crypto::e2ee::mls_key_package kp;
+  crypto::mls::mls_key_package kp;
   kp.credential_id = std::string(doc->string_at("credential_id", ""));
   std::copy_n(ik->begin(), 32, kp.init_key_pub.begin());
   std::copy_n(ek->begin(), 32, kp.encryption_key_pub.begin());
@@ -12055,7 +12055,7 @@ struct dehydrated_catchup_result {
 [[nodiscard]] inline net::http_request build_mls_welcome_to_device_request(
     std::string_view homeserver_base, std::string_view access_token, std::string_view txn_id,
     std::string_view target_user, std::string_view target_device,
-    const crypto::e2ee::mls_welcome_package &w) {
+    const crypto::mls::mls_welcome_package &w) {
   json::object payload;
   payload.insert_or_assign("confirmation_tag", json::value(w.confirmation_tag_hex));
   payload.insert_or_assign("encrypted_joiner",
@@ -12075,7 +12075,7 @@ struct dehydrated_catchup_result {
                                       target_device, payload);
 }
 
-[[nodiscard]] inline std::optional<crypto::e2ee::mls_welcome_package> parse_mls_welcome_json(
+[[nodiscard]] inline std::optional<crypto::mls::mls_welcome_package> parse_mls_welcome_json(
     const json::value &obj) {
   if (!obj.is_object())
     return std::nullopt;
@@ -12088,7 +12088,7 @@ struct dehydrated_catchup_result {
       gc->size() != 32u || th->size() != 32u) {
     return std::nullopt;
   }
-  crypto::e2ee::mls_welcome_package w;
+  crypto::mls::mls_welcome_package w;
   w.group_id = std::string(obj.string_at("group_id", ""));
   w.epoch = static_cast<std::uint64_t>(std::max<std::int64_t>(0, obj.int_at("epoch", 0)));
   w.target_credential = std::string(obj.string_at("target_credential", ""));
@@ -12103,7 +12103,7 @@ struct dehydrated_catchup_result {
 
 [[nodiscard]] inline net::http_request build_mls_commit_event_request(
     std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
-    std::string_view txn_id, const crypto::e2ee::mls_commit_result &c) {
+    std::string_view txn_id, const crypto::mls::mls_commit_result &c) {
   std::string base(homeserver_base);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
@@ -12124,7 +12124,7 @@ struct dehydrated_catchup_result {
 
 [[nodiscard]] inline net::http_request build_mls_application_event_request(
     std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
-    std::string_view txn_id, const crypto::e2ee::mls_ciphertext &ct) {
+    std::string_view txn_id, const crypto::mls::mls_ciphertext &ct) {
   std::string base(homeserver_base);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
@@ -12146,7 +12146,7 @@ struct dehydrated_catchup_result {
   return req;
 }
 
-[[nodiscard]] inline std::optional<crypto::e2ee::mls_ciphertext> parse_mls_application_json(
+[[nodiscard]] inline std::optional<crypto::mls::mls_ciphertext> parse_mls_application_json(
     std::string_view raw_json) {
   auto doc = json::parse(raw_json);
   if (!doc || !doc->is_object())
@@ -12156,7 +12156,7 @@ struct dehydrated_catchup_result {
   const auto sg = crypto::base64_decode(doc->string_at("signature", ""));
   if (!bd || !mc || !sg || mc->size() != 32u || sg->size() != 64u)
     return std::nullopt;
-  crypto::e2ee::mls_ciphertext ct;
+  crypto::mls::mls_ciphertext ct;
   ct.group_id = std::string(doc->string_at("group_id", ""));
   ct.epoch = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("epoch", 0)));
   ct.sender_leaf =
@@ -12171,11 +12171,11 @@ struct dehydrated_catchup_result {
 
 class mls_matrix_wire_manager {
  public:
-  void register_group(std::string room_id, crypto::e2ee::mls_group grp) {
+  void register_group(std::string room_id, crypto::mls::mls_group grp) {
     groups_.insert_or_assign(std::move(room_id), std::move(grp));
   }
 
-  [[nodiscard]] crypto::e2ee::mls_group *group_of(std::string_view room_id) noexcept {
+  [[nodiscard]] crypto::mls::mls_group *group_of(std::string_view room_id) noexcept {
     auto it = groups_.find(room_id);
     return it == groups_.end() ? nullptr : &it->second;
   }
@@ -12212,7 +12212,7 @@ class mls_matrix_wire_manager {
   }
 
  private:
-  std::map<std::string, crypto::e2ee::mls_group, std::less<>> groups_;
+  std::map<std::string, crypto::mls::mls_group, std::less<>> groups_;
   std::uint64_t dehydrated_rehydrations_ = 0u;
   std::uint64_t dehydrated_keys_recovered_ = 0u;
   std::uint64_t mls_messages_tx_ = 0u;

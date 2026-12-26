@@ -262,9 +262,9 @@ extern "C++" int main() {
 
   // 2. M270: MSC4244 MLS-Matrix Group E2EE Wire Engine over REAL TCP (3 Members -> Kick Eve -> Epoch 2)!
   {
-    auto alice_id = crypto::e2ee::mls_identity::generate("@alice:loop");
-    auto bob_id = crypto::e2ee::mls_identity::generate("@bob:loop");
-    auto eve_id = crypto::e2ee::mls_identity::generate("@eve:loop");
+    auto alice_id = crypto::mls::mls_identity::generate("@alice:loop");
+    auto bob_id = crypto::mls::mls_identity::generate("@bob:loop");
+    auto eve_id = crypto::mls::mls_identity::generate("@eve:loop");
     const auto bob_kp = bob_id.make_key_package();
     const auto eve_kp = eve_id.make_key_package();
 
@@ -281,7 +281,7 @@ extern "C++" int main() {
     PCHAT_EXPECT(parsed_bob_kp.has_value() && parsed_eve_kp.has_value());
 
     // Alice creates MLS group `!mls:loop`, stages Bob + Eve, commits Epoch 1!
-    auto alice_grp = crypto::e2ee::mls_group::create("!mls:loop", alice_id);
+    auto alice_grp = crypto::mls::mls_group::create("!mls:loop", alice_id);
     PCHAT_EXPECT(alice_grp.stage_add(*parsed_bob_kp) && alice_grp.stage_add(*parsed_eve_kp));
     const auto c1 = alice_grp.commit();
     PCHAT_EXPECT(c1.ok && c1.new_epoch == 1u && c1.welcomes.size() == 2u);
@@ -305,8 +305,8 @@ extern "C++" int main() {
         *we_doc->find("messages")->find("@eve:loop")->find("EDEV"));
     PCHAT_EXPECT(wb.has_value() && we.has_value());
 
-    auto bob_grp = crypto::e2ee::mls_group::join_from_welcome(*wb, bob_id, alice_grp.tree());
-    auto eve_grp = crypto::e2ee::mls_group::join_from_welcome(*we, eve_id, alice_grp.tree());
+    auto bob_grp = crypto::mls::mls_group::join_from_welcome(*wb, bob_id, alice_grp.tree());
+    auto eve_grp = crypto::mls::mls_group::join_from_welcome(*we, eve_id, alice_grp.tree());
     PCHAT_EXPECT(bob_grp.has_value() && eve_grp.has_value());
 
     // Epoch 1 Application Message over wire: BOTH Bob & Eve decrypt cleanly!
@@ -336,7 +336,7 @@ extern "C++" int main() {
     const auto wb2 = proto::matrix::parse_mls_welcome_json(
         *wb2_doc->find("messages")->find("@bob:loop")->find("BDEV"));
     PCHAT_EXPECT(wb2.has_value());
-    auto bob_grp2 = crypto::e2ee::mls_group::join_from_welcome(*wb2, bob_id, alice_grp.tree());
+    auto bob_grp2 = crypto::mls::mls_group::join_from_welcome(*wb2, bob_id, alice_grp.tree());
     PCHAT_EXPECT(bob_grp2.has_value() && bob_grp2->epoch() == 2u);
 
     // Epoch 2 Post-Kick Secret: Bob decrypts cleanly, kicked Eve is CRYPTOGRAPHICALLY LOCKED OUT!
