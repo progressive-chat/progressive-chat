@@ -1780,7 +1780,7 @@ class shadow_review_session {
     return out;
   }
 
-  [[nodiscard]] review_commit_result commit_accepted(workspace_snapshot_store *snapshots = nullptr) {
+  [[nodiscard]] review_commit_result commit_accepted(snapshot_manager *snapshots = nullptr) {
     review_commit_result res;
     if (!active_) {
       res.error = "no active shadow review session";

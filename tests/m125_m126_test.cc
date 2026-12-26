@@ -149,7 +149,7 @@ extern "C++" int main() {
     PCHAT_EXPECT(rev.format_unified_diff().find("Hunk #1 [ACCEPTED]") != std::string::npos &&
                  rev.format_unified_diff().find("Hunk #2 [REJECTED]") != std::string::npos);
 
-    agent::workspace::workspace_snapshot_store snaps;
+    agent::workspace::snapshot_manager snaps;
     const auto cres = rev.commit_accepted(&snaps);
     PCHAT_EXPECT(cres.ok && cres.files_updated == 1u && cres.hunks_applied == 1u &&
                  cres.hunks_skipped == 1u && !cres.snapshot_id.empty());
