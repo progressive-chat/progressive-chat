@@ -11163,4 +11163,169 @@ class local_echo_reconciler {
   std::map<std::string, local_echo_entry, std::less<>> pending_;
 };
 
+// ============================================================================
+// M251: Live Multi-Step Matrix SAS 7-Emoji To-Device Verification Orchestrator
+//       (`m.key.verification.request -> ready -> start -> accept -> key ->
+//        mac -> done` driving real `/sendToDevice` HTTP requests & promoting
+//        verified devices in `e2ee_auto_manager`)
+// ============================================================================
+
+class sas_to_device_orchestrator {
+ public:
+  void configure(std::string homeserver_base, std::string access_token, std::string local_user,
+                 std::string local_device, std::string local_ed25519_b64) {
+    homeserver_ = std::move(homeserver_base);
+    access_token_ = std::move(access_token);
+    local_user_ = std::move(local_user);
+    local_device_ = std::move(local_device);
+    local_ed25519_ = std::move(local_ed25519_b64);
+  }
+
+  // Step 1 (Initiator): build `m.key.verification.request`.
+  [[nodiscard]] net::http_request build_request_event(std::string txn_id, std::string peer_user,
+                                                      std::string peer_device) {
+    txn_id_ = std::move(txn_id);
+    peer_user_ = std::move(peer_user);
+    peer_device_ = std::move(peer_device);
+    json::array methods;
+    methods.emplace_back("m.sas.v1");
+    json::object payload;
+    payload.insert_or_assign("from_device", json::value(local_device_));
+    payload.insert_or_assign("methods", json::value(std::move(methods)));
+    payload.insert_or_assign("timestamp", json::value(static_cast<std::int64_t>(1735200000000)));
+    payload.insert_or_assign("transaction_id", json::value(txn_id_));
+    return build_send_to_device_request(homeserver_, access_token_, "m.key.verification.request",
+                                        "sas_req_" + txn_id_, peer_user_, peer_device_, payload);
+  }
+
+  // Step 2 (Responder): on `m.key.verification.request`, emit `m.key.verification.ready`.
+  [[nodiscard]] net::http_request build_ready_event(std::string txn_id, std::string peer_user,
+                                                    std::string peer_device) {
+    txn_id_ = std::move(txn_id);
+    peer_user_ = std::move(peer_user);
+    peer_device_ = std::move(peer_device);
+    json::array methods;
+    methods.emplace_back("m.sas.v1");
+    json::object payload;
+    payload.insert_or_assign("from_device", json::value(local_device_));
+    payload.insert_or_assign("methods", json::value(std::move(methods)));
+    payload.insert_or_assign("transaction_id", json::value(txn_id_));
+    return build_send_to_device_request(homeserver_, access_token_, "m.key.verification.ready",
+                                        "sas_rdy_" + txn_id_, peer_user_, peer_device_, payload);
+  }
+
+  // Step 3 (Initiator): start `m.sas.v1` and build `m.key.verification.start`.
+  [[nodiscard]] net::http_request build_start_event() {
+    const std::string start_canon =
+        sas_.start_as_initiator(txn_id_, local_user_, local_device_, peer_user_, peer_device_);
+    auto parsed = json::parse(start_canon);
+    json::object payload = (parsed && parsed->is_object()) ? *parsed->as_object() : json::object{};
+    return build_send_to_device_request(homeserver_, access_token_, "m.key.verification.start",
+                                        "sas_sta_" + txn_id_, peer_user_, peer_device_, payload);
+  }
+
+  // Step 4 (Responder): accept start canonical JSON and build `m.key.verification.accept`.
+  [[nodiscard]] net::http_request handle_start_and_build_accept(
+      std::string_view start_canonical_json) {
+    const std::string commit = sas_.accept_as_responder(
+        txn_id_, local_user_, local_device_, peer_user_, peer_device_,
+        std::string(start_canonical_json));
+    json::array sas_methods;
+    sas_methods.emplace_back("decimal");
+    sas_methods.emplace_back("emoji");
+    json::object payload;
+    payload.insert_or_assign("commitment", json::value(commit));
+    payload.insert_or_assign("hash", json::value("sha256"));
+    payload.insert_or_assign("key_agreement_protocol", json::value("curve25519-hkdf-sha256"));
+    payload.insert_or_assign("message_authentication_code", json::value("hkdf-hmac-sha256.v2"));
+    payload.insert_or_assign("method", json::value("m.sas.v1"));
+    payload.insert_or_assign("short_authentication_string", json::value(std::move(sas_methods)));
+    payload.insert_or_assign("transaction_id", json::value(txn_id_));
+    return build_send_to_device_request(homeserver_, access_token_, "m.key.verification.accept",
+                                        "sas_acc_" + txn_id_, peer_user_, peer_device_, payload);
+  }
+
+  // Step 5A (Initiator): on `m.key.verification.accept`, emit `m.key.verification.key`.
+  [[nodiscard]] std::optional<net::http_request> handle_accept_and_build_key(
+      std::string_view commitment_b64) {
+    const auto pub = sas_.on_accept(std::string(commitment_b64));
+    if (!pub)
+      return std::nullopt;
+    json::object payload;
+    payload.insert_or_assign("key", json::value(*pub));
+    payload.insert_or_assign("transaction_id", json::value(txn_id_));
+    return build_send_to_device_request(homeserver_, access_token_, "m.key.verification.key",
+                                        "sas_key_" + txn_id_, peer_user_, peer_device_, payload);
+  }
+
+  // Step 5B (Both): receive peer ephemeral key -> derive 7 SAS emojis + 3 decimals; responder sends key back.
+  [[nodiscard]] std::optional<net::http_request> handle_peer_key(std::string_view peer_pub_b64,
+                                                                 bool emit_own_key) {
+    const auto own_pub = sas_.on_peer_key(peer_pub_b64);
+    if (!own_pub)
+      return std::nullopt;
+    if (!emit_own_key)
+      return std::nullopt;
+    json::object payload;
+    payload.insert_or_assign("key", json::value(*own_pub));
+    payload.insert_or_assign("transaction_id", json::value(txn_id_));
+    return build_send_to_device_request(homeserver_, access_token_, "m.key.verification.key",
+                                        "sas_key_" + txn_id_, peer_user_, peer_device_, payload);
+  }
+
+  // Step 6A (Both after user confirms 7 emojis match): emit `m.key.verification.mac`.
+  [[nodiscard]] std::optional<net::http_request> build_mac_event() const {
+    const auto mp = sas_.compute_local_mac(local_ed25519_);
+    if (!mp)
+      return std::nullopt;
+    json::object mac_map;
+    mac_map.insert_or_assign("ed25519:" + local_device_, json::value(mp->device_key_mac));
+    json::object payload;
+    payload.insert_or_assign("keys", json::value(mp->keys_mac));
+    payload.insert_or_assign("mac", json::value(std::move(mac_map)));
+    payload.insert_or_assign("transaction_id", json::value(txn_id_));
+    return build_send_to_device_request(homeserver_, access_token_, "m.key.verification.mac",
+                                        "sas_mac_" + txn_id_, peer_user_, peer_device_, payload);
+  }
+
+  // Step 6B: verify peer MAC, emit `m.key.verification.done`, and mark device trusted in `e2ee_auto_manager`.
+  [[nodiscard]] std::optional<net::http_request> verify_peer_mac_and_done(
+      std::string_view peer_ed25519_b64, std::string_view peer_device_mac,
+      std::string_view peer_keys_mac, e2ee_auto_manager *auto_mgr = nullptr) {
+    const crypto::e2ee::sas_mac_pair mp{std::string(peer_device_mac), std::string(peer_keys_mac)};
+    if (!sas_.verify_peer_mac(peer_ed25519_b64, mp))
+      return std::nullopt;
+    if (auto_mgr)
+      (void)auto_mgr->verify_device(peer_user_, peer_device_);
+    json::object payload;
+    payload.insert_or_assign("transaction_id", json::value(txn_id_));
+    return build_send_to_device_request(homeserver_, access_token_, "m.key.verification.done",
+                                        "sas_done_" + txn_id_, peer_user_, peer_device_, payload);
+  }
+
+  [[nodiscard]] const crypto::e2ee::sas_verification_session &session() const noexcept {
+    return sas_;
+  }
+  [[nodiscard]] std::string format_emojis_csv() const {
+    std::string out;
+    for (std::size_t i = 0; i < 7u; ++i) {
+      if (i > 0u)
+        out += ",";
+      out += std::string(sas_.sas().emojis[i].name);
+    }
+    return out;
+  }
+
+ private:
+  std::string homeserver_;
+  std::string access_token_;
+  std::string local_user_;
+  std::string local_device_;
+  std::string local_ed25519_;
+  std::string txn_id_;
+  std::string peer_user_;
+  std::string peer_device_;
+  crypto::e2ee::sas_verification_session sas_{};
+};
+
 }  // namespace pchat::proto::matrix

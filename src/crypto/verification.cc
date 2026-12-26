@@ -443,6 +443,93 @@ struct ssss_encrypted_secret {
   return out;
 }
 
+// Official Matrix 4S Recovery Key Base58 Codec:
+// [0x8B, 0x01][32B raw key][1B XOR parity] -> Base58 grouped in 4-char blocks (`EsT...`).
+[[nodiscard]] inline std::string encode_matrix_recovery_key(
+    std::span<const std::uint8_t, 32> raw_key) {
+  static constexpr std::string_view kB58 =
+      "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  std::array<std::uint8_t, 35> buf{};
+  buf[0] = 0x8Bu;
+  buf[1] = 0x01u;
+  std::copy(raw_key.begin(), raw_key.end(), buf.begin() + 2);
+  std::uint8_t parity = 0u;
+  for (std::size_t i = 0; i < 34u; ++i)
+    parity ^= buf[i];
+  buf[34] = parity;
+
+  std::vector<std::uint8_t> digits(1, 0u);
+  for (std::uint8_t b : buf) {
+    int carry = static_cast<int>(b);
+    for (auto &d : digits) {
+      carry += static_cast<int>(d) << 8;
+      d = static_cast<std::uint8_t>(carry % 58);
+      carry /= 58;
+    }
+    while (carry > 0) {
+      digits.push_back(static_cast<std::uint8_t>(carry % 58));
+      carry /= 58;
+    }
+  }
+  std::string raw_b58;
+  for (std::size_t i = 0; i < buf.size() && buf[i] == 0u; ++i)
+    raw_b58.push_back('1');
+  for (auto it = digits.rbegin(); it != digits.rend(); ++it)
+    raw_b58.push_back(kB58[*it]);
+
+  std::string grouped;
+  for (std::size_t i = 0; i < raw_b58.size(); ++i) {
+    if (i > 0u && (i % 4u) == 0u)
+      grouped.push_back(' ');
+    grouped.push_back(raw_b58[i]);
+  }
+  return grouped;
+}
+
+[[nodiscard]] inline std::optional<key32> decode_matrix_recovery_key(
+    std::string_view formatted_key) {
+  static constexpr std::string_view kB58 =
+      "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  std::vector<std::uint8_t> bytes(1, 0u);
+  std::size_t leading_ones = 0;
+  bool seen_non_one = false;
+  for (char c : formatted_key) {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+      continue;
+    const std::size_t pos = kB58.find(c);
+    if (pos == std::string_view::npos)
+      return std::nullopt;
+    if (!seen_non_one && c == '1') {
+      ++leading_ones;
+      continue;
+    }
+    seen_non_one = true;
+    int carry = static_cast<int>(pos);
+    for (auto &b : bytes) {
+      carry += static_cast<int>(b) * 58;
+      b = static_cast<std::uint8_t>(carry & 0xFF);
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push_back(static_cast<std::uint8_t>(carry & 0xFF));
+      carry >>= 8;
+    }
+  }
+  std::vector<std::uint8_t> out(leading_ones, 0u);
+  for (auto it = bytes.rbegin(); it != bytes.rend(); ++it)
+    out.push_back(*it);
+  if (out.size() != 35u || out[0] != 0x8Bu || out[1] != 0x01u)
+    return std::nullopt;
+  std::uint8_t parity = 0u;
+  for (std::size_t i = 0; i < 34u; ++i)
+    parity ^= out[i];
+  if (parity != out[34])
+    return std::nullopt;
+  key32 k{};
+  std::copy_n(out.begin() + 2, 32u, k.begin());
+  return k;
+}
+
 // ---------------------------------------------------------------------------
 // Matrix Encrypted Media Attachments (v2: AES-256-CTR + SHA-256)
 // ---------------------------------------------------------------------------
