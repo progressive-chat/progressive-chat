@@ -122,6 +122,8 @@ struct ios_engine {
   std::string playbooks_json_cache;
   std::string workspace_health_json_cache;
   std::string inbox_json_cache;
+  std::string agent_profiles_json_cache;
+  std::string room_templates_json_cache;
 
   void init() {
     if (initialized)
@@ -1898,6 +1900,18 @@ const char *pchat_ios_inbox_json(void) {
   root.insert_or_assign("rooms", core::json::value(std::move(arr)));
   e.inbox_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.inbox_json_cache.c_str();
+}
+
+const char *pchat_ios_agent_profiles_json(void) {
+  auto &e = eng();
+  e.agent_profiles_json_cache = e.rt.agent_profiles.serialize_json();
+  return e.agent_profiles_json_cache.c_str();
+}
+
+const char *pchat_ios_room_templates_json(void) {
+  auto &e = eng();
+  e.room_templates_json_cache = e.rt.room_templates.serialize_json();
+  return e.room_templates_json_cache.c_str();
 }
 
 }  // extern "C"

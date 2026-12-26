@@ -4241,6 +4241,238 @@ struct runtime_state {
   playbook_registry playbooks{};
   std::size_t playbook_depth = 0;
 
+  // Milestone 105: Matrix Room Security Templates (Vault v4 persistent).
+  struct room_template_entry {
+    std::string name;
+    std::string join_rule = "invite";
+    std::string history_visibility = "shared";
+    std::string guest_access = "forbidden";
+    bool encrypted = true;
+    std::uint32_t retention_days = 0;
+  };
+
+  class room_template_registry {
+   public:
+    void upsert(room_template_entry tpl) {
+      if (tpl.name.empty())
+        return;
+      for (auto &ex : items_) {
+        if (ex.name == tpl.name) {
+          ex = std::move(tpl);
+          return;
+        }
+      }
+      items_.push_back(std::move(tpl));
+    }
+
+    bool remove(std::string_view name) {
+      const auto old = items_.size();
+      std::erase_if(items_, [&](const room_template_entry &t) { return t.name == name; });
+      return items_.size() < old;
+    }
+
+    [[nodiscard]] const room_template_entry *find(std::string_view name) const noexcept {
+      for (const auto &t : items_)
+        if (t.name == name)
+          return &t;
+      return nullptr;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+    [[nodiscard]] const std::vector<room_template_entry> &entries() const noexcept {
+      return items_;
+    }
+
+    [[nodiscard]] std::string serialize_json() const {
+      core::json::array arr;
+      for (const auto &t : items_) {
+        core::json::object o;
+        o.insert_or_assign("name", core::json::value(t.name));
+        o.insert_or_assign("join_rule", core::json::value(t.join_rule));
+        o.insert_or_assign("history_visibility", core::json::value(t.history_visibility));
+        o.insert_or_assign("guest_access", core::json::value(t.guest_access));
+        o.insert_or_assign("encrypted", core::json::value(t.encrypted));
+        o.insert_or_assign("retention_days",
+                           core::json::value(static_cast<std::int64_t>(t.retention_days)));
+        arr.emplace_back(std::move(o));
+      }
+      return core::json::dump_canonical(core::json::value(std::move(arr)));
+    }
+
+    std::size_t restore_json(std::string_view raw) {
+      const auto doc = core::json::parse(raw);
+      if (!doc || !doc->is_array())
+        return 0;
+      items_.clear();
+      for (const auto &v : *doc->as_array()) {
+        if (!v.is_object())
+          continue;
+        const std::string_view n = v.string_at("name", "");
+        if (n.empty())
+          continue;
+        room_template_entry t;
+        t.name = std::string(n);
+        t.join_rule = std::string(v.string_at("join_rule", "invite"));
+        t.history_visibility = std::string(v.string_at("history_visibility", "shared"));
+        t.guest_access = std::string(v.string_at("guest_access", "forbidden"));
+        t.encrypted = v.bool_at("encrypted", true);
+        t.retention_days =
+            static_cast<std::uint32_t>(std::clamp<std::int64_t>(v.int_at("retention_days", 0), 0, 36500));
+        items_.push_back(std::move(t));
+      }
+      return items_.size();
+    }
+
+   private:
+    std::vector<room_template_entry> items_;
+  };
+
+  room_template_registry room_templates{};
+
+  // Milestone 105: Matrix Spec 11.12.1.2 Megolm Outbound Key Rotation Policy (Vault v4).
+  struct megolm_rotation_policy {
+    std::uint32_t max_messages = 100;
+    std::uint32_t max_days = 7;
+
+    [[nodiscard]] std::int64_t period_ms() const noexcept {
+      return static_cast<std::int64_t>(max_days) * 86'400'000LL;
+    }
+
+    [[nodiscard]] bool should_rotate(std::uint32_t msg_count, std::int64_t age_ms) const noexcept {
+      return msg_count >= max_messages || age_ms >= period_ms();
+    }
+
+    [[nodiscard]] std::string serialize_json() const {
+      core::json::object o;
+      o.insert_or_assign("max_messages",
+                         core::json::value(static_cast<std::int64_t>(max_messages)));
+      o.insert_or_assign("max_days", core::json::value(static_cast<std::int64_t>(max_days)));
+      o.insert_or_assign("period_ms", core::json::value(period_ms()));
+      return core::json::dump_canonical(core::json::value(std::move(o)));
+    }
+
+    bool restore_json(std::string_view raw) {
+      const auto doc = core::json::parse(raw);
+      if (!doc || !doc->is_object())
+        return false;
+      max_messages = static_cast<std::uint32_t>(
+          std::clamp<std::int64_t>(doc->int_at("max_messages", 100), 1, 10000));
+      max_days = static_cast<std::uint32_t>(
+          std::clamp<std::int64_t>(doc->int_at("max_days", 7), 1, 365));
+      return true;
+    }
+  };
+
+  megolm_rotation_policy megolm_rotation{};
+
+  // Milestone 106: Unified Agent Execution Profiles (Vault v4 persistent).
+  struct agent_exec_profile {
+    std::string name;
+    std::string harness = "Antigravity";
+    std::string mode = "build";
+    std::string routing_json;
+    std::string compaction_json;
+    std::string system_prompt;
+  };
+
+  class agent_profile_registry {
+   public:
+    void upsert(agent_exec_profile p) {
+      if (p.name.empty())
+        return;
+      for (auto &ex : items_) {
+        if (ex.name == p.name) {
+          ex = std::move(p);
+          return;
+        }
+      }
+      items_.push_back(std::move(p));
+    }
+
+    bool remove(std::string_view name) {
+      const auto old = items_.size();
+      std::erase_if(items_, [&](const agent_exec_profile &p) { return p.name == name; });
+      return items_.size() < old;
+    }
+
+    [[nodiscard]] const agent_exec_profile *find(std::string_view name) const noexcept {
+      for (const auto &p : items_)
+        if (p.name == name)
+          return &p;
+      return nullptr;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
+    [[nodiscard]] const std::vector<agent_exec_profile> &entries() const noexcept { return items_; }
+
+    [[nodiscard]] std::string serialize_json() const {
+      core::json::array arr;
+      for (const auto &p : items_) {
+        core::json::object o;
+        o.insert_or_assign("name", core::json::value(p.name));
+        o.insert_or_assign("harness", core::json::value(p.harness));
+        o.insert_or_assign("mode", core::json::value(p.mode));
+        o.insert_or_assign("routing_json", core::json::value(p.routing_json));
+        o.insert_or_assign("compaction_json", core::json::value(p.compaction_json));
+        o.insert_or_assign("system_prompt", core::json::value(p.system_prompt));
+        arr.emplace_back(std::move(o));
+      }
+      return core::json::dump_canonical(core::json::value(std::move(arr)));
+    }
+
+    std::size_t restore_json(std::string_view raw) {
+      const auto doc = core::json::parse(raw);
+      if (!doc || !doc->is_array())
+        return 0;
+      items_.clear();
+      for (const auto &v : *doc->as_array()) {
+        if (!v.is_object())
+          continue;
+        const std::string_view n = v.string_at("name", "");
+        if (n.empty())
+          continue;
+        agent_exec_profile p;
+        p.name = std::string(n);
+        p.harness = std::string(v.string_at("harness", "Antigravity"));
+        p.mode = std::string(v.string_at("mode", "build"));
+        p.routing_json = std::string(v.string_at("routing_json", ""));
+        p.compaction_json = std::string(v.string_at("compaction_json", ""));
+        p.system_prompt = std::string(v.string_at("system_prompt", ""));
+        items_.push_back(std::move(p));
+      }
+      return items_.size();
+    }
+
+   private:
+    std::vector<agent_exec_profile> items_;
+  };
+
+  agent_profile_registry agent_profiles{};
+
+  [[nodiscard]] static std::optional<agent::harness_profile> parse_harness_name(
+      std::string_view raw) noexcept {
+    std::string low(raw);
+    for (char &c : low)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (low == "freehand")
+      return agent::harness_profile::freehand;
+    if (low == "claude" || low == "structured" || low == "claude-style")
+      return agent::harness_profile::structured;
+    if (low == "opencode")
+      return agent::harness_profile::opencode;
+    if (low == "hermes")
+      return agent::harness_profile::hermes;
+    if (low == "antigravity")
+      return agent::harness_profile::antigravity;
+    if (low == "codex")
+      return agent::harness_profile::codex;
+    if (low == "deepseek" || low == "dsh" || low == "deepseek-hardened")
+      return agent::harness_profile::deepseek;
+    if (low == "ultra" || low == "progressive" || low == "progressive-ultra")
+      return agent::harness_profile::progressive_ultra;
+    return std::nullopt;
+  }
+
   // Milestone 100 (Centennial): 8-Pillar Deterministic In-Process Self-Verification Suite.
   struct pillar_check_result {
     std::string name;
@@ -4978,6 +5210,9 @@ struct runtime_state {
     s.compaction_policy_json = compaction_policy.serialize_json();
     s.relay_rules_json = relays.serialize_json();
     s.playbooks_json = playbooks.serialize_json();
+    s.room_templates_json = room_templates.serialize_json();
+    s.megolm_rotation_json = megolm_rotation.serialize_json();
+    s.agent_profiles_json = agent_profiles.serialize_json();
     return s;
   }
 
@@ -5088,6 +5323,12 @@ struct runtime_state {
       (void)relays.restore_json(s.relay_rules_json);
     if (!s.playbooks_json.empty())
       (void)playbooks.restore_json(s.playbooks_json);
+    if (!s.room_templates_json.empty())
+      (void)room_templates.restore_json(s.room_templates_json);
+    if (!s.megolm_rotation_json.empty())
+      (void)megolm_rotation.restore_json(s.megolm_rotation_json);
+    if (!s.agent_profiles_json.empty())
+      (void)agent_profiles.restore_json(s.agent_profiles_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -5410,6 +5651,15 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(inbox_mentions)));
     root.insert_or_assign("auto_relayed_events",
                           core::json::value(static_cast<std::int64_t>(relayed_event_ids.size())));
+    root.insert_or_assign("room_templates",
+                          core::json::value(static_cast<std::int64_t>(room_templates.size())));
+    root.insert_or_assign(
+        "megolm_max_msgs",
+        core::json::value(static_cast<std::int64_t>(megolm_rotation.max_messages)));
+    root.insert_or_assign("megolm_max_days",
+                          core::json::value(static_cast<std::int64_t>(megolm_rotation.max_days)));
+    root.insert_or_assign("agent_profiles",
+                          core::json::value(static_cast<std::int64_t>(agent_profiles.size())));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -5827,7 +6077,7 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /tool-stats [reset|json] | /playbook create|list|show|dry-run|run|delete | /apply-patch <path> <old>|<new> | /workspace-health | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /tool-stats [reset|json] | /playbook create|list|show|dry-run|run|delete | /profile-agent save|use|list|delete | /refactor-preview <old> <new> | /apply-patch <path> <old>|<new> | /workspace-health | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -5838,7 +6088,7 @@ struct command_reply {
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|dispatch|stats|clear | /sync-stats [reset] | /room-backup <path.json> | /room-restore <path.json> | /inbox [account|unread|mentions] | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|dispatch|stats|clear | /sync-stats [reset] | /room-backup <path.json> | /room-restore <path.json> | /room-template save|list|apply|delete | /mod-sweep [dry-run|apply] | /inbox [account|unread|mentions] | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -9618,6 +9868,303 @@ struct command_reply {
                       ", indexed_files=" + std::to_string(h.indexed_files)};
   }
 
+  if (cmd == "room-template") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "save" && args.size() >= 2) {
+      runtime_state::room_template_entry tpl;
+      tpl.name = args[1];
+      if (const auto *rs = chat.find_room(room.value)) {
+        tpl.join_rule = rs->join_rule;
+        tpl.history_visibility = rs->history_visibility;
+        tpl.guest_access = rs->guest_access;
+        tpl.encrypted = (rs->encryption != core::encryption_state::none);
+      }
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        const std::string &kv = args[i];
+        if (kv.starts_with("join="))
+          tpl.join_rule = kv.substr(5);
+        else if (kv.starts_with("vis="))
+          tpl.history_visibility = kv.substr(4);
+        else if (kv.starts_with("guest="))
+          tpl.guest_access = kv.substr(6);
+        else if (kv.starts_with("e2ee="))
+          tpl.encrypted = (kv.substr(5) != "off" && kv.substr(5) != "false" && kv.substr(5) != "0");
+        else if (kv.starts_with("retention=")) {
+          std::uint32_t d = 0;
+          const std::string_view sv(kv.data() + 10, kv.size() - 10);
+          (void)std::from_chars(sv.data(), sv.data() + sv.size(), d);
+          tpl.retention_days = std::min<std::uint32_t>(d, 36500u);
+        }
+      }
+      const std::string summary_tpl = "Saved room template '" + tpl.name + "' (join=" +
+                                      tpl.join_rule + ", vis=" + tpl.history_visibility +
+                                      ", guest=" + tpl.guest_access + ", e2ee=" +
+                                      (tpl.encrypted ? "on" : "off") + ", retention=" +
+                                      std::to_string(tpl.retention_days) + "d).";
+      rt.room_templates.upsert(std::move(tpl));
+      return {true, summary_tpl};
+    }
+    if ((sub == "delete" || sub == "remove") && args.size() >= 2) {
+      return {true, rt.room_templates.remove(args[1])
+                        ? ("Deleted room template '" + args[1] + "'.")
+                        : ("Room template not found: " + args[1])};
+    }
+    if (sub == "apply" && args.size() >= 2) {
+      const auto *tpl = rt.room_templates.find(args[1]);
+      if (!tpl)
+        return {true, "Room template not found: " + args[1]};
+      auto *rs = chat.find_room(room.value);
+      if (!rs)
+        return {true, "Active room not found: " + room.value};
+      rs->join_rule = tpl->join_rule;
+      rs->history_visibility = tpl->history_visibility;
+      rs->guest_access = tpl->guest_access;
+      if (tpl->encrypted && rs->encryption == core::encryption_state::none)
+        rs->encryption = core::encryption_state::unverified;
+      if (!tpl->encrypted)
+        rs->encryption = core::encryption_state::none;
+      std::size_t ops = 0;
+      if (rt.matrix.connected) {
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_join_rule, rt.matrix,
+                                          tpl->join_rule, {}, false, rt.proxy});
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_history_visibility,
+                                          rt.matrix, tpl->history_visibility, {}, false, rt.proxy});
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_guest_access, rt.matrix,
+                                          tpl->guest_access, {}, false, rt.proxy});
+        ops = 3;
+        if (tpl->retention_days > 0) {
+          const std::uint64_t max_ms =
+              static_cast<std::uint64_t>(tpl->retention_days) * 86'400'000ULL;
+          worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::set_room_retention,
+                                            rt.matrix, {}, {}, false, rt.proxy, {},
+                                            {"0", std::to_string(max_ms)}});
+          ++ops;
+        }
+      }
+      return {true, "Applied room template '" + tpl->name + "' to '" + rs->name + "' (join=" +
+                        tpl->join_rule + ", vis=" + tpl->history_visibility + ", guest=" +
+                        tpl->guest_access + ", e2ee=" + (tpl->encrypted ? "on" : "off") +
+                        ", retention=" + std::to_string(tpl->retention_days) + "d, queued_ops=" +
+                        std::to_string(ops) + ")."};
+    }
+    if (rt.room_templates.size() == 0)
+      return {true, "Room Templates: 0 saved. Use /room-template save <name> [join=...] [vis=...] [guest=...] [e2ee=on|off] [retention=days]."};
+    std::string out = "Room Templates (" + std::to_string(rt.room_templates.size()) + "):";
+    for (const auto &t : rt.room_templates.entries())
+      out += " | " + t.name + " (join=" + t.join_rule + ", vis=" + t.history_visibility +
+             ", e2ee=" + (t.encrypted ? "on" : "off") + ", ret=" +
+             std::to_string(t.retention_days) + "d)";
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "mod-sweep") {
+    const bool apply = (!args.empty() && args[0] == "apply");
+    auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "Active room not found for moderation sweep."};
+    std::vector<std::tuple<std::string, std::string, std::string>> hits;
+    const std::size_t scanned = rs->members.size();
+    for (const auto &[uid, _] : rs->members) {
+      const core::policy_rule_entry *hit = proto::matrix::match_policy_rule(chat, "user", uid);
+      if (!hit) {
+        if (const auto col = uid.find(':'); col != std::string::npos && col + 1 < uid.size())
+          hit = proto::matrix::match_policy_rule(chat, "server", uid.substr(col + 1));
+      }
+      if (hit)
+        hits.emplace_back(uid, hit->entity_glob, hit->reason);
+    }
+    if (hits.empty()) {
+      return {true, "Moderation Sweep [" + std::string(apply ? "apply" : "dry-run") +
+                        "]: 0 violations across " + std::to_string(scanned) + " member(s)."};
+    }
+    if (!apply) {
+      std::string out = "Moderation Sweep [dry-run]: " + std::to_string(hits.size()) +
+                        " violation(s) across " + std::to_string(scanned) + " member(s):";
+      for (const auto &[uid, glob, reason] : hits)
+        out += " | " + uid + " (glob=" + glob + ")";
+      return {true, std::move(out)};
+    }
+    std::string out = "Moderation Sweep [apply]: banned " + std::to_string(hits.size()) +
+                      " member(s) (" + std::to_string(scanned) + " scanned):";
+    for (const auto &[uid, glob, reason] : hits) {
+      const std::string ban_r = reason.empty() ? ("Draupnir policy match: " + glob) : reason;
+      rs->banned_users[uid] = ban_r;
+      rs->members.erase(uid);
+      if (rt.matrix.connected) {
+        worker.enqueue(cmd_matrix_room_op{room, matrix_room_op_kind::ban_user, rt.matrix, uid,
+                                          ban_r, false, rt.proxy});
+      }
+      out += " | " + uid + " (" + glob + ")";
+    }
+    rs->member_count = static_cast<std::uint32_t>(rs->members.size());
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "profile-agent") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "save" && args.size() >= 2) {
+      runtime_state::agent_exec_profile p;
+      p.name = args[1];
+      p.harness = std::string(agent::harness_name(rt.agent_cfg.profile));
+      p.mode = std::string(agent::agent_mode_name(rt.agent_cfg.mode));
+      p.routing_json = rt.model_routing.serialize_json();
+      p.compaction_json = rt.compaction_policy.serialize_json();
+      p.system_prompt = rt.custom_system_prompt;
+      const std::string msg = "Saved agent execution profile '" + p.name + "' (harness=" +
+                              p.harness + ", mode=" + p.mode + ", strategy=" +
+                              rt.model_routing.strategy + ").";
+      rt.agent_profiles.upsert(std::move(p));
+      return {true, msg};
+    }
+    if ((sub == "delete" || sub == "remove") && args.size() >= 2) {
+      return {true, rt.agent_profiles.remove(args[1])
+                        ? ("Deleted agent profile '" + args[1] + "'.")
+                        : ("Agent profile not found: " + args[1])};
+    }
+    if (sub == "use" && args.size() >= 2) {
+      const auto *p = rt.agent_profiles.find(args[1]);
+      if (!p)
+        return {true, "Agent profile not found: " + args[1]};
+      if (const auto hp = runtime_state::parse_harness_name(p->harness))
+        rt.agent_cfg.profile = *hp;
+      if (const auto am = agent::parse_agent_mode(p->mode))
+        rt.agent_cfg.mode = *am;
+      if (!p->routing_json.empty())
+        (void)rt.model_routing.restore_json(p->routing_json);
+      if (!p->compaction_json.empty())
+        (void)rt.compaction_policy.restore_json(p->compaction_json);
+      rt.custom_system_prompt = p->system_prompt;
+      rt.ensure_cordis_defaults();
+      return {true, "Activated agent profile '" + p->name + "' (harness=" +
+                        std::string(agent::harness_name(rt.agent_cfg.profile)) + ", mode=" +
+                        std::string(agent::agent_mode_name(rt.agent_cfg.mode)) + ", strategy=" +
+                        rt.model_routing.strategy + ", compact=" +
+                        std::to_string(rt.compaction_policy.trigger_pct) + "%)."};
+    }
+    if (rt.agent_profiles.size() == 0)
+      return {true, "Agent Execution Profiles: 0 saved. Use /profile-agent save <name>."};
+    std::string out = "Agent Execution Profiles (" + std::to_string(rt.agent_profiles.size()) + "):";
+    for (const auto &p : rt.agent_profiles.entries())
+      out += " | " + p.name + " (" + p.harness + "/" + p.mode + ")";
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "refactor-preview") {
+    if (args.size() < 2)
+      return {true, "Usage: /refactor-preview <old_symbol> <new_symbol>"};
+    const std::string &old_sym = args[0];
+    const std::string &new_sym = args[1];
+    if (old_sym == new_sym)
+      return {true, "Refactor preview skipped: old and new symbols are identical."};
+    const auto ws_root = rt.executor.workspace();
+    if (rt.code_index.files_scanned == 0)
+      rt.code_index = agent::workspace::build_workspace_code_index(ws_root);
+
+    auto is_ident = [](char ch) {
+      const unsigned char u = static_cast<unsigned char>(ch);
+      return std::isalnum(u) != 0 || ch == '_';
+    };
+    const bool word_bounded =
+        !old_sym.empty() && std::ranges::all_of(old_sym, is_ident);
+
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    if (std::filesystem::exists(ws_root, ec)) {
+      for (auto it = std::filesystem::recursive_directory_iterator(
+               ws_root, std::filesystem::directory_options::skip_permission_denied, ec);
+           !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->is_directory(ec)) {
+          const std::string dn = it->path().filename().string();
+          if (dn == ".git" || dn == "build" || dn == ".pchat-snapshots" || dn == "node_modules")
+            it.disable_recursion_pending();
+          continue;
+        }
+        if (!it->is_regular_file(ec))
+          continue;
+        const std::string ext = it->path().extension().string();
+        if (ext != ".cc" && ext != ".cpp" && ext != ".cxx" && ext != ".h" && ext != ".hpp" &&
+            ext != ".m" && ext != ".mm" && ext != ".py" && ext != ".txt" && ext != ".md") {
+          continue;
+        }
+        if (it->file_size(ec) > 512u * 1024u)
+          continue;
+        files.push_back(it->path());
+        if (files.size() >= 128u)
+          break;
+      }
+    }
+    std::ranges::sort(files);
+
+    std::size_t files_matched = 0;
+    std::size_t total_occ = 0;
+    std::string file_list;
+    std::string diff_preview;
+    for (const auto &fp : files) {
+      std::ifstream ifs(fp, std::ios::binary);
+      if (!ifs)
+        continue;
+      std::string line;
+      std::size_t line_no = 0;
+      std::size_t file_occ = 0;
+      std::string file_hunks;
+      std::size_t shown_hunks = 0;
+      while (std::getline(ifs, line)) {
+        ++line_no;
+        if (!line.empty() && line.back() == '\r')
+          line.pop_back();
+        std::string replaced;
+        std::size_t pos = 0;
+        std::size_t line_hits = 0;
+        while (pos < line.size()) {
+          const std::size_t found = line.find(old_sym, pos);
+          if (found == std::string::npos) {
+            replaced.append(line, pos, std::string::npos);
+            break;
+          }
+          const bool left_ok =
+              !word_bounded || found == 0 || !is_ident(line[found - 1]);
+          const bool right_ok =
+              !word_bounded || (found + old_sym.size() >= line.size()) ||
+              !is_ident(line[found + old_sym.size()]);
+          if (left_ok && right_ok) {
+            replaced.append(line, pos, found - pos);
+            replaced += new_sym;
+            pos = found + old_sym.size();
+            ++line_hits;
+          } else {
+            replaced.append(line, pos, found - pos + 1);
+            pos = found + 1;
+          }
+        }
+        if (line_hits > 0) {
+          file_occ += line_hits;
+          if (files_matched < 3u && shown_hunks < 4u) {
+            file_hunks += "  L" + std::to_string(line_no) + " - " + line + "\n  L" +
+                          std::to_string(line_no) + " + " + replaced + "\n";
+            ++shown_hunks;
+          }
+        }
+      }
+      if (file_occ > 0) {
+        ++files_matched;
+        total_occ += file_occ;
+        const std::string rel = std::filesystem::relative(fp, ws_root, ec).generic_string();
+        if (!file_list.empty())
+          file_list += ", ";
+        file_list += rel + "(" + std::to_string(file_occ) + ")";
+        if (!file_hunks.empty())
+          diff_preview += "\n--- " + rel + "\n" + file_hunks;
+      }
+    }
+    if (total_occ == 0) {
+      return {true, "Refactor Preview [dry-run, 0 files written]: '" + old_sym + "' -> '" +
+                        new_sym + "' | files=0, occurrences=0"};
+    }
+    return {true, "Refactor Preview [dry-run, 0 files written]: '" + old_sym + "' -> '" +
+                      new_sym + "' | files=" + std::to_string(files_matched) + ", occurrences=" +
+                      std::to_string(total_occ) + " | " + file_list + diff_preview};
+  }
+
   if (cmd == "tool-stats") {
     if (!args.empty() && args[0] == "reset") {
       rt.tool_telemetry.clear();
@@ -11849,6 +12396,24 @@ struct command_reply {
 
   if (cmd == "e2ee") {
     const std::string sub = args.empty() ? "test" : args[0];
+    if (sub == "rotation") {
+      if (args.size() >= 4 && args[1] == "set") {
+        std::uint32_t msgs = 0;
+        std::uint32_t days = 0;
+        const auto [p1, e1] = std::from_chars(args[2].data(), args[2].data() + args[2].size(), msgs);
+        const auto [p2, e2] = std::from_chars(args[3].data(), args[3].data() + args[3].size(), days);
+        if (e1 != std::errc{} || e2 != std::errc{} || msgs < 1 || msgs > 10000 || days < 1 ||
+            days > 365) {
+          return {true, "Invalid rotation bounds (expected max_msgs 1..10000 and max_days 1..365)."};
+        }
+        rt.megolm_rotation.max_messages = msgs;
+        rt.megolm_rotation.max_days = days;
+      }
+      return {true, "Megolm Rotation Policy (Spec 11.12.1.2): max_msgs=" +
+                        std::to_string(rt.megolm_rotation.max_messages) +
+                        ", max_days=" + std::to_string(rt.megolm_rotation.max_days) +
+                        " (period_ms=" + std::to_string(rt.megolm_rotation.period_ms()) + ")"};
+    }
     if (sub == "audit") {
       const auto a = rt.evaluate_e2ee_audit(chat, room);
       return {true, "E2EE Security Audit [Grade=" + a.grade + ", score=" + std::to_string(a.score) +
