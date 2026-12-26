@@ -1843,6 +1843,298 @@ class wal_persistent_outbox {
   std::uint64_t acked_total_ = 0;
 };
 
+// ---------------------------------------------------------------------------
+// M243: Encrypted Disk-Backed Page-Indexed Room Store (`disk_room_index_store`)
+//       (O(1) cold-start room summaries sealed in PCV1 + per-room lazy PWF1
+//        WAL pages + persistent `/messages` `prev_batch` tokens + integrated
+//        crash-safe `wal_persistent_outbox`)
+// ---------------------------------------------------------------------------
+
+struct indexed_room_meta {
+  std::string room_id;
+  std::string name;
+  std::string prev_batch;
+  bool reached_room_start = false;
+  bool encrypted = false;
+  std::uint32_t unread_count = 0;
+  std::uint32_t highlight_count = 0;
+  std::uint64_t event_count = 0;
+  std::string last_preview;
+  core::moment last_activity_ts = 0;
+};
+
+class disk_room_index_store {
+ public:
+  bool open(const std::filesystem::path &base_dir, std::string_view passphrase) {
+    std::error_code ec;
+    std::filesystem::create_directories(base_dir / "rooms", ec);
+    if (ec)
+      return false;
+    base_dir_ = base_dir;
+    passphrase_ = std::string(passphrase);
+    rooms_.clear();
+    hydrated_rooms_.clear();
+    room_wals_.clear();
+    sync_next_batch_.clear();
+    sliding_sync_pos_.clear();
+
+    if (!outbox_.open(base_dir_ / "outbox.pwf1", passphrase_))
+      return false;
+
+    const auto idx_path = base_dir_ / "room_index.pcv1";
+    if (std::filesystem::exists(idx_path, ec)) {
+      std::ifstream in(idx_path, std::ios::binary);
+      if (in) {
+        std::vector<std::uint8_t> raw((std::istreambuf_iterator<char>(in)),
+                                      std::istreambuf_iterator<char>());
+        if (auto plain = open_vault(raw, passphrase_)) {
+          const std::string_view text(reinterpret_cast<const char *>(plain->data()), plain->size());
+          (void)parse_index_json(text);
+        }
+      }
+    }
+    open_ = true;
+    return true;
+  }
+
+  void set_sync_tokens(std::string next_batch, std::string sliding_pos) {
+    if (!next_batch.empty())
+      sync_next_batch_ = std::move(next_batch);
+    if (!sliding_pos.empty())
+      sliding_sync_pos_ = std::move(sliding_pos);
+  }
+
+  void upsert_room_meta(indexed_room_meta meta) {
+    if (meta.room_id.empty())
+      return;
+    const std::string key = meta.room_id;
+    rooms_.insert_or_assign(key, std::move(meta));
+  }
+
+  void set_room_prev_batch(std::string_view room_id, std::string prev_batch,
+                           bool reached_start = false) {
+    auto &m = rooms_[std::string(room_id)];
+    m.room_id = std::string(room_id);
+    m.prev_batch = std::move(prev_batch);
+    m.reached_room_start = reached_start;
+  }
+
+  bool append_room_event(const core::timeline_event &ev) {
+    if (!open_ || ev.room.empty())
+      return false;
+    auto *wal = ensure_room_wal(ev.room.value);
+    if (!wal || !wal->append_event(ev))
+      return false;
+    auto &meta = rooms_[ev.room.value];
+    meta.room_id = ev.room.value;
+    if (meta.name.empty())
+      meta.name = ev.room.value;
+    ++meta.event_count;
+    meta.last_preview = ev.body;
+    meta.last_activity_ts = std::max(meta.last_activity_ts, ev.origin_server_ts);
+    if (ev.encrypted)
+      meta.encrypted = true;
+    return true;
+  }
+
+  // O(1) cold-start: hydrates ONLY room summaries into `chat_store` without loading any room WAL!
+  std::size_t hydrate_summaries_into_store(core::chat_store &store,
+                                           const core::account_id &account = {"matrix"}) const {
+    std::size_t added = 0;
+    for (const auto &[rid, m] : rooms_) {
+      if (auto *existing = store.find_room(rid)) {
+        existing->name = m.name.empty() ? rid : m.name;
+        existing->unread_count = m.unread_count;
+        existing->highlight_count = m.highlight_count;
+        existing->last_preview = m.last_preview;
+        existing->last_activity_ts = m.last_activity_ts;
+        continue;
+      }
+      core::room_summary rs;
+      rs.id = core::room_id{rid};
+      rs.account = account;
+      rs.protocol = core::protocol_kind::matrix;
+      rs.name = m.name.empty() ? rid : m.name;
+      rs.unread_count = m.unread_count;
+      rs.highlight_count = m.highlight_count;
+      rs.last_preview = m.last_preview;
+      rs.last_activity_ts = m.last_activity_ts;
+      if (m.encrypted)
+        rs.encryption = core::encryption_state::megolm_v1;
+      store.rooms.push_back(std::move(rs));
+      ++added;
+    }
+    return added;
+  }
+
+  // Lazily open & load only the newest `max_latest` events for a single clicked room.
+  [[nodiscard]] std::vector<core::timeline_event> load_room_page(std::string_view room_id,
+                                                                 std::size_t max_latest = 50u) {
+    std::vector<core::timeline_event> out;
+    if (!open_ || room_id.empty())
+      return out;
+    auto *wal = ensure_room_wal(room_id);
+    if (!wal)
+      return out;
+    hydrated_rooms_.insert(std::string(room_id));
+    const auto &recs = wal->live_records();
+    const std::size_t start = recs.size() > max_latest ? (recs.size() - max_latest) : 0u;
+    for (std::size_t i = start; i < recs.size(); ++i) {
+      const auto &r = recs[i];
+      if (r.type != kRecordEvent)
+        continue;
+      core::timeline_event ev;
+      ev.id = core::event_id{r.event_id};
+      ev.room = core::room_id{r.room_id};
+      ev.sender = core::user_id{r.sender};
+      ev.sender_display_name = r.sender;
+      ev.body = r.body;
+      ev.origin_server_ts = r.ts;
+      out.push_back(std::move(ev));
+    }
+    return out;
+  }
+
+  bool save_index() const {
+    if (!open_)
+      return false;
+    core::json::object root;
+    root.insert_or_assign("schema", core::json::value("pchat.disk_room_index.v1"));
+    root.insert_or_assign("sync_next_batch", core::json::value(sync_next_batch_));
+    root.insert_or_assign("sliding_sync_pos", core::json::value(sliding_sync_pos_));
+    core::json::array rarr;
+    for (const auto &[_, m] : rooms_) {
+      core::json::object o;
+      o.insert_or_assign("room_id", core::json::value(m.room_id));
+      o.insert_or_assign("name", core::json::value(m.name));
+      o.insert_or_assign("prev_batch", core::json::value(m.prev_batch));
+      o.insert_or_assign("reached_room_start", core::json::value(m.reached_room_start));
+      o.insert_or_assign("encrypted", core::json::value(m.encrypted));
+      o.insert_or_assign("unread_count", core::json::value(static_cast<std::int64_t>(m.unread_count)));
+      o.insert_or_assign("highlight_count",
+                         core::json::value(static_cast<std::int64_t>(m.highlight_count)));
+      o.insert_or_assign("event_count", core::json::value(static_cast<std::int64_t>(m.event_count)));
+      o.insert_or_assign("last_preview", core::json::value(m.last_preview));
+      o.insert_or_assign("last_activity_ts", core::json::value(m.last_activity_ts));
+      rarr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("rooms", core::json::value(std::move(rarr)));
+    const std::string plain = core::json::dump_canonical(core::json::value(std::move(root)));
+
+    const auto salt_dig = crypto::sha256("pchat-room-index|" + sync_next_batch_ + "|" +
+                                         std::to_string(rooms_.size()));
+    std::array<std::uint8_t, 16> salt{};
+    std::copy(salt_dig.begin(), salt_dig.begin() + 16, salt.begin());
+    const auto sealed = seal_vault(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(plain.data()),
+                                      plain.size()),
+        passphrase_, salt);
+
+    const auto tmp_path = base_dir_ / "room_index.pcv1.tmp";
+    const auto final_path = base_dir_ / "room_index.pcv1";
+    {
+      std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+      if (!out)
+        return false;
+      out.write(reinterpret_cast<const char *>(sealed.data()),
+                static_cast<std::streamsize>(sealed.size()));
+      if (!out.good())
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, final_path, ec);
+    return !ec;
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return open_; }
+  [[nodiscard]] std::size_t room_count() const noexcept { return rooms_.size(); }
+  [[nodiscard]] std::size_t hydrated_room_count() const noexcept { return hydrated_rooms_.size(); }
+  [[nodiscard]] const std::string &sync_next_batch() const noexcept { return sync_next_batch_; }
+  [[nodiscard]] const std::string &sliding_sync_pos() const noexcept { return sliding_sync_pos_; }
+  [[nodiscard]] const indexed_room_meta *find_room_meta(std::string_view rid) const noexcept {
+    const auto it = rooms_.find(rid);
+    return it == rooms_.end() ? nullptr : &it->second;
+  }
+  [[nodiscard]] wal_persistent_outbox &outbox() noexcept { return outbox_; }
+  [[nodiscard]] const wal_persistent_outbox &outbox() const noexcept { return outbox_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("open", core::json::value(open_));
+    root.insert_or_assign("room_count", core::json::value(static_cast<std::int64_t>(rooms_.size())));
+    root.insert_or_assign("hydrated_rooms",
+                          core::json::value(static_cast<std::int64_t>(hydrated_rooms_.size())));
+    root.insert_or_assign("outbox_pending",
+                          core::json::value(static_cast<std::int64_t>(outbox_.pending_count())));
+    root.insert_or_assign("sync_next_batch", core::json::value(sync_next_batch_));
+    root.insert_or_assign("sliding_sync_pos", core::json::value(sliding_sync_pos_));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  [[nodiscard]] std::filesystem::path room_wal_path(std::string_view room_id) const {
+    const auto dig = crypto::sha256(room_id);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string fname;
+    fname.reserve(32u);
+    for (std::size_t i = 0; i < 12u; ++i) {
+      fname.push_back(kHex[(dig[i] >> 4) & 0xFu]);
+      fname.push_back(kHex[dig[i] & 0xFu]);
+    }
+    return base_dir_ / "rooms" / (fname + ".pwf1");
+  }
+
+  timeline_wal *ensure_room_wal(std::string_view room_id) {
+    const std::string key(room_id);
+    if (auto it = room_wals_.find(key); it != room_wals_.end())
+      return &it->second;
+    timeline_wal w;
+    if (!w.open(room_wal_path(room_id), passphrase_))
+      return nullptr;
+    auto [it, _] = room_wals_.emplace(key, std::move(w));
+    return &it->second;
+  }
+
+  bool parse_index_json(std::string_view raw) {
+    auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_object())
+      return false;
+    sync_next_batch_ = std::string(doc->string_at("sync_next_batch", ""));
+    sliding_sync_pos_ = std::string(doc->string_at("sliding_sync_pos", ""));
+    if (const auto *arr = doc->find("rooms"); arr && arr->is_array()) {
+      for (const auto &v : *arr->as_array()) {
+        if (!v.is_object())
+          continue;
+        indexed_room_meta m;
+        m.room_id = std::string(v.string_at("room_id", ""));
+        m.name = std::string(v.string_at("name", ""));
+        m.prev_batch = std::string(v.string_at("prev_batch", ""));
+        m.reached_room_start = v.bool_at("reached_room_start", false);
+        m.encrypted = v.bool_at("encrypted", false);
+        m.unread_count = static_cast<std::uint32_t>(std::max<std::int64_t>(0, v.int_at("unread_count", 0)));
+        m.highlight_count =
+            static_cast<std::uint32_t>(std::max<std::int64_t>(0, v.int_at("highlight_count", 0)));
+        m.event_count = static_cast<std::uint64_t>(std::max<std::int64_t>(0, v.int_at("event_count", 0)));
+        m.last_preview = std::string(v.string_at("last_preview", ""));
+        m.last_activity_ts = v.int_at("last_activity_ts", 0);
+        if (!m.room_id.empty())
+          rooms_.insert_or_assign(m.room_id, std::move(m));
+      }
+    }
+    return true;
+  }
+
+  bool open_ = false;
+  std::filesystem::path base_dir_;
+  std::string passphrase_;
+  std::string sync_next_batch_;
+  std::string sliding_sync_pos_;
+  std::map<std::string, indexed_room_meta, std::less<>> rooms_;
+  std::set<std::string, std::less<>> hydrated_rooms_;
+  std::map<std::string, timeline_wal, std::less<>> room_wals_;
+  wal_persistent_outbox outbox_{};
+};
+
 }  // namespace pchat::store::wal
 
 // ---------------------------------------------------------------------------

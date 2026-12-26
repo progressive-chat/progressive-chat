@@ -11011,4 +11011,156 @@ class e2ee_auto_manager {
   std::uint64_t key_requests_sent_ = 0;
 };
 
+// ============================================================================
+// M244: Local-Echo -> Persistent Outbox -> `/sync` `unsigned.transaction_id`
+//       Zero-Duplicate Reconciliation Engine & Room `prev_batch` Extractor
+// ============================================================================
+
+struct local_echo_entry {
+  std::string txn_id;
+  std::string local_event_id;
+  std::string room_id;
+  std::string body;
+  core::moment created_ts = 0;
+  std::uint32_t retry_count = 0;
+  core::delivery_state delivery = core::delivery_state::local_echo;
+};
+
+[[nodiscard]] inline std::string extract_room_prev_batch(std::string_view raw_sync_json,
+                                                         std::string_view room_id) {
+  auto doc = json::parse(raw_sync_json);
+  if (!doc || !doc->is_object())
+    return {};
+  const auto *rooms = doc->find("rooms");
+  const auto *join = rooms ? rooms->find("join") : nullptr;
+  const auto *r = join ? join->find(room_id) : nullptr;
+  const auto *tl = r ? r->find("timeline") : nullptr;
+  if (!tl || !tl->is_object())
+    return {};
+  return std::string(tl->string_at("prev_batch", ""));
+}
+
+class local_echo_reconciler {
+ public:
+  local_echo_entry enqueue_echo(std::string_view room_id, std::string_view sender_user,
+                                std::string_view body, core::moment now_ms,
+                                core::chat_store &store, std::string custom_txn_id = {}) {
+    const std::string txn =
+        custom_txn_id.empty() ? ("pchat_txn_" + std::to_string(++txn_seq_)) : std::move(custom_txn_id);
+    const std::string local_id = "~local_" + txn;
+    core::timeline_event ev;
+    ev.id = core::event_id{local_id};
+    ev.room = core::room_id{std::string(room_id)};
+    ev.sender = core::user_id{std::string(sender_user)};
+    ev.sender_display_name = std::string(sender_user);
+    ev.body = std::string(body);
+    ev.origin_server_ts = now_ms;
+    ev.local_backdate_ts = now_ms;
+    ev.outgoing = true;
+    ev.delivery = core::delivery_state::local_echo;
+    store.append_event(std::move(ev));
+
+    local_echo_entry entry{txn, local_id, std::string(room_id), std::string(body), now_ms, 0u,
+                           core::delivery_state::local_echo};
+    pending_.insert_or_assign(txn, entry);
+    return entry;
+  }
+
+  bool set_delivery_state(std::string_view txn_id, core::delivery_state st,
+                          core::chat_store &store) {
+    auto it = pending_.find(txn_id);
+    if (it == pending_.end())
+      return false;
+    it->second.delivery = st;
+    if (st == core::delivery_state::retrying || st == core::delivery_state::failed)
+      ++it->second.retry_count;
+    if (auto tit = store.timelines.find(it->second.room_id); tit != store.timelines.end()) {
+      for (auto &ev : tit->second) {
+        if (ev.id.value == it->second.local_event_id) {
+          ev.delivery = st;
+          break;
+        }
+      }
+    }
+    return true;
+  }
+
+  // Atomically replace `~local_<txn_id>` with canonical server `$event_id` with zero duplicates.
+  bool reconcile_event(std::string_view room_id, std::string_view server_event_id,
+                       std::string_view txn_id, core::chat_store &store) {
+    if (txn_id.empty() || server_event_id.empty())
+      return false;
+    auto pit = pending_.find(txn_id);
+    if (pit == pending_.end())
+      return false;
+    const std::string local_id = pit->second.local_event_id;
+    auto tit = store.timelines.find(room_id);
+    if (tit != store.timelines.end()) {
+      auto &tl = tit->second;
+      bool replaced = false;
+      for (auto &ev : tl) {
+        if (ev.id.value == local_id) {
+          ev.id = core::event_id{std::string(server_event_id)};
+          ev.delivery = core::delivery_state::synced;
+          replaced = true;
+          break;
+        }
+      }
+      if (replaced) {
+        // Erase any duplicate server event appended after/before the reconciled slot.
+        bool kept_one = false;
+        std::erase_if(tl, [&](const core::timeline_event &ev) {
+          if (ev.id.value != server_event_id)
+            return false;
+          if (!kept_one) {
+            kept_one = true;
+            return false;
+          }
+          return true;
+        });
+      }
+    }
+    pending_.erase(pit);
+    ++reconciled_total_;
+    return true;
+  }
+
+  // Scan `/sync` JSON for `unsigned.transaction_id` on joined room timeline events and reconcile!
+  std::size_t reconcile_sync_json(std::string_view raw_sync_json, core::chat_store &store) {
+    auto doc = json::parse(raw_sync_json);
+    if (!doc || !doc->is_object())
+      return 0u;
+    const auto *rooms = doc->find("rooms");
+    const auto *join = rooms ? rooms->find("join") : nullptr;
+    if (!join || !join->is_object())
+      return 0u;
+    std::size_t count = 0;
+    for (const auto &[rid, rval] : *join->as_object()) {
+      const auto *tl = rval.find("timeline");
+      const auto *evs = tl ? tl->find("events") : nullptr;
+      if (!evs || !evs->is_array())
+        continue;
+      for (const auto &ev : *evs->as_array()) {
+        if (!ev.is_object())
+          continue;
+        const auto *uns = ev.find("unsigned");
+        const std::string_view tid =
+            (uns && uns->is_object()) ? uns->string_at("transaction_id", "") : std::string_view{};
+        const std::string_view eid = ev.string_at("event_id", "");
+        if (!tid.empty() && !eid.empty() && reconcile_event(rid, eid, tid, store))
+          ++count;
+      }
+    }
+    return count;
+  }
+
+  [[nodiscard]] std::size_t pending_count() const noexcept { return pending_.size(); }
+  [[nodiscard]] std::uint64_t reconciled_total() const noexcept { return reconciled_total_; }
+
+ private:
+  std::uint64_t txn_seq_ = 0;
+  std::uint64_t reconciled_total_ = 0;
+  std::map<std::string, local_echo_entry, std::less<>> pending_;
+};
+
 }  // namespace pchat::proto::matrix
