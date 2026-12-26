@@ -6751,6 +6751,7 @@ struct runtime_state {
   proto::matrix::rtc::audio_io_engine audio_io{};
   proto::matrix::rtc::webrtc_datachannel_mux dc_mux{};
   proto::matrix::rtc::twcc_bandwidth_estimator twcc_bwe{};
+  store::search::storage_quota_manager storage_quota{};
   proto::matrix::multi_account_sync_scheduler sync_scheduler{};
   std::optional<crypto::pq_hybrid_keypair> pq_identity{};
   std::uint64_t pq_handshakes_verified = 0;
@@ -7550,6 +7551,15 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(dc_mux.channel_count())));
     root.insert_or_assign("twcc_estimated_bps",
                           core::json::value(static_cast<std::int64_t>(twcc_bwe.estimated_bps())));
+    root.insert_or_assign(
+        "storage_quota_bytes",
+        core::json::value(static_cast<std::int64_t>(storage_quota.quota_bytes())));
+    root.insert_or_assign(
+        "storage_cached_bytes",
+        core::json::value(static_cast<std::int64_t>(storage_quota.total_bytes())));
+    root.insert_or_assign(
+        "storage_evictions_total",
+        core::json::value(static_cast<std::int64_t>(storage_quota.total_evictions())));
     root.insert_or_assign(
         "ircv3_specs_implemented",
         core::json::value(static_cast<std::int64_t>(proto::irc::kImplementedIrcV3Specs.size())));
@@ -17481,6 +17491,49 @@ struct command_reply {
     }
     return {true, "MSC3954-3956 Extensible Event: " +
                       proto::matrix::build_msc3954_extensible_event_json(ev)};
+  }
+
+  if (cmd == "search-bm25") {
+    if (args.empty())
+      return {true, "Usage: /search-bm25 <query with from:/in:/has:/\"phrase\"/-exclude>"};
+    std::string q;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      if (i > 0)
+        q.push_back(' ');
+      q += args[i];
+    }
+    const auto hits = store::search::search_store_bm25(chat, q, 10u);
+    std::string out = "BM25 Search (M163): " + std::to_string(hits.size()) + " hit(s)";
+    for (std::size_t i = 0; i < std::min<std::size_t>(hits.size(), 4u); ++i) {
+      out += " | [" + hits[i].event_id + " score=" + std::to_string(hits[i].score).substr(0, 4) +
+             "] " + hits[i].snippet;
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "storage") {
+    const std::string sub = args.empty() ? "stats" : args[0];
+    if (sub == "quota" && args.size() >= 2) {
+      std::uint64_t mb = 512;
+      (void)std::from_chars(args[1].data(), args[1].data() + args[1].size(), mb);
+      rt.storage_quota.set_quota_bytes(std::max<std::uint64_t>(1u, mb) * 1024ULL * 1024ULL);
+      return {true, "Storage quota set to " + std::to_string(std::max<std::uint64_t>(1u, mb)) +
+                        " MiB"};
+    }
+    if (sub == "gc") {
+      const auto rep = rt.storage_quota.evict_lru_to_quota();
+      return {true, "Storage LRU GC: evicted=" + std::to_string(rep.evicted_count) +
+                        " freed=" + std::to_string(rep.bytes_freed) +
+                        "B remaining=" + std::to_string(rep.remaining_bytes) + "B"};
+    }
+    if (sub == "json")
+      return {true, rt.storage_quota.serialize_json(chat)};
+    const auto a = store::search::compute_store_analytics(chat);
+    return {true, "Storage & Analytics (M164): rooms=" + std::to_string(a.rooms) +
+                      " events=" + std::to_string(a.events) +
+                      " e2ee=" + std::to_string(a.encrypted_events) +
+                      " cached=" + std::to_string(rt.storage_quota.total_bytes()) + "B / " +
+                      std::to_string(rt.storage_quota.quota_bytes()) + "B"};
   }
 
   if (cmd == "ui-rich") {

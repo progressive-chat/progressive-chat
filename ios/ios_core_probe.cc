@@ -168,6 +168,7 @@ struct ios_engine {
   std::string sync_sched_json_cache;
   std::string pq_e2ee_json_cache;
   std::string webrtc_data_json_cache;
+  std::string storage_bm25_json_cache;
 
   void init() {
     if (initialized)
@@ -2600,6 +2601,12 @@ const char *pchat_ios_webrtc_data_json(void) {
           std::string(proto::matrix::rtc::simulcast_layer_name(e.rt.twcc_bwe.recommended_layer()))));
   e.webrtc_data_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.webrtc_data_json_cache.c_str();
+}
+
+const char *pchat_ios_storage_bm25_json(void) {
+  auto &e = eng();
+  e.storage_bm25_json_cache = e.rt.storage_quota.serialize_json(e.store);
+  return e.storage_bm25_json_cache.c_str();
 }
 
 }  // extern "C"
