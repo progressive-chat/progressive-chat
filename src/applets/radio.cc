@@ -269,4 +269,129 @@ class radio_controller {
   bool muted_ = false;
 };
 
+// ============================================================================
+// M187: Progressive Radio Extended M3U (#EXTM3U / #EXTINF) & Shoutcast PLS
+//       ([playlist] FileN/TitleN/LengthN) Playlist Parser & Exporter
+// ============================================================================
+
+struct playlist_entry {
+  std::string title;
+  std::string url;
+  int duration_sec = -1;
+};
+
+namespace playlist_detail {
+
+[[nodiscard]] inline std::string trim_ws(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+                         sv.front() == '\n')) {
+    sv.remove_prefix(1u);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' ||
+                         sv.back() == '\n')) {
+    sv.remove_suffix(1u);
+  }
+  return std::string(sv);
+}
+
+[[nodiscard]] inline std::string lower_ascii(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (char c : sv)
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  return out;
+}
+
+}  // namespace playlist_detail
+
+[[nodiscard]] inline std::vector<playlist_entry> parse_m3u_playlist(std::string_view text) {
+  std::vector<playlist_entry> out;
+  std::string pending_title;
+  int pending_dur = -1;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const auto nl = text.find('\n', pos);
+    const std::string line = playlist_detail::trim_ws(
+        nl == std::string_view::npos ? text.substr(pos) : text.substr(pos, nl - pos));
+    if (line.starts_with("#EXTINF:")) {
+      const std::string rest = line.substr(8u);
+      const auto comma = rest.find(',');
+      if (comma != std::string::npos) {
+        const std::string dstr = playlist_detail::trim_ws(std::string_view(rest).substr(0, comma));
+        int dur = -1;
+        (void)std::from_chars(dstr.data(), dstr.data() + dstr.size(), dur);
+        pending_dur = dur;
+        pending_title = playlist_detail::trim_ws(std::string_view(rest).substr(comma + 1u));
+      }
+    } else if (!line.empty() && line.front() != '#') {
+      playlist_entry e;
+      e.url = line;
+      e.title = pending_title.empty() ? line : pending_title;
+      e.duration_sec = pending_dur;
+      out.push_back(std::move(e));
+      pending_title.clear();
+      pending_dur = -1;
+    }
+    if (nl == std::string_view::npos)
+      break;
+    pos = nl + 1u;
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::vector<playlist_entry> parse_pls_playlist(std::string_view text) {
+  std::map<int, playlist_entry> indexed;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const auto nl = text.find('\n', pos);
+    const std::string line = playlist_detail::trim_ws(
+        nl == std::string_view::npos ? text.substr(pos) : text.substr(pos, nl - pos));
+    const auto eq = line.find('=');
+    if (eq != std::string::npos) {
+      const std::string key = playlist_detail::lower_ascii(std::string_view(line).substr(0, eq));
+      const std::string val = playlist_detail::trim_ws(std::string_view(line).substr(eq + 1u));
+      auto parse_idx = [&](std::size_t pfx_len) -> int {
+        int n = -1;
+        const auto s = std::string_view(key).substr(pfx_len);
+        const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
+        return (ec == std::errc{} && p == s.data() + s.size()) ? n : -1;
+      };
+      if (key.starts_with("file")) {
+        if (const int idx = parse_idx(4u); idx >= 1)
+          indexed[idx].url = val;
+      } else if (key.starts_with("title")) {
+        if (const int idx = parse_idx(5u); idx >= 1)
+          indexed[idx].title = val;
+      } else if (key.starts_with("length")) {
+        if (const int idx = parse_idx(6u); idx >= 1) {
+          int d = -1;
+          (void)std::from_chars(val.data(), val.data() + val.size(), d);
+          indexed[idx].duration_sec = d;
+        }
+      }
+    }
+    if (nl == std::string_view::npos)
+      break;
+    pos = nl + 1u;
+  }
+  std::vector<playlist_entry> out;
+  for (auto &[_, e] : indexed) {
+    if (e.url.empty())
+      continue;
+    if (e.title.empty())
+      e.title = e.url;
+    out.push_back(std::move(e));
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string export_m3u_playlist(std::span<const playlist_entry> entries) {
+  std::string out = "#EXTM3U\n";
+  for (const auto &e : entries) {
+    out += "#EXTINF:" + std::to_string(e.duration_sec) + "," + e.title + "\n";
+    out += e.url + "\n";
+  }
+  return out;
+}
+
 }  // namespace pchat::applets::radio

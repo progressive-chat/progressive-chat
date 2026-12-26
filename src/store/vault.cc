@@ -2933,3 +2933,146 @@ class device_state_crdt {
 }
 
 }  // namespace pchat::store::crdt
+
+// ============================================================================
+// M188: Multi-Platform Chat History Migration Importer
+//       (Auto-detects Slack JSON, Discord JSON & Telegram JSON exports and
+//        normalizes messages into native Voyage `core::timeline_event` records)
+// ============================================================================
+export namespace pchat::store::migrate {
+
+struct external_import_result {
+  std::string source_format = "unknown";
+  std::size_t imported_count = 0;
+  std::size_t skipped_count = 0;
+  std::vector<core::timeline_event> events;
+};
+
+[[nodiscard]] inline external_import_result import_external_chat_json(
+    std::string_view raw_json, std::string_view target_room_id) {
+  external_import_result res;
+  const auto doc = core::json::parse(raw_json);
+  if (!doc)
+    return res;
+
+  // 1. Slack export format: JSON array of message objects with "type":"message", "user", "text", "ts".
+  if (doc->is_array()) {
+    res.source_format = "slack";
+    std::size_t seq = 0;
+    for (const auto &item : *doc->as_array()) {
+      if (!item.is_object() || item.string_at("type", "") != "message") {
+        ++res.skipped_count;
+        continue;
+      }
+      const std::string_view text = item.string_at("text", "");
+      if (text.empty()) {
+        ++res.skipped_count;
+        continue;
+      }
+      core::timeline_event ev;
+      ev.id = core::event_id{"$slack_" + std::to_string(++seq)};
+      ev.room = core::room_id{std::string(target_room_id)};
+      const std::string user(item.string_at("user", "slack_user"));
+      ev.sender = core::user_id{"@" + user + ":slack.import"};
+      ev.sender_display_name = user;
+      ev.body = std::string(text);
+      const std::string_view ts_sv = item.string_at("ts", "0");
+      std::int64_t secs = 0;
+      (void)std::from_chars(ts_sv.data(), ts_sv.data() + ts_sv.size(), secs);
+      ev.origin_server_ts = secs * 1000;
+      res.events.push_back(std::move(ev));
+      ++res.imported_count;
+    }
+    return res;
+  }
+
+  if (!doc->is_object())
+    return res;
+
+  const auto *msgs = doc->find("messages");
+  if (!msgs || !msgs->is_array())
+    return res;
+
+  // Distinguish Discord ("author":{"name":...}, "content") vs Telegram ("from", "text").
+  bool looks_discord = false;
+  for (const auto &m : *msgs->as_array()) {
+    if (m.is_object() && (m.find("author") != nullptr || m.find("content") != nullptr)) {
+      looks_discord = true;
+      break;
+    }
+  }
+
+  if (looks_discord) {
+    res.source_format = "discord";
+    std::size_t seq = 0;
+    for (const auto &m : *msgs->as_array()) {
+      if (!m.is_object()) {
+        ++res.skipped_count;
+        continue;
+      }
+      const std::string_view content = m.string_at("content", "");
+      if (content.empty()) {
+        ++res.skipped_count;
+        continue;
+      }
+      std::string author = "discord_user";
+      if (const auto *a = m.find("author"); a && a->is_object()) {
+        const auto nm = a->string_at("name", "");
+        if (!nm.empty())
+          author = std::string(nm);
+      }
+      core::timeline_event ev;
+      const std::string mid(m.string_at("id", std::to_string(++seq)));
+      ev.id = core::event_id{"$discord_" + mid};
+      ev.room = core::room_id{std::string(target_room_id)};
+      ev.sender = core::user_id{"@" + author + ":discord.import"};
+      ev.sender_display_name = author;
+      ev.body = std::string(content);
+      ev.origin_server_ts = m.int_at("timestamp_ms", static_cast<std::int64_t>(seq) * 1000);
+      res.events.push_back(std::move(ev));
+      ++res.imported_count;
+    }
+    return res;
+  }
+
+  // Telegram Desktop JSON export ("messages":[{"id":1,"from":"Alice","text":"hi" | [...]}]).
+  res.source_format = "telegram";
+  std::size_t seq = 0;
+  for (const auto &m : *msgs->as_array()) {
+    if (!m.is_object()) {
+      ++res.skipped_count;
+      continue;
+    }
+    std::string body;
+    if (const auto *tv = m.find("text"); tv != nullptr) {
+      if (tv->is_string()) {
+        body = std::string(tv->as_string());
+      } else if (tv->is_array()) {
+        for (const auto &part : *tv->as_array()) {
+          if (part.is_string())
+            body += std::string(part.as_string());
+          else if (part.is_object())
+            body += std::string(part.string_at("text", ""));
+        }
+      }
+    }
+    if (body.empty()) {
+      ++res.skipped_count;
+      continue;
+    }
+    const std::string from(m.string_at("from", "telegram_user"));
+    core::timeline_event ev;
+    const auto tid = m.int_at("id", static_cast<std::int64_t>(++seq));
+    ev.id = core::event_id{"$tg_" + std::to_string(tid)};
+    ev.room = core::room_id{std::string(target_room_id)};
+    ev.sender = core::user_id{"@" + from + ":telegram.import"};
+    ev.sender_display_name = from;
+    ev.body = std::move(body);
+    ev.origin_server_ts = m.int_at("date_unixtime", static_cast<std::int64_t>(seq)) * 1000;
+    res.events.push_back(std::move(ev));
+    ++res.imported_count;
+  }
+  return res;
+}
+
+}  // namespace pchat::store::migrate

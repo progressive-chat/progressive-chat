@@ -282,6 +282,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/chaos-federation", "/chaos-federation [json] (3-HS StateRes + PQDR + CRDT ZK + Bridge Storm)"},
     {"/media-stream", "/media-stream [demo|status|json] (Resumable chunked E2EE media + SHA-256 dedup)"},
     {"/dissect", "/dissect <stun|rtp|text> [frame...] (Multi-protocol wire-format packet dissector)"},
+    {"/radio-playlist", "/radio-playlist [demo|export] (Parse/export M3U & Shoutcast PLS radio lists)"},
+    {"/import-chat", "/import-chat [demo|status] (Import Slack, Discord & Telegram JSON chat exports)"},
 };
 
 struct emoji_entry {

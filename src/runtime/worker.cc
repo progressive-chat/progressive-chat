@@ -4860,6 +4860,8 @@ struct runtime_state {
   std::uint64_t chaos_federation_runs = 0;
   proto::matrix::media::dedup_blob_store media_dedup{};
   std::uint64_t packets_dissected = 0;
+  std::uint64_t radio_playlists_parsed = 0;
+  std::uint64_t external_messages_imported = 0;
 
   // Milestone 131: Deterministic Chaos & Crash-Recovery Harness (8 Scenarios).
   struct chaos_case_result {
@@ -8410,6 +8412,11 @@ struct runtime_state {
         core::json::value(static_cast<std::int64_t>(media_dedup.bytes_saved())));
     root.insert_or_assign("packets_dissected",
                           core::json::value(static_cast<std::int64_t>(packets_dissected)));
+    root.insert_or_assign("radio_playlists_parsed",
+                          core::json::value(static_cast<std::int64_t>(radio_playlists_parsed)));
+    root.insert_or_assign(
+        "external_messages_imported",
+        core::json::value(static_cast<std::int64_t>(external_messages_imported)));
     root.insert_or_assign(
         "parity_v2_total_protocol_specs",
         core::json::value(static_cast<std::int64_t>(
@@ -18707,6 +18714,40 @@ struct command_reply {
     ++rt.packets_dissected;
     return {true, "Dissect [" + df.protocol + " valid=" + std::string(df.valid ? "true" : "false") +
                       "]: " + df.summary};
+  }
+
+  if (cmd == "radio-playlist") {
+    const std::string sub = args.empty() ? "demo" : args[0];
+    if (sub == "export") {
+      std::vector<applets::radio::playlist_entry> entries;
+      for (const auto &s : rt.radio.stations())
+        entries.push_back({s.name, s.stream_url, -1});
+      return {true, applets::radio::export_m3u_playlist(entries)};
+    }
+    static constexpr std::string_view kSample =
+        "#EXTM3U\n#EXTINF:-1,SomaFM Groove Salad\nhttps://ice1.somafm.com/groovesalad-128-mp3\n"
+        "#EXTINF:-1,NTS Live 1\nhttps://stream-relay-geo.ntslive.net/stream\n";
+    const auto parsed = applets::radio::parse_m3u_playlist(kSample);
+    ++rt.radio_playlists_parsed;
+    return {true, "Radio Playlist M3U/PLS Parser: loaded " + std::to_string(parsed.size()) +
+                      " station(s) (total_parsed=" + std::to_string(rt.radio_playlists_parsed) +
+                      ")"};
+  }
+
+  if (cmd == "import-chat") {
+    const std::string sub = args.empty() ? "demo" : args[0];
+    if (sub == "demo") {
+      static constexpr std::string_view kTg =
+          "{\"name\":\"Dev\",\"messages\":[{\"id\":1,\"from\":\"Alice\",\"text\":\"Hello\"},"
+          "{\"id\":2,\"from\":\"Bob\",\"text\":[\"See \",{\"type\":\"bold\",\"text\":\"C++26\"}]}]}";
+      const auto res = store::migrate::import_external_chat_json(kTg, room.value);
+      rt.external_messages_imported += res.imported_count;
+      return {true, "Chat Migration Importer [" + res.source_format + "]: imported=" +
+                        std::to_string(res.imported_count) + " skipped=" +
+                        std::to_string(res.skipped_count)};
+    }
+    return {true, "Chat Migration Importer (Slack/Discord/Telegram): total_imported=" +
+                      std::to_string(rt.external_messages_imported)};
   }
 
   if (cmd == "chaos-federation") {

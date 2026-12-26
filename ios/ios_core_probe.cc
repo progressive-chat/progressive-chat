@@ -181,6 +181,7 @@ struct ios_engine {
   std::string pq_ratchet_json_cache;
   std::string release_gate_v7_json_cache;
   std::string dissector_media_json_cache;
+  std::string import_playlist_json_cache;
 
   void init() {
     if (initialized)
@@ -2194,6 +2195,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_ecosystem_v2_json() + "\n";
       out += std::string("Chunked Media & Wire Dissector (M185-M186): ") +
              pchat_ios_dissector_media_json() + "\n";
+      out += std::string("Radio Playlists & Chat Importer (M187-M188): ") +
+             pchat_ios_import_playlist_json() + "\n";
       out += std::string("Voyage Rich UI v2 (M153-M154): ") + pchat_ios_rich_ui_v2_json() + "\n";
       out += std::string("VT100 Terminal Mux: ") + pchat_ios_term_mux_json() + "\n";
       out += std::string("Agent-Browse: ") + pchat_ios_agent_browse_status_json() + "\n";
@@ -2826,6 +2829,20 @@ const char *pchat_ios_dissector_media_json(void) {
                         core::json::value(static_cast<std::int64_t>(e.rt.packets_dissected)));
   e.dissector_media_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.dissector_media_json_cache.c_str();
+}
+
+const char *pchat_ios_import_playlist_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign(
+      "radio_playlists_parsed",
+      core::json::value(static_cast<std::int64_t>(e.rt.radio_playlists_parsed)));
+  root.insert_or_assign(
+      "external_messages_imported",
+      core::json::value(static_cast<std::int64_t>(e.rt.external_messages_imported)));
+  root.insert_or_assign("formats", core::json::value(std::string("M3U,PLS,Slack,Discord,Telegram")));
+  e.import_playlist_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.import_playlist_json_cache.c_str();
 }
 
 }  // extern "C"

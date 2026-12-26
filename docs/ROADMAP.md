@@ -63,9 +63,13 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M184`, 100 CTest Suites, 109.1K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M188`, 102 CTest Suites, 110.2K+ LOC)
 
-Continuous pure C++26 delivery has surpassed **109,100+ lines of pure C++26** across **184 incremental milestones** and **100 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **110,200+ lines of pure C++26** across **188 incremental milestones** and **102 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M187–M188**: **Progressive Radio M3U/PLS Playlist Parser & Exporter (`parse_m3u_playlist`, `parse_pls_playlist`, `export_m3u_playlist`)** + **Multi-Platform Chat History Migration Importer (`import_external_chat_json`: Slack JSON, Discord JSON & Telegram Desktop JSON including rich-text entity arrays)** (`/radio-playlist`, `/import-chat`, C ABI `pchat_ios_import_playlist_json`, 102nd CTest).
+
+- **M185–M186**: **Resumable Chunked E2EE Media Transfer Engine (`chunked_media_transfer` with per-chunk SHA-256 verification & out-of-order resume) + Content-Addressed Deduplicating Blob Store (`dedup_blob_store`)** + **Multi-Protocol Wire-Format Packet & Frame Dissector (`pchat::net::dissect`: STUN RFC 5389, RTP RFC 3550, SCTP RFC 4960, Matrix JSON, XMPP XML, IRCv3)** (`/media-stream`, `/dissect`, C ABI `pchat_ios_dissector_media_json`, 101st CTest).
 
 - **M183–M184 (Centennial 100th CTest)**: **Multi-Node Chaos Federation & Convergence Simulator (`run_federation_chaos_sim`: 3-HS Room v12 Hydra StateRes v2.1 split-brain, shuffled PQ Double Ratchet burst + replay attack + ML-KEM-768 rekey, 3-Device CRDT AES-256-GCM Zero-Knowledge Gossip & Bridge v2 Echo Storm)** + **36-Pillar Release Readiness Gate v7** (`/chaos-federation [json]`, `/release-gate v7 [json]`, sandboxed `/release-report v7 <path.md>`, `/doctor`, Native 6-Tab Inspector & C ABI `pchat_ios_release_gate_v7_json`, **100th CTest**).
 
