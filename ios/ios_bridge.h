@@ -134,6 +134,8 @@ const char *pchat_ios_mls_status_json(void);
 const char *pchat_ios_security_fuzz_json(void);
 const char *pchat_ios_quick_switch_json(const char *query);
 const char *pchat_ios_canvas_status_json(void);
+const char *pchat_ios_ipc_status_json(void);
+const char *pchat_ios_agent_browse_status_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

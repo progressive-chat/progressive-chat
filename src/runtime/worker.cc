@@ -4767,6 +4767,49 @@ struct runtime_state {
   // Milestone 111 + 112: Voyage Rich Canvas state & Unified 4-Index Quick-Switcher (Cmd/Ctrl+K).
   wm::rich_canvas::rich_canvas_state rich_canvas{};
 
+  // Milestone 113 + 114: Live Cross-Platform Local IPC Server & Sanitized Browser-to-Agent Pipeline.
+  std::size_t agent_browse_runs = 0;
+  std::size_t agent_browse_injections_blocked = 0;
+  std::size_t agent_browse_bidi_stripped = 0;
+  std::string last_agent_browse_prompt{};
+  applets::browser::opengraph_card last_opengraph_card{};
+
+  [[nodiscard]] std::string serialize_ipc_status_json() const {
+    core::json::object root;
+    root.insert_or_assign("transport",
+                          core::json::value(std::string(wm::ecosystem::local_ipc_transport_kind())));
+    root.insert_or_assign("abi",
+                          core::json::value(static_cast<std::int64_t>(wm::ecosystem::kExpectedAbiVersion)));
+    const bool up = ipc_server && ipc_server->running();
+    root.insert_or_assign("running", core::json::value(up));
+    root.insert_or_assign("endpoint", core::json::value(ipc_server ? ipc_server->endpoint() : std::string{}));
+    root.insert_or_assign("requests",
+                          core::json::value(static_cast<std::int64_t>(
+                              ipc_server ? ipc_server->requests_handled() : 0u)));
+    root.insert_or_assign("bytes_rx",
+                          core::json::value(static_cast<std::int64_t>(
+                              ipc_server ? ipc_server->bytes_rx() : 0u)));
+    root.insert_or_assign("bytes_tx",
+                          core::json::value(static_cast<std::int64_t>(
+                              ipc_server ? ipc_server->bytes_tx() : 0u)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] std::string serialize_agent_browse_status_json() const {
+    core::json::object root;
+    root.insert_or_assign("runs", core::json::value(static_cast<std::int64_t>(agent_browse_runs)));
+    root.insert_or_assign("injections_blocked",
+                          core::json::value(static_cast<std::int64_t>(agent_browse_injections_blocked)));
+    root.insert_or_assign("bidi_stripped",
+                          core::json::value(static_cast<std::int64_t>(agent_browse_bidi_stripped)));
+    root.insert_or_assign("last_url", core::json::value(last_opengraph_card.url));
+    root.insert_or_assign("last_title", core::json::value(last_opengraph_card.title));
+    root.insert_or_assign("last_site", core::json::value(last_opengraph_card.site_name));
+    root.insert_or_assign("prompt_bytes",
+                          core::json::value(static_cast<std::int64_t>(last_agent_browse_prompt.size())));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
   struct quick_switch_hit {
     std::string index_kind;  // "room" | "command" | "symbol" | "browser_tab"
     std::string id;
@@ -5543,6 +5586,8 @@ struct runtime_state {
   agent::protocols::hermes_memory_store memory{};
   agent::swarm::swarm_orchestrator swarm{};
   wm::ecosystem::ecosystem_host ecosystem{};
+  // Declared after `ecosystem` so C++ reverse destruction stops the IPC thread before `ecosystem` dies.
+  std::unique_ptr<wm::ecosystem::local_ipc_server> ipc_server{};
   std::vector<mcp_server_binding> mcp_servers{};
   std::vector<lsp_server_binding> lsp_servers{};
   agent::scheduler::hermes_scheduler scheduler{};
@@ -6185,6 +6230,17 @@ struct runtime_state {
         core::json::value(static_cast<std::int64_t>(core::rich_text::kVoyageSyntaxPalettes.size())));
     root.insert_or_assign("quick_switch_indexes", core::json::value(static_cast<std::int64_t>(4)));
     root.insert_or_assign("wm_interactive_drag", core::json::value(true));
+    root.insert_or_assign("ipc_transport",
+                          core::json::value(std::string(wm::ecosystem::local_ipc_transport_kind())));
+    root.insert_or_assign("ipc_running", core::json::value(ipc_server && ipc_server->running()));
+    root.insert_or_assign("ipc_requests",
+                          core::json::value(static_cast<std::int64_t>(
+                              ipc_server ? ipc_server->requests_handled() : 0u)));
+    root.insert_or_assign("agent_browse_runs",
+                          core::json::value(static_cast<std::int64_t>(agent_browse_runs)));
+    root.insert_or_assign(
+        "agent_browse_injections_blocked",
+        core::json::value(static_cast<std::int64_t>(agent_browse_injections_blocked)));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -14038,6 +14094,157 @@ struct command_reply {
                         m.compact_label};
     }
     return {true, "Usage: /canvas [palette <name|next|list>|toggle <event_id>|meter|status]"};
+  }
+
+  if (cmd == "ipc") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "start") {
+      const std::string ep = args.size() >= 2
+                                 ? args[1]
+                                 : (std::filesystem::temp_directory_path() / "pchat_eco_v1.sock")
+                                       .string();
+      if (!rt.ipc_server)
+        rt.ipc_server = std::make_unique<wm::ecosystem::local_ipc_server>();
+      const bool ok = rt.ipc_server->start(ep, [&rt](std::string_view raw) {
+        return rt.ecosystem.handle_jsonrpc_message(raw);
+      });
+      if (!ok) {
+        return {true, "Local IPC start FAILED (" +
+                          std::string(wm::ecosystem::local_ipc_transport_kind()) + "): " +
+                          rt.ipc_server->last_error()};
+      }
+      return {true, "Local IPC server (M113, " +
+                        std::string(wm::ecosystem::local_ipc_transport_kind()) +
+                        ", ABI v" + std::to_string(wm::ecosystem::kExpectedAbiVersion) +
+                        ") listening on " + rt.ipc_server->endpoint()};
+    }
+    if (sub == "stop") {
+      if (rt.ipc_server)
+        rt.ipc_server->stop();
+      return {true, "Local IPC server stopped."};
+    }
+    if (sub == "ping") {
+      const std::string ep =
+          args.size() >= 2 ? args[1]
+                           : (rt.ipc_server ? rt.ipc_server->endpoint() : std::string{});
+      if (ep.empty())
+        return {true, "Local IPC ping failed: server not started (run /ipc start [endpoint])."};
+      const auto resp = wm::ecosystem::local_ipc_client::send_json_rpc(
+          ep, {1, "progressive-chat", "ecosystem.ping", "{}"});
+      return {true, resp.ok ? ("Local IPC PONG (" + ep + "): " + resp.result_json)
+                            : ("Local IPC ping FAILED: " + resp.error)};
+    }
+    if (sub == "open-widget" && args.size() >= 2) {
+      const std::string ep = rt.ipc_server ? rt.ipc_server->endpoint() : std::string{};
+      if (ep.empty())
+        return {true, "Local IPC server not running (run /ipc start first)."};
+      core::json::object p;
+      p.insert_or_assign("url", core::json::value(args[1]));
+      const auto resp = wm::ecosystem::local_ipc_client::send_json_rpc(
+          ep, {2, "progressive-browser", "ecosystem.widget.open",
+               core::json::dump_canonical(core::json::value(std::move(p)))});
+      return {true, resp.ok ? ("Local IPC widget.open OK: " + resp.result_json)
+                            : ("Local IPC widget.open FAILED: " + resp.error)};
+    }
+    if (sub == "broadcast-radio") {
+      const std::string ep = rt.ipc_server ? rt.ipc_server->endpoint() : std::string{};
+      if (ep.empty())
+        return {true, "Local IPC server not running (run /ipc start first)."};
+      const std::string track =
+          rt.radio.now_playing().raw_stream_title.empty()
+              ? (rt.radio.current_station() ? rt.radio.current_station()->name
+                                            : std::string("Progressive Radio"))
+              : rt.radio.now_playing().raw_stream_title;
+      core::json::object p;
+      p.insert_or_assign("track", core::json::value(track));
+      const auto resp = wm::ecosystem::local_ipc_client::send_json_rpc(
+          ep, {3, "progressive-radio", "ecosystem.radio.now_playing",
+               core::json::dump_canonical(core::json::value(std::move(p)))});
+      return {true, resp.ok ? ("Local IPC radio.now_playing OK: " + resp.result_json)
+                            : ("Local IPC radio.now_playing FAILED: " + resp.error)};
+    }
+    const bool up = rt.ipc_server && rt.ipc_server->running();
+    return {true, "Local IPC (M113, " + std::string(wm::ecosystem::local_ipc_transport_kind()) +
+                      "): status=" + std::string(up ? "RUNNING" : "STOPPED") +
+                      (up ? (" endpoint=" + rt.ipc_server->endpoint()) : "") +
+                      " | requests=" +
+                      std::to_string(rt.ipc_server ? rt.ipc_server->requests_handled() : 0u) +
+                      " | rx=" + std::to_string(rt.ipc_server ? rt.ipc_server->bytes_rx() : 0u) +
+                      "B tx=" + std::to_string(rt.ipc_server ? rt.ipc_server->bytes_tx() : 0u) +
+                      "B"};
+  }
+
+  if (cmd == "agent-browse") {
+    if (args.empty())
+      return {true, "Usage: /agent-browse <url|about:progressive> [question...]"};
+    const std::string url = args[0];
+    std::string question;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        question.push_back(' ');
+      question += args[i];
+    }
+    if (question.empty())
+      question = "Summarize key facts from this page.";
+
+    // Enforce Cordis egress & human-room boundary check before fetching external web content.
+    const auto *rs = chat.find_room(room.value);
+    const bool from_human = (rs && rs->protocol != core::protocol_kind::agent);
+    const auto sim = rt.simulate_tool_policy("web_fetch", from_human);
+    if (sim.verdict == "DENY") {
+      return {true, "Agent-Browse BLOCKED by Cordis egress policy: " + sim.reason};
+    }
+
+    applets::browser::parsed_page page;
+    applets::browser::opengraph_card card;
+    if (url == "about:progressive") {
+      if (const auto *bt = rt.browser.active_tab()) {
+        page = bt->page;
+      } else {
+        page.url = "about:progressive";
+        page.title = "Progressive Browser";
+      }
+      card.url = page.url;
+      card.title = page.title;
+      card.site_name = "Progressive Browser";
+      card.card_type = "applet";
+    } else if (url.starts_with("http://") || url.starts_with("https://")) {
+      net::http_request req;
+      req.method = "GET";
+      req.url = url;
+      req.timeout_ms = 8'000;
+      req.headers.push_back({"Accept", "text/html,application/xhtml+xml,text/plain;q=0.9"});
+      const net::http_response resp = net::perform_http(req, rt.proxy, "progressive-browser");
+      if (!resp.ok()) {
+        return {true, "Agent-Browse HTTP fetch failed (" + std::to_string(resp.status) + "): " +
+                          (resp.error.empty() ? "network error" : resp.error)};
+      }
+      page = applets::browser::parse_html_reader(url, resp.body);
+      card = applets::browser::extract_opengraph_card(url, resp.body);
+      (void)rt.browser.begin_navigate(url);
+      rt.browser.on_http_loaded(url, resp.status, resp.body, {});
+    } else {
+      return {true, "Agent-Browse rejected non-HTTP(S) scheme: " + url};
+    }
+
+    const auto san = applets::browser::sanitize_page_for_agent(page, 4096);
+    ++rt.agent_browse_runs;
+    rt.agent_browse_injections_blocked += san.injection_markers_stripped;
+    rt.agent_browse_bidi_stripped += san.bidi_controls_stripped;
+    rt.last_opengraph_card = card;
+    rt.last_agent_browse_prompt =
+        san.untrusted_envelope + "\n\nUser question: " + question;
+    (void)rt.agent_log.append(
+        rt.current_round, 0, 0, agent::cordis::log_entry_kind::tool_result, "agent_browse",
+        url + " | stripped_inj=" + std::to_string(san.injection_markers_stripped) +
+            " stripped_bidi=" + std::to_string(san.bidi_controls_stripped));
+
+    return {true, "Agent-Browse (M114): " + applets::browser::format_opengraph_card_summary(card) +
+                      " | Cordis=" + sim.verdict +
+                      " | stripped=" + std::to_string(san.injection_markers_stripped) +
+                      " injection + " + std::to_string(san.bidi_controls_stripped) +
+                      " bidi | context=" + std::to_string(rt.last_agent_browse_prompt.size()) +
+                      "B | Q: " + question};
   }
 
   if (cmd == "vault") {
