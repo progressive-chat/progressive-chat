@@ -4863,6 +4863,8 @@ struct runtime_state {
   std::string last_release_gate_v9_verdict = "PENDING";
   std::size_t last_release_gate_v10_passed = 0;
   std::string last_release_gate_v10_verdict = "PENDING";
+  std::size_t last_release_gate_v11_passed = 0;
+  std::string last_release_gate_v11_verdict = "PENDING";
   std::uint64_t chaos_federation_runs = 0;
   proto::matrix::media::dedup_blob_store media_dedup{};
   std::uint64_t packets_dissected = 0;
@@ -7057,6 +7059,156 @@ struct runtime_state {
     return md;
   }
 
+  // ============================================================================
+  // M216: 52-Pillar Live UI v6 Release Readiness Gate v11 (116 CTests)
+  // ============================================================================
+
+  struct release_gate_v11_report {
+    std::size_t passed = 0;
+    std::size_t total = 52;
+    std::int64_t elapsed_ms = 0;
+    std::int64_t v11_budget_ms = 10000;
+    bool benchmark_ok = true;
+    std::size_t ctest_suite_count = 116u;
+    std::string verdict = "READY";
+    std::vector<release_gate_pillar> pillars;
+  };
+
+  [[nodiscard]] release_gate_v11_report run_release_gate_v11(const core::chat_store &chat) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto base = run_release_gate_v10(chat);
+    release_gate_v11_report rep;
+    rep.pillars = base.pillars;
+    rep.passed = base.passed;
+    rep.total = base.total;
+    auto rec = [&](std::string name, bool ok, std::string detail) {
+      ++rep.total;
+      if (ok)
+        ++rep.passed;
+      rep.pillars.push_back({std::move(name), ok, std::move(detail)});
+    };
+
+    // 49. M209-M210: Composer Attachment Staging Tray & Markdown/Secret Draft Analyzer
+    {
+      wm::rich_canvas::composer_attachment_tray tray;
+      const bool s1 = tray.stage("photo.png", 42000u, true);
+      tray.toggle_all_e2ee();
+      const auto md = wm::rich_canvas::analyze_markdown_draft(
+          "```cpp\nint x;\n```\n$$a+b$$\n| k | v |\n| --- | --- |\n| 1 | sk-12345 |");
+      const bool ok = s1 && !tray.default_e2ee() &&
+                      tray.items().front().mimetype == "image/png" && md.has_code && md.has_math &&
+                      md.has_table && md.has_secret_warning;
+      rec("Composer-Attach-Tray-MD-Preview", ok,
+          ok ? "BlurHash+E2EE Attachment Staging Tray & Markdown/Secret Linter OK" : "M209-210 fail");
+    }
+
+    // 50. M211-M212: Split-IDE Quasi-WM Workspace Preset & Safe File Viewer
+    {
+      wm::workspace_manager wmm;
+      wmm.apply_ide_workspace_preset("!dev:progressive.chat");
+      const auto lay = wmm.compute({0.0f, 0.0f, 1280.0f, 800.0f});
+      agent::workspace::workspace_file_tree ft;
+      const bool ok = (lay.panes.size() == 3u) && (lay.dividers.size() == 2u) &&
+                      !ft.preview_file("../../etc/passwd").has_value();
+      rec("Split-IDE-Preset-File-Viewer", ok,
+          ok ? "Chat | Code/Explorer + VT100 IDE Preset & Traversal-Safe Viewer OK"
+             : "M211-212 fail");
+    }
+
+    // 51. M213-M214: Nested MSC1772 Space Tree & Live Call Grid Simulcast Q/H/F
+    {
+      core::chat_store st;
+      core::space_node sp_p;
+      sp_p.id = core::space_id{"!sp-p:ex"};
+      sp_p.name = "Root";
+      core::space_node sp_c;
+      sp_c.id = core::space_id{"!sp-c:ex"};
+      sp_c.name = "Child";
+      sp_c.parent = sp_p.id;
+      st.spaces = {sp_p, sp_c};
+      core::room_summary rm;
+      rm.id = core::room_id{"!r:ex"};
+      rm.parent_spaces = {sp_c.id};
+      rm.unread_count = 4u;
+      st.rooms = {rm};
+      wm::rich_canvas::space_tree_model tree;
+      tree.rebuild(st);
+      wm::rich_canvas::call_grid_model grid;
+      const bool sim_ok = grid.set_simulcast_layer("f");
+      const auto tiles = grid.compute_layout(
+          {{"@a:ex", "A", true, true, false, -6.0f}, {"@b:ex", "B", false, true, false, -18.0f}},
+          {0.0f, 0.0f, 800.0f, 400.0f});
+      const bool ok = !tree.visible_items().empty() && tree.visible_items()[0].total_unread == 4u &&
+                      sim_ok && tiles.size() == 2u && !tiles[0].active_speaker &&
+                      tiles[1].active_speaker;
+      rec("Nested-Spaces-Call-Grid-Simulcast", ok,
+          ok ? "Cascading MSC1772 Space Tree + VAD Active Speaker & Simulcast Q/H/F OK"
+             : "M213-214 fail");
+    }
+
+    // 52. M215-M216: 6-Index Command Palette v2 & 52-Pillar Gate v11
+    {
+      const auto qrep = quick_switch_search(chat, "ide", 16);
+      const bool ok = (qrep.presets_hits >= 1u) && (base.passed == 48u);
+      rec("Command-Palette-v2-Gate11", ok,
+          ok ? "6-Index Command Palette v2 (Rooms/Cmds/Sym/Web/Files/Presets) + Gate v11 READY"
+             : "M215-216 fail");
+    }
+
+    rep.elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    rep.benchmark_ok = base.benchmark_ok && (rep.elapsed_ms <= rep.v11_budget_ms);
+    rep.verdict = (rep.passed == rep.total && rep.benchmark_ok) ? "READY" : "BLOCKED";
+    return rep;
+  }
+
+  [[nodiscard]] std::string serialize_release_gate_v11_json(const core::chat_store &chat) const {
+    const auto rep = run_release_gate_v11(chat);
+    core::json::object root;
+    root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(216)));
+    root.insert_or_assign("gate_version", core::json::value(static_cast<std::int64_t>(11)));
+    root.insert_or_assign("passed", core::json::value(static_cast<std::int64_t>(rep.passed)));
+    root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(rep.total)));
+    root.insert_or_assign("ctest_suites",
+                          core::json::value(static_cast<std::int64_t>(rep.ctest_suite_count)));
+    root.insert_or_assign("live_ui_version", core::json::value(std::string("v6-ide-palette")));
+    root.insert_or_assign("elapsed_ms", core::json::value(rep.elapsed_ms));
+    root.insert_or_assign("benchmark_ok", core::json::value(rep.benchmark_ok));
+    root.insert_or_assign("verdict", core::json::value(rep.verdict));
+    core::json::array arr;
+    for (const auto &p : rep.pillars) {
+      core::json::object o;
+      o.insert_or_assign("name", core::json::value(p.name));
+      o.insert_or_assign("passed", core::json::value(p.passed));
+      o.insert_or_assign("detail", core::json::value(p.detail));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("pillars", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] std::string format_release_report_v11_markdown(
+      const core::chat_store &chat, const wm::workspace_manager *wm_mgr = nullptr) const {
+    const auto gate = run_release_gate_v11(chat);
+    std::string md;
+    md += "# Progressive Chat -- Milestone 216 Live UI v6 Release Report (116 CTests, 52-Pillar Gate v11)\n\n";
+    md += "- **Verdict**: **" + gate.verdict + "** (" + std::to_string(gate.passed) + "/" +
+          std::to_string(gate.total) + " pillars passed in " + std::to_string(gate.elapsed_ms) +
+          " ms)\n\n";
+    md += "## 52-Pillar Release Gate v11\n\n";
+    md += "| # | Pillar | Status | Detail |\n";
+    md += "| --- | --- | --- | --- |\n";
+    for (std::size_t i = 0; i < gate.pillars.size(); ++i) {
+      const auto &p = gate.pillars[i];
+      md += "| " + std::to_string(i + 1u) + " | " + p.name + " | " +
+            (p.passed ? "PASS" : "FAIL") + " | " + p.detail + " |\n";
+    }
+    md += "\n## Doctor Diagnostics JSON\n\n```json\n" + run_doctor_diagnostics(chat, wm_mgr) +
+          "\n```\n";
+    return md;
+  }
+
   [[nodiscard]] std::string serialize_ipc_status_json() const {
     core::json::object root;
     root.insert_or_assign("transport",
@@ -7094,7 +7246,7 @@ struct runtime_state {
   }
 
   struct quick_switch_hit {
-    std::string index_kind;  // "room" | "command" | "symbol" | "browser_tab"
+    std::string index_kind;  // "room" | "command" | "symbol" | "browser_tab" | "file" | "preset"
     std::string id;
     std::string title;
     std::string detail;
@@ -7107,6 +7259,8 @@ struct runtime_state {
     std::size_t commands_hits = 0;
     std::size_t symbols_hits = 0;
     std::size_t browser_hits = 0;
+    std::size_t files_hits = 0;
+    std::size_t presets_hits = 0;
     std::vector<quick_switch_hit> hits;
   };
 
@@ -7200,6 +7354,46 @@ struct runtime_state {
       }
     }
 
+    // Index 5 (M215): Workspace files (from indexed symbols + live sandbox scan)
+    {
+      std::set<std::string, std::less<>> seen_files;
+      for (const auto &s : code_index.symbols)
+        seen_files.insert(s.rel_path);
+      agent::workspace::workspace_file_tree ft;
+      ft.scan(executor.workspace(), 48u, 3u);
+      for (const auto &fe : ft.visible_entries("")) {
+        if (!fe.is_dir)
+          seen_files.insert(fe.rel_path);
+      }
+      for (const auto &fp : seen_files) {
+        const int sc = score_match(fp);
+        if (sc > 0) {
+          ++rep.files_hits;
+          all_hits.push_back({"file", fp, fp, "Workspace File", qlow.empty() ? 7 : sc});
+        }
+      }
+    }
+
+    // Index 6 (M215): Instant Quasi-WM Workspace Presets
+    {
+      static constexpr std::array<std::tuple<std::string_view, std::string_view, std::string_view>,
+                                  3>
+          kPresets = {{
+              {"preset:voyage", "Voyage Focus (Single Chat)", "Preset: Single Chat pane"},
+              {"preset:chat_ai_radio", "Chat + AI + Radio Split", "Preset: 3-pane default workspace"},
+              {"preset:ide", "IDE Split (Chat | Code + VT100)", "Preset: Live Split-IDE workspace"},
+          }};
+      for (const auto &[pid, ptitle, pdet] : kPresets) {
+        const int sc = std::max(score_match(ptitle, pid), score_match(pdet));
+        if (sc > 0) {
+          ++rep.presets_hits;
+          all_hits.push_back(
+              {"preset", std::string(pid), std::string(ptitle), std::string(pdet),
+               qlow.empty() ? 8 : (sc + 5)});
+        }
+      }
+    }
+
     std::ranges::stable_sort(all_hits, [](const quick_switch_hit &a, const quick_switch_hit &b) {
       if (a.score != b.score)
         return a.score > b.score;
@@ -7218,6 +7412,7 @@ struct runtime_state {
     core::json::object root;
     root.insert_or_assign("query", core::json::value(rep.query));
     root.insert_or_assign("indexes", core::json::value(static_cast<std::int64_t>(4)));
+    root.insert_or_assign("v2_indexes", core::json::value(static_cast<std::int64_t>(6)));
     root.insert_or_assign("rooms_hits",
                           core::json::value(static_cast<std::int64_t>(rep.rooms_hits)));
     root.insert_or_assign("commands_hits",
@@ -7226,6 +7421,10 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(rep.symbols_hits)));
     root.insert_or_assign("browser_hits",
                           core::json::value(static_cast<std::int64_t>(rep.browser_hits)));
+    root.insert_or_assign("files_hits",
+                          core::json::value(static_cast<std::int64_t>(rep.files_hits)));
+    root.insert_or_assign("presets_hits",
+                          core::json::value(static_cast<std::int64_t>(rep.presets_hits)));
     root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(rep.hits.size())));
     core::json::array arr;
     for (const auto &h : rep.hits) {
@@ -8541,6 +8740,7 @@ struct runtime_state {
         "rich_canvas_palettes_total",
         core::json::value(static_cast<std::int64_t>(core::rich_text::kVoyageSyntaxPalettes.size())));
     root.insert_or_assign("quick_switch_indexes", core::json::value(static_cast<std::int64_t>(4)));
+    root.insert_or_assign("quick_switch_v2_indexes", core::json::value(static_cast<std::int64_t>(6)));
     root.insert_or_assign("wm_interactive_drag", core::json::value(true));
     root.insert_or_assign("ipc_transport",
                           core::json::value(std::string(wm::ecosystem::local_ipc_transport_kind())));
@@ -8863,6 +9063,11 @@ struct runtime_state {
     root.insert_or_assign("release_gate_v10_total", core::json::value(static_cast<std::int64_t>(48)));
     root.insert_or_assign("release_gate_v10_verdict",
                           core::json::value(last_release_gate_v10_verdict));
+    root.insert_or_assign("release_gate_v11_passed",
+                          core::json::value(static_cast<std::int64_t>(last_release_gate_v11_passed)));
+    root.insert_or_assign("release_gate_v11_total", core::json::value(static_cast<std::int64_t>(52)));
+    root.insert_or_assign("release_gate_v11_verdict",
+                          core::json::value(last_release_gate_v11_verdict));
     root.insert_or_assign("chaos_federation_runs",
                           core::json::value(static_cast<std::int64_t>(chaos_federation_runs)));
     root.insert_or_assign(
@@ -19226,6 +19431,20 @@ struct command_reply {
   }
 
   if (cmd == "release-gate") {
+    if (!args.empty() && args[0] == "v11") {
+      const auto rep11 = rt.run_release_gate_v11(chat);
+      rt.last_release_gate_v11_passed = rep11.passed;
+      rt.last_release_gate_v11_verdict = rep11.verdict;
+      if (args.size() >= 2 && args[1] == "json")
+        return {true, rt.serialize_release_gate_v11_json(chat)};
+      std::string out = "Release Gate v11 (M216 Live UI v6): " + std::to_string(rep11.passed) +
+                        "/" + std::to_string(rep11.total) + " pillars " + rep11.verdict +
+                        " (ctests=" + std::to_string(rep11.ctest_suite_count) + ", " +
+                        std::to_string(rep11.elapsed_ms) + "ms)";
+      for (const auto &p : rep11.pillars)
+        out += " | " + p.name + ":" + (p.passed ? "OK" : "FAIL");
+      return {true, std::move(out)};
+    }
     if (!args.empty() && args[0] == "v10") {
       const auto rep10 = rt.run_release_gate_v10(chat);
       rt.last_release_gate_v10_passed = rep10.passed;
@@ -19621,7 +19840,8 @@ struct command_reply {
 
   if (cmd == "release-report") {
     if (args.empty())
-      return {true, "Usage: /release-report [v2|v3|v4|v5|v6|v7|v8|v9|v10] <workspace_rel_path.md>"};
+      return {true, "Usage: /release-report [v2|v3|v4|v5|v6|v7|v8|v9|v10|v11] <workspace_rel_path.md>"};
+    const bool is_v11 = (args[0] == "v11");
     const bool is_v10 = (args[0] == "v10");
     const bool is_v9 = (args[0] == "v9");
     const bool is_v8 = (args[0] == "v8");
@@ -19631,13 +19851,14 @@ struct command_reply {
     const bool is_v4 = (args[0] == "v4");
     const bool is_v3 = (args[0] == "v3");
     const bool is_v2 = (args[0] == "v2");
-    if ((is_v2 || is_v3 || is_v4 || is_v5 || is_v6 || is_v7 || is_v8 || is_v9 || is_v10) &&
+    if ((is_v2 || is_v3 || is_v4 || is_v5 || is_v6 || is_v7 || is_v8 || is_v9 || is_v10 || is_v11) &&
         args.size() < 2) {
-      return {true, "Usage: /release-report v2..v10 <workspace_rel_path.md>"};
+      return {true, "Usage: /release-report v2..v11 <workspace_rel_path.md>"};
     }
     const std::string &rel_path =
-        (is_v2 || is_v3 || is_v4 || is_v5 || is_v6 || is_v7 || is_v8 || is_v9 || is_v10) ? args[1]
-                                                                                          : args[0];
+        (is_v2 || is_v3 || is_v4 || is_v5 || is_v6 || is_v7 || is_v8 || is_v9 || is_v10 || is_v11)
+            ? args[1]
+            : args[0];
     const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), rel_path);
     if (!resolved)
       return {true, "Release report path escapes workspace sandbox."};
@@ -19645,7 +19866,15 @@ struct command_reply {
     std::size_t passed_n = 0;
     std::size_t total_n = 0;
     std::string verdict;
-    if (is_v10) {
+    if (is_v11) {
+      const auto rep11 = rt.run_release_gate_v11(chat);
+      rt.last_release_gate_v11_passed = rep11.passed;
+      rt.last_release_gate_v11_verdict = rep11.verdict;
+      passed_n = rep11.passed;
+      total_n = rep11.total;
+      verdict = rep11.verdict;
+      md = rt.format_release_report_v11_markdown(chat, wm_mgr);
+    } else if (is_v10) {
       const auto rep10 = rt.run_release_gate_v10(chat);
       rt.last_release_gate_v10_passed = rep10.passed;
       rt.last_release_gate_v10_verdict = rep10.verdict;

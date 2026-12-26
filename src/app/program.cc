@@ -1484,6 +1484,30 @@ class program {
                 } else if (r.kind == "browser_tab") {
                   const std::string u = rt_.browser.begin_navigate(r.target_id);
                   append_system_notice(target, "Switched Progressive Browser -> " + u);
+                } else if (r.kind == "preset") {
+                  if (r.target_id == "preset:voyage")
+                    wm_.reset_single(wm::applet_kind::chat_timeline, "Chat", target.value);
+                  else if (r.target_id == "preset:ide")
+                    wm_.apply_ide_workspace_preset(target.value);
+                  else
+                    wm_.apply_chat_agent_radio_preset(target.value, "agent:pchat-core");
+                  append_system_notice(target, "Applied workspace preset -> " + r.target_id);
+                } else if (r.kind == "file") {
+                  if (file_tree_.total_entries() == 0u)
+                    file_tree_.scan(rt_.executor.workspace());
+                  active_preview_file_ = r.target_id;
+                  active_preview_lines_.clear();
+                  if (const auto pv = file_tree_.preview_file(r.target_id, ui::kMaxCodeLines)) {
+                    std::size_t pos = 0;
+                    while (pos < pv->size() && active_preview_lines_.size() < ui::kMaxCodeLines) {
+                      const std::size_t nl = pv->find('\n', pos);
+                      active_preview_lines_.push_back(nl == std::string::npos
+                                                          ? pv->substr(pos)
+                                                          : pv->substr(pos, nl - pos));
+                      pos = (nl == std::string::npos) ? pv->size() : nl + 1u;
+                    }
+                  }
+                  append_system_notice(target, "Opened workspace file -> " + r.target_id);
                 } else {
                   append_system_notice(target, "Quick-Switch symbol: " + r.target_id);
                 }
@@ -2060,11 +2084,13 @@ class program {
     if (qs_view.visible) {
       qs_view.query = quick_switch_query_;
       const auto qrep = rt_.quick_switch_search(store_, quick_switch_query_, 5);
-      qs_view.summary = "4 Indexes -> " + std::to_string(qrep.hits.size()) + " hit(s) [rooms=" +
-                        std::to_string(qrep.rooms_hits) + ", cmds=" +
-                        std::to_string(qrep.commands_hits) + ", sym=" +
-                        std::to_string(qrep.symbols_hits) + ", web=" +
-                        std::to_string(qrep.browser_hits) + "]";
+      qs_view.summary = "6 Indexes -> " + std::to_string(qrep.hits.size()) + " hit(s) [r=" +
+                        std::to_string(qrep.rooms_hits) + ", c=" +
+                        std::to_string(qrep.commands_hits) + ", s=" +
+                        std::to_string(qrep.symbols_hits) + ", w=" +
+                        std::to_string(qrep.browser_hits) + ", f=" +
+                        std::to_string(qrep.files_hits) + ", p=" +
+                        std::to_string(qrep.presets_hits) + "]";
       for (const auto &h : qrep.hits)
         qs_view.hits.push_back({h.index_kind, h.id, h.title, h.detail});
     }

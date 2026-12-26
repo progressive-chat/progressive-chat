@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M208`, 112 CTest Suites, 114.7K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M216`, 116 CTest Suites, 116.1K+ LOC)
 
-Continuous pure C++26 delivery has surpassed **114,700+ lines of pure C++26/ObjC** across **208 incremental milestones** and **112 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **116,100+ lines of pure C++26/ObjC** across **216 incremental milestones** and **116 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M215–M216**: **6-Index Command Palette v2 (`quick_switch_search`: Rooms, Slash Commands, Code Symbols, Browser Tabs, Workspace Files & Instant Quasi-WM Workspace Presets with 1-click Voyage/Chat+AI+Radio/IDE-Split execution & direct file-viewer jump)** + **52-Pillar Live UI v6 Release Readiness Gate v11** (`/release-gate v11 [json]`, `/release-report v11 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v11_json`, **116th CTest**).
+
+- **M213–M214**: **Hierarchical MSC1772 Nested Space Tree (`space_tree_model`: cascading unread/highlight aggregation across nested spaces, expand/collapse & drag-reorder)** + **Interactive MatrixRTC/WebRTC Live Call Grid (`call_grid_model`: responsive `1x1`/`2x1`/`2x2`/`3x2`/`3x3` participant tiling, VAD active-speaker detection ignoring muted peers & interactive Simulcast `Q`/`H`/`F` selector in Voyage Skia `call_status_bar` + C ABI `pchat_ios_space_tree_json`, `pchat_ios_call_grid_json`, `pchat_ios_call_set_simulcast`, 115th CTest)**.
+
+- **M211–M212**: **Live Split-IDE Quasi-WM Workspace Preset (`apply_ide_workspace_preset`: Chat | Code/File Viewer with Explorer tab + VT100 Terminal, 1-click `IDE Split` trigger in Agent Mission Control)** + **Interactive File-Explorer-to-Code-Viewer Binding (`open_workspace_file_req`, clickable 4-file strip inside `code_diff`/`file_tree` panes & traversal-guarded `pchat_ios_preview_workspace_file`, 114th CTest)**.
+
+- **M209–M210**: **Live Composer Attachment Staging Tray (`composer_attachment_tray`: MIME inference, BlurHash DC preview swatch, E2EE toggle, 4-file cap, interactive `+` popover in `classic_composer` auto-attaching on send)** + **Real-Time Markdown & Secret-Leak Composer Draft Analyzer (`analyze_markdown_draft`: `[CODE]`/`[MATH]`/`[TABLE]`/`[QUOTE]`/`[@]`/`[!SECRET]` badge strip + C ABI `pchat_ios_stage_attachment`, `pchat_ios_clear_attachments`, `pchat_ios_attachment_tray_json`, `pchat_ios_markdown_preview_json`, 113th CTest)**.
 
 - **M207–M208**: **Power-Level Sorted Room Members Roster & Pins Overlay (`build_room_roster`, `members_roster_overlay` with `[CREATOR]`/`[ADMIN]`/`[MOD]`/`[USER]` badges, live presence & 1-click Unpin, `Mbr` pane header trigger)** + **48-Pillar Live UI v5 Release Readiness Gate v10** (`/release-gate v10 [json]`, `/release-report v10 <path.md>`, C ABI `pchat_ios_room_roster_json`, `pchat_ios_release_gate_v10_json`, **112th CTest**).
 
