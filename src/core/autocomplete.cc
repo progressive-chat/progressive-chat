@@ -227,6 +227,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/security-fuzz", "/security-fuzz [rounds] (8-parser deterministic fuzz & property corpus)"},
     {"/quick-switch", "/quick-switch [query...] (Cmd/Ctrl+K 4-index switcher: rooms, cmds, symbols, browser)"},
     {"/canvas", "/canvas [palette <name|next|list>|toggle <ev_id>|meter|status] (Voyage rich canvas)"},
+    {"/ipc", "/ipc start [endpoint]|status|ping|open-widget <url>|broadcast-radio|stop (Local IPC v1)"},
+    {"/agent-browse", "/agent-browse <url> [question...] (Cordis-sanitized Browser-to-Agent pipeline)"},
 };
 
 struct emoji_entry {
