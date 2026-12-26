@@ -160,6 +160,7 @@ class program {
   wm::rich_canvas::composer_attachment_tray attach_tray_{};
   wm::rich_canvas::call_grid_model call_grid_{};
   wm::rich_canvas::media_lightbox_model lightbox_{};
+  bool call_grid_open_ = false;
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -1741,6 +1742,19 @@ class program {
               [&](const lightbox_rotate_req &) { lightbox_.rotate_cw(); },
               [&](const lightbox_step_req &r) { lightbox_.step(r.delta); },
               [&](const close_media_lightbox_req &) { lightbox_.close(); },
+              [&](const toggle_call_grid_req &) { call_grid_open_ = !call_grid_open_; },
+              [&](const jump_to_event_req &r) {
+                if (store_.active_room) {
+                  if (const auto *tl = store_.timeline_of(store_.active_room->value)) {
+                    if (const auto off =
+                            wm::rich_canvas::compute_event_scroll_offset(*tl, r.event_id)) {
+                      timeline_vp_.scroll_offset_from_bottom = *off;
+                      timeline_vp_.unread_below = 0u;
+                      search_panel_open_ = false;
+                    }
+                  }
+                }
+              },
           },
           req);
     }
@@ -1847,6 +1861,20 @@ class program {
       cview.muted = rt_.rtc_call.muted();
       cview.video_on = rt_.rtc_call.video_enabled();
       cview.simulcast_layer = call_grid_.simulcast_layer();
+      cview.grid_open = call_grid_open_;
+      if (cview.grid_open) {
+        std::vector<wm::rich_canvas::call_grid_participant> peers;
+        for (const auto &pm : rt_.rtc_call.participants()) {
+          peers.push_back({pm.user_id, pm.user_id, false, cview.video_on, false, -22.0f});
+        }
+        if (peers.empty()) {
+          peers.push_back({"@anton:progressive.chat", "Anton", cview.muted, cview.video_on, false,
+                           -18.0f});
+        }
+        const float gw = std::clamp(width_ - 80.0f, 380.0f, 640.0f);
+        const float gh = std::clamp(height_ - 100.0f, 260.0f, 400.0f);
+        cview.tiles = call_grid_.compute_layout(peers, {16.0f, 44.0f, gw - 32.0f, gh - 92.0f});
+      }
     }
 
     ui::terminal_view tview;
@@ -2046,8 +2074,10 @@ class program {
         sbox_view.summary_line = "Filter '" + (search_query_.empty() ? "all" : search_query_) +
                                  "' -> " + std::to_string(hits.size()) + " match(es) in " + rid;
         const std::size_t start = hits.size() > 4 ? (hits.size() - 4) : 0;
-        for (std::size_t i = start; i < hits.size(); ++i)
+        for (std::size_t i = start; i < hits.size(); ++i) {
           sbox_view.hit_lines.push_back(hits[i]->sender_display_name + ": " + hits[i]->body);
+          sbox_view.hit_event_ids.push_back(hits[i]->id.value);
+        }
       } else {
         sbox_view.summary_line = "No timeline events in active room.";
       }

@@ -3153,4 +3153,18 @@ struct link_preview_card_view {
   return card;
 }
 
+// M222: Compute clamped timeline scroll_offset_from_bottom to jump directly to a target event.
+[[nodiscard]] inline std::optional<std::size_t> compute_event_scroll_offset(
+    const std::vector<core::timeline_event> &tl, std::string_view event_id,
+    std::size_t visible_rows = 8u) noexcept {
+  for (std::size_t i = 0; i < tl.size(); ++i) {
+    if (tl[i].id.value == event_id) {
+      const std::size_t from_end = tl.size() - 1u - i;
+      const std::size_t max_off = (tl.size() > visible_rows) ? (tl.size() - visible_rows) : 0u;
+      return std::min(from_end, max_off);
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace pchat::wm::rich_canvas

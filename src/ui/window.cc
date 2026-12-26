@@ -1344,6 +1344,8 @@ struct call_view {
   bool video_on = false;
   std::string simulcast_layer = "h";
   std::string active_speaker;
+  bool grid_open = false;
+  std::vector<wm::rich_canvas::call_grid_tile> tiles;
 };
 
 // Snapshots for Quasi-WM Terminal PTY (M118/M121/M128) and Code Diff viewer applets.
@@ -1402,6 +1404,7 @@ struct search_panel_view {
   std::string active_query;
   std::string summary_line;
   std::vector<std::string> hit_lines;
+  std::vector<std::string> hit_event_ids;
   std::string export_status;
 };
 
@@ -2198,6 +2201,7 @@ struct call_status_bar : scene::Node {
   label_button sim_q_btn{};
   label_button sim_h_btn{};
   label_button sim_f_btn{};
+  label_button grid_btn{};
   label_button leave_btn{};
 
   call_status_bar() {
@@ -2248,10 +2252,19 @@ struct call_status_bar : scene::Node {
                       .height = 24.0f},
                      "F", call.simulcast_layer == "f" ? pal.accent_fill : pal.toolbar,
                      call.simulcast_layer == "f" ? pal.on_accent : pal.text_secondary, 4.0f);
+      grid_btn.sync(q, app::toggle_call_grid_req{},
+                    {.anchor = scene::anchor::kCentreRight,
+                     .origin = scene::anchor::kCentreRight,
+                     .x = -286.0f,
+                     .width = 44.0f,
+                     .height = 24.0f},
+                    "Grid", call.grid_open ? pal.accent_fill : pal.toolbar,
+                    call.grid_open ? pal.on_accent : pal.thought_green, 4.0f);
     } else {
       sim_q_btn.setVisible(false);
       sim_h_btn.setVisible(false);
       sim_f_btn.setVisible(false);
+      grid_btn.setVisible(false);
     }
     mute_btn.sync(q, app::call_toggle_mute{},
                   {.anchor = scene::anchor::kCentreRight,
@@ -2284,6 +2297,7 @@ struct call_status_bar : scene::Node {
     f(sim_q_btn);
     f(sim_h_btn);
     f(sim_f_btn);
+    f(grid_btn);
     f(mute_btn);
     f(cam_btn);
     f(leave_btn);
@@ -3469,6 +3483,7 @@ struct search_export_overlay : scene::Node {
       nodes::Text{"", 11.0f, 0u, false},
       nodes::Text{"", 11.0f, 0u, false},
   };
+  std::array<label_button, 4> hit_jump_btns{};
   nodes::Text export_line{"", 11.0f, 0u, false};
   label_button btn_export_json{};
   label_button btn_export_txt{};
@@ -3529,13 +3544,26 @@ struct search_export_overlay : scene::Node {
     for (std::size_t i = 0; i < hit_rows.size(); ++i) {
       if (i < info.hit_lines.size()) {
         std::string ln = info.hit_lines[i];
-        if (ln.size() > 64)
-          ln = ln.substr(0, 61) + "...";
+        if (ln.size() > 54)
+          ln = ln.substr(0, 51) + "...";
         hit_rows[i].setText(ln);
         hit_rows[i].setColour(pal.text_primary);
         hit_rows[i].setVisible(true);
+        if (i < info.hit_event_ids.size() && !info.hit_event_ids[i].empty()) {
+          hit_jump_btns[i].sync(q, app::jump_to_event_req{info.hit_event_ids[i]},
+                                {.anchor = scene::anchor::kTopRight,
+                                 .origin = scene::anchor::kTopRight,
+                                 .x = -14.0f,
+                                 .y = 88.0f + static_cast<float>(i) * 20.0f,
+                                 .width = 48.0f,
+                                 .height = 18.0f},
+                                "Jump", pal.toolbar, pal.accent, 4.0f);
+        } else {
+          hit_jump_btns[i].setVisible(false);
+        }
       } else {
         hit_rows[i].setVisible(false);
+        hit_jump_btns[i].setVisible(false);
       }
     }
     export_line.setText(info.export_status);
@@ -3579,6 +3607,8 @@ struct search_export_overlay : scene::Node {
     f(chip_media);
     for (auto &hr : hit_rows)
       f(hr);
+    for (auto &jb : hit_jump_btns)
+      f(jb);
     f(export_line);
     f(btn_export_json);
     f(btn_export_txt);
@@ -4181,6 +4211,140 @@ struct media_lightbox_overlay : scene::Node {
   }
 };
 
+// M221: Interactive MatrixRTC Live Call Video-Grid Overlay (VAD Active-Speaker Ring + Simulcast).
+struct call_grid_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"MatrixRTC Live Call Grid", 14.0f, 0u, true};
+  std::array<nodes::Box<>, 4> tile_rings{};
+  std::array<nodes::Box<>, 4> tile_bgs{};
+  std::array<nodes::Text, 4> tile_names = {
+      nodes::Text{"", 12.0f, 0u, true},
+      nodes::Text{"", 12.0f, 0u, true},
+      nodes::Text{"", 12.0f, 0u, true},
+      nodes::Text{"", 12.0f, 0u, true},
+  };
+  std::array<nodes::Text, 4> tile_badges = {
+      nodes::Text{"", 10.5f, 0u, false},
+      nodes::Text{"", 10.5f, 0u, false},
+      nodes::Text{"", 10.5f, 0u, false},
+      nodes::Text{"", 10.5f, 0u, false},
+  };
+  label_button sim_q_btn{};
+  label_button sim_h_btn{};
+  label_button sim_f_btn{};
+  label_button close_btn{};
+
+  call_grid_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+  }
+
+  void sync(const theme::palette &pal, const call_view &call, float win_w, float win_h,
+            app::request_queue *q) {
+    if (!call.active || !call.grid_open) {
+      this->setVisible(false);
+      return;
+    }
+    const float cw = std::clamp(win_w - 80.0f, 380.0f, 640.0f);
+    const float ch = std::clamp(win_h - 100.0f, 260.0f, 400.0f);
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = (win_w - cw) * 0.5f,
+                 .y = (win_h - ch) * 0.5f,
+                 .width = cw,
+                 .height = ch,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.thought_green);
+    heading.setText("MatrixRTC Call Grid (" + std::to_string(call.tiles.size()) + " peer(s) | Sim:" +
+                    call.simulcast_layer + ")");
+    heading.setColour(pal.text_primary);
+
+    for (std::size_t i = 0; i < 4u; ++i) {
+      if (i < call.tiles.size()) {
+        const auto &t = call.tiles[i];
+        tile_rings[i].apply({.anchor = scene::anchor::kTopLeft,
+                             .x = t.bounds.x,
+                             .y = t.bounds.y,
+                             .width = t.bounds.w,
+                             .height = t.bounds.h,
+                             .relativeSize = scene::axes::kNone,
+                             .cornerRadius = 8.0f,
+                             .background = t.active_speaker ? pal.thought_green : pal.divider,
+                             .visible = true});
+        tile_bgs[i].apply({.anchor = scene::anchor::kTopLeft,
+                           .x = t.bounds.x + 2.0f,
+                           .y = t.bounds.y + 2.0f,
+                           .width = std::max(1.0f, t.bounds.w - 4.0f),
+                           .height = std::max(1.0f, t.bounds.h - 4.0f),
+                           .relativeSize = scene::axes::kNone,
+                           .cornerRadius = 6.0f,
+                           .background = pal.canvas,
+                           .visible = true});
+        tile_names[i].apply({.anchor = scene::anchor::kTopLeft,
+                             .x = t.bounds.x + 10.0f,
+                             .y = t.bounds.y + 10.0f,
+                             .visible = true});
+        tile_names[i].setText(t.display_name);
+        tile_names[i].setColour(t.active_speaker ? pal.thought_green : pal.text_primary);
+        std::string b = t.active_speaker ? "[SPEAKING]" : "[IDLE]";
+        if (t.muted) b += " [MUTE]";
+        if (t.video_on) b += " [CAM]";
+        if (t.screen_sharing) b += " [SCR]";
+        tile_badges[i].apply({.anchor = scene::anchor::kTopLeft,
+                              .x = t.bounds.x + 10.0f,
+                              .y = t.bounds.y + 30.0f,
+                              .visible = true});
+        tile_badges[i].setText(b);
+        tile_badges[i].setColour(pal.text_secondary);
+      } else {
+        tile_rings[i].setVisible(false);
+        tile_bgs[i].setVisible(false);
+        tile_names[i].setVisible(false);
+        tile_badges[i].setVisible(false);
+      }
+    }
+
+    const float by = ch - 38.0f;
+    sim_q_btn.sync(q, app::call_set_simulcast_req{"q"},
+                   {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = by, .width = 62.0f, .height = 24.0f},
+                   "Q 180p", call.simulcast_layer == "q" ? pal.accent_fill : pal.toolbar,
+                   call.simulcast_layer == "q" ? pal.on_accent : pal.text_primary);
+    sim_h_btn.sync(q, app::call_set_simulcast_req{"h"},
+                   {.anchor = scene::anchor::kTopLeft, .x = 84.0f, .y = by, .width = 62.0f, .height = 24.0f},
+                   "H 360p", call.simulcast_layer == "h" ? pal.accent_fill : pal.toolbar,
+                   call.simulcast_layer == "h" ? pal.on_accent : pal.text_primary);
+    sim_f_btn.sync(q, app::call_set_simulcast_req{"f"},
+                   {.anchor = scene::anchor::kTopLeft, .x = 152.0f, .y = by, .width = 62.0f, .height = 24.0f},
+                   "F 720p", call.simulcast_layer == "f" ? pal.accent_fill : pal.toolbar,
+                   call.simulcast_layer == "f" ? pal.on_accent : pal.text_primary);
+    close_btn.sync(q, app::toggle_call_grid_req{},
+                   {.anchor = scene::anchor::kTopRight,
+                    .origin = scene::anchor::kTopRight,
+                    .x = -16.0f,
+                    .y = by,
+                    .width = 64.0f,
+                    .height = 24.0f},
+                   "Close", pal.accent_fill, pal.on_accent);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    for (auto &r : tile_rings) f(r);
+    for (auto &b : tile_bgs) f(b);
+    for (auto &n : tile_names) f(n);
+    for (auto &b : tile_badges) f(b);
+    f(sim_q_btn);
+    f(sim_h_btn);
+    f(sim_f_btn);
+    f(close_btn);
+  }
+};
+
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
   nodes::Box<> top_chrome{0u};
@@ -4205,6 +4369,7 @@ struct voyage_window : scene::Node {
 
   nodes::Box<> spaces_rail{0u};
   std::array<label_button, kMaxSpaces> space_buttons{};
+  std::array<nodes::Box<>, kMaxSpaces> space_badges{};
 
   nodes::Box<> sidebar_bg{0u};
   nodes::Box<> sidebar_divider{0u};
@@ -4231,6 +4396,7 @@ struct voyage_window : scene::Node {
   emoji_picker_overlay emoji_overlay{};
   members_roster_overlay members_overlay{};
   media_lightbox_overlay lightbox_overlay{};
+  call_grid_overlay call_grid_view{};
   sas_modal_overlay sas_overlay{};
 
   voyage_window() {
@@ -4476,22 +4642,35 @@ struct voyage_window : scene::Node {
     sidebar_heading.setVisible(show_nav);
     sidebar_heading.setColour(pal.text_tertiary);
 
+    wm::rich_canvas::space_tree_model st_tree;
+    st_tree.rebuild(store);
+    const auto &st_items = st_tree.visible_items();
     for (std::size_t i = 0; i < kMaxSpaces; ++i) {
-      if (show_nav && i < store.spaces.size()) {
-        const auto &sp = store.spaces[i];
+      if (show_nav && i < st_items.size()) {
+        const auto &sp = st_items[i];
         const bool active = (i == 0 && !store.active_space) ||
-                            (store.active_space && *store.active_space == sp.id);
+                            (store.active_space && store.active_space->value == sp.id);
+        const float sx = sp.depth > 0u ? 12.0f : 8.0f;
+        const float sw = sp.depth > 0u ? 36.0f : 40.0f;
+        const float sy = top_h + 10.0f + static_cast<float>(i) * 48.0f;
         space_buttons[i].sync(
-            q, app::select_space{i == 0 ? std::nullopt : std::optional<core::space_id>{sp.id}},
-            {.anchor = scene::anchor::kTopLeft,
-             .x = 8.0f,
-             .y = top_h + 10.0f + static_cast<float>(i) * 48.0f,
-             .width = 40.0f,
-             .height = 40.0f},
+            q, app::select_space{i == 0 ? std::nullopt : std::optional<core::space_id>{core::space_id{sp.id}}},
+            {.anchor = scene::anchor::kTopLeft, .x = sx, .y = sy, .width = sw, .height = 40.0f},
             sp.icon_label, active ? pal.accent_fill : pal.surface_raised,
             active ? pal.on_accent : pal.text_primary, 10.0f);
+        const bool has_u = (sp.total_unread > 0u || sp.total_highlights > 0u);
+        space_badges[i].apply({.anchor = scene::anchor::kTopLeft,
+                               .x = sx + sw - 9.0f,
+                               .y = sy - 2.0f,
+                               .width = 10.0f,
+                               .height = 10.0f,
+                               .relativeSize = scene::axes::kNone,
+                               .cornerRadius = 5.0f,
+                               .background = sp.total_highlights > 0u ? pal.highlight_bg : pal.accent,
+                               .visible = has_u});
       } else {
         space_buttons[i].setVisible(false);
+        space_badges[i].setVisible(false);
       }
     }
 
@@ -4598,6 +4777,7 @@ struct voyage_window : scene::Node {
     emoji_overlay.sync(pal, emoji_info, w, q);
     members_overlay.sync(pal, members_info, w, q);
     lightbox_overlay.sync(pal, lightbox_info, decoded_images, w, h, q);
+    call_grid_view.sync(pal, call_info, w, h, q);
     sas_overlay.sync(pal, e2ee_info, w, h, q);
   }
 
@@ -4614,6 +4794,8 @@ struct voyage_window : scene::Node {
     f(spaces_rail);
     for (auto &sb : space_buttons)
       f(sb);
+    for (auto &sd : space_badges)
+      f(sd);
     f(sidebar_bg);
     f(sidebar_divider);
     f(sidebar_heading);
@@ -4653,6 +4835,7 @@ struct voyage_window : scene::Node {
     f(emoji_overlay);
     f(members_overlay);
     f(lightbox_overlay);
+    f(call_grid_view);
     f(sas_overlay);
   }
 };
