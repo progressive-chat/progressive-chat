@@ -4216,8 +4216,10 @@ struct call_grid_overlay : scene::Node {
   nodes::Box<> card{0u};
   nodes::Box<> border_top{0u};
   nodes::Text heading{"MatrixRTC Live Call Grid", 14.0f, 0u, true};
-  std::array<nodes::Box<>, 4> tile_rings{};
-  std::array<nodes::Box<>, 4> tile_bgs{};
+  std::array<nodes::Box<>, 4> tile_rings = {
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}};
+  std::array<nodes::Box<>, 4> tile_bgs = {
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}};
   std::array<nodes::Text, 4> tile_names = {
       nodes::Text{"", 12.0f, 0u, true},
       nodes::Text{"", 12.0f, 0u, true},
@@ -4369,7 +4371,9 @@ struct voyage_window : scene::Node {
 
   nodes::Box<> spaces_rail{0u};
   std::array<label_button, kMaxSpaces> space_buttons{};
-  std::array<nodes::Box<>, kMaxSpaces> space_badges{};
+  std::array<nodes::Box<>, kMaxSpaces> space_badges = {
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}};
 
   nodes::Box<> sidebar_bg{0u};
   nodes::Box<> sidebar_divider{0u};
