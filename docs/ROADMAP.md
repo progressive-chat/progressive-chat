@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M122`, 69 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M124`, 70 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **122 incremental milestones** across **69 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **124 incremental milestones** across **70 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M123–M124**: Pure C++26 XMPP OMEMO 2 Stateful Double Ratchet (X3DH 4-DH + Ed25519 SPK verification + out-of-order skipped message keys + replay defense) with XEP-0420 SCE anti-spoofing envelopes & BTBV/TOFU Trust Store (`/xmpp omemo init|fingerprint|encrypt|trust|untrust|status`) + Matrix MSC4186 Multi-List Simplified Sliding Sync (`invites`/`dms`/`all_rooms` differential ops, `M_UNKNOWN_POS` cursor reset & automatic HTTP 404/`M_UNRECOGNIZED` `/v3/sync` fallback via `/sync-mode`, `pchat_ios_omemo2_status_json`, `pchat_ios_sliding_sync_json`, 70th CTest).
 
 - **M121–M122**: Live OS PTY (`posix_openpt`/`fork`/`TIOCSWINSZ` on Linux/macOS, Win32 `CreatePipe`/`CreateProcessA`, sandbox fallback on iOS/Android/WASM) with dynamic `vt100_screen::resize` & Cordis-guarded `/term exec`/`/term resize` + pure C++26 STUN (RFC 5389 Binding/`XOR-MAPPED-ADDRESS`/`FINGERPRINT` CRC32), RTP v2 + 80-bit HMAC-SHA256 SRTP AEAD, 64-bit sliding-window anti-replay, adaptive jitter buffer & live UDP loopback media pump (`/call media-test`, `pchat_ios_media_plane_json`, 69th CTest).
 

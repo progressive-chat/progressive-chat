@@ -140,6 +140,8 @@ struct ios_engine {
   std::string media_plane_json_cache;
   std::string term_mux_json_cache;
   std::string release_gate_json_cache;
+  std::string omemo2_json_cache;
+  std::string sliding_sync_json_cache;
 
   void init() {
     if (initialized)
@@ -2058,6 +2060,7 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += "=== E2EE & MLS RFC 9420 (M109-M115) ===\n";
       out += std::string("E2EE Audit: ") + pchat_ios_e2ee_audit_json() + "\n";
       out += std::string("MLS RFC 9420: ") + pchat_ios_mls_status_json() + "\n";
+      out += std::string("XMPP OMEMO 2 (XEP-0384/0420): ") + pchat_ios_omemo2_status_json() + "\n";
       out += std::string("Security Posture: ") + pchat_ios_security_posture_json() + "\n";
       out += std::string("Devices: ") + pchat_ios_devices_json() + "\n";
       out += std::string("Privacy/Media: ") + pchat_ios_privacy_media_json() + "\n";
@@ -2084,6 +2087,7 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Bridge Health: ") + pchat_ios_bridge_health_json() + "\n";
       out += std::string("Relays: ") + pchat_ios_relays_json() + "\n";
       out += std::string("Binary WAL (PWF1): ") + pchat_ios_wal_status_json() + "\n";
+      out += std::string("MSC4186 Sliding Sync: ") + pchat_ios_sliding_sync_json() + "\n";
       out += std::string("Release Gate (M120): ") + pchat_ios_release_gate_json() + "\n";
       out += std::string("Verify-All: ") + pchat_ios_verify_all_json() + "\n";
       out += std::string("Provider Health: ") + pchat_ios_provider_health_json() + "\n";
@@ -2131,6 +2135,19 @@ const char *pchat_ios_release_gate_json(void) {
   auto &e = eng();
   e.release_gate_json_cache = e.rt.serialize_release_gate_json(e.store);
   return e.release_gate_json_cache.c_str();
+}
+
+const char *pchat_ios_omemo2_status_json(void) {
+  auto &e = eng();
+  e.rt.omemo2.ensure_initialized();
+  e.omemo2_json_cache = e.rt.omemo2.serialize_json();
+  return e.omemo2_json_cache.c_str();
+}
+
+const char *pchat_ios_sliding_sync_json(void) {
+  auto &e = eng();
+  e.sliding_sync_json_cache = e.rt.sliding_ctrl.serialize_json();
+  return e.sliding_sync_json_cache.c_str();
 }
 
 }  // extern "C"
