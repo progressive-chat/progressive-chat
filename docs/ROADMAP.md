@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M144`, 80 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M146`, 81 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **144 incremental milestones** across **80 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **146 incremental milestones** across **81 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M145–M146**: **80 Matrix MSCs in `src/`** — adding **MSC3967** (no UIA on first cross-signing upload), **MSC3827** (`/publicRooms` `room_types` filter via `/public-rooms`), **MSC3939** (account lock state), **MSC4027** (animated thumbnails), **MSC4126** (rich `/context` thread summary), **MSC4142** (member summary counts), Matrix v1.17 **MSC4190**/**MSC4326** (Appservice device management & masquerading via `/as-device`), **MSC4230** (encrypted event authenticity shield), **MSC3903** (QR Rendezvous v2 ECDH-v1), **MSC4178** (`m.transcription` voice/media transcriptions via `/transcribe`), and **MSC4193** (knock expiry metadata) + `/msc-all` & C ABI `pchat_ios_msc80_catalog_json` (81st CTest).
 
 - **M143–M144**: **68-MSC Matrix v1.16–v1.20 Compliance Matrix** (`kImplementedMscs` registry, server `/_matrix/client/versions` `unstable_features` negotiation via `/msc-matrix [json|check]`, Voyage UI room MSC badges `v12`/`E2EE`/`MLS`/`UNREAD`/`PREDECESSOR`/`STICKY`/`SUBS`/`BEACON`) + **20-Pillar Release Readiness Gate v3** (`/release-gate v3 [json]`, sandboxed `/release-report v3 <path>`, `/doctor` telemetry & Native C ABI `pchat_ios_msc_matrix_json`, `pchat_ios_release_gate_v3_json`, 80th CTest).
 

@@ -158,6 +158,7 @@ struct ios_engine {
   std::string widgets_mod_json_cache;
   std::string msc_matrix_json_cache;
   std::string release_gate_v3_json_cache;
+  std::string msc80_catalog_json_cache;
 
   void init() {
     if (initialized)
@@ -2484,6 +2485,12 @@ const char *pchat_ios_release_gate_v3_json(void) {
   auto &e = eng();
   e.release_gate_v3_json_cache = e.rt.serialize_release_gate_v3_json(e.store);
   return e.release_gate_v3_json_cache.c_str();
+}
+
+const char *pchat_ios_msc80_catalog_json(void) {
+  auto &e = eng();
+  e.msc80_catalog_json_cache = proto::matrix::serialize_full_80_msc_catalog_json();
+  return e.msc80_catalog_json_cache.c_str();
 }
 
 }  // extern "C"
