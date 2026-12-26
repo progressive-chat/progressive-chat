@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M154`, 85 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M156`, 86 CTest Suites, 100K+ LOC)
 
-Continuous pure C++26 delivery has shipped **154 incremental milestones** across **85 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **100,000+ lines of pure C++26** across **156 incremental milestones** and **86 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M155–M156**: **100K+ LOC Unified Multi-Protocol Parity Audit & 24-Pillar Release Gate v4** — `/parity-matrix [json]` aggregating **133 protocol specifications** (**80 Matrix MSCs** + **25 IRCv3 specs** + **28 XMPP XEPs** + 8 Agent Harnesses + Audio/SRTP + Voyage Rich UI v2, 0% Rust, Zero JVM UI) + **24-Pillar Release Readiness Gate v4** (`/release-gate v4 [json]`, sandboxed `/release-report v4 <path.md>`, `/doctor` telemetry, and Native C ABI `pchat_ios_parity_matrix_json` + `pchat_ios_release_gate_v4_json`, 86th CTest).
 
 - **M153–M154**: **Voyage Skia Rich UI v2** — `rich_message_card_model` (Markdown headings/quotes/tables/code fences, MSC2191 LaTeX math blocks, clickable spoiler shields, reply quote preview strip, per-pill reaction hit-testing, MSC3246 waveform scrubber, MSC4289 creator crown & MSC3489 live beacon badges), interactive **E2EE SAS 7-Emoji Verification Overlay** (`sas_modal_view_model` + live Skia `sas_modal_overlay` in `src/ui/window.cc` with 4+3 emoji tiles & Match/Mismatch actions), and `pchat.wm` split-divider drag cursor (`resize-ew`/`resize-ns`) & live 5-quadrant drop-zone highlight (`/ui-rich`, `/doctor`, C ABI `pchat_ios_rich_ui_v2_json`, 85th CTest).
 

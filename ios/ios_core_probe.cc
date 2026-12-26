@@ -163,6 +163,8 @@ struct ios_engine {
   std::string xmpp_parity_json_cache;
   std::string audio_io_json_cache;
   std::string rich_ui_v2_json_cache;
+  std::string parity_matrix_json_cache;
+  std::string release_gate_v4_json_cache;
 
   void init() {
     if (initialized)
@@ -2120,6 +2122,16 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_release_gate_v2_json() + "\n";
       out += std::string("Release Gate v3 (M144, 20-Pillar): ") +
              pchat_ios_release_gate_v3_json() + "\n";
+      out += std::string("Release Gate v4 (M156, 24-Pillar, 100K+ LOC): ") +
+             pchat_ios_release_gate_v4_json() + "\n";
+      out += std::string("Unified Parity Matrix (M155, 133 Specs): ") +
+             pchat_ios_parity_matrix_json() + "\n";
+      out += std::string("Matrix MSC Catalog (M146, 80 MSCs): ") +
+             pchat_ios_msc80_catalog_json() + "\n";
+      out += std::string("IRCv3 Deep Parity (M148, 25 Specs + SCRAM-SHA-256): ") +
+             pchat_ios_irc_v3_json() + "\n";
+      out += std::string("XMPP Deep Parity (M150, 28 XEPs + AES-256-GCM): ") +
+             pchat_ios_xmpp_parity_json() + "\n";
       out += std::string("Matrix MSC Matrix (M143, 68 MSCs): ") +
              pchat_ios_msc_matrix_json() + "\n";
       out += std::string("Chaos Harness (M131): ") + pchat_ios_chaos_report_json() + "\n";
@@ -2138,6 +2150,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Ecosystem Broker (M127): ") + pchat_ios_ecosystem_broker_json() + "\n";
       out += std::string("Widget API v2 & Moderation (M141-M142): ") + pchat_ios_widgets_mod_json() + "\n";
       out += std::string("Media Plane (STUN+SRTP): ") + pchat_ios_media_plane_json() + "\n";
+      out += std::string("Audio I/O & VAD (M151-M152): ") + pchat_ios_audio_io_json() + "\n";
+      out += std::string("Voyage Rich UI v2 (M153-M154): ") + pchat_ios_rich_ui_v2_json() + "\n";
       out += std::string("VT100 Terminal Mux: ") + pchat_ios_term_mux_json() + "\n";
       out += std::string("Agent-Browse: ") + pchat_ios_agent_browse_status_json() + "\n";
       out += std::string("Quick-Switcher (4 Indexes): ") + pchat_ios_quick_switch_json("") + "\n";
@@ -2536,6 +2550,18 @@ const char *pchat_ios_rich_ui_v2_json(void) {
   const auto drag = wm::rich_canvas::compute_wm_drag_visual(lay, 40.0f, 300.0f, true);
   e.rich_ui_v2_json_cache = wm::rich_canvas::serialize_rich_ui_v2_json(card, sas, drag);
   return e.rich_ui_v2_json_cache.c_str();
+}
+
+const char *pchat_ios_parity_matrix_json(void) {
+  auto &e = eng();
+  e.parity_matrix_json_cache = e.rt.serialize_parity_matrix_json();
+  return e.parity_matrix_json_cache.c_str();
+}
+
+const char *pchat_ios_release_gate_v4_json(void) {
+  auto &e = eng();
+  e.release_gate_v4_json_cache = e.rt.serialize_release_gate_v4_json(e.store);
+  return e.release_gate_v4_json_cache.c_str();
 }
 
 }  // extern "C"

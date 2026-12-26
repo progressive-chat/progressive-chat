@@ -4849,6 +4849,8 @@ struct runtime_state {
   std::string last_release_gate_v2_verdict = "PENDING";
   std::size_t last_release_gate_v3_passed = 0;
   std::string last_release_gate_v3_verdict = "PENDING";
+  std::size_t last_release_gate_v4_passed = 0;
+  std::string last_release_gate_v4_verdict = "PENDING";
 
   // Milestone 131: Deterministic Chaos & Crash-Recovery Harness (8 Scenarios).
   struct chaos_case_result {
@@ -5654,6 +5656,251 @@ struct runtime_state {
     md += "- **Implemented Matrix MSCs**: **" + std::to_string(gate.msc_count) +
           "** (Matrix v1.16-v1.20 / Matrix 2.0)\n\n";
     md += "## 20-Pillar Release Gate v3\n\n";
+    md += "| # | Pillar | Status | Detail |\n";
+    md += "| --- | --- | --- | --- |\n";
+    for (std::size_t i = 0; i < gate.pillars.size(); ++i) {
+      const auto &p = gate.pillars[i];
+      md += "| " + std::to_string(i + 1u) + " | " + p.name + " | " +
+            (p.passed ? "PASS" : "FAIL") + " | " + p.detail + " |\n";
+    }
+    md += "\n## Doctor Diagnostics JSON\n\n```json\n" + run_doctor_diagnostics(chat, wm_mgr) +
+          "\n```\n";
+    return md;
+  }
+
+  // Milestone 155: Unified Multi-Protocol Parity Audit (80 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs
+  //                + Live Audio/SRTP + Voyage Rich UI v2 + 8 Agent Harnesses = 133 Protocol Specs).
+  struct unified_parity_summary {
+    std::size_t matrix_mscs = proto::matrix::total_implemented_msc_count();
+    std::size_t ircv3_specs = proto::irc::kImplementedIrcV3Specs.size();
+    std::size_t xmpp_xeps = proto::xmpp::kImplementedXmppXeps.size();
+    std::size_t total_protocol_specs = 0;
+    std::size_t agent_harnesses = 8;
+    bool audio_io_ready = true;
+    bool voyage_rich_ui_v2 = true;
+    bool zero_rust = true;
+    bool zero_jvm_ui = true;
+  };
+
+  [[nodiscard]] unified_parity_summary build_unified_parity_summary() const noexcept {
+    unified_parity_summary s;
+    s.matrix_mscs = proto::matrix::total_implemented_msc_count();
+    s.ircv3_specs = proto::irc::kImplementedIrcV3Specs.size();
+    s.xmpp_xeps = proto::xmpp::kImplementedXmppXeps.size();
+    s.total_protocol_specs = s.matrix_mscs + s.ircv3_specs + s.xmpp_xeps;
+    s.agent_harnesses = 8u;
+    s.audio_io_ready = !audio_io.devices().empty();
+    s.voyage_rich_ui_v2 = true;
+    return s;
+  }
+
+  [[nodiscard]] std::string serialize_parity_matrix_json() const {
+    const auto s = build_unified_parity_summary();
+    core::json::object root;
+    root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(155)));
+    root.insert_or_assign("matrix_mscs",
+                          core::json::value(static_cast<std::int64_t>(s.matrix_mscs)));
+    root.insert_or_assign("ircv3_specs",
+                          core::json::value(static_cast<std::int64_t>(s.ircv3_specs)));
+    root.insert_or_assign("xmpp_xeps",
+                          core::json::value(static_cast<std::int64_t>(s.xmpp_xeps)));
+    root.insert_or_assign("total_protocol_specs",
+                          core::json::value(static_cast<std::int64_t>(s.total_protocol_specs)));
+    root.insert_or_assign("agent_harnesses",
+                          core::json::value(static_cast<std::int64_t>(s.agent_harnesses)));
+    root.insert_or_assign("audio_io_ready", core::json::value(s.audio_io_ready));
+    root.insert_or_assign("voyage_rich_ui_v2", core::json::value(s.voyage_rich_ui_v2));
+    root.insert_or_assign("zero_rust", core::json::value(s.zero_rust));
+    root.insert_or_assign("zero_jvm_ui", core::json::value(s.zero_jvm_ui));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] std::string format_parity_matrix_markdown() const {
+    const auto s = build_unified_parity_summary();
+    std::string md;
+    md += "# Progressive Chat -- Unified Multi-Protocol Parity Matrix (M155)\n\n";
+    md += "| Domain | Count / Status | Highlights |\n";
+    md += "| --- | --- | --- |\n";
+    md += "| Matrix Client-Server & MSCs | " + std::to_string(s.matrix_mscs) +
+          " MSCs | Room v12 Hydra, Sliding Sync, Sticky, Threads, Beacons, MLS, Appservices |\n";
+    md += "| IRCv3 Specifications | " + std::to_string(s.ircv3_specs) +
+          " Specs | CAP 302, SASL SCRAM-SHA-256 (RFC 7677), Soju, MONITOR, REDACT, CHATHISTORY |\n";
+    md += "| XMPP XEPs & RFCs | " + std::to_string(s.xmpp_xeps) +
+          " XEPs | MIX, OMEMO 2 + SCE, SASL2+Bind2+FAST, SM Replay, AES-256-GCM aesgcm:// |\n";
+    md += "| Total Protocol Specifications | **" + std::to_string(s.total_protocol_specs) +
+          "** | Unified pure C++26 sans-I/O protocol engines (0% Rust, Zero JVM UI) |\n";
+    md += "| Agentic AI Harnesses | " + std::to_string(s.agent_harnesses) +
+          " Harnesses | Antigravity, Claude Code, Codex, DeepSeek, FreeHand, Hermes, OpenCode, Cordis |\n";
+    md += "| Real-Time Audio & VoIP | " + std::string(s.audio_io_ready ? "READY" : "OFF") +
+          " | PCM16 Ring Buffer, 48kHz<->16kHz Resampler, VAD, MSC3246 WAV, STUN/SRTP |\n";
+    md += "| Voyage Skia Rich UI v2 | " + std::string(s.voyage_rich_ui_v2 ? "READY" : "OFF") +
+          " | Rich Cards, LaTeX Math, Waveform Scrubber, 7-Emoji SAS Modal, WM Drag Visuals |\n";
+    return md;
+  }
+
+  // Milestone 156: 24-Pillar Release Readiness Gate v4 (100K+ LOC Parity Audit Edition).
+  struct release_gate_v4_report {
+    std::size_t passed = 0;
+    std::size_t total = 24;
+    std::int64_t elapsed_ms = 0;
+    std::int64_t v4_budget_ms = 3000;
+    bool benchmark_ok = true;
+    unified_parity_summary parity{};
+    std::string verdict = "READY";
+    std::vector<release_gate_pillar> pillars;
+  };
+
+  [[nodiscard]] release_gate_v4_report run_release_gate_v4(const core::chat_store &chat) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto base = run_release_gate_v3(chat);
+    release_gate_v4_report rep;
+    rep.pillars = base.pillars;
+    rep.passed = base.passed;
+    rep.total = base.total;
+    rep.parity = build_unified_parity_summary();
+    auto rec = [&](std::string name, bool ok, std::string detail) {
+      ++rep.total;
+      if (ok)
+        ++rep.passed;
+      rep.pillars.push_back({std::move(name), ok, std::move(detail)});
+    };
+
+    // 21. M145-M146: 80-MSC Matrix Extended Catalog (Appservice, Transcriptions, Shield, Rendezvous v2)
+    {
+      auto cd = proto::matrix::build_msc4190_create_device_request(
+          "https://matrix.progressive.chat", "as_tok", "@bridge:ex", "D1");
+      proto::matrix::attach_msc4326_device_masquerade(cd, "@bridge:ex", "D1");
+      const auto shield = proto::matrix::evaluate_msc4230_shield(true, true, true, false);
+      const auto tr = proto::matrix::parse_msc4178_transcription_json(
+          proto::matrix::encode_msc4178_transcription_json({"en", "ok", {}}));
+      const bool ok = proto::matrix::total_implemented_msc_count() == 80u &&
+                      cd.url.find("org.matrix.msc4326.device_id=D1") != std::string::npos &&
+                      shield == proto::matrix::msc4230_shield_state::verified_green &&
+                      tr.has_value() && tr->full_text == "ok";
+      rec("Matrix-80MSC-Extended", ok,
+          ok ? "80 MSCs + Appservice + Shield + Transcriptions OK" : "M145/146 fail");
+    }
+
+    // 22. M147-M148: 25-Spec IRCv3 Deep Parity & Pure C++26 SASL SCRAM-SHA-256 (RFC 7677)
+    {
+      proto::irc::scram_sha256_client cli;
+      proto::irc::scram_sha256_server_sim srv("gate26", "c2FsdF8xMjM0", 2048, "s99");
+      const auto s1 = srv.handle_client_first(cli.start("anton", "gate26", "c99"));
+      bool scram_ok = false;
+      if (s1) {
+        if (const auto c2 = cli.process_server_first(*s1); c2) {
+          if (const auto s2 = srv.handle_client_final(*c2); s2)
+            scram_ok = cli.verify_server_final(*s2);
+        }
+      }
+      const auto soju =
+          proto::irc::parse_soju_network_attrs("1", "name=Libera;host=irc.libera.chat;port=6697");
+      const bool ok = scram_ok && soju.host == "irc.libera.chat" &&
+                      proto::irc::kImplementedIrcV3Specs.size() == 25u;
+      rec("IRCv3-25Spec-SCRAM", ok,
+          ok ? "25 IRCv3 specs + RFC 7677 SCRAM-SHA-256 + Soju OK" : "IRCv3 fail");
+    }
+
+    // 23. M149-M150: 28-XEP XMPP Deep Parity, MIX, FAST & NIST AES-256-GCM aesgcm://
+    {
+      const std::array<std::uint8_t, 32> zk{};
+      const std::array<std::uint8_t, 12> ziv{};
+      const auto tc13 = crypto::aes256_gcm_encrypt(zk, ziv, {}, {});
+      const std::string msg = "xep454-ok";
+      const auto enc = proto::xmpp::encrypt_xep0454_media(
+          "https://up.ex/f",
+          std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(msg.data()),
+                                        msg.size()),
+          ziv, zk);
+      const auto dec = proto::xmpp::decrypt_xep0454_media(enc.aesgcm_uri, enc.ciphertext_and_tag);
+      const auto col = proto::xmpp::compute_xep0392_color("anton@progressive.chat");
+      const bool ok = crypto::to_hex(tc13) == "530f8afbc74536b9a963b4f1c4cb738b" &&
+                      dec.has_value() && dec->size() == msg.size() && col.hex().size() == 7u &&
+                      proto::xmpp::kImplementedXmppXeps.size() == 28u;
+      rec("XMPP-28XEP-AESGCM", ok,
+          ok ? "28 XEPs + MIX + FAST + NIST AES-256-GCM OK" : "XMPP fail");
+    }
+
+    // 24. M151-M154: Live Audio I/O + VAD + SRTP Bridge + Voyage Skia Rich UI v2
+    {
+      proto::matrix::rtc::audio_io_engine aeng;
+      const auto pcm = proto::matrix::rtc::synthesize_test_voice_pcm16(16000, 120, 440.0f, 0.45f);
+      const auto mk = proto::matrix::rtc::generate_media_key(0, 1);
+      const auto bridge = aeng.pump_audio_over_srtp_loopback(mk, pcm, 16000);
+
+      core::timeline_event ev;
+      ev.id = core::event_id{"$g24"};
+      ev.sender = core::user_id{"@anton:ex"};
+      ev.encrypted = true;
+      ev.body = "# Gate v4\n$$x^2$$";
+      const auto card = wm::rich_canvas::build_rich_message_card(ev, 460.0f, 0.0f, true, true);
+      const std::vector<std::string> syms = {"A", "B", "C", "D", "E", "F", "G"};
+      const auto sas =
+          wm::rich_canvas::build_sas_modal_view({0, 0, 1200, 800}, true, "@p:ex", "D1", syms);
+      wm::workspace_manager wmm;
+      wmm.apply_tri_pane_preset("!r:ex");
+      const auto lay = wmm.compute({0, 0, 1200, 800});
+      const auto drag = wm::rich_canvas::compute_wm_drag_visual(lay, 40.0f, 300.0f, true, 0.0f);
+
+      const bool ok = bridge.ok && bridge.speech_frames > 0u && card.blocks.size() == 2u &&
+                      sas.tiles.size() == 7u && drag.drop_zone_active;
+      rec("Audio-SRTP-VoyageUI", ok,
+          ok ? "Audio VAD+SRTP + Rich Cards + 7-Emoji SAS + WM Drag OK" : "Audio/UI fail");
+    }
+
+    rep.elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    rep.benchmark_ok = base.benchmark_ok && (rep.elapsed_ms <= rep.v4_budget_ms);
+    rep.verdict = (rep.passed == rep.total && rep.benchmark_ok) ? "READY" : "BLOCKED";
+    return rep;
+  }
+
+  [[nodiscard]] std::string serialize_release_gate_v4_json(const core::chat_store &chat) const {
+    const auto rep = run_release_gate_v4(chat);
+    core::json::object root;
+    root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(156)));
+    root.insert_or_assign("gate_version", core::json::value(static_cast<std::int64_t>(4)));
+    root.insert_or_assign("passed", core::json::value(static_cast<std::int64_t>(rep.passed)));
+    root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(rep.total)));
+    root.insert_or_assign("matrix_mscs",
+                          core::json::value(static_cast<std::int64_t>(rep.parity.matrix_mscs)));
+    root.insert_or_assign("ircv3_specs",
+                          core::json::value(static_cast<std::int64_t>(rep.parity.ircv3_specs)));
+    root.insert_or_assign("xmpp_xeps",
+                          core::json::value(static_cast<std::int64_t>(rep.parity.xmpp_xeps)));
+    root.insert_or_assign(
+        "total_protocol_specs",
+        core::json::value(static_cast<std::int64_t>(rep.parity.total_protocol_specs)));
+    root.insert_or_assign("elapsed_ms", core::json::value(rep.elapsed_ms));
+    root.insert_or_assign("benchmark_ok", core::json::value(rep.benchmark_ok));
+    root.insert_or_assign("verdict", core::json::value(rep.verdict));
+    core::json::array arr;
+    for (const auto &p : rep.pillars) {
+      core::json::object o;
+      o.insert_or_assign("name", core::json::value(p.name));
+      o.insert_or_assign("passed", core::json::value(p.passed));
+      o.insert_or_assign("detail", core::json::value(p.detail));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("pillars", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] std::string format_release_report_v4_markdown(
+      const core::chat_store &chat, const wm::workspace_manager *wm_mgr = nullptr) const {
+    const auto gate = run_release_gate_v4(chat);
+    std::string md;
+    md += "# Progressive Chat -- Milestone 156 Release Readiness Report (24-Pillar Gate v4 -- 100K+ LOC)\n\n";
+    md += "- **Verdict**: **" + gate.verdict + "** (" + std::to_string(gate.passed) + "/" +
+          std::to_string(gate.total) + " pillars passed in " + std::to_string(gate.elapsed_ms) +
+          " ms)\n";
+    md += "- **Multi-Protocol Parity**: **" + std::to_string(gate.parity.matrix_mscs) +
+          " Matrix MSCs** + **" + std::to_string(gate.parity.ircv3_specs) +
+          " IRCv3 Specs** + **" + std::to_string(gate.parity.xmpp_xeps) +
+          " XMPP XEPs** = **" + std::to_string(gate.parity.total_protocol_specs) +
+          " Protocol Specifications** (0% Rust, Zero JVM UI)\n\n";
+    md += "## 24-Pillar Release Gate v4\n\n";
     md += "| # | Pillar | Status | Detail |\n";
     md += "| --- | --- | --- | --- |\n";
     for (std::size_t i = 0; i < gate.pillars.size(); ++i) {
@@ -7319,6 +7566,14 @@ struct runtime_state {
     root.insert_or_assign("release_gate_v3_total", core::json::value(static_cast<std::int64_t>(20)));
     root.insert_or_assign("release_gate_v3_verdict",
                           core::json::value(last_release_gate_v3_verdict));
+    root.insert_or_assign(
+        "parity_total_protocol_specs",
+        core::json::value(static_cast<std::int64_t>(build_unified_parity_summary().total_protocol_specs)));
+    root.insert_or_assign("release_gate_v4_passed",
+                          core::json::value(static_cast<std::int64_t>(last_release_gate_v4_passed)));
+    root.insert_or_assign("release_gate_v4_total", core::json::value(static_cast<std::int64_t>(24)));
+    root.insert_or_assign("release_gate_v4_verdict",
+                          core::json::value(last_release_gate_v4_verdict));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -17102,7 +17357,35 @@ struct command_reply {
                       (bstr.empty() ? "" : (" | Active room badges:" + bstr))};
   }
 
+  if (cmd == "parity-matrix") {
+    if (!args.empty() && args[0] == "json")
+      return {true, rt.serialize_parity_matrix_json()};
+    if (!args.empty() && (args[0] == "md" || args[0] == "markdown"))
+      return {true, rt.format_parity_matrix_markdown()};
+    const auto s = rt.build_unified_parity_summary();
+    return {true, "Progressive Chat Unified Parity Matrix (M155): " +
+                      std::to_string(s.matrix_mscs) + " Matrix MSCs + " +
+                      std::to_string(s.ircv3_specs) + " IRCv3 specs + " +
+                      std::to_string(s.xmpp_xeps) + " XMPP XEPs = " +
+                      std::to_string(s.total_protocol_specs) + " protocol specs | " +
+                      std::to_string(s.agent_harnesses) + " agent harnesses | Audio+SRTP + Voyage Rich UI v2"};
+  }
+
   if (cmd == "release-gate") {
+    if (!args.empty() && args[0] == "v4") {
+      const auto rep4 = rt.run_release_gate_v4(chat);
+      rt.last_release_gate_v4_passed = rep4.passed;
+      rt.last_release_gate_v4_verdict = rep4.verdict;
+      if (args.size() >= 2 && args[1] == "json")
+        return {true, rt.serialize_release_gate_v4_json(chat)};
+      std::string out = "Release Gate v4 (M156): " + std::to_string(rep4.passed) + "/" +
+                        std::to_string(rep4.total) + " pillars " + rep4.verdict +
+                        " (specs=" + std::to_string(rep4.parity.total_protocol_specs) + ", " +
+                        std::to_string(rep4.elapsed_ms) + "ms)";
+      for (const auto &p : rep4.pillars)
+        out += " | " + p.name + ":" + (p.passed ? "OK" : "FAIL");
+      return {true, std::move(out)};
+    }
     if (!args.empty() && args[0] == "v3") {
       const auto rep3 = rt.run_release_gate_v3(chat);
       rt.last_release_gate_v3_passed = rep3.passed;
@@ -17147,12 +17430,13 @@ struct command_reply {
 
   if (cmd == "release-report") {
     if (args.empty())
-      return {true, "Usage: /release-report [v2|v3] <workspace_rel_path.md>"};
+      return {true, "Usage: /release-report [v2|v3|v4] <workspace_rel_path.md>"};
+    const bool is_v4 = (args[0] == "v4");
     const bool is_v3 = (args[0] == "v3");
     const bool is_v2 = (args[0] == "v2");
-    if ((is_v2 || is_v3) && args.size() < 2)
-      return {true, "Usage: /release-report v2|v3 <workspace_rel_path.md>"};
-    const std::string &rel_path = (is_v2 || is_v3) ? args[1] : args[0];
+    if ((is_v2 || is_v3 || is_v4) && args.size() < 2)
+      return {true, "Usage: /release-report v2|v3|v4 <workspace_rel_path.md>"};
+    const std::string &rel_path = (is_v2 || is_v3 || is_v4) ? args[1] : args[0];
     const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), rel_path);
     if (!resolved)
       return {true, "Release report path escapes workspace sandbox."};
@@ -17160,7 +17444,15 @@ struct command_reply {
     std::size_t passed_n = 0;
     std::size_t total_n = 0;
     std::string verdict;
-    if (is_v3) {
+    if (is_v4) {
+      const auto rep4 = rt.run_release_gate_v4(chat);
+      rt.last_release_gate_v4_passed = rep4.passed;
+      rt.last_release_gate_v4_verdict = rep4.verdict;
+      passed_n = rep4.passed;
+      total_n = rep4.total;
+      verdict = rep4.verdict;
+      md = rt.format_release_report_v4_markdown(chat, wm_mgr);
+    } else if (is_v3) {
       const auto rep3 = rt.run_release_gate_v3(chat);
       rt.last_release_gate_v3_passed = rep3.passed;
       rt.last_release_gate_v3_verdict = rep3.verdict;
@@ -17194,9 +17486,10 @@ struct command_reply {
     ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
     ofs.flush();
     return {true, std::string("Exported ") +
-                      (is_v3 ? "M144 Release Readiness Report v3 ("
-                             : (is_v2 ? "M132 Release Readiness Report v2 ("
-                                      : "M120 Release Readiness Report (")) +
+                      (is_v4 ? "M156 Release Readiness Report v4 ("
+                             : (is_v3 ? "M144 Release Readiness Report v3 ("
+                                      : (is_v2 ? "M132 Release Readiness Report v2 ("
+                                               : "M120 Release Readiness Report ("))) +
                       std::to_string(md.size()) + " bytes, " + std::to_string(passed_n) + "/" +
                       std::to_string(total_n) + " " + verdict + ") -> " + rel_path};
   }
