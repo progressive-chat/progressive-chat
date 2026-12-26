@@ -230,7 +230,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/ipc", "/ipc start [endpoint]|status|ping|open-widget <url>|broadcast-radio|stop (Local IPC v1)"},
     {"/agent-browse", "/agent-browse <url> [question...] (Cordis-sanitized Browser-to-Agent pipeline)"},
     {"/wal", "/wal open|append|stats|compact|verify|search|replay (Binary CRC32+HMAC WAL + FTS)"},
-    {"/term", "/term new <name> [local|ssh|code-server|agyremote]|list|attach|send|screen|close"},
+    {"/term", "/term new <name> [local|ssh|code-server|agyremote]|list|attach|send|exec|resize|screen|close"},
     {"/release-gate", "/release-gate [json] (12-pillar M120 release readiness & benchmark gate)"},
     {"/release-report", "/release-report <workspace_rel_path.md> (export M120 Markdown release report)"},
 };

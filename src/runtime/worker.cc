@@ -6518,9 +6518,18 @@ struct runtime_state {
     root.insert_or_assign("rtc_ice_candidates",
                           core::json::value(static_cast<std::int64_t>(rtc_call.ice_candidate_count())));
     root.insert_or_assign("rtc_pip_active", core::json::value(rtc_call.pip_overlay_active()));
+    const auto &mrep = rtc_call.last_media_report();
+    root.insert_or_assign("rtc_stun_ok", core::json::value(mrep ? mrep->stun_ok : false));
+    root.insert_or_assign(
+        "rtc_srtp_verified",
+        core::json::value(static_cast<std::int64_t>(mrep ? mrep->frames_verified : 0u)));
+    root.insert_or_assign("pty_backend",
+                          core::json::value(std::string(agent::remote::pty_backend_kind())));
     root.insert_or_assign("term_mux_sessions",
                           core::json::value(static_cast<std::int64_t>(term_mux.session_count())));
     root.insert_or_assign("term_mux_active", core::json::value(term_mux.active_name()));
+    root.insert_or_assign("term_mux_commands",
+                          core::json::value(static_cast<std::int64_t>(term_mux.total_commands_executed())));
     root.insert_or_assign("release_gate_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_passed)));
     root.insert_or_assign("release_gate_total", core::json::value(static_cast<std::int64_t>(12)));
@@ -11627,6 +11636,72 @@ struct command_reply {
         return {true, "No active VT100 terminal session (run /term new <name>)."};
       return {true, "Sent to VT100 '" + rt.term_mux.active_name() + "': " + line};
     }
+    if (sub == "resize" && args.size() >= 3) {
+      std::size_t cols = 0;
+      std::size_t rows = 0;
+      auto [p1, e1] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), cols);
+      auto [p2, e2] = std::from_chars(args[2].data(), args[2].data() + args[2].size(), rows);
+      if (e1 != std::errc{} || e2 != std::errc{} || cols < 20u || rows < 4u)
+        return {true, "Usage: /term resize <cols(20..240)> <rows(4..120)>"};
+      if (!rt.term_mux.resize_active(cols, rows))
+        return {true, "No active VT100 terminal session (run /term new <name>)."};
+      const auto *s = rt.term_mux.active_session();
+      return {true, "Resized VT100 '" + rt.term_mux.active_name() + "' -> " +
+                        std::to_string(s->screen.cols()) + "x" +
+                        std::to_string(s->screen.rows())};
+    }
+    if (sub == "exec" && args.size() >= 2) {
+      if (!rt.term_mux.active_session())
+        return {true, "No active VT100 terminal session (run /term new <name>)."};
+      std::string cmdline;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          cmdline.push_back(' ');
+        cmdline += args[i];
+      }
+      const auto t_start = std::chrono::steady_clock::now();
+      auto elapsed_us = [&] {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - t_start)
+            .count();
+      };
+      const auto pre_h = rt.tool_hooks.evaluate(agent::hook_event::pre_tool_use, "exec_command");
+      if (pre_h.blocked) {
+        rt.tool_telemetry.record("exec_command", false, true, elapsed_us());
+        return {true, "PTY exec blocked by Cordis hook: " + pre_h.block_reason};
+      }
+      agent::tool_request tr;
+      tr.call_id = "pty-" + std::to_string(rt.current_round++);
+      tr.tool_name = "exec_command";
+      tr.risk = agent::tool_risk::shell_exec;
+      core::json::object a;
+      a.insert_or_assign("command", core::json::value(cmdline));
+      tr.arguments_json = core::json::dump_canonical(core::json::value(std::move(a)));
+      const auto pv = agent::evaluate_permission(rt.agent_cfg, tr);
+      if (pv == agent::permission_verdict::deny) {
+        rt.tool_telemetry.record("exec_command", false, true, elapsed_us());
+        return {true, "PTY exec denied by Cordis policy/mode (" +
+                          std::string(agent::agent_mode_name(rt.agent_cfg.mode)) + ")."};
+      }
+      if (pv == agent::permission_verdict::require_user_confirmation) {
+        rt.tool_telemetry.record("exec_command", false, true, elapsed_us());
+        rt.pending_approval = {true, room, tr, tr.arguments_json};
+        return {true, "PTY exec requires confirmation (run /approve | /deny)."};
+      }
+      const auto res = rt.term_mux.exec_in_active(cmdline, rt.executor.workspace(), 3000);
+      rt.tool_telemetry.record("exec_command", res.ok && res.exit_code == 0, false, elapsed_us());
+      (void)rt.tool_hooks.evaluate(agent::hook_event::post_tool_use, "exec_command");
+      (void)rt.agent_log.append(
+          rt.current_round, 0, 0, agent::cordis::log_entry_kind::tool_result, "pty:exec",
+          cmdline + " (exit=" + std::to_string(res.exit_code) + ", backend=" +
+              std::string(agent::remote::pty_backend_kind()) + ")");
+      return {true, "PTY exec [" + rt.term_mux.active_name() + " | " +
+                        std::string(agent::remote::pty_backend_kind()) +
+                        "] exit=" + std::to_string(res.exit_code) +
+                        " (" + std::to_string(res.output.size()) + "B in " +
+                        std::to_string(res.elapsed_ms) + "ms)" +
+                        (res.timed_out ? " [TIMEOUT]" : "")};
+    }
     if (sub == "screen") {
       const auto *s = rt.term_mux.active_session();
       if (!s)
@@ -12717,6 +12792,28 @@ struct command_reply {
       rt.rtc_call.set_pip_overlay(!rt.rtc_call.pip_overlay_active());
       return {true, std::string("Call PiP overlay: ") +
                         (rt.rtc_call.pip_overlay_active() ? "ON" : "OFF")};
+    }
+    if (sub == "media-test") {
+      std::size_t frames = 8;
+      if (args.size() >= 2) {
+        std::size_t parsed_n = 0;
+        auto [ptr, ec] =
+            std::from_chars(args[1].data(), args[1].data() + args[1].size(), parsed_n);
+        if (ec == std::errc{} && parsed_n >= 4u)
+          frames = std::min<std::size_t>(parsed_n, 32u);
+      }
+      const auto rep = rt.rtc_call.run_media_loopback_check(frames);
+      return {true, "MatrixRTC Media Plane (M122, " + rep.transport + "): " +
+                        std::string(rep.ok ? "VERIFIED" : "FAILED") +
+                        " | STUN=" + (rep.stun_ok ? ("OK (" + rep.mapped_address + ":" +
+                                                     std::to_string(rep.mapped_port) + ")")
+                                                  : "FAIL") +
+                        " | SRTP=" + std::to_string(rep.frames_verified) + "/" +
+                        std::to_string(rep.frames_sent) +
+                        " | tampered_blocked=" + std::to_string(rep.tampered_rejected) +
+                        " replays_blocked=" + std::to_string(rep.replays_rejected) +
+                        " reordered_ok=" + std::to_string(rep.reordered_recovered) +
+                        " rtt=" + std::to_string(rep.rtt_us) + "us"};
     }
     if (sub == "stats") {
       return {true, "Call Signaling Stats (M117): " + rt.rtc_call.serialize_stats_json()};

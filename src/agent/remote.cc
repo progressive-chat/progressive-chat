@@ -6,6 +6,41 @@
 //   * Live SSH banner & KEXINIT negotiation probe over net::stream_socket
 //   * Remote code-server / VS Code workspace HTTP + WebSocket bridge
 //   * AgyRemote remote tool execution & egress audit request builders
+//   * M118/M121: VT100/ANSI Terminal Multiplexer & Live OS PTY/Win32 Pipe Executor
+module;
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif !defined(__EMSCRIPTEN__)
+#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#include <TargetConditionals.h>
+#else
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#endif
+#if !defined(__ANDROID__) && !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+#define PCHAT_HAS_POSIX_PTY 1
+#endif
+#endif
+
 export module pchat.agent.remote;
 
 import std;
@@ -1632,6 +1667,24 @@ class vt100_screen {
     cur_col_ = 0;
   }
 
+  // Milestone 121: Dynamic VT100 terminal grid resize preserving visible cell contents.
+  void resize(std::size_t new_cols, std::size_t new_rows) {
+    const std::size_t c = std::clamp<std::size_t>(new_cols, 20u, 240u);
+    const std::size_t r = std::clamp<std::size_t>(new_rows, 4u, 120u);
+    std::vector<std::vector<vt_cell>> next(r, std::vector<vt_cell>(c));
+    const std::size_t copy_r = std::min(rows_, r);
+    const std::size_t copy_c = std::min(cols_, c);
+    for (std::size_t y = 0; y < copy_r; ++y) {
+      for (std::size_t x = 0; x < copy_c; ++x)
+        next[y][x] = grid_[y][x];
+    }
+    cols_ = c;
+    rows_ = r;
+    grid_ = std::move(next);
+    cur_row_ = std::min(cur_row_, rows_ - 1u);
+    cur_col_ = std::min(cur_col_, cols_ - 1u);
+  }
+
   [[nodiscard]] std::string row_text(std::size_t r) const {
     if (r >= rows_)
       return {};
@@ -1890,6 +1943,313 @@ enum class term_backend : std::uint8_t {
   return "local";
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 121: Live OS PTY (POSIX posix_openpt/fork + Win32 Pipe + Sandbox)
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] constexpr std::string_view pty_backend_kind() noexcept {
+#if defined(PCHAT_HAS_POSIX_PTY)
+  return "posix-pty";
+#elif defined(_WIN32)
+  return "win32-pipe";
+#else
+  return "sandbox-pty";
+#endif
+}
+
+struct pty_exec_result {
+  bool ok = false;
+  bool live_os_pty = false;
+  int exit_code = -1;
+  bool timed_out = false;
+  std::string output;
+  std::string error;
+  std::int64_t elapsed_ms = 0;
+  std::uint16_t cols = 80;
+  std::uint16_t rows = 24;
+};
+
+namespace detail {
+
+inline constexpr std::size_t kMaxPtyCaptureBytes = 65536u;
+
+#if defined(PCHAT_HAS_POSIX_PTY)
+inline std::mutex &pty_ptsname_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+#endif
+
+}  // namespace detail
+
+[[nodiscard]] inline pty_exec_result run_pty_command(
+    std::string_view command, const std::filesystem::path &cwd = {}, std::uint16_t cols = 80,
+    std::uint16_t rows = 24, int timeout_ms = 3000) {
+  pty_exec_result res;
+  res.cols = std::clamp<std::uint16_t>(cols, 20u, 240u);
+  res.rows = std::clamp<std::uint16_t>(rows, 4u, 120u);
+  if (command.empty()) {
+    res.error = "empty command";
+    return res;
+  }
+  const int bounded_timeout_ms = std::clamp(timeout_ms, 100, 15000);
+  const auto t0 = std::chrono::steady_clock::now();
+
+#if defined(PCHAT_HAS_POSIX_PTY)
+  res.live_os_pty = true;
+  const int master_fd = ::posix_openpt(O_RDWR | O_NOCTTY);
+  if (master_fd < 0) {
+    res.error = "posix_openpt failed";
+    return res;
+  }
+  if (::grantpt(master_fd) != 0 || ::unlockpt(master_fd) != 0) {
+    ::close(master_fd);
+    res.error = "grantpt/unlockpt failed";
+    return res;
+  }
+  std::string slave_path;
+  {
+    std::lock_guard<std::mutex> lk(detail::pty_ptsname_mutex());
+    const char *p = ::ptsname(master_fd);
+    if (p)
+      slave_path = p;
+  }
+  if (slave_path.empty()) {
+    ::close(master_fd);
+    res.error = "ptsname failed";
+    return res;
+  }
+
+  winsize ws{};
+  ws.ws_col = res.cols;
+  ws.ws_row = res.rows;
+  (void)::ioctl(master_fd, TIOCSWINSZ, &ws);
+
+  const std::string cmd_str(command);
+  const std::string cwd_str = cwd.empty() ? std::string{} : cwd.string();
+  const std::string cols_str = std::to_string(res.cols);
+  const std::string rows_str = std::to_string(res.rows);
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(master_fd);
+    res.error = "fork failed";
+    return res;
+  }
+  if (pid == 0) {
+    (void)::setsid();
+    const int slave_fd = ::open(slave_path.c_str(), O_RDWR);
+    if (slave_fd < 0)
+      ::_exit(126);
+#if defined(TIOCSCTTY)
+    (void)::ioctl(slave_fd, TIOCSCTTY, 0);
+#endif
+    (void)::ioctl(slave_fd, TIOCSWINSZ, &ws);
+    (void)::dup2(slave_fd, STDIN_FILENO);
+    (void)::dup2(slave_fd, STDOUT_FILENO);
+    (void)::dup2(slave_fd, STDERR_FILENO);
+    if (slave_fd > STDERR_FILENO)
+      ::close(slave_fd);
+    ::close(master_fd);
+    if (!cwd_str.empty())
+      (void)::chdir(cwd_str.c_str());
+    (void)::setenv("TERM", "xterm-256color", 1);
+    (void)::setenv("COLUMNS", cols_str.c_str(), 1);
+    (void)::setenv("LINES", rows_str.c_str(), 1);
+    ::execl("/bin/sh", "sh", "-c", cmd_str.c_str(), static_cast<char *>(nullptr));
+    ::_exit(127);
+  }
+
+  const int flags = ::fcntl(master_fd, F_GETFL, 0);
+  if (flags >= 0)
+    (void)::fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
+
+  const auto deadline = t0 + std::chrono::milliseconds(bounded_timeout_ms);
+  char buf[2048];
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      res.timed_out = true;
+      (void)::kill(-pid, SIGKILL);
+      (void)::kill(pid, SIGKILL);
+      break;
+    }
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    pollfd pfd{};
+    pfd.fd = master_fd;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<std::int64_t>(rem_ms, 50)));
+    if (pr > 0) {
+      if (pfd.revents & POLLIN) {
+        bool eof_hit = false;
+        for (;;) {
+          const ssize_t n = ::read(master_fd, buf, sizeof(buf));
+          if (n > 0) {
+            const std::size_t take = std::min<std::size_t>(
+                static_cast<std::size_t>(n),
+                detail::kMaxPtyCaptureBytes > res.output.size()
+                    ? detail::kMaxPtyCaptureBytes - res.output.size()
+                    : 0u);
+            if (take > 0)
+              res.output.append(buf, take);
+          } else if (n == 0) {
+            eof_hit = true;
+            break;
+          } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+              break;
+            eof_hit = true;
+            break;
+          }
+        }
+        if (eof_hit)
+          break;
+      } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        break;
+      }
+    }
+    int st_probe = 0;
+    const pid_t wp = ::waitpid(pid, &st_probe, WNOHANG);
+    if (wp == pid) {
+      for (;;) {
+        const ssize_t n = ::read(master_fd, buf, sizeof(buf));
+        if (n > 0) {
+          const std::size_t take = std::min<std::size_t>(
+              static_cast<std::size_t>(n),
+              detail::kMaxPtyCaptureBytes > res.output.size()
+                  ? detail::kMaxPtyCaptureBytes - res.output.size()
+                  : 0u);
+          if (take > 0)
+            res.output.append(buf, take);
+        } else {
+          break;
+        }
+      }
+      ::close(master_fd);
+      res.exit_code = WIFEXITED(st_probe) ? WEXITSTATUS(st_probe) : (WIFSIGNALED(st_probe) ? (128 + WTERMSIG(st_probe)) : -1);
+      res.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+      res.ok = !res.timed_out;
+      return res;
+    }
+  }
+
+  ::close(master_fd);
+  int status = 0;
+  (void)::waitpid(pid, &status, 0);
+  res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? (128 + WTERMSIG(status)) : -1);
+  res.elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  res.ok = !res.timed_out;
+  if (res.timed_out)
+    res.error = "pty command timed out";
+  return res;
+#elif defined(_WIN32)
+  res.live_os_pty = true;
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  HANDLE h_read = nullptr;
+  HANDLE h_write = nullptr;
+  if (!::CreatePipe(&h_read, &h_write, &sa, 0)) {
+    res.error = "CreatePipe failed";
+    return res;
+  }
+  (void)::SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+  STARTUPINFOA si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = h_write;
+  si.hStdError = h_write;
+  si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+
+  PROCESS_INFORMATION pi{};
+  std::string cmdline = "cmd.exe /C " + std::string(command);
+  const std::string cwd_str = cwd.empty() ? std::string{} : cwd.string();
+  const BOOL ok_proc = ::CreateProcessA(
+      nullptr, cmdline.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+      cwd_str.empty() ? nullptr : cwd_str.c_str(), &si, &pi);
+  ::CloseHandle(h_write);
+  if (!ok_proc) {
+    ::CloseHandle(h_read);
+    res.error = "CreateProcessA failed";
+    return res;
+  }
+
+  const auto deadline = t0 + std::chrono::milliseconds(bounded_timeout_ms);
+  char buf[2048];
+  auto drain_pipe = [&] {
+    for (;;) {
+      DWORD avail = 0;
+      if (!::PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) || avail == 0)
+        break;
+      DWORD got = 0;
+      const DWORD want = static_cast<DWORD>(std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf))));
+      if (!::ReadFile(h_read, buf, want, &got, nullptr) || got == 0)
+        break;
+      const std::size_t take = std::min<std::size_t>(
+          static_cast<std::size_t>(got),
+          detail::kMaxPtyCaptureBytes > res.output.size()
+              ? detail::kMaxPtyCaptureBytes - res.output.size()
+              : 0u);
+      if (take > 0)
+        res.output.append(buf, take);
+    }
+  };
+
+  for (;;) {
+    drain_pipe();
+    const DWORD wr = ::WaitForSingleObject(pi.hProcess, 25);
+    if (wr == WAIT_OBJECT_0) {
+      drain_pipe();
+      break;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      res.timed_out = true;
+      (void)::TerminateProcess(pi.hProcess, 137);
+      (void)::WaitForSingleObject(pi.hProcess, 500);
+      drain_pipe();
+      break;
+    }
+  }
+
+  DWORD exit_c = 0;
+  (void)::GetExitCodeProcess(pi.hProcess, &exit_c);
+  ::CloseHandle(pi.hThread);
+  ::CloseHandle(pi.hProcess);
+  ::CloseHandle(h_read);
+  res.exit_code = static_cast<int>(exit_c);
+  res.elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  res.ok = !res.timed_out;
+  if (res.timed_out)
+    res.error = "win32 pipe command timed out";
+  return res;
+#else
+  // Sandboxed deterministic PTY fallback for iOS, Android, and Emscripten WASM.
+  res.live_os_pty = false;
+  res.ok = true;
+  res.exit_code = 0;
+  if (command.starts_with("echo ")) {
+    res.output = std::string(command.substr(5)) + "\r\n";
+  } else if (command == "pwd") {
+    res.output = (cwd.empty() ? std::string("/workspace") : cwd.generic_string()) + "\r\n";
+  } else if (command == "uname" || command.starts_with("uname ")) {
+    res.output = "ProgressiveOS-Sandbox\r\n";
+  } else {
+    res.output = "[sandbox-pty] " + std::string(command) + "\r\n";
+  }
+  res.elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  return res;
+#endif
+}
+
 struct mux_session {
   std::string name;
   term_backend backend = term_backend::local;
@@ -1897,6 +2257,8 @@ struct mux_session {
   vt100_screen screen{80, 24};
   std::uint64_t bytes_tx = 0;
   std::uint64_t bytes_rx = 0;
+  std::uint64_t commands_executed = 0;
+  int last_exit_code = 0;
 };
 
 class terminal_mux {
@@ -1935,6 +2297,52 @@ class terminal_mux {
     return true;
   }
 
+  bool resize_session(std::string_view name, std::size_t cols, std::size_t rows) {
+    const auto it = sessions_.find(name);
+    if (it == sessions_.end())
+      return false;
+    it->second.screen.resize(cols, rows);
+    return true;
+  }
+
+  bool resize_active(std::size_t cols, std::size_t rows) {
+    auto *s = active_session_mut();
+    if (!s)
+      return false;
+    s->screen.resize(cols, rows);
+    return true;
+  }
+
+  // Milestone 121: Execute live OS PTY command inside active VT100 session & stream into screen.
+  [[nodiscard]] pty_exec_result exec_in_active(std::string_view command,
+                                               const std::filesystem::path &cwd = {},
+                                               int timeout_ms = 3000) {
+    auto *s = active_session_mut();
+    if (!s) {
+      pty_exec_result err;
+      err.error = "no active terminal session";
+      return err;
+    }
+    const std::string cmd_line = std::string(command) + "\r\n";
+    s->screen.feed(cmd_line);
+    s->bytes_tx += cmd_line.size();
+
+    auto res = run_pty_command(command, cwd, static_cast<std::uint16_t>(s->screen.cols()),
+                               static_cast<std::uint16_t>(s->screen.rows()), timeout_ms);
+    if (!res.output.empty()) {
+      s->screen.feed(res.output);
+      s->bytes_rx += res.output.size();
+      if (res.output.back() != '\n')
+        s->screen.feed("\r\n");
+    }
+    const std::string prompt = "[" + std::string(term_backend_name(s->backend)) + ":" + s->name + "]$ ";
+    s->screen.feed(prompt);
+    s->bytes_rx += prompt.size();
+    ++s->commands_executed;
+    s->last_exit_code = res.exit_code;
+    return res;
+  }
+
   bool send_input(std::string_view line) {
     auto *s = active_session_mut();
     if (!s)
@@ -1969,6 +2377,13 @@ class terminal_mux {
   [[nodiscard]] std::size_t session_count() const noexcept { return sessions_.size(); }
   [[nodiscard]] const std::string &active_name() const noexcept { return active_name_; }
 
+  [[nodiscard]] std::uint64_t total_commands_executed() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto &[_, s] : sessions_)
+      total += s.commands_executed;
+    return total;
+  }
+
   [[nodiscard]] std::vector<std::string> list_names() const {
     std::vector<std::string> out;
     out.reserve(sessions_.size());
@@ -1979,8 +2394,11 @@ class terminal_mux {
 
   [[nodiscard]] std::string serialize_json() const {
     json::object root;
+    root.insert_or_assign("pty_backend", json::value(std::string(pty_backend_kind())));
     root.insert_or_assign("count", json::value(static_cast<std::int64_t>(sessions_.size())));
     root.insert_or_assign("active", json::value(active_name_));
+    root.insert_or_assign("commands_executed",
+                          json::value(static_cast<std::int64_t>(total_commands_executed())));
     json::array arr;
     for (const auto &[name, s] : sessions_) {
       json::object o;
@@ -1994,6 +2412,10 @@ class terminal_mux {
                          json::value(static_cast<std::int64_t>(s.screen.scrollback_count())));
       o.insert_or_assign("bytes_tx", json::value(static_cast<std::int64_t>(s.bytes_tx)));
       o.insert_or_assign("bytes_rx", json::value(static_cast<std::int64_t>(s.bytes_rx)));
+      o.insert_or_assign("commands_executed",
+                         json::value(static_cast<std::int64_t>(s.commands_executed)));
+      o.insert_or_assign("last_exit_code",
+                         json::value(static_cast<std::int64_t>(s.last_exit_code)));
       arr.emplace_back(std::move(o));
     }
     root.insert_or_assign("sessions", json::value(std::move(arr)));
