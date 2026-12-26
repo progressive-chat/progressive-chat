@@ -175,6 +175,7 @@ struct ios_engine {
   std::string pq_sig_json_cache;
   std::string bridge_stateres_json_cache;
   std::string crdt_sync_json_cache;
+  std::string memgraph_replay_json_cache;
 
   void init() {
     if (initialized)
@@ -2144,6 +2145,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_bridge_stateres_json() + "\n";
       out += std::string("CRDT Zero-Knowledge Sync (M173-M174, AES-256-GCM): ") +
              pchat_ios_crdt_sync_json() + "\n";
+      out += std::string("Memory KG & Tool Replay (M175-M176, 64-D RRF): ") +
+             pchat_ios_memgraph_replay_json() + "\n";
       out += std::string("Sync Scheduler (M157, 85 MSCs): ") + pchat_ios_sync_sched_json() + "\n";
       out += std::string("WebRTC SCTP & Simulcast (M161-M162): ") + pchat_ios_webrtc_data_json() + "\n";
       out += std::string("Storage & BM25 (M163-M164): ") + pchat_ios_storage_bm25_json() + "\n";
@@ -2726,6 +2729,29 @@ const char *pchat_ios_crdt_sync_json(void) {
   root.insert_or_assign("zk_alg", core::json::value(std::string("AES-256-GCM")));
   e.crdt_sync_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.crdt_sync_json_cache.c_str();
+}
+
+const char *pchat_ios_memgraph_replay_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign(
+      "active_triples",
+      core::json::value(static_cast<std::int64_t>(e.rt.mem_graph.active_count())));
+  root.insert_or_assign(
+      "contradictions",
+      core::json::value(static_cast<std::int64_t>(e.rt.mem_graph.contradiction_count())));
+  root.insert_or_assign("embedding_dims", core::json::value(static_cast<std::int64_t>(64)));
+  root.insert_or_assign(
+      "replay_frames",
+      core::json::value(static_cast<std::int64_t>(e.rt.replay_sandbox.frame_count())));
+  root.insert_or_assign(
+      "replay_hits",
+      core::json::value(static_cast<std::int64_t>(e.rt.replay_sandbox.replay_hits())));
+  root.insert_or_assign(
+      "replay_drifts",
+      core::json::value(static_cast<std::int64_t>(e.rt.replay_sandbox.drift_mismatches())));
+  e.memgraph_replay_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.memgraph_replay_json_cache.c_str();
 }
 
 }  // extern "C"

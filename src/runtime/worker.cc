@@ -6924,6 +6924,8 @@ struct runtime_state {
   store::crdt::device_state_crdt crdt_state{"pchat-node-local"};
   std::string last_crdt_snapshot{};
   std::uint64_t crdt_merges = 0;
+  agent::workspace::memory_knowledge_graph mem_graph{};
+  agent::tool_replay_sandbox replay_sandbox{};
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   bool session_autosave = false;
@@ -7731,6 +7733,21 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(crdt_merges)));
     root.insert_or_assign("crdt_zk_snapshot_ready",
                           core::json::value(!last_crdt_snapshot.empty()));
+    root.insert_or_assign(
+        "memgraph_active_triples",
+        core::json::value(static_cast<std::int64_t>(mem_graph.active_count())));
+    root.insert_or_assign(
+        "memgraph_contradictions",
+        core::json::value(static_cast<std::int64_t>(mem_graph.contradiction_count())));
+    root.insert_or_assign(
+        "replay_frames",
+        core::json::value(static_cast<std::int64_t>(replay_sandbox.frame_count())));
+    root.insert_or_assign(
+        "replay_hits",
+        core::json::value(static_cast<std::int64_t>(replay_sandbox.replay_hits())));
+    root.insert_or_assign(
+        "replay_drifts",
+        core::json::value(static_cast<std::int64_t>(replay_sandbox.drift_mismatches())));
     root.insert_or_assign(
         "sync_sched_accounts",
         core::json::value(static_cast<std::int64_t>(sync_scheduler.account_count())));
@@ -18199,6 +18216,67 @@ struct command_reply {
                       " prefs=" + std::to_string(rt.crdt_state.preferences().active_size()) +
                       " merges=" + std::to_string(rt.crdt_merges) +
                       " zk_snapshot=" + std::string(rt.last_crdt_snapshot.empty() ? "NONE" : "READY")};
+  }
+
+  if (cmd == "memgraph") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "add" && args.size() >= 4) {
+      std::string obj = args[3];
+      for (std::size_t i = 4; i < args.size(); ++i)
+        obj += " " + args[i];
+      const auto id = rt.mem_graph.assert_fact(args[1], args[2], obj, "slash", 1.0, 0, true);
+      return {true, "MemGraph fact #" + std::to_string(id) + ": (" + args[1] + ", " + args[2] +
+                        ", " + obj + ") | active=" + std::to_string(rt.mem_graph.active_count()) +
+                        " contradictions=" + std::to_string(rt.mem_graph.contradiction_count())};
+    }
+    if (sub == "query" && args.size() >= 2) {
+      std::string q;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          q.push_back(' ');
+        q += args[i];
+      }
+      const auto hits = rt.mem_graph.query_hybrid_rrf(q, 5u);
+      std::string out = "MemGraph RRF (" + std::to_string(hits.size()) + " hit(s)):";
+      for (const auto &h : hits)
+        out += " [" + h.subject + " " + h.predicate + " " + h.object + "]";
+      return {true, std::move(out)};
+    }
+    if (sub == "neighbors" && args.size() >= 2) {
+      const auto nb = rt.mem_graph.neighbors(args[1], 2u);
+      return {true, "MemGraph 2-hop neighbors of '" + args[1] + "': " +
+                        std::to_string(nb.size()) + " triple(s)"};
+    }
+    if (sub == "json")
+      return {true, rt.mem_graph.serialize_json()};
+    return {true, "MemGraph (64-D Dense+BM25 RRF): active=" +
+                      std::to_string(rt.mem_graph.active_count()) +
+                      " contradictions=" + std::to_string(rt.mem_graph.contradiction_count())};
+  }
+
+  if (cmd == "replay") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "record") {
+      rt.replay_sandbox.begin_record(args.size() >= 2 ? args[1] : "session");
+      return {true, "Replay Sandbox recording cassette: " + rt.replay_sandbox.cassette_name()};
+    }
+    if (sub == "call" && args.size() >= 3) {
+      rt.replay_sandbox.record_call(args[1], args[2], "ok:" + args[1], "", 0, 2);
+      return {true, "Replay Sandbox recorded frame #" +
+                        std::to_string(rt.replay_sandbox.frame_count()) + " (" + args[1] + ")"};
+    }
+    if (sub == "run" && args.size() >= 3) {
+      rt.replay_sandbox.begin_replay(true);
+      const auto r = rt.replay_sandbox.replay_call(args[1], args[2]);
+      return {true, std::string("Replay Sandbox: ") + (r.matched ? "MATCHED" : "DRIFT") +
+                        " (" + (r.matched ? r.frame.stdout_text : r.reason) + ")"};
+    }
+    if (sub == "json")
+      return {true, rt.replay_sandbox.serialize_status_json()};
+    return {true, "Replay Sandbox (" + rt.replay_sandbox.cassette_name() +
+                      "): frames=" + std::to_string(rt.replay_sandbox.frame_count()) +
+                      " hits=" + std::to_string(rt.replay_sandbox.replay_hits()) +
+                      " drifts=" + std::to_string(rt.replay_sandbox.drift_mismatches())};
   }
 
   if (cmd == "release-report") {

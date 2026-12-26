@@ -802,4 +802,187 @@ class svl_consensus_engine {
   std::vector<svl_iteration_record> history_;
 };
 
+// ============================================================================
+// M176: Deterministic Agent Tool Execution Record & Replay Sandbox
+//       (Zero-side-effect offline cassette playback + strict argument drift
+//        detection via canonical FNV-1a 64-bit hashing + JSON serialization)
+// ============================================================================
+
+struct tool_replay_frame {
+  std::uint32_t seq = 0;
+  std::string tool_name;
+  std::string canonical_args;
+  std::string args_hash_hex;
+  std::string stdout_text;
+  std::string stderr_text;
+  int exit_code = 0;
+  std::int64_t duration_ms = 0;
+};
+
+struct replay_call_result {
+  bool matched = false;
+  bool drift_detected = false;
+  tool_replay_frame frame{};
+  std::string reason;
+};
+
+class tool_replay_sandbox {
+ public:
+  [[nodiscard]] static std::string hash_args_hex(std::string_view args) {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : args) {
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16u, '0');
+    for (int i = 15; i >= 0; --i) {
+      out[static_cast<std::size_t>(i)] = kHex[h & 0xFULL];
+      h >>= 4;
+    }
+    return out;
+  }
+
+  void begin_record(std::string cassette_name) {
+    cassette_name_ = std::move(cassette_name);
+    recording_ = true;
+    replaying_ = false;
+    frames_.clear();
+    cursor_ = 0;
+    hits_ = 0;
+    drifts_ = 0;
+  }
+
+  void record_call(std::string tool_name, std::string canonical_args, std::string stdout_text,
+                   std::string stderr_text = {}, int exit_code = 0, std::int64_t duration_ms = 1) {
+    if (!recording_)
+      begin_record("default-cassette");
+    tool_replay_frame f;
+    f.seq = static_cast<std::uint32_t>(frames_.size() + 1u);
+    f.tool_name = std::move(tool_name);
+    f.args_hash_hex = hash_args_hex(canonical_args);
+    f.canonical_args = std::move(canonical_args);
+    f.stdout_text = std::move(stdout_text);
+    f.stderr_text = std::move(stderr_text);
+    f.exit_code = exit_code;
+    f.duration_ms = duration_ms;
+    frames_.push_back(std::move(f));
+  }
+
+  void begin_replay(bool strict_args = true) {
+    recording_ = false;
+    replaying_ = true;
+    strict_args_ = strict_args;
+    cursor_ = 0;
+  }
+
+  [[nodiscard]] replay_call_result replay_call(std::string_view tool_name,
+                                               std::string_view canonical_args) {
+    replay_call_result res;
+    if (!replaying_ || cursor_ >= frames_.size()) {
+      res.drift_detected = true;
+      res.reason = "cassette exhausted or replay mode inactive";
+      ++drifts_;
+      return res;
+    }
+    const auto &expected = frames_[cursor_];
+    const std::string got_hash = hash_args_hex(canonical_args);
+    if (expected.tool_name != tool_name) {
+      res.drift_detected = true;
+      res.reason = "tool name drift: expected '" + expected.tool_name + "', got '" +
+                   std::string(tool_name) + "'";
+      ++drifts_;
+      return res;
+    }
+    if (strict_args_ && expected.args_hash_hex != got_hash) {
+      res.drift_detected = true;
+      res.reason = "args hash drift on tool '" + expected.tool_name + "'";
+      ++drifts_;
+      return res;
+    }
+    ++cursor_;
+    ++hits_;
+    res.matched = true;
+    res.frame = expected;
+    return res;
+  }
+
+  [[nodiscard]] std::string export_cassette_json() const {
+    core::json::object root;
+    root.insert_or_assign("cassette", core::json::value(cassette_name_));
+    root.insert_or_assign("frame_count",
+                          core::json::value(static_cast<std::int64_t>(frames_.size())));
+    core::json::array arr;
+    for (const auto &f : frames_) {
+      core::json::object o;
+      o.insert_or_assign("seq", core::json::value(static_cast<std::int64_t>(f.seq)));
+      o.insert_or_assign("tool", core::json::value(f.tool_name));
+      o.insert_or_assign("args", core::json::value(f.canonical_args));
+      o.insert_or_assign("args_hash", core::json::value(f.args_hash_hex));
+      o.insert_or_assign("stdout", core::json::value(f.stdout_text));
+      o.insert_or_assign("stderr", core::json::value(f.stderr_text));
+      o.insert_or_assign("exit_code", core::json::value(static_cast<std::int64_t>(f.exit_code)));
+      o.insert_or_assign("duration_ms", core::json::value(f.duration_ms));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("frames", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] bool import_cassette_json(std::string_view raw_json) {
+    const auto doc = core::json::parse(raw_json);
+    if (!doc || !doc->is_object())
+      return false;
+    const auto *arr = doc->find("frames");
+    if (!arr || !arr->is_array())
+      return false;
+    cassette_name_ = std::string(doc->string_at("cassette", "imported"));
+    frames_.clear();
+    cursor_ = 0;
+    recording_ = false;
+    replaying_ = false;
+    for (const auto &item : *arr->as_array()) {
+      if (!item.is_object())
+        continue;
+      tool_replay_frame f;
+      f.seq = static_cast<std::uint32_t>(item.int_at("seq", static_cast<std::int64_t>(frames_.size() + 1u)));
+      f.tool_name = std::string(item.string_at("tool", ""));
+      f.canonical_args = std::string(item.string_at("args", ""));
+      f.args_hash_hex = std::string(item.string_at("args_hash", hash_args_hex(f.canonical_args)));
+      f.stdout_text = std::string(item.string_at("stdout", ""));
+      f.stderr_text = std::string(item.string_at("stderr", ""));
+      f.exit_code = static_cast<int>(item.int_at("exit_code", 0));
+      f.duration_ms = item.int_at("duration_ms", 0);
+      frames_.push_back(std::move(f));
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::size_t frame_count() const noexcept { return frames_.size(); }
+  [[nodiscard]] std::uint64_t replay_hits() const noexcept { return hits_; }
+  [[nodiscard]] std::uint64_t drift_mismatches() const noexcept { return drifts_; }
+  [[nodiscard]] const std::string &cassette_name() const noexcept { return cassette_name_; }
+
+  [[nodiscard]] std::string serialize_status_json() const {
+    core::json::object root;
+    root.insert_or_assign("cassette", core::json::value(cassette_name_));
+    root.insert_or_assign("frames", core::json::value(static_cast<std::int64_t>(frames_.size())));
+    root.insert_or_assign("replay_hits", core::json::value(static_cast<std::int64_t>(hits_)));
+    root.insert_or_assign("drift_mismatches",
+                          core::json::value(static_cast<std::int64_t>(drifts_)));
+    root.insert_or_assign("replaying", core::json::value(replaying_));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::string cassette_name_ = "none";
+  bool recording_ = false;
+  bool replaying_ = false;
+  bool strict_args_ = true;
+  std::size_t cursor_ = 0;
+  std::uint64_t hits_ = 0;
+  std::uint64_t drifts_ = 0;
+  std::vector<tool_replay_frame> frames_;
+};
+
 }  // namespace pchat::agent
