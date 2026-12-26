@@ -337,12 +337,13 @@ void refresh_inspector_body() {
 LRESULT CALLBACK inspector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
-      static constexpr const wchar_t *kTabTitles[6] = {
-          L"Inbox", L"E2EE/MLS", L"Agent/HITL", L"Bridge/WAL", L"Radio/Web", L"VT100"};
-      for (int i = 0; i < 6; ++i) {
+      static constexpr const wchar_t *kTabTitles[7] = {
+          L"Inbox", L"E2EE/MLS", L"Agent/HITL", L"Bridge/WAL", L"Radio/Web", L"VT100",
+          L"Matrix SOTA"};
+      for (int i = 0; i < 7; ++i) {
         HWND tb = ::CreateWindowExW(
             0, L"BUTTON", kTabTitles[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            10 + i * 120, 10, 114, 28, hwnd,
+            10 + i * 108, 10, 102, 28, hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kInspTabBase + i)), nullptr, nullptr);
         if (g_ui_font)
           ::SendMessageW(tb, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
@@ -391,7 +392,7 @@ LRESULT CALLBACK inspector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND: {
       const int id = LOWORD(wp);
-      if (id >= kInspTabBase && id < kInspTabBase + 6) {
+      if (id >= kInspTabBase && id < kInspTabBase + 7) {
         g_inspector_tab = id - kInspTabBase;
         refresh_inspector_body();
       } else if (id == kInspHitlApprove) {
@@ -444,8 +445,8 @@ void show_workspace_inspector(HWND owner) {
   if (!g_inspector_wnd) {
     g_inspector_wnd = ::CreateWindowExW(
         0, L"ProgressiveChatInspectorWin32",
-        L"Workspace Inspector (M115-M130 | 6 Tabs + VT100 + HITL + WAL)",
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 760, 520, owner, nullptr,
+        L"Workspace Inspector (7 Tabs + Matrix SOTA + VT100 + HITL + WAL)",
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 520, owner, nullptr,
         ::GetModuleHandleW(nullptr), nullptr);
   }
   refresh_inspector_body();
@@ -594,16 +595,17 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         pchat_ios_cycle_proxy();
         refresh_ui(hwnd);
       } else if (id == kIdSasBtn) {
+        (void)pchat_ios_sas_modal_action("open_sas", "@peer:matrix.org");
         const std::wstring preview = utf8_to_wide(pchat_ios_run_sas_step(-1));
         const std::wstring msg =
             L"Compare these SAS v1 emojis and decimals with peer:\n\n" + preview +
             L"\n\nYes = They Match (Cross-Sign)\nNo = Mismatch (Blacklist)";
-        const int ans = ::MessageBoxW(hwnd, msg.c_str(), L"Matrix SAS v1 Verification",
+        const int ans = ::MessageBoxW(hwnd, msg.c_str(), L"Matrix SAS v1 & 4S Verification",
                                       MB_YESNOCANCEL | MB_ICONQUESTION);
         if (ans == IDYES)
-          pchat_ios_run_sas_step(1);
+          (void)pchat_ios_sas_modal_action("confirm_match", "");
         else if (ans == IDNO)
-          pchat_ios_run_sas_step(0);
+          (void)pchat_ios_sas_modal_action("cancel_mismatch", "");
         refresh_ui(hwnd);
       } else if (id == kIdAgentsBtn) {
         pchat_ios_init_agents_workspace();
@@ -777,6 +779,52 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         ::MessageBoxW(hwnd, utf8_to_wide(body.c_str()).c_str(),
                       L"Media Lightbox & Side-by-Side Diff (Ctrl+L)", MB_OK);
         (void)pchat_ios_lightbox_action("close");
+        continue;
+      }
+      if (msg.wParam == 'R') {
+        const std::string rs = pchat_ios_room_settings_json("");
+        const int ans = ::MessageBoxW(
+            hwnd,
+            utf8_to_wide(("Room Settings & E2EE Shield (Ctrl+R)\n\n" + rs.substr(0, 420) +
+                          "\n\nYes = Toggle MSC3414 Encrypted State\nNo = Cycle Join Rule")
+                             .c_str())
+                .c_str(),
+            L"Matrix Room Settings & E2EE Shield", MB_YESNOCANCEL | MB_ICONINFORMATION);
+        if (ans == IDYES)
+          (void)pchat_ios_room_settings_action("toggle_enc_state", "");
+        else if (ans == IDNO)
+          (void)pchat_ios_room_settings_action("cycle_join_rule", "");
+        refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'B') {
+        const std::string cur = pchat_ios_rtc_bar_json();
+        const int ans = ::MessageBoxW(
+            hwnd,
+            utf8_to_wide(("MatrixRTC SFrame Call Bar (Ctrl+B)\n\n" + cur.substr(0, 420) +
+                          "\n\nYes = Join / Ratchet SFrame Epoch\nNo = Leave Call")
+                             .c_str())
+                .c_str(),
+            L"MatrixRTC Live Call Bar", MB_YESNOCANCEL | MB_ICONINFORMATION);
+        if (ans == IDYES) {
+          if (cur.find("\"active\":true") != std::string::npos)
+            (void)pchat_ios_rtc_bar_action("ratchet", "");
+          else
+            (void)pchat_ios_rtc_bar_action("join", "");
+        } else if (ans == IDNO) {
+          (void)pchat_ios_rtc_bar_action("leave", "");
+        }
+        refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'J') {
+        const std::string td = pchat_ios_open_thread("", "$root");
+        const std::string sp = pchat_ios_space_hierarchy_json();
+        const std::string body =
+            "Thread Drawer:\n" + td.substr(0, 260) + "\n\nSpace Hierarchy:\n" + sp.substr(0, 260);
+        ::MessageBoxW(hwnd, utf8_to_wide(body.c_str()).c_str(),
+                      L"Thread Drawer & Spaces Hierarchy (Ctrl+J)", MB_OK);
+        refresh_ui(hwnd);
         continue;
       }
     }

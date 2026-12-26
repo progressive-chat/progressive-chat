@@ -52,7 +52,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [self.view addSubview:closeBtn];
 
   self.tabControl = [[UISegmentedControl alloc]
-      initWithItems:@[@"Inbox", @"E2EE", @"Agent", @"WAL", @"IPC", @"VT100"]];
+      initWithItems:@[@"Inbox", @"E2EE", @"Agent", @"WAL", @"IPC", @"VT100", @"Matrix"]];
   self.tabControl.translatesAutoresizingMaskIntoConstraints = NO;
   self.tabControl.selectedSegmentIndex = 0;
   [self.tabControl addTarget:self
@@ -761,26 +761,41 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 }
 
 - (void)onStartSAS {
+  (void)pchat_ios_sas_modal_action("open_sas", "@peer:matrix.org");
   const char *preview = pchat_ios_run_sas_step(-1);
   NSString *msg = [NSString
       stringWithFormat:@"Compare these 7 emojis & decimals with peer:\n\n%s",
                        preview ? preview : ""];
   UIAlertController *sasAlert =
-      [UIAlertController alertControllerWithTitle:@"Matrix SAS v1 Verification"
+      [UIAlertController alertControllerWithTitle:@"Matrix SAS v1 & 4S Recovery"
                                           message:msg
                                    preferredStyle:UIAlertControllerStyleAlert];
+  [sasAlert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.placeholder = @"Optional 4S Base58 Recovery Key (Es...)";
+  }];
+  __weak UIAlertController *weakSas = sasAlert;
   [sasAlert addAction:[UIAlertAction actionWithTitle:@"They Match! (Cross-Sign)"
                                                style:UIAlertActionStyleDefault
                                              handler:^(UIAlertAction *action) {
                                                (void)action;
-                                               pchat_ios_run_sas_step(1);
+                                               (void)pchat_ios_sas_modal_action("confirm_match", "");
+                                               [self refreshUI];
+                                             }]];
+  [sasAlert addAction:[UIAlertAction actionWithTitle:@"Apply 4S Recovery Key"
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *action) {
+                                               (void)action;
+                                               NSString *rk = weakSas.textFields.firstObject.text ?: @"";
+                                               if (rk.length > 0)
+                                                 (void)pchat_ios_sas_modal_action("apply_recovery_key",
+                                                                                  rk.UTF8String);
                                                [self refreshUI];
                                              }]];
   [sasAlert addAction:[UIAlertAction actionWithTitle:@"Mismatch (Blacklist)"
                                                style:UIAlertActionStyleDestructive
                                              handler:^(UIAlertAction *action) {
                                                (void)action;
-                                               pchat_ios_run_sas_step(0);
+                                               (void)pchat_ios_sas_modal_action("cancel_mismatch", "");
                                                [self refreshUI];
                                              }]];
   [sasAlert addAction:[UIAlertAction actionWithTitle:@"Cancel"
@@ -928,6 +943,12 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                              image:nil
                             action:@selector(onMediaLightboxAndDiff)
                              input:@"l"
+                     modifierFlags:UIKeyModifierCommand
+                      propertyList:nil],
+    [UIKeyCommand commandWithTitle:@"Matrix SOTA Controls"
+                             image:nil
+                            action:@selector(onMatrixSotaSheet)
+                             input:@"m"
                      modifierFlags:UIKeyModifierCommand
                       propertyList:nil],
   ];
@@ -1151,6 +1172,12 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                             (void)action;
                                             [self onMediaLightboxAndDiff];
                                           }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Matrix SOTA (Room Shield, RTC Call, Login)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onMatrixSotaSheet];
+                                          }]];
   [sheet addAction:[UIAlertAction actionWithTitle:@"Clear Staged Attachments"
                                             style:UIAlertActionStyleDestructive
                                           handler:^(UIAlertAction *action) {
@@ -1193,6 +1220,115 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [sheet addAction:[UIAlertAction actionWithTitle:@"Close"
                                             style:UIAlertActionStyleCancel
                                           handler:nil]];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)onMatrixLoginPrompt {
+  (void)pchat_ios_login_modal_action("open", "https://matrix.org");
+  UIAlertController *dlg =
+      [UIAlertController alertControllerWithTitle:@"Matrix Login"
+                                          message:@"Enter homeserver, username, and password:"
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [dlg addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.text = @"https://matrix.org";
+    tf.placeholder = @"Homeserver URL";
+  }];
+  [dlg addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.placeholder = @"@user:matrix.org";
+  }];
+  [dlg addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.placeholder = @"Password";
+    tf.secureTextEntry = YES;
+  }];
+  __weak UIAlertController *weakDlg = dlg;
+  [dlg addAction:[UIAlertAction actionWithTitle:@"Login"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *action) {
+                                          (void)action;
+                                          NSString *hs = weakDlg.textFields[0].text ?: @"https://matrix.org";
+                                          NSString *u = weakDlg.textFields[1].text ?: @"";
+                                          NSString *p = weakDlg.textFields[2].text ?: @"";
+                                          (void)pchat_ios_login_modal_action("set_homeserver", hs.UTF8String);
+                                          (void)pchat_ios_login_modal_action("set_username", u.UTF8String);
+                                          (void)pchat_ios_login_modal_action("set_password", p.UTF8String);
+                                          if (u.length > 0 && p.length > 0) {
+                                            NSString *cmd = [NSString stringWithFormat:@"/login %@ %@ %@", hs, u, p];
+                                            pchat_ios_submit_input(cmd.UTF8String);
+                                          }
+                                          [self refreshUI];
+                                        }]];
+  [dlg addAction:[UIAlertAction actionWithTitle:@"OIDC PKCE"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *action) {
+                                          (void)action;
+                                          NSString *hs = weakDlg.textFields[0].text ?: @"https://matrix.org";
+                                          (void)pchat_ios_login_modal_action("mode_oidc", "");
+                                          (void)pchat_ios_login_modal_action("set_homeserver", hs.UTF8String);
+                                          NSString *cmd = [NSString stringWithFormat:@"/oidc %@", hs];
+                                          pchat_ios_submit_input(cmd.UTF8String);
+                                          [self refreshUI];
+                                        }]];
+  [dlg addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                          style:UIAlertActionStyleCancel
+                                        handler:nil]];
+  [self presentViewController:dlg animated:YES completion:nil];
+}
+
+- (void)onMatrixSotaSheet {
+  pchat_ios_haptic_light();
+  const char *rs = pchat_ios_room_settings_json("");
+  const char *rtc = pchat_ios_rtc_bar_json();
+  NSString *body = [NSString stringWithFormat:@"Room: %.180s\n\nRTC: %.180s",
+                                              rs ? rs : "{}", rtc ? rtc : "{}"];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Matrix SOTA Controls"
+                                          message:body
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Toggle MSC3414 Encrypted State"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_room_settings_action("toggle_enc_state", "");
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cycle Join Rule (invite/knock/restricted)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_room_settings_action("cycle_join_rule", "");
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"MatrixRTC Call: Join / Ratchet SFrame"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            const char *cur = pchat_ios_rtc_bar_json();
+                                            if (cur && strstr(cur, "\"active\":true") != NULL)
+                                              (void)pchat_ios_rtc_bar_action("ratchet", "");
+                                            else
+                                              (void)pchat_ios_rtc_bar_action("join", "");
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Open Active Thread Drawer"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_open_thread("", "$root");
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Matrix Login (Password / OIDC)..."
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onMatrixLoginPrompt];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  if (sheet.popoverPresentationController) {
+    sheet.popoverPresentationController.sourceView = self.attachBtn;
+    sheet.popoverPresentationController.sourceRect = self.attachBtn.bounds;
+  }
   [self presentViewController:sheet animated:YES completion:nil];
 }
 

@@ -349,6 +349,12 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                                            keyEquivalent:@"l"];
   lbItem.target = self;
   [appMenu addItem:lbItem];
+  NSMenuItem *sotaItem =
+      [[NSMenuItem alloc] initWithTitle:@"Matrix SOTA (Room Settings, RTC Call, Login)..."
+                                 action:@selector(onMatrixSotaSheet:)
+                          keyEquivalent:@"m"];
+  sotaItem.target = self;
+  [appMenu addItem:sotaItem];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Progressive Chat"
                      action:@selector(terminate:)
@@ -429,15 +435,18 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     const char *reader = pchat_ios_browser_reader_markdown();
     const char *pqJson = pchat_ios_pq_ratchet_json();
     const char *filesJson = pchat_ios_workspace_files_json("");
+    const char *rtcBar = pchat_ios_rtc_bar_json();
+    const char *syncDrv = pchat_ios_sync_driver_json();
     self.drawerTextView.string = [NSString
-        stringWithFormat:@"=== Live Workspace Drawer (M203) ===\n"
+        stringWithFormat:@"=== Live Workspace Drawer (M203-M277) ===\n"
                           "Agent Mode: %s | Shield: %s\nKeymap: %s | EQ: %s\n"
-                          "PQ Ratchet: %s\n\n"
+                          "PQ Ratchet: %s\nMatrixRTC Bar: %s\nSync Driver: %s\n\n"
                           "--- Workspace File Tree (M201) ---\n%.500s\n\n"
                           "--- Progressive Browser Reader ---\n%s\n",
                          amode ? amode : "build", abSummary ? abSummary : "",
                          kmName ? kmName : "DEFAULT", eqName ? eqName : "flat",
-                         pqJson ? pqJson : "{}", filesJson ? filesJson : "{}",
+                         pqJson ? pqJson : "{}", rtcBar ? rtcBar : "{}",
+                         syncDrv ? syncDrv : "{}", filesJson ? filesJson : "{}",
                          (reader && *reader) ? reader : "(Open /browse <url> for Reader view)"];
   }
 
@@ -550,20 +559,105 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
 - (void)onSASVerify:(id)sender {
   (void)sender;
+  (void)pchat_ios_sas_modal_action("open_sas", "@peer:matrix.org");
   const char *preview = pchat_ios_run_sas_step(-1);
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Matrix SAS v1 Verification";
+  alert.messageText = @"Matrix SAS v1 Verification & 4S Recovery";
   alert.informativeText = [NSString
-      stringWithFormat:@"Compare these 7 emojis & 3 decimals with peer:\n\n%s",
+      stringWithFormat:@"Compare these 7 emojis & 3 decimals with peer (or enter 4S Es... key):\n\n%s",
                        preview ? preview : ""];
+  NSTextField *rkField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 300, 24)];
+  rkField.placeholderString = @"Optional Matrix 4S Recovery Key (Es...)";
+  alert.accessoryView = rkField;
   [alert addButtonWithTitle:@"They Match! (Cross-Sign)"];
   [alert addButtonWithTitle:@"Mismatch (Blacklist)"];
+  [alert addButtonWithTitle:@"Apply 4S Key"];
   [alert addButtonWithTitle:@"Cancel"];
   NSModalResponse resp = [alert runModal];
-  if (resp == NSAlertFirstButtonReturn)
-    pchat_ios_run_sas_step(1);
-  else if (resp == NSAlertSecondButtonReturn)
-    pchat_ios_run_sas_step(0);
+  if (resp == NSAlertFirstButtonReturn) {
+    (void)pchat_ios_sas_modal_action("confirm_match", "");
+  } else if (resp == NSAlertSecondButtonReturn) {
+    (void)pchat_ios_sas_modal_action("cancel_mismatch", "");
+  } else if (resp == NSAlertThirdButtonReturn && rkField.stringValue.length > 0) {
+    const char *res = pchat_ios_sas_modal_action("apply_recovery_key", rkField.stringValue.UTF8String);
+    NSAlert *info = [[NSAlert alloc] init];
+    info.messageText = @"Matrix 4S Recovery Key Result";
+    info.informativeText = [NSString stringWithUTF8String:res ? res : "{}"];
+    [info runModal];
+  }
+  [self refreshUI];
+}
+
+- (void)onMatrixLoginDialog:(id)sender {
+  (void)sender;
+  (void)pchat_ios_login_modal_action("open", "https://matrix.org");
+  NSAlert *dlg = [[NSAlert alloc] init];
+  dlg.messageText = @"Matrix Live Login (Password / OIDC PKCE)";
+  dlg.informativeText = @"Enter homeserver URL, username, and password (or switch to OIDC PKCE):";
+  NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 86)];
+  NSTextField *hs = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 60, 320, 24)];
+  hs.stringValue = @"https://matrix.org";
+  NSTextField *user = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 30, 320, 24)];
+  user.placeholderString = @"@user:matrix.org";
+  NSSecureTextField *pass = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 320, 24)];
+  pass.placeholderString = @"Password";
+  [box addSubview:hs];
+  [box addSubview:user];
+  [box addSubview:pass];
+  dlg.accessoryView = box;
+  [dlg addButtonWithTitle:@"Connect Password"];
+  [dlg addButtonWithTitle:@"OIDC PKCE"];
+  [dlg addButtonWithTitle:@"Cancel"];
+  NSModalResponse resp = [dlg runModal];
+  if (resp == NSAlertFirstButtonReturn) {
+    (void)pchat_ios_login_modal_action("mode_password", "");
+    (void)pchat_ios_login_modal_action("set_homeserver", hs.stringValue.UTF8String);
+    (void)pchat_ios_login_modal_action("set_username", user.stringValue.UTF8String);
+    (void)pchat_ios_login_modal_action("set_password", pass.stringValue.UTF8String);
+    if (hs.stringValue.length > 0 && user.stringValue.length > 0 && pass.stringValue.length > 0) {
+      NSString *cmd = [NSString stringWithFormat:@"/login %@ %@ %@", hs.stringValue,
+                                                 user.stringValue, pass.stringValue];
+      pchat_ios_submit_input(cmd.UTF8String);
+    }
+  } else if (resp == NSAlertSecondButtonReturn) {
+    (void)pchat_ios_login_modal_action("mode_oidc", "");
+    (void)pchat_ios_login_modal_action("set_homeserver", hs.stringValue.UTF8String);
+    NSString *cmd = [NSString stringWithFormat:@"/oidc %@", hs.stringValue];
+    pchat_ios_submit_input(cmd.UTF8String);
+  } else {
+    (void)pchat_ios_login_modal_action("close", "");
+  }
+  [self refreshUI];
+}
+
+- (void)onMatrixSotaSheet:(id)sender {
+  (void)sender;
+  const char *rs = pchat_ios_room_settings_json("");
+  const char *rtc = pchat_ios_rtc_bar_json();
+  const char *sp = pchat_ios_space_hierarchy_json();
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Matrix SOTA Controls (Room Shield | RTC Call | Spaces | Login)";
+  alert.informativeText = [NSString
+      stringWithFormat:@"Room Settings:\n%.240s\n\nRTC Call Bar:\n%.220s\n\nSpaces:\n%.220s",
+                       rs ? rs : "{}", rtc ? rtc : "{}", sp ? sp : "{}"];
+  [alert addButtonWithTitle:@"Join/Rekey RTC Call"];
+  [alert addButtonWithTitle:@"Toggle EncState"];
+  [alert addButtonWithTitle:@"Open Thread"];
+  [alert addButtonWithTitle:@"Matrix Login..."];
+  [alert addButtonWithTitle:@"Close"];
+  NSModalResponse resp = [alert runModal];
+  if (resp == NSAlertFirstButtonReturn) {
+    if (rtc && strstr(rtc, "\"active\":true") != NULL)
+      (void)pchat_ios_rtc_bar_action("ratchet", "");
+    else
+      (void)pchat_ios_rtc_bar_action("join", "");
+  } else if (resp == NSAlertSecondButtonReturn) {
+    (void)pchat_ios_room_settings_action("toggle_enc_state", "");
+  } else if (resp == NSAlertThirdButtonReturn) {
+    (void)pchat_ios_open_thread("", "$root");
+  } else if (resp == NSAlertThirdButtonReturn + 1) {
+    [self onMatrixLoginDialog:nil];
+  }
   [self refreshUI];
 }
 
@@ -888,15 +982,16 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                              NSWindowStyleMaskResizable)
                     backing:NSBackingStoreBuffered
                       defer:NO];
-    self.inspectorPanel.title = @"Workspace Inspector (M115-M130 | 6 Tabs + VT100 + HITL + WAL)";
+    self.inspectorPanel.title = @"Workspace Inspector (7 Tabs + Matrix SOTA + VT100 + HITL + WAL)";
     self.inspectorPanel.releasedWhenClosed = NO;
 
     NSView *root = self.inspectorPanel.contentView;
     NSTabView *tabView = [[NSTabView alloc] initWithFrame:NSMakeRect(12, 52, 736, 456)];
     tabView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    self.inspectorTextViews = [NSMutableArray arrayWithCapacity:6];
+    self.inspectorTextViews = [NSMutableArray arrayWithCapacity:7];
     NSArray<NSString *> *titles =
-        @[@"Inbox", @"E2EE/MLS", @"Agent/HITL", @"Bridge/WAL", @"Radio/Web", @"VT100"];
+        @[@"Inbox", @"E2EE/MLS", @"Agent/HITL", @"Bridge/WAL", @"Radio/Web", @"VT100",
+          @"Matrix SOTA"];
     for (NSUInteger i = 0; i < titles.count; ++i) {
       NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:@(i)];
       item.label = titles[i];
