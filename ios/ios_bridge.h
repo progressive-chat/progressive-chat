@@ -159,6 +159,9 @@ const char *pchat_ios_hydra_profiles_json(void);
 const char *pchat_ios_matrix_e2ee_v2_json(void);
 const char *pchat_ios_sticky_threads_json(void);
 const char *pchat_ios_safety_beacons_json(void);
+const char *pchat_ios_widgets_mod_json(void);
+const char *pchat_ios_msc_matrix_json(void);
+const char *pchat_ios_release_gate_v3_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

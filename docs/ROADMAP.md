@@ -63,9 +63,13 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M140`, 78 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M144`, 80 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **140 incremental milestones** across **78 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **144 incremental milestones** across **80 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M143–M144**: **68-MSC Matrix v1.16–v1.20 Compliance Matrix** (`kImplementedMscs` registry, server `/_matrix/client/versions` `unstable_features` negotiation via `/msc-matrix [json|check]`, Voyage UI room MSC badges `v12`/`E2EE`/`MLS`/`UNREAD`/`PREDECESSOR`/`STICKY`/`SUBS`/`BEACON`) + **20-Pillar Release Readiness Gate v3** (`/release-gate v3 [json]`, sandboxed `/release-report v3 <path>`, `/doctor` telemetry & Native C ABI `pchat_ios_msc_matrix_json`, `pchat_ios_release_gate_v3_json`, 80th CTest).
+
+- **M141–M142**: **MSC2244** Mass Redactions (`/mass-redact`), **MSC3083**/**MSC3787**/**MSC3288** Restricted & Knock-Restricted Spaces + Space Invites (`/restricted-check`), **MSC2815** moderator-gated revision audit + **MSC1236**/**MSC2762** Full Matrix Widget API v2 (`fromWidget` RPC host with Cordis HITL modular capability negotiation via `/widget cap|rpc`), **MSC2191** LaTeX/Math (`data-mx-maths` via `/math`), and **MSC4278** Media Preview Controls (`/media-preview`, C ABI `pchat_ios_widgets_mod_json`, 79th CTest).
 
 - **M139–M140**: **MSC2867** Mark Room as Unread (`m.marked_unread` in `/sync` & `/unread`), **MSC3030** Jump to Date (`/timestamp_to_event` + local lookup via `/jump-date`), **MSC3489** Live Location Sharing (`m.beacon_info`/`m.beacon` + RFC 5870 `geo:` URI + TTL via `/beacon`) + Matrix v1.18 Trust & Safety (**MSC4380** Invite Blocking + **MSC3847**/**MSC2313** Policy Room glob invite filtering via `/invite-policy`, **MSC4151**/**MSC4277**/**MSC2414** harmonized Room/User/Event reporting via `/report-room`/`/report-user`, **MSC4323** account lock/suspend detection, C ABI `pchat_ios_safety_beacons_json`, 78th CTest).
 

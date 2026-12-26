@@ -8023,7 +8023,8 @@ struct live_beacon_session {
   return oss.str();
 }
 
-[[nodiscard]] inline std::optional<std::pair<double, double>> parse_geo_uri(std::string_view uri) {
+[[nodiscard]] inline std::optional<std::pair<double, double>> parse_beacon_geo_uri(
+    std::string_view uri) {
   if (!uri.starts_with("geo:"))
     return std::nullopt;
   std::string_view rest = uri.substr(4);
@@ -8187,7 +8188,7 @@ struct invite_permission_config {
 }
 
 namespace detail {
-[[nodiscard]] inline bool policy_glob_match(std::string_view pattern, std::string_view text) noexcept {
+[[nodiscard]] inline bool msc3847_glob_match(std::string_view pattern, std::string_view text) noexcept {
   std::size_t p = 0;
   std::size_t t = 0;
   std::size_t star_p = std::string_view::npos;
@@ -8224,19 +8225,19 @@ namespace detail {
   for (const auto &pr : policy_rules) {
     if (pr.entity_glob.empty())
       continue;
-    if (pr.kind == "user" && detail::policy_glob_match(pr.entity_glob, inviter_user_id)) {
+    if (pr.kind == "user" && detail::msc3847_glob_match(pr.entity_glob, inviter_user_id)) {
       if (reason_out)
         *reason_out = "MSC3847/MSC2313 user policy rule: " + pr.entity_glob;
       return true;
     }
     if (pr.kind == "server" && !inviter_server.empty() &&
-        detail::policy_glob_match(pr.entity_glob, inviter_server)) {
+        detail::msc3847_glob_match(pr.entity_glob, inviter_server)) {
       if (reason_out)
         *reason_out = "MSC3847/MSC2313 server policy rule: " + pr.entity_glob;
       return true;
     }
     if (pr.kind == "room" && !room_id.empty() &&
-        detail::policy_glob_match(pr.entity_glob, room_id)) {
+        detail::msc3847_glob_match(pr.entity_glob, room_id)) {
       if (reason_out)
         *reason_out = "MSC3847/MSC2313 room policy rule: " + pr.entity_glob;
       return true;
@@ -8353,6 +8354,611 @@ enum class account_moderation_state : std::uint8_t {
     return account_moderation_state::suspended;
   }
   return account_moderation_state::active;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 141: MSC2244 Mass Redactions, MSC3083/MSC3787/MSC3288 Restricted &
+//                Knock-Restricted Spaces, & MSC2815 Moderator Revision Audit
+// ---------------------------------------------------------------------------
+
+struct mass_redaction_plan {
+  std::string room_id;
+  std::string target_sender;
+  std::string reason;
+  std::vector<std::string> event_ids;
+};
+
+[[nodiscard]] inline mass_redaction_plan plan_mass_redaction(
+    const core::chat_store &store, std::string_view room_id, std::string_view target_sender,
+    std::string_view reason = {}, std::size_t max_events = 100) {
+  mass_redaction_plan plan;
+  plan.room_id = std::string(room_id);
+  plan.target_sender = std::string(target_sender);
+  plan.reason = std::string(reason);
+  if (const auto *tl = store.timeline_of(room_id)) {
+    for (const auto &ev : *tl) {
+      if (plan.event_ids.size() >= max_events)
+        break;
+      if (ev.sender.value == target_sender && ev.kind != core::message_kind::redacted &&
+          !ev.id.value.empty()) {
+        plan.event_ids.push_back(ev.id.value);
+      }
+    }
+  }
+  return plan;
+}
+
+[[nodiscard]] inline net::http_request build_msc2244_mass_redaction_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    const mass_redaction_plan &plan) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  json::array ids;
+  for (const auto &eid : plan.event_ids)
+    ids.emplace_back(eid);
+  body.insert_or_assign("event_ids", json::value(std::move(ids)));
+  if (!plan.reason.empty())
+    body.insert_or_assign("reason", json::value(plan.reason));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/unstable/uk.half-shot.msc2244/rooms/" +
+            net::url_encode(plan.room_id) + "/redact_batch";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC3083 + MSC3787 + MSC3288: Restricted & Knock-Restricted Rooms + Space Invites
+struct restricted_allow_condition {
+  std::string type = "m.room_membership";
+  std::string room_id;
+};
+
+struct join_rule_policy {
+  std::string join_rule = "invite";
+  std::vector<restricted_allow_condition> allow;
+};
+
+[[nodiscard]] inline join_rule_policy parse_join_rule_policy_json(std::string_view content_json) {
+  join_rule_policy pol;
+  const auto doc = json::parse(content_json);
+  if (!doc || !doc->is_object())
+    return pol;
+  pol.join_rule = std::string(doc->string_at("join_rule", "invite"));
+  if (const auto *arr = doc->find("allow"); arr && arr->is_array()) {
+    for (const auto &item : *arr->as_array()) {
+      if (!item.is_object())
+        continue;
+      const std::string_view t = item.string_at("type", "");
+      const std::string_view rid = item.string_at("room_id", "");
+      if (!t.empty() && !rid.empty())
+        pol.allow.push_back({std::string(t), std::string(rid)});
+    }
+  }
+  return pol;
+}
+
+struct restricted_join_decision {
+  bool can_join = false;
+  bool can_knock = false;
+  std::string matched_space_id;
+  std::string reason;
+};
+
+[[nodiscard]] inline restricted_join_decision evaluate_restricted_join(
+    const join_rule_policy &pol, const std::set<std::string, std::less<>> &user_joined_spaces,
+    bool is_invited) {
+  restricted_join_decision d;
+  if (pol.join_rule == "public") {
+    d.can_join = true;
+    d.reason = "public room";
+    return d;
+  }
+  if (is_invited) {
+    d.can_join = true;
+    d.reason = "invited";
+    return d;
+  }
+  if (pol.join_rule == "restricted" || pol.join_rule == "knock_restricted") {
+    for (const auto &cond : pol.allow) {
+      if (cond.type == "m.room_membership" && user_joined_spaces.contains(cond.room_id)) {
+        d.can_join = true;
+        d.matched_space_id = cond.room_id;
+        d.reason = "MSC3083 space membership satisfied (" + cond.room_id + ")";
+        return d;
+      }
+    }
+    if (pol.join_rule == "knock_restricted") {
+      d.can_knock = true;
+      d.reason = "MSC3787 knock_restricted fallback: user may knock";
+      return d;
+    }
+    d.reason = "MSC3083 restricted: not a member of any allowed space";
+    return d;
+  }
+  if (pol.join_rule == "knock") {
+    d.can_knock = true;
+    d.reason = "MSC2403 knock room";
+    return d;
+  }
+  d.reason = "invite-only room";
+  return d;
+}
+
+[[nodiscard]] inline net::http_request build_msc3288_space_invite_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view space_room_id, std::string_view target_user_id,
+    std::string_view reason = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("user_id", json::value(std::string(target_user_id)));
+  body.insert_or_assign("org.matrix.msc3288.space_invite", json::value(true));
+  if (!reason.empty())
+    body.insert_or_assign("reason", json::value(std::string(reason)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(space_room_id) + "/invite";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC2815: Moderator-gated view of edit/redacted revision history.
+struct msc2815_audit_record {
+  std::string event_id;
+  std::string sender;
+  std::string current_body;
+  std::vector<std::string> revision_bodies;
+  bool redacted = false;
+};
+
+[[nodiscard]] inline bool can_view_redacted_content_msc2815(const core::power_levels &pl,
+                                                            std::string_view viewer_uid) noexcept {
+  return pl.is_privileged_creator(viewer_uid) || pl.level_of(viewer_uid) >= pl.redact;
+}
+
+[[nodiscard]] inline std::optional<msc2815_audit_record> extract_msc2815_audit_trail(
+    const core::chat_store &store, std::string_view room_id, std::string_view event_id,
+    std::string_view viewer_uid) {
+  const auto *rs = store.find_room(room_id);
+  if (!rs || !can_view_redacted_content_msc2815(rs->powers, viewer_uid))
+    return std::nullopt;
+  const auto *tl = store.timeline_of(room_id);
+  if (!tl)
+    return std::nullopt;
+  for (const auto &ev : *tl) {
+    if (ev.id.value == event_id) {
+      msc2815_audit_record rec;
+      rec.event_id = ev.id.value;
+      rec.sender = ev.sender.value;
+      rec.current_body = ev.body;
+      rec.redacted = (ev.kind == core::message_kind::redacted);
+      for (const auto &rev : ev.edit_history)
+        rec.revision_bodies.push_back(rev.body);
+      return rec;
+    }
+  }
+  return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 142: MSC1236 + MSC2762 Full Matrix Widget API v2 (fromWidget/toWidget
+//                with Cordis HITL Capability Negotiation), MSC2191 LaTeX/Math
+//                (`data-mx-maths`), & MSC4278 Media Preview Controls
+// ---------------------------------------------------------------------------
+
+struct widget_rpc_envelope {
+  std::string api = "fromWidget";
+  std::string request_id;
+  std::string widget_id;
+  std::string action;
+  std::string data_json = "{}";
+};
+
+class widget_api_host {
+ public:
+  [[nodiscard]] static std::optional<widget_rpc_envelope> parse_rpc(std::string_view raw_json) {
+    const auto doc = json::parse(raw_json);
+    if (!doc || !doc->is_object())
+      return std::nullopt;
+    widget_rpc_envelope env;
+    env.api = std::string(doc->string_at("api", "fromWidget"));
+    env.request_id = std::string(doc->string_at("requestId", ""));
+    env.widget_id = std::string(doc->string_at("widgetId", ""));
+    env.action = std::string(doc->string_at("action", ""));
+    if (env.widget_id.empty() || env.action.empty())
+      return std::nullopt;
+    if (const auto *d = doc->find("data"); d && d->is_object())
+      env.data_json = json::dump_canonical(*d);
+    return env;
+  }
+
+  // MSC2762: Modular capability negotiation. Event read/send capabilities require explicit HITL.
+  std::vector<std::string> negotiate_capabilities(std::string_view widget_id,
+                                                  const std::vector<std::string> &requested,
+                                                  bool hitl_approved) {
+    std::vector<std::string> approved;
+    auto &caps = granted_[std::string(widget_id)];
+    for (const auto &c : requested) {
+      if (c.empty())
+        continue;
+      const bool privileged = (c.find("receive:event:") != std::string::npos ||
+                               c.find("send:event:") != std::string::npos ||
+                               c.find("timeline:") != std::string::npos ||
+                               c.find("m.always_on_screen") != std::string::npos);
+      if (!privileged || hitl_approved) {
+        caps.insert(c);
+        approved.push_back(c);
+      }
+    }
+    return approved;
+  }
+
+  void revoke_all(std::string_view widget_id) { granted_.erase(std::string(widget_id)); }
+
+  [[nodiscard]] bool has_capability(std::string_view widget_id,
+                                    std::string_view cap) const noexcept {
+    const auto it = granted_.find(widget_id);
+    return it != granted_.end() && it->second.contains(cap);
+  }
+
+  // MSC1236/MSC2762 fromWidget RPC dispatcher enforcing granted capabilities.
+  [[nodiscard]] std::string handle_from_widget(std::string_view raw_json) {
+    const auto env = parse_rpc(raw_json);
+    if (!env)
+      return R"({"error":{"message":"invalid widget RPC envelope"}})";
+    ++rpcs_handled_;
+    json::object resp;
+    resp.insert_or_assign("api", json::value(std::string("fromWidget")));
+    resp.insert_or_assign("requestId", json::value(env->request_id));
+    resp.insert_or_assign("widgetId", json::value(env->widget_id));
+    resp.insert_or_assign("action", json::value(env->action));
+    json::object rdata;
+
+    if (env->action == "supported_api_versions") {
+      json::array vers;
+      vers.emplace_back("0.0.1");
+      vers.emplace_back("0.0.2");
+      vers.emplace_back("org.matrix.msc2762");
+      rdata.insert_or_assign("supported_versions", json::value(std::move(vers)));
+    } else if (env->action == "content_loaded") {
+      rdata.insert_or_assign("loaded", json::value(true));
+    } else if (env->action == "send_event") {
+      const auto ddoc = json::parse(env->data_json);
+      const std::string etype =
+          (ddoc && ddoc->is_object()) ? std::string(ddoc->string_at("type", "m.room.message"))
+                                      : std::string("m.room.message");
+      const std::string req_cap = "org.matrix.msc2762.send:event:" + etype;
+      if (!has_capability(env->widget_id, req_cap)) {
+        json::object err;
+        err.insert_or_assign("message",
+                             json::value("MSC2762 capability denied (HITL required): " + req_cap));
+        rdata.insert_or_assign("error", json::value(std::move(err)));
+      } else {
+        rdata.insert_or_assign("event_id",
+                               json::value("$wid-ev-" + std::to_string(rpcs_handled_)));
+      }
+    } else {
+      rdata.insert_or_assign("ok", json::value(true));
+    }
+    resp.insert_or_assign("response", json::value(std::move(rdata)));
+    return json::dump_canonical(json::value(std::move(resp)));
+  }
+
+  [[nodiscard]] std::size_t session_count() const noexcept { return granted_.size(); }
+  [[nodiscard]] std::size_t rpcs_handled() const noexcept { return rpcs_handled_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("sessions", json::value(static_cast<std::int64_t>(granted_.size())));
+    root.insert_or_assign("rpcs_handled", json::value(static_cast<std::int64_t>(rpcs_handled_)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, std::set<std::string, std::less<>>, std::less<>> granted_;
+  std::size_t rpcs_handled_ = 0;
+};
+
+// MSC2191: LaTeX / Math Inline (`$...$`) & Display (`$$...$$`) -> `data-mx-maths` HTML.
+struct math_span {
+  bool display = false;
+  std::string latex;
+};
+
+namespace detail {
+[[nodiscard]] inline std::string escape_html_attr(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (c == '&')
+      out += "&amp;";
+    else if (c == '<')
+      out += "&lt;";
+    else if (c == '>')
+      out += "&gt;";
+    else if (c == '"')
+      out += "&quot;";
+    else
+      out.push_back(c);
+  }
+  return out;
+}
+}  // namespace detail
+
+[[nodiscard]] inline std::vector<math_span> extract_msc2191_math_spans(std::string_view text) {
+  std::vector<math_span> out;
+  std::size_t i = 0;
+  while (i < text.size()) {
+    if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '$') {
+      i += 2;
+      continue;
+    }
+    if (i + 1 < text.size() && text[i] == '$' && text[i + 1] == '$') {
+      const std::size_t end = text.find("$$", i + 2);
+      if (end != std::string_view::npos && end > i + 2) {
+        out.push_back({true, std::string(text.substr(i + 2, end - (i + 2)))});
+        i = end + 2;
+        continue;
+      }
+    }
+    if (text[i] == '$') {
+      const std::size_t end = text.find('$', i + 1);
+      if (end != std::string_view::npos && end > i + 1) {
+        out.push_back({false, std::string(text.substr(i + 1, end - (i + 1)))});
+        i = end + 1;
+        continue;
+      }
+    }
+    ++i;
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string format_msc2191_html(std::string_view text) {
+  std::string out;
+  std::size_t i = 0;
+  while (i < text.size()) {
+    if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '$') {
+      out.push_back('$');
+      i += 2;
+      continue;
+    }
+    if (i + 1 < text.size() && text[i] == '$' && text[i + 1] == '$') {
+      const std::size_t end = text.find("$$", i + 2);
+      if (end != std::string_view::npos && end > i + 2) {
+        const std::string esc = detail::escape_html_attr(text.substr(i + 2, end - (i + 2)));
+        out += "<div data-mx-maths=\"" + esc + "\"><code>" + esc + "</code></div>";
+        i = end + 2;
+        continue;
+      }
+    }
+    if (text[i] == '$') {
+      const std::size_t end = text.find('$', i + 1);
+      if (end != std::string_view::npos && end > i + 1) {
+        const std::string esc = detail::escape_html_attr(text.substr(i + 1, end - (i + 1)));
+        out += "<span data-mx-maths=\"" + esc + "\"><code>" + esc + "</code></span>";
+        i = end + 1;
+        continue;
+      }
+    }
+    out += detail::escape_html_attr(text.substr(i, 1));
+    ++i;
+  }
+  return out;
+}
+
+// MSC4278: Media Preview Controls.
+enum class media_preview_policy : std::uint8_t {
+  allow_all = 0,
+  encrypted_only_bundled = 1,
+  disabled = 2,
+};
+
+[[nodiscard]] constexpr std::string_view media_preview_policy_name(
+    media_preview_policy p) noexcept {
+  switch (p) {
+    case media_preview_policy::allow_all: return "allow_all";
+    case media_preview_policy::encrypted_only_bundled: return "encrypted_only_bundled";
+    case media_preview_policy::disabled: return "disabled";
+  }
+  return "encrypted_only_bundled";
+}
+
+struct media_preview_decision {
+  bool allow_server_preview = false;
+  bool allow_client_bundled = false;
+  std::string reason;
+};
+
+[[nodiscard]] inline media_preview_decision evaluate_msc4278_media_preview(
+    media_preview_policy pol, bool room_encrypted, bool event_suppresses_preview) {
+  if (event_suppresses_preview)
+    return {false, false, "MSC4278 event-level preview suppression"};
+  if (pol == media_preview_policy::disabled)
+    return {false, false, "MSC4278 media previews disabled by user"};
+  if (room_encrypted)
+    return {false, true, "E2EE room: MSC4095 bundled preview only (zero server fetch)"};
+  if (pol == media_preview_policy::encrypted_only_bundled)
+    return {false, true, "MSC4278 client-bundled previews only"};
+  return {true, true, "MSC4278 previews allowed"};
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 143: 68-MSC Compliance Matrix, Server Feature Negotiation &
+//                Voyage UI MSC Room Badges
+// ---------------------------------------------------------------------------
+
+struct msc_registry_entry {
+  std::string_view msc;
+  std::string_view spec_version;
+  std::string_view category;
+  std::string_view feature_flag;
+  std::string_view summary;
+};
+
+inline constexpr std::array<msc_registry_entry, 68> kImplementedMscs = {{
+    {"MSC1236", "v1.x", "Widgets", "org.matrix.msc1236", "Matrix Widget API v2 postMessage host"},
+    {"MSC1763", "v1.x", "Rooms", "m.room.retention", "Room retention policy (m.room.retention)"},
+    {"MSC1767", "v1.x", "Events", "org.matrix.msc1767", "Extensible events content model"},
+    {"MSC1772", "v1.2", "Spaces", "m.space", "Matrix Spaces hierarchy"},
+    {"MSC2191", "v1.x", "Events", "org.matrix.msc2191", "LaTeX/Math inline & display (data-mx-maths)"},
+    {"MSC2244", "v1.x", "Moderation", "uk.half-shot.msc2244", "Mass redactions batch endpoint"},
+    {"MSC2285", "v1.4", "Sync", "m.read.private", "Private/hidden read receipts"},
+    {"MSC2313", "v1.x", "Safety", "m.policy.rule", "Moderation Policy Rooms (Draupnir/Mjolnir)"},
+    {"MSC2403", "v1.1", "Rooms", "knock", "Room knocking join rule & approval flow"},
+    {"MSC2414", "v1.18", "Safety", "org.matrix.msc2414", "Optional reason/score on event reporting"},
+    {"MSC2545", "v1.19", "Events", "im.ponies.user_emotes", "Custom emoji & sticker image packs"},
+    {"MSC2666", "v1.19", "Profiles", "uk.half-shot.msc2666", "Mutual rooms lookup (/v1/mutual_rooms)"},
+    {"MSC2676", "v1.3", "Events", "m.replace", "Message editing & revision history"},
+    {"MSC2677", "v1.3", "Events", "m.annotation", "Message reactions & aggregation"},
+    {"MSC2762", "v1.x", "Widgets", "org.matrix.msc2762", "Modular Widget capabilities & HITL gating"},
+    {"MSC2815", "v1.x", "Moderation", "fi.mau.msc2815", "Moderator-gated redacted/edit revision audit"},
+    {"MSC2867", "v1.12", "UX", "m.marked_unread", "Mark room as unread (room account data)"},
+    {"MSC2946", "v1.2", "Spaces", "org.matrix.msc2946", "Spaces summary / hierarchy endpoint"},
+    {"MSC2966", "v1.15", "Auth", "org.matrix.msc2966", "OIDC usage & PKCE discovery"},
+    {"MSC3030", "v1.6", "UX", "org.matrix.msc3030", "Jump to Date (/timestamp_to_event)"},
+    {"MSC3083", "v1.2", "Spaces", "restricted", "Restricted rooms (Space membership allow)"},
+    {"MSC3245", "v1.x", "Media", "org.matrix.msc3245", "Voice messages (extensible audio)"},
+    {"MSC3246", "v1.x", "Media", "org.matrix.msc3246", "Audio waveform metadata"},
+    {"MSC3266", "v1.15", "Rooms", "im.nheko.summary", "Room summary preview API"},
+    {"MSC3288", "v1.x", "Spaces", "org.matrix.msc3288", "Space invite metadata tagging"},
+    {"MSC3381", "v1.x", "Events", "org.matrix.msc3381", "Polls (m.poll.start/response/end)"},
+    {"MSC3401", "v1.x", "RTC", "org.matrix.msc3401", "Native group VoIP call signaling"},
+    {"MSC3440", "v1.3", "Threads", "m.thread", "Threads via m.relates_to"},
+    {"MSC3488", "v1.x", "Events", "m.location", "Static location sharing"},
+    {"MSC3489", "v1.x", "Events", "org.matrix.msc3489", "Live location sharing (beacons + geo: URI)"},
+    {"MSC3765", "v1.15", "Rooms", "org.matrix.msc3765", "Rich HTML room topics"},
+    {"MSC3771", "v1.4", "Threads", "org.matrix.msc3771", "Threaded read receipts (thread_id)"},
+    {"MSC3773", "v1.4", "Threads", "org.matrix.msc3773", "Thread-scoped notification counts"},
+    {"MSC3787", "v1.6", "Spaces", "knock_restricted", "Knock-restricted room join rule"},
+    {"MSC3814", "v1.x", "E2EE", "org.matrix.msc3814", "Dehydrated devices for offline E2EE"},
+    {"MSC3847", "v1.x", "Safety", "org.matrix.msc3847", "Ignore spam invites via Policy Rooms"},
+    {"MSC3861", "v1.15", "Auth", "org.matrix.msc3861", "Next-gen OIDC / MAS authentication"},
+    {"MSC3881", "v1.x", "Push", "org.matrix.msc3881", "Remote pusher enabled toggle"},
+    {"MSC3882", "v1.x", "Auth", "org.matrix.msc3882", "Existing session QR login rendezvous"},
+    {"MSC3898", "v1.x", "RTC", "org.matrix.msc3898", "MatrixRTC E2EE media key ratcheting"},
+    {"MSC3916", "v1.11", "Media", "org.matrix.msc3916", "Authenticated media endpoints + v3 fallback"},
+    {"MSC3946", "v1.x", "Rooms", "org.matrix.msc3946", "Dynamic room predecessors & chain resolver"},
+    {"MSC3952", "v1.7", "Events", "m.mentions", "Intentional mentions"},
+    {"MSC4095", "v1.x", "Media", "m.url_previews", "Bundled E2EE client-side link previews"},
+    {"MSC4103", "v1.x", "Threads", "org.matrix.msc4103", "Per-thread unread count accounting"},
+    {"MSC4108", "v1.15", "Auth", "org.matrix.msc4108", "OAuth 2.0 QR code sign-in & E2EE bootstrap"},
+    {"MSC4133", "v1.16", "Profiles", "uk.tcpip.msc4133", "Extensible user profile key:value API"},
+    {"MSC4140", "v1.20", "Sync", "org.matrix.msc4140", "Cancellable delayed events (futures)"},
+    {"MSC4143", "v1.20", "RTC", "org.matrix.msc4143", "MatrixRTC decentralized calls & LiveKit"},
+    {"MSC4151", "v1.13", "Safety", "org.matrix.msc4151", "Room abuse reporting endpoint"},
+    {"MSC4153", "v1.x", "E2EE", "org.matrix.msc4153", "Invisible Crypto (exclude non-cross-signed)"},
+    {"MSC4186", "v1.x", "Sync", "org.matrix.simplified_msc3575", "Simplified multi-list Sliding Sync"},
+    {"MSC4222", "v1.x", "Sync", "org.matrix.msc4222.state_after", "state_after in /sync responses"},
+    {"MSC4244", "v1.x", "E2EE", "org.matrix.msc4244", "MLS (RFC 9420) over Matrix room events"},
+    {"MSC4268", "v1.19", "E2EE", "io.element.msc4268", "Encrypted room history sharing bundles"},
+    {"MSC4277", "v1.18", "Safety", "org.matrix.msc4277", "Harmonized user reporting endpoint"},
+    {"MSC4278", "v1.x", "Media", "org.matrix.msc4278", "Media preview controls & E2EE guard"},
+    {"MSC4289", "v1.16", "Hydra", "org.matrix.msc4289", "Room v12 privileged creators (infinite PL)"},
+    {"MSC4291", "v1.16", "Hydra", "org.matrix.msc4291", "Room v12 SHA-256 hash room IDs"},
+    {"MSC4306", "v1.x", "Threads", "io.element.msc4306", "Thread subscriptions PUT/DELETE API"},
+    {"MSC4308", "v1.x", "Threads", "io.element.msc4308", "Sliding Sync thread_subscriptions extension"},
+    {"MSC4310", "v1.20", "RTC", "org.matrix.msc4310", "MatrixRTC m.rtc.notify & decline"},
+    {"MSC4312", "v1.17", "Auth", "org.matrix.msc4312", "m.oauth stage in User-Interactive Auth"},
+    {"MSC4323", "v1.18", "Safety", "org.matrix.msc4323", "Account suspension & locking detection"},
+    {"MSC4354", "v1.20", "Sync", "org.matrix.msc4354", "Sticky events (1ms..1h TTL) in sync"},
+    {"MSC4380", "v1.18", "Safety", "org.matrix.msc4380", "Global invite blocking permission config"},
+    {"MSC4391", "v1.x", "Events", "org.matrix.msc4391", "In-room bot commands schema & autocomplete"},
+    {"MSC4426", "v1.x", "Profiles", "org.matrix.msc4426", "Standardized user status (m.status/m.call)"},
+}};
+
+struct msc_negotiation_summary {
+  std::size_t client_implemented = kImplementedMscs.size();
+  std::size_t server_matched = 0;
+  std::string highest_server_version;
+  std::vector<std::string> matched_mscs;
+};
+
+[[nodiscard]] inline msc_negotiation_summary negotiate_server_msc_support(
+    std::string_view versions_response_json) {
+  msc_negotiation_summary out;
+  const auto doc = json::parse(versions_response_json);
+  if (!doc || !doc->is_object())
+    return out;
+  if (const auto *vers = doc->find("versions"); vers && vers->is_array()) {
+    for (const auto &v : *vers->as_array())
+      if (v.is_string())
+        out.highest_server_version = std::string(v.as_string());
+  }
+  const auto *uf = doc->find("unstable_features");
+  for (const auto &e : kImplementedMscs) {
+    bool supported = false;
+    if (uf && uf->is_object()) {
+      for (const auto &[k, val] : *uf->as_object()) {
+        if (val.is_bool() && val.as_bool() &&
+            (k == e.feature_flag || k.find(e.feature_flag) != std::string::npos)) {
+          supported = true;
+          break;
+        }
+      }
+    }
+    if (supported) {
+      ++out.server_matched;
+      out.matched_mscs.emplace_back(e.msc);
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::vector<std::string> build_msc_room_badges(
+    const core::room_summary &rs, std::size_t active_sticky, std::size_t thread_subs,
+    std::size_t active_beacons, bool mls_bound) {
+  std::vector<std::string> badges;
+  if (rs.room_version == "12" || is_room_v12_hash_id(rs.id.value))
+    badges.emplace_back("v12");
+  if (rs.encryption != core::encryption_state::none)
+    badges.emplace_back("E2EE");
+  if (mls_bound)
+    badges.emplace_back("MLS");
+  if (rs.marked_unread)
+    badges.emplace_back("UNREAD");
+  if (rs.dynamic_predecessor || rs.predecessor_room.has_value())
+    badges.emplace_back("PREDECESSOR");
+  if (active_sticky > 0u)
+    badges.emplace_back("STICKY:" + std::to_string(active_sticky));
+  if (thread_subs > 0u)
+    badges.emplace_back("SUBS:" + std::to_string(thread_subs));
+  if (active_beacons > 0u)
+    badges.emplace_back("BEACON:" + std::to_string(active_beacons));
+  return badges;
+}
+
+[[nodiscard]] inline std::string serialize_msc_matrix_json(
+    std::string_view server_versions_json = {}) {
+  json::object root;
+  root.insert_or_assign("implemented_count",
+                        json::value(static_cast<std::int64_t>(kImplementedMscs.size())));
+  root.insert_or_assign("target_spec", json::value(std::string("Matrix v1.20 (Matrix 2.0)")));
+  json::object by_cat;
+  std::map<std::string, std::int64_t, std::less<>> cat_counts;
+  json::array msc_ids;
+  for (const auto &e : kImplementedMscs) {
+    ++cat_counts[std::string(e.category)];
+    msc_ids.emplace_back(std::string(e.msc));
+  }
+  for (const auto &[k, n] : cat_counts)
+    by_cat.insert_or_assign(k, json::value(n));
+  root.insert_or_assign("by_category", json::value(std::move(by_cat)));
+  root.insert_or_assign("mscs", json::value(std::move(msc_ids)));
+  if (!server_versions_json.empty()) {
+    const auto neg = negotiate_server_msc_support(server_versions_json);
+    root.insert_or_assign("server_matched",
+                          json::value(static_cast<std::int64_t>(neg.server_matched)));
+    root.insert_or_assign("highest_server_version", json::value(neg.highest_server_version));
+  }
+  return json::dump_canonical(json::value(std::move(root)));
 }
 
 }  // namespace pchat::proto::matrix
