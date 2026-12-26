@@ -142,6 +142,8 @@ struct ios_engine {
   std::string release_gate_json_cache;
   std::string omemo2_json_cache;
   std::string sliding_sync_json_cache;
+  std::string dag_json_cache;
+  std::string shadow_review_json_cache;
 
   void init() {
     if (initialized)
@@ -2077,6 +2079,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Profiles: ") + pchat_ios_agent_profiles_json() + "\n";
       out += std::string("Tool Telemetry: ") + pchat_ios_tool_stats_json() + "\n";
       out += std::string("Tasks: ") + pchat_ios_tasks_json() + "\n";
+      out += std::string("Agent DAG (M125): ") + pchat_ios_dag_status_json() + "\n";
+      out += std::string("Shadow Review (M126): ") + pchat_ios_shadow_review_json() + "\n";
       out += std::string("Snapshots: ") + pchat_ios_snapshots_json() + "\n";
       out += std::string("Code Index: ") + pchat_ios_index_retention_json() + "\n";
       break;
@@ -2148,6 +2152,18 @@ const char *pchat_ios_sliding_sync_json(void) {
   auto &e = eng();
   e.sliding_sync_json_cache = e.rt.sliding_ctrl.serialize_json();
   return e.sliding_sync_json_cache.c_str();
+}
+
+const char *pchat_ios_dag_status_json(void) {
+  auto &e = eng();
+  e.dag_json_cache = e.rt.dag.serialize_json();
+  return e.dag_json_cache.c_str();
+}
+
+const char *pchat_ios_shadow_review_json(void) {
+  auto &e = eng();
+  e.shadow_review_json_cache = e.rt.shadow_review.serialize_json();
+  return e.shadow_review_json_cache.c_str();
 }
 
 }  // extern "C"

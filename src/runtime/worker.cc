@@ -4786,6 +4786,12 @@ struct runtime_state {
   // Milestone 124: Matrix MSC4186 Multi-List Sliding Sync Engine + Auto-Fallback Controller.
   proto::matrix::multi_list_sliding_sync_controller sliding_ctrl{};
 
+  // Milestone 125: Pure C++26 Multi-Agent DAG Scheduler (Kahn waves, cycles, retries, budgets).
+  agent::swarm::dag_scheduler dag{};
+
+  // Milestone 126: Shadow Worktree Sandbox & Hunk-Level Patch Review Session.
+  agent::workspace::shadow_review_session shadow_review{};
+
   // Milestone 120: 12-Pillar Release Readiness Gate & Markdown Release Report Exporter.
   struct release_gate_pillar {
     std::string name;
@@ -6551,6 +6557,17 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(sliding_ctrl.fallback_count())));
     root.insert_or_assign("sliding_sync_pos_resets",
                           core::json::value(static_cast<std::int64_t>(sliding_ctrl.pos_reset_count())));
+    root.insert_or_assign("dag_nodes",
+                          core::json::value(static_cast<std::int64_t>(dag.node_count())));
+    root.insert_or_assign("dag_completed",
+                          core::json::value(static_cast<std::int64_t>(dag.completed_count())));
+    root.insert_or_assign("dag_tokens_used",
+                          core::json::value(static_cast<std::int64_t>(dag.total_tokens_used())));
+    root.insert_or_assign("review_active", core::json::value(shadow_review.active()));
+    root.insert_or_assign("review_hunks_total",
+                          core::json::value(static_cast<std::int64_t>(shadow_review.hunks().size())));
+    root.insert_or_assign("review_hunks_accepted",
+                          core::json::value(static_cast<std::int64_t>(shadow_review.accepted_count())));
     root.insert_or_assign("release_gate_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_passed)));
     root.insert_or_assign("release_gate_total", core::json::value(static_cast<std::int64_t>(12)));
@@ -14962,6 +14979,164 @@ struct command_reply {
                       " | pos=" + (rt.sliding_ctrl.pos().empty() ? "initial" : rt.sliding_ctrl.pos()) +
                       " | fallbacks=" + std::to_string(rt.sliding_ctrl.fallback_count()) +
                       " | pos_resets=" + std::to_string(rt.sliding_ctrl.pos_reset_count())};
+  }
+
+  if (cmd == "dag") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "create") {
+      const std::string name = args.size() >= 2 ? args[1] : std::string("agent-dag");
+      std::uint64_t budget = 500'000;
+      if (args.size() >= 3) {
+        std::uint64_t parsed_b = 0;
+        auto [ptr, ec] = std::from_chars(args[2].data(), args[2].data() + args[2].size(), parsed_b);
+        if (ec == std::errc{} && parsed_b >= 100u)
+          budget = parsed_b;
+      }
+      rt.dag.create(name, budget);
+      return {true, "Created Multi-Agent DAG '" + rt.dag.name() + "' (budget=" +
+                        std::to_string(rt.dag.total_token_budget()) + " tokens)"};
+    }
+    if (sub == "add" && args.size() >= 5) {
+      agent::swarm::dag_node n;
+      n.id = args[1];
+      n.role = agent::swarm::parse_role(args[2]);
+      if (args[3] != "-" && args[3] != "none") {
+        std::size_t pos = 0;
+        while (pos < args[3].size()) {
+          const std::size_t c = args[3].find(',', pos);
+          const std::string dep = (c == std::string::npos) ? args[3].substr(pos)
+                                                           : args[3].substr(pos, c - pos);
+          if (!dep.empty())
+            n.depends_on.push_back(dep);
+          if (c == std::string::npos)
+            break;
+          pos = c + 1u;
+        }
+      }
+      for (std::size_t i = 4; i < args.size(); ++i) {
+        if (i > 4)
+          n.prompt.push_back(' ');
+        n.prompt += args[i];
+      }
+      if (!rt.dag.add_node(std::move(n)))
+        return {true, "Failed to add DAG node (duplicate or empty id): " + args[1]};
+      return {true, "Added DAG node '" + args[1] + "' (role=" + args[2] + ", total=" +
+                        std::to_string(rt.dag.node_count()) + ")"};
+    }
+    if (sub == "plan") {
+      return {true, rt.dag.render_ascii_graph()};
+    }
+    if (sub == "run") {
+      const auto res = rt.dag.run({});
+      if (!res.error.empty())
+        return {true, "DAG run rejected: " + res.error};
+      (void)rt.agent_log.append(
+          rt.current_round++, 0, 0, agent::cordis::log_entry_kind::tool_result, "dag:run",
+          rt.dag.name() + " succeeded=" + std::to_string(res.succeeded) + "/" +
+              std::to_string(rt.dag.node_count()) + " waves=" + std::to_string(res.waves_executed));
+      return {true, "DAG [" + rt.dag.name() + "] " + std::string(res.ok ? "COMPLETED" : "PARTIAL") +
+                        " | waves=" + std::to_string(res.waves_executed) +
+                        " ok=" + std::to_string(res.succeeded) +
+                        " fail=" + std::to_string(res.failed) +
+                        " skipped=" + std::to_string(res.skipped) +
+                        " tokens=" + std::to_string(res.total_tokens_used)};
+    }
+    if (sub == "cancel") {
+      rt.dag.cancel();
+      return {true, "Cancelled pending nodes in DAG [" + rt.dag.name() + "]."};
+    }
+    if (sub == "clear") {
+      rt.dag.clear();
+      return {true, "Cleared Multi-Agent DAG."};
+    }
+    return {true, "Multi-Agent DAG (M125): " + rt.dag.serialize_json()};
+  }
+
+  if (cmd == "review") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "start") {
+      const std::string lbl = args.size() >= 2 ? args[1] : std::string("shadow");
+      if (!rt.shadow_review.open(rt.executor.workspace(), lbl))
+        return {true, "Failed to open shadow worktree review for workspace."};
+      return {true, "Opened isolated Shadow Worktree Review [" + lbl + "] (0 hunks staged)."};
+    }
+    if (sub == "stage" && args.size() >= 3) {
+      if (!rt.shadow_review.active())
+        (void)rt.shadow_review.open(rt.executor.workspace(), "shadow");
+      const std::string &rel = args[1];
+      const std::size_t p1 = parsed->args.find(rel);
+      const std::size_t sp =
+          p1 == std::string::npos ? std::string::npos : parsed->args.find(' ', p1 + rel.size());
+      const std::string rest = sp == std::string::npos ? std::string{} : parsed->args.substr(sp + 1);
+      const std::size_t bar = rest.find('|');
+      if (bar == std::string::npos || bar == 0)
+        return {true, "Usage: /review stage <rel_path> <old_text>|<new_text>"};
+      const bool ok =
+          rt.shadow_review.stage_replace(rel, rest.substr(0, bar), rest.substr(bar + 1));
+      if (!ok)
+        return {true, "Shadow stage failed for " + rel + " (path blocked or old_text not found)."};
+      return {true, "Staged shadow edit in " + rel + " (" +
+                        std::to_string(rt.shadow_review.hunks().size()) + " hunk(s) ready)."};
+    }
+    if (sub == "diff") {
+      return {true, rt.shadow_review.format_unified_diff()};
+    }
+    if ((sub == "accept" || sub == "reject") && args.size() >= 2) {
+      const auto dec = (sub == "accept") ? agent::workspace::hunk_decision::accepted
+                                         : agent::workspace::hunk_decision::rejected;
+      if (args[1] == "all") {
+        rt.shadow_review.set_all_decisions(dec);
+        return {true, "Marked all " + std::to_string(rt.shadow_review.hunks().size()) +
+                          " shadow hunk(s) as " +
+                          std::string(agent::workspace::hunk_decision_name(dec)) + "."};
+      }
+      std::uint32_t hid = 0;
+      auto [ptr, ec] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), hid);
+      if (ec != std::errc{} || !rt.shadow_review.set_hunk_decision(hid, dec))
+        return {true, "Shadow review hunk not found: #" + args[1]};
+      return {true, "Shadow hunk #" + std::to_string(hid) + " -> " +
+                        std::string(agent::workspace::hunk_decision_name(dec))};
+    }
+    if (sub == "commit") {
+      const auto pre_h = rt.tool_hooks.evaluate(agent::hook_event::pre_tool_use, "edit_file");
+      if (pre_h.blocked)
+        return {true, "Shadow review commit blocked by Cordis hook: " + pre_h.block_reason};
+      agent::tool_request tr;
+      tr.call_id = "review-commit-" + std::to_string(rt.current_round++);
+      tr.tool_name = "edit_file";
+      tr.risk = agent::tool_risk::workspace_write;
+      tr.arguments_json = rt.shadow_review.serialize_json();
+      const auto pv = agent::evaluate_permission(rt.agent_cfg, tr);
+      if (pv == agent::permission_verdict::deny) {
+        return {true, "Shadow review commit denied by Cordis policy/mode (" +
+                          std::string(agent::agent_mode_name(rt.agent_cfg.mode)) + ")."};
+      }
+      if (pv == agent::permission_verdict::require_user_confirmation) {
+        rt.pending_approval = {true, room, tr, tr.arguments_json};
+        return {true, "Shadow review commit requires confirmation (run /approve | /deny)."};
+      }
+      const auto res = rt.shadow_review.commit_accepted(&rt.snapshots);
+      if (!res.ok)
+        return {true, "Shadow review commit failed: " + res.error};
+      if (!res.snapshot_id.empty()) {
+        rt.patch_history.push_back({rt.patch_history.size() + 1u, "shadow-review",
+                                    res.snapshot_id, 0});
+      }
+      (void)rt.tool_hooks.evaluate(agent::hook_event::post_tool_use, "edit_file");
+      (void)rt.agent_log.append(
+          rt.current_round, 0, 0, agent::cordis::log_entry_kind::tool_result, "review:commit",
+          "files=" + std::to_string(res.files_updated) + " hunks=" +
+              std::to_string(res.hunks_applied) + " snapshot=" + res.snapshot_id);
+      return {true, "Committed Shadow Review: " + std::to_string(res.hunks_applied) +
+                        " hunk(s) applied, " + std::to_string(res.hunks_skipped) +
+                        " skipped across " + std::to_string(res.files_updated) +
+                        " file(s) (pre-snapshot " + res.snapshot_id + " for /rewind)"};
+    }
+    if (sub == "discard") {
+      rt.shadow_review.discard();
+      return {true, "Discarded Shadow Worktree Review session (workspace untouched)."};
+    }
+    return {true, "Shadow Worktree Review (M126): " + rt.shadow_review.serialize_json()};
   }
 
   if (cmd == "release-gate") {

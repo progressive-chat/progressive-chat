@@ -30,6 +30,7 @@ export module pchat.agent.workspace;
 
 import std;
 import pchat.core.types;
+import pchat.core.json;
 
 export namespace pchat::agent::workspace {
 
@@ -1467,5 +1468,477 @@ struct workspace_code_index {
   }
   return idx;
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 126: Shadow Worktree Sandbox & Hunk-Level Patch Review Engine
+//                (Isolated shadow copy, LCS hunk extraction, selective per-hunk
+//                 accept/reject, atomic commit with pre-apply snapshot rollback)
+// ---------------------------------------------------------------------------
+
+enum class hunk_decision : std::uint8_t {
+  pending = 0,
+  accepted = 1,
+  rejected = 2,
+};
+
+[[nodiscard]] constexpr std::string_view hunk_decision_name(hunk_decision d) noexcept {
+  switch (d) {
+    case hunk_decision::pending: return "PENDING";
+    case hunk_decision::accepted: return "ACCEPTED";
+    case hunk_decision::rejected: return "REJECTED";
+  }
+  return "PENDING";
+}
+
+struct review_hunk {
+  std::uint32_t id = 0;
+  std::string rel_path;
+  std::size_t old_start = 1;  // 1-based line start in original file
+  std::size_t old_count = 0;
+  std::size_t new_start = 1;  // 1-based line start in shadow file
+  std::size_t new_count = 0;
+  std::vector<std::string> old_lines;
+  std::vector<std::string> new_lines;
+  hunk_decision decision = hunk_decision::pending;
+  bool is_new_file = false;
+};
+
+struct review_commit_result {
+  bool ok = false;
+  std::size_t files_updated = 0;
+  std::size_t hunks_applied = 0;
+  std::size_t hunks_skipped = 0;
+  std::string snapshot_id;
+  std::string error;
+};
+
+namespace detail {
+
+[[nodiscard]] inline std::vector<std::string> split_review_lines(std::string_view text) {
+  std::vector<std::string> lines;
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string_view::npos) {
+      std::string s(text.substr(pos));
+      if (!s.empty() && s.back() == '\r')
+        s.pop_back();
+      lines.push_back(std::move(s));
+      break;
+    }
+    std::string s(text.substr(pos, nl - pos));
+    if (!s.empty() && s.back() == '\r')
+      s.pop_back();
+    lines.push_back(std::move(s));
+    pos = nl + 1u;
+  }
+  return lines;
+}
+
+[[nodiscard]] inline std::string join_review_lines(const std::vector<std::string> &lines,
+                                                   bool trailing_newline = true) {
+  std::string out;
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    out += lines[i];
+    if (trailing_newline || i + 1u < lines.size())
+      out.push_back('\n');
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::vector<review_hunk> compute_file_hunks(
+    std::string_view rel_path, const std::vector<std::string> &orig,
+    const std::vector<std::string> &mod, bool is_new_file, std::uint32_t &next_id) {
+  std::vector<review_hunk> hunks;
+  const std::size_t n = orig.size();
+  const std::size_t m = mod.size();
+  if (orig == mod)
+    return hunks;
+
+  // Bounded DP LCS matrix (up to 1024x1024); graceful single-hunk fallback for huge files.
+  if (n > 1024u || m > 1024u || (n == 0u && m > 0u)) {
+    review_hunk h;
+    h.id = next_id++;
+    h.rel_path = std::string(rel_path);
+    h.old_start = n == 0u ? 1u : 1u;
+    h.old_count = n;
+    h.new_start = 1u;
+    h.new_count = m;
+    h.old_lines = orig;
+    h.new_lines = mod;
+    h.is_new_file = is_new_file;
+    hunks.push_back(std::move(h));
+    return hunks;
+  }
+
+  const std::size_t cols = m + 1u;
+  std::vector<std::uint32_t> dp((n + 1u) * cols, 0u);
+  for (std::size_t i = n; i-- > 0;) {
+    for (std::size_t j = m; j-- > 0;) {
+      if (orig[i] == mod[j])
+        dp[i * cols + j] = dp[(i + 1u) * cols + (j + 1u)] + 1u;
+      else
+        dp[i * cols + j] = std::max(dp[(i + 1u) * cols + j], dp[i * cols + (j + 1u)]);
+    }
+  }
+
+  // Extract common anchor pairs (i, j) along the optimal LCS path.
+  std::vector<std::pair<std::size_t, std::size_t>> anchors;
+  std::size_t i = 0;
+  std::size_t j = 0;
+  while (i < n && j < m) {
+    if (orig[i] == mod[j]) {
+      anchors.emplace_back(i, j);
+      ++i;
+      ++j;
+    } else if (dp[(i + 1u) * cols + j] >= dp[i * cols + (j + 1u)]) {
+      ++i;
+    } else {
+      ++j;
+    }
+  }
+  anchors.emplace_back(n, m);
+
+  std::size_t cur_o = 0;
+  std::size_t cur_m = 0;
+  for (const auto &[ao, am] : anchors) {
+    if (ao > cur_o || am > cur_m) {
+      review_hunk h;
+      h.id = next_id++;
+      h.rel_path = std::string(rel_path);
+      h.old_start = cur_o + 1u;
+      h.old_count = ao - cur_o;
+      h.new_start = cur_m + 1u;
+      h.new_count = am - cur_m;
+      h.old_lines.assign(orig.begin() + static_cast<std::ptrdiff_t>(cur_o),
+                         orig.begin() + static_cast<std::ptrdiff_t>(ao));
+      h.new_lines.assign(mod.begin() + static_cast<std::ptrdiff_t>(cur_m),
+                         mod.begin() + static_cast<std::ptrdiff_t>(am));
+      h.is_new_file = is_new_file;
+      hunks.push_back(std::move(h));
+    }
+    cur_o = ao + 1u;
+    cur_m = am + 1u;
+  }
+  return hunks;
+}
+
+[[nodiscard]] inline std::vector<std::string> apply_accepted_hunks(
+    const std::vector<std::string> &orig, const std::vector<const review_hunk *> &file_hunks) {
+  std::vector<std::string> out;
+  std::size_t cursor = 0;  // 0-based index into orig
+  for (const auto *h : file_hunks) {
+    const std::size_t h_start = h->old_start > 0u ? (h->old_start - 1u) : 0u;
+    const std::size_t clamped_start = std::min(h_start, orig.size());
+    while (cursor < clamped_start)
+      out.push_back(orig[cursor++]);
+    const std::size_t h_end = std::min(clamped_start + h->old_count, orig.size());
+    if (h->decision == hunk_decision::accepted) {
+      for (const auto &nl : h->new_lines)
+        out.push_back(nl);
+      cursor = h_end;
+    } else {
+      while (cursor < h_end)
+        out.push_back(orig[cursor++]);
+    }
+  }
+  while (cursor < orig.size())
+    out.push_back(orig[cursor++]);
+  return out;
+}
+
+[[nodiscard]] inline bool safe_review_rel_path(std::string_view rel) noexcept {
+  if (rel.empty() || rel.front() == '/' || rel.front() == '\\')
+    return false;
+  if (rel.find("..") != std::string_view::npos || rel.find(':') != std::string_view::npos)
+    return false;
+  return true;
+}
+
+}  // namespace detail
+
+class shadow_review_session {
+ public:
+  ~shadow_review_session() { discard(); }
+
+  bool open(const std::filesystem::path &workspace_root, std::string label = "review") {
+    discard();
+    if (workspace_root.empty())
+      return false;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(workspace_root, ec))
+      return false;
+
+    static std::atomic<std::uint64_t> seq{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    shadow_root_ = std::filesystem::temp_directory_path(ec) /
+                   ("pchat_shadow_" + std::to_string(stamp) + "_" +
+                    std::to_string(seq.fetch_add(1u, std::memory_order_relaxed) + 1u));
+    std::filesystem::remove_all(shadow_root_, ec);
+    std::filesystem::create_directories(shadow_root_, ec);
+    if (ec)
+      return false;
+
+    workspace_root_ = workspace_root;
+    label_ = std::move(label);
+    active_ = true;
+    touched_files_.clear();
+    hunks_.clear();
+    next_hunk_id_ = 1;
+
+    // Copy workspace files into isolated shadow worktree (excluding .git, build, .pchat_snapshots).
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             workspace_root_, std::filesystem::directory_options::skip_permission_denied, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+      const auto rel = std::filesystem::relative(it->path(), workspace_root_, ec);
+      if (ec)
+        continue;
+      const std::string rel_s = rel.generic_string();
+      if (rel_s.starts_with(".git") || rel_s.starts_with(".pchat_snapshots") ||
+          rel_s.starts_with("build")) {
+        if (it->is_directory(ec))
+          it.disable_recursion_pending();
+        continue;
+      }
+      if (it->is_regular_file(ec)) {
+        const auto dst = shadow_root_ / rel;
+        if (dst.has_parent_path())
+          std::filesystem::create_directories(dst.parent_path(), ec);
+        std::filesystem::copy_file(it->path(), dst,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+      }
+    }
+    return true;
+  }
+
+  bool stage_write(std::string_view rel_path, std::string_view new_content) {
+    if (!active_ || !detail::safe_review_rel_path(rel_path))
+      return false;
+    std::error_code ec;
+    const auto dst = shadow_root_ / std::filesystem::path(rel_path);
+    if (dst.has_parent_path())
+      std::filesystem::create_directories(dst.parent_path(), ec);
+    std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+    if (!ofs)
+      return false;
+    ofs.write(new_content.data(), static_cast<std::streamsize>(new_content.size()));
+    ofs.flush();
+    touched_files_.insert(std::string(rel_path));
+    rebuild_hunks();
+    return true;
+  }
+
+  bool stage_replace(std::string_view rel_path, std::string_view old_text,
+                     std::string_view new_text) {
+    if (!active_ || !detail::safe_review_rel_path(rel_path) || old_text.empty())
+      return false;
+    const auto dst = shadow_root_ / std::filesystem::path(rel_path);
+    std::ifstream ifs(dst, std::ios::binary);
+    if (!ifs)
+      return false;
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::size_t pos = content.find(old_text);
+    if (pos == std::string::npos)
+      return false;
+    content.replace(pos, old_text.size(), new_text);
+    return stage_write(rel_path, content);
+  }
+
+  bool set_hunk_decision(std::uint32_t hunk_id, hunk_decision d) {
+    for (auto &h : hunks_) {
+      if (h.id == hunk_id) {
+        h.decision = d;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void set_all_decisions(hunk_decision d) {
+    for (auto &h : hunks_)
+      h.decision = d;
+  }
+
+  [[nodiscard]] std::string format_unified_diff() const {
+    if (!active_)
+      return "No active shadow review session.";
+    if (hunks_.empty())
+      return "Shadow review [" + label_ + "]: no staged changes.";
+    std::string out = "Shadow Review [" + label_ + "] (" + std::to_string(hunks_.size()) +
+                      " hunk(s), accepted=" + std::to_string(accepted_count()) +
+                      ", rejected=" + std::to_string(rejected_count()) + "):\n";
+    for (const auto &h : hunks_) {
+      out += "=== Hunk #" + std::to_string(h.id) + " [" +
+             std::string(hunk_decision_name(h.decision)) + "] " + h.rel_path + " @@ -" +
+             std::to_string(h.old_start) + "," + std::to_string(h.old_count) + " +" +
+             std::to_string(h.new_start) + "," + std::to_string(h.new_count) + " @@\n";
+      for (const auto &l : h.old_lines)
+        out += "-" + l + "\n";
+      for (const auto &l : h.new_lines)
+        out += "+" + l + "\n";
+    }
+    return out;
+  }
+
+  [[nodiscard]] review_commit_result commit_accepted(workspace_snapshot_store *snapshots = nullptr) {
+    review_commit_result res;
+    if (!active_) {
+      res.error = "no active shadow review session";
+      return res;
+    }
+    if (accepted_count() == 0u) {
+      res.error = "no accepted hunks to commit (run /review accept <id|all>)";
+      return res;
+    }
+
+    if (snapshots) {
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      if (const auto snap = snapshots->create_snapshot(workspace_root_, "pre-review:" + label_, now_ms))
+        res.snapshot_id = snap->id;
+    }
+
+    std::map<std::string, std::vector<const review_hunk *>, std::less<>> by_file;
+    for (const auto &h : hunks_)
+      by_file[h.rel_path].push_back(&h);
+
+    std::error_code ec;
+    for (const auto &[rel, fh] : by_file) {
+      std::size_t file_accepted = 0;
+      std::size_t file_skipped = 0;
+      for (const auto *h : fh) {
+        if (h->decision == hunk_decision::accepted)
+          ++file_accepted;
+        else
+          ++file_skipped;
+      }
+      res.hunks_skipped += file_skipped;
+      if (file_accepted == 0u)
+        continue;
+
+      const auto real_path = workspace_root_ / std::filesystem::path(rel);
+      std::vector<std::string> orig_lines;
+      if (std::filesystem::exists(real_path, ec)) {
+        std::ifstream ifs(real_path, std::ios::binary);
+        std::string orig_text((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+        orig_lines = detail::split_review_lines(orig_text);
+      }
+      const auto merged = detail::apply_accepted_hunks(orig_lines, fh);
+      const std::string final_text = detail::join_review_lines(merged, true);
+      if (real_path.has_parent_path())
+        std::filesystem::create_directories(real_path.parent_path(), ec);
+      std::ofstream ofs(real_path, std::ios::binary | std::ios::trunc);
+      if (!ofs) {
+        res.error = "failed to write committed file: " + rel;
+        return res;
+      }
+      ofs.write(final_text.data(), static_cast<std::streamsize>(final_text.size()));
+      ofs.flush();
+      ++res.files_updated;
+      res.hunks_applied += file_accepted;
+    }
+
+    discard();
+    res.ok = true;
+    return res;
+  }
+
+  void discard() {
+    if (!shadow_root_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(shadow_root_, ec);
+      shadow_root_.clear();
+    }
+    active_ = false;
+    touched_files_.clear();
+    hunks_.clear();
+  }
+
+  [[nodiscard]] bool active() const noexcept { return active_; }
+  [[nodiscard]] const std::string &label() const noexcept { return label_; }
+  [[nodiscard]] const std::filesystem::path &shadow_root() const noexcept { return shadow_root_; }
+  [[nodiscard]] const std::vector<review_hunk> &hunks() const noexcept { return hunks_; }
+
+  [[nodiscard]] std::size_t accepted_count() const noexcept {
+    std::size_t c = 0;
+    for (const auto &h : hunks_)
+      if (h.decision == hunk_decision::accepted)
+        ++c;
+    return c;
+  }
+
+  [[nodiscard]] std::size_t rejected_count() const noexcept {
+    std::size_t c = 0;
+    for (const auto &h : hunks_)
+      if (h.decision == hunk_decision::rejected)
+        ++c;
+    return c;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    namespace json = pchat::core::json;
+    json::object root;
+    root.insert_or_assign("active", json::value(active_));
+    root.insert_or_assign("label", json::value(label_));
+    root.insert_or_assign("files_touched",
+                          json::value(static_cast<std::int64_t>(touched_files_.size())));
+    root.insert_or_assign("hunks_total", json::value(static_cast<std::int64_t>(hunks_.size())));
+    root.insert_or_assign("hunks_accepted",
+                          json::value(static_cast<std::int64_t>(accepted_count())));
+    root.insert_or_assign("hunks_rejected",
+                          json::value(static_cast<std::int64_t>(rejected_count())));
+    json::array harr;
+    for (const auto &h : hunks_) {
+      json::object o;
+      o.insert_or_assign("id", json::value(static_cast<std::int64_t>(h.id)));
+      o.insert_or_assign("rel_path", json::value(h.rel_path));
+      o.insert_or_assign("old_start", json::value(static_cast<std::int64_t>(h.old_start)));
+      o.insert_or_assign("old_count", json::value(static_cast<std::int64_t>(h.old_count)));
+      o.insert_or_assign("new_start", json::value(static_cast<std::int64_t>(h.new_start)));
+      o.insert_or_assign("new_count", json::value(static_cast<std::int64_t>(h.new_count)));
+      o.insert_or_assign("decision", json::value(std::string(hunk_decision_name(h.decision))));
+      harr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("hunks", json::value(std::move(harr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  void rebuild_hunks() {
+    hunks_.clear();
+    next_hunk_id_ = 1;
+    std::error_code ec;
+    for (const auto &rel : touched_files_) {
+      const auto orig_p = workspace_root_ / std::filesystem::path(rel);
+      const auto shad_p = shadow_root_ / std::filesystem::path(rel);
+      const bool is_new = !std::filesystem::exists(orig_p, ec);
+      std::string orig_text;
+      if (!is_new) {
+        std::ifstream ifs(orig_p, std::ios::binary);
+        orig_text.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      }
+      std::string shad_text;
+      {
+        std::ifstream ifs(shad_p, std::ios::binary);
+        shad_text.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      }
+      const auto ol = detail::split_review_lines(orig_text);
+      const auto sl = detail::split_review_lines(shad_text);
+      auto fh = detail::compute_file_hunks(rel, ol, sl, is_new, next_hunk_id_);
+      for (auto &h : fh)
+        hunks_.push_back(std::move(h));
+    }
+  }
+
+  bool active_ = false;
+  std::string label_;
+  std::filesystem::path workspace_root_;
+  std::filesystem::path shadow_root_;
+  std::set<std::string, std::less<>> touched_files_;
+  std::vector<review_hunk> hunks_;
+  std::uint32_t next_hunk_id_ = 1;
+};
 
 }  // namespace pchat::agent::workspace

@@ -234,6 +234,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/release-gate", "/release-gate [json] (12-pillar M120 release readiness & benchmark gate)"},
     {"/release-report", "/release-report <workspace_rel_path.md> (export M120 Markdown release report)"},
     {"/sync-mode", "/sync-mode [sliding|classic|lists|fallback|test|status] (MSC4186 multi-list sync)"},
+    {"/dag", "/dag create|add|plan|run|status|cancel|clear (Multi-Agent DAG Scheduler)"},
+    {"/review", "/review start|stage|diff|accept|reject|commit|discard|status (Shadow Hunk Review)"},
 };
 
 struct emoji_entry {

@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M124`, 70 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M126`, 71 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **124 incremental milestones** across **70 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **126 incremental milestones** across **71 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M125–M126**: Pure C++26 Multi-Agent DAG Scheduler (`dag_scheduler` with Kahn layered topological wave planning, cycle & missing-dependency detection, retries, upstream failure skip propagation, token budget guardrails & `/dag create|add|plan|run|status|cancel|clear`) + Shadow Worktree Sandbox & Selective Hunk-Level Patch Review (`shadow_review_session` with isolated shadow copy, LCS hunk extraction, per-hunk accept/reject, Cordis-guarded atomic commit with automatic pre-review snapshot for `/rewind` via `/review start|stage|diff|accept|reject|commit|discard|status`, `pchat_ios_dag_status_json`, `pchat_ios_shadow_review_json`, 71st CTest).
 
 - **M123–M124**: Pure C++26 XMPP OMEMO 2 Stateful Double Ratchet (X3DH 4-DH + Ed25519 SPK verification + out-of-order skipped message keys + replay defense) with XEP-0420 SCE anti-spoofing envelopes & BTBV/TOFU Trust Store (`/xmpp omemo init|fingerprint|encrypt|trust|untrust|status`) + Matrix MSC4186 Multi-List Simplified Sliding Sync (`invites`/`dms`/`all_rooms` differential ops, `M_UNKNOWN_POS` cursor reset & automatic HTTP 404/`M_UNRECOGNIZED` `/v3/sync` fallback via `/sync-mode`, `pchat_ios_omemo2_status_json`, `pchat_ios_sliding_sync_json`, 70th CTest).
 
