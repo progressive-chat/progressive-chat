@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M216`, 116 CTest Suites, 116.1K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M224`, 120 CTest Suites, 117.7K+ LOC)
 
-Continuous pure C++26 delivery has surpassed **116,100+ lines of pure C++26/ObjC** across **216 incremental milestones** and **116 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **117,700+ lines of pure C++26/ObjC** across **224 incremental milestones** and **120 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M223–M224**: **Pure C++26 Side-by-Side Unified Diff Alignment Engine (`build_side_by_side_diff`: hunk header line-number parsing, paired `-`/`+` -> `modified` alignment rows & `pchat_ios_side_by_side_diff_json`)** + **56-Pillar Live UI v7 Release Readiness Gate v12** (`/release-gate v12 [json]`, `/release-report v12 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v12_json`, **120th CTest**).
+
+- **M221–M222**: **Interactive Skia MatrixRTC Call Video-Grid Overlay (`call_grid_overlay` with VAD green active-speaker ring, `[MUTE]`/`[CAM]`/`[SCR]` badges & `Q`/`H`/`F` Simulcast triggers) + Cascading Nested Spaces Unread/Highlight Rail Badges** + **Live Timeline Search Jump (`compute_event_scroll_offset`, clickable `Jump` buttons in `search_export_overlay`, 119th CTest)**.
+
+- **M219–M220**: **Interactive Rich Media Lightbox Overlay (`media_lightbox_model` + Skia `media_lightbox_overlay` with gallery `Prev`/`Next`, `Z-`/`Z+` zoom clamp 50%..400%, `Rot 90`, BlurHash/decoded `SkImage` stage & E2EE/EXIF badges)** + **MSC4095 Encrypted OpenGraph Link Preview Card Builder (`build_link_preview_card` with UTF-8 RLO/bidi override stripping & fallback URL extraction + C ABI `pchat_ios_open_media_lightbox`, `pchat_ios_lightbox_action`, `pchat_ios_media_lightbox_json`, 118th CTest)**.
+
+- **M217–M218**: **Live UI v6 Multi-Shell Parity across iOS/iPadOS 15+ UIKit (`ios/ios_app.m`), macOS 14+ AppKit (`macos/macos_app.m`) & Win32 (`win32/win32_app.cc`)** — native `+` / `Cmd+U` / `Ctrl+U` E2EE Attachment Staging Tray, live Markdown & Secret-Leak Composer Linter/Send Guard, and `Cmd+G` / `Ctrl+G` Nested MSC1772 Spaces Tree & MatrixRTC Simulcast `Q`/`H`/`F` controls (**117th CTest**).
 
 - **M215–M216**: **6-Index Command Palette v2 (`quick_switch_search`: Rooms, Slash Commands, Code Symbols, Browser Tabs, Workspace Files & Instant Quasi-WM Workspace Presets with 1-click Voyage/Chat+AI+Radio/IDE-Split execution & direct file-viewer jump)** + **52-Pillar Live UI v6 Release Readiness Gate v11** (`/release-gate v11 [json]`, `/release-report v11 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v11_json`, **116th CTest**).
 

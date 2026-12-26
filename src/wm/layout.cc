@@ -3167,4 +3167,144 @@ struct link_preview_card_view {
   return std::nullopt;
 }
 
+// ============================================================================
+// M223: Pure C++26 Side-by-Side Unified Diff Alignment Engine (Code Review)
+// ============================================================================
+
+enum class diff_row_kind : std::uint8_t {
+  hunk = 0,
+  context = 1,
+  removed = 2,
+  added = 3,
+  modified = 4,
+};
+
+struct side_by_side_diff_row {
+  diff_row_kind kind = diff_row_kind::context;
+  std::uint32_t left_line = 0;
+  std::string left_text;
+  std::uint32_t right_line = 0;
+  std::string right_text;
+};
+
+struct side_by_side_diff_view {
+  std::size_t added_count = 0;
+  std::size_t removed_count = 0;
+  std::size_t hunk_count = 0;
+  std::vector<side_by_side_diff_row> rows;
+
+  [[nodiscard]] std::string serialize_json(std::size_t limit = 64u) const {
+    auto kind_str = [](diff_row_kind k) -> std::string {
+      switch (k) {
+        case diff_row_kind::hunk: return "hunk";
+        case diff_row_kind::context: return "context";
+        case diff_row_kind::removed: return "removed";
+        case diff_row_kind::added: return "added";
+        case diff_row_kind::modified: return "modified";
+      }
+      return "context";
+    };
+    core::json::object root;
+    root.insert_or_assign("added", core::json::value(static_cast<std::int64_t>(added_count)));
+    root.insert_or_assign("removed", core::json::value(static_cast<std::int64_t>(removed_count)));
+    root.insert_or_assign("hunks", core::json::value(static_cast<std::int64_t>(hunk_count)));
+    root.insert_or_assign("row_count", core::json::value(static_cast<std::int64_t>(rows.size())));
+    core::json::array arr;
+    for (std::size_t i = 0; i < rows.size() && i < limit; ++i) {
+      const auto &r = rows[i];
+      core::json::object o;
+      o.insert_or_assign("kind", core::json::value(kind_str(r.kind)));
+      o.insert_or_assign("lno", core::json::value(static_cast<std::int64_t>(r.left_line)));
+      o.insert_or_assign("left", core::json::value(r.left_text));
+      o.insert_or_assign("rno", core::json::value(static_cast<std::int64_t>(r.right_line)));
+      o.insert_or_assign("right", core::json::value(r.right_text));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("rows", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+};
+
+[[nodiscard]] inline side_by_side_diff_view build_side_by_side_diff(std::string_view unified_diff) {
+  side_by_side_diff_view out;
+  std::vector<std::string_view> lines;
+  std::size_t pos = 0;
+  while (pos < unified_diff.size()) {
+    const std::size_t nl = unified_diff.find('\n', pos);
+    std::string_view ln = (nl == std::string_view::npos) ? unified_diff.substr(pos)
+                                                         : unified_diff.substr(pos, nl - pos);
+    if (!ln.empty() && ln.back() == '\r')
+      ln.remove_suffix(1u);
+    lines.push_back(ln);
+    pos = (nl == std::string_view::npos) ? unified_diff.size() : (nl + 1u);
+  }
+
+  std::uint32_t lno = 1u;
+  std::uint32_t rno = 1u;
+  std::vector<std::pair<std::uint32_t, std::string>> pending_rem;
+  std::vector<std::pair<std::uint32_t, std::string>> pending_add;
+
+  auto flush_changes = [&]() {
+    const std::size_t n = std::max(pending_rem.size(), pending_add.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      side_by_side_diff_row row;
+      const bool has_l = i < pending_rem.size();
+      const bool has_r = i < pending_add.size();
+      if (has_l && has_r) {
+        row.kind = diff_row_kind::modified;
+        row.left_line = pending_rem[i].first;
+        row.left_text = std::move(pending_rem[i].second);
+        row.right_line = pending_add[i].first;
+        row.right_text = std::move(pending_add[i].second);
+      } else if (has_l) {
+        row.kind = diff_row_kind::removed;
+        row.left_line = pending_rem[i].first;
+        row.left_text = std::move(pending_rem[i].second);
+      } else {
+        row.kind = diff_row_kind::added;
+        row.right_line = pending_add[i].first;
+        row.right_text = std::move(pending_add[i].second);
+      }
+      out.rows.push_back(std::move(row));
+    }
+    pending_rem.clear();
+    pending_add.clear();
+  };
+
+  for (const auto ln : lines) {
+    if (ln.starts_with("---") || ln.starts_with("+++"))
+      continue;
+    if (ln.starts_with("@@")) {
+      flush_changes();
+      ++out.hunk_count;
+      // Parse `@@ -L,... +R,... @@` starting line numbers when present.
+      const auto minus = ln.find('-');
+      const auto plus = ln.find('+');
+      if (minus != std::string_view::npos) {
+        std::uint32_t v = 0;
+        if (std::from_chars(ln.data() + minus + 1, ln.data() + ln.size(), v).ec == std::errc{})
+          lno = v;
+      }
+      if (plus != std::string_view::npos) {
+        std::uint32_t v = 0;
+        if (std::from_chars(ln.data() + plus + 1, ln.data() + ln.size(), v).ec == std::errc{})
+          rno = v;
+      }
+      out.rows.push_back({diff_row_kind::hunk, 0u, std::string(ln), 0u, std::string(ln)});
+    } else if (ln.starts_with('-')) {
+      ++out.removed_count;
+      pending_rem.emplace_back(lno++, std::string(ln.substr(1u)));
+    } else if (ln.starts_with('+')) {
+      ++out.added_count;
+      pending_add.emplace_back(rno++, std::string(ln.substr(1u)));
+    } else {
+      flush_changes();
+      const std::string_view txt = (!ln.empty() && ln.front() == ' ') ? ln.substr(1u) : ln;
+      out.rows.push_back({diff_row_kind::context, lno++, std::string(txt), rno++, std::string(txt)});
+    }
+  }
+  flush_changes();
+  return out;
+}
+
 }  // namespace pchat::wm::rich_canvas

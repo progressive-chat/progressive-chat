@@ -188,6 +188,7 @@ const char *pchat_ios_release_gate_v8_json(void);
 const char *pchat_ios_release_gate_v9_json(void);
 const char *pchat_ios_release_gate_v10_json(void);
 const char *pchat_ios_release_gate_v11_json(void);
+const char *pchat_ios_release_gate_v12_json(void);
 const char *pchat_ios_dissector_media_json(void);
 const char *pchat_ios_import_playlist_json(void);
 
@@ -222,6 +223,7 @@ int pchat_ios_call_set_simulcast(const char *layer);
 int pchat_ios_open_media_lightbox(const char *event_id);
 const char *pchat_ios_lightbox_action(const char *action);
 const char *pchat_ios_media_lightbox_json(void);
+const char *pchat_ios_side_by_side_diff_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

@@ -184,6 +184,8 @@ struct ios_engine {
   std::string release_gate_v9_json_cache;
   std::string release_gate_v10_json_cache;
   std::string release_gate_v11_json_cache;
+  std::string release_gate_v12_json_cache;
+  std::string sbs_diff_json_cache;
   std::string room_roster_json_cache;
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
@@ -2191,6 +2193,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_release_gate_v10_json() + "\n";
       out += std::string("Release Gate v11 (M216 Live UI v6, 116 CTests, 52-Pillar): ") +
              pchat_ios_release_gate_v11_json() + "\n";
+      out += std::string("Release Gate v12 (M224 Live UI v7, 120 CTests, 56-Pillar): ") +
+             pchat_ios_release_gate_v12_json() + "\n";
       out += std::string("PQ Hybrid E2EE (M159-M160, FIPS 203): ") +
              pchat_ios_pq_e2ee_json() + "\n";
       out += std::string("PQ Hybrid Signatures (M169-M170, Ed25519+XMSS-SHAKE-128): ") +
@@ -2884,6 +2888,12 @@ const char *pchat_ios_release_gate_v11_json(void) {
   return e.release_gate_v11_json_cache.c_str();
 }
 
+const char *pchat_ios_release_gate_v12_json(void) {
+  auto &e = eng();
+  e.release_gate_v12_json_cache = e.rt.serialize_release_gate_v12_json(e.store);
+  return e.release_gate_v12_json_cache.c_str();
+}
+
 const char *pchat_ios_dissector_media_json(void) {
   auto &e = eng();
   core::json::object root;
@@ -3216,6 +3226,18 @@ const char *pchat_ios_media_lightbox_json(void) {
   auto &e = eng();
   e.lightbox_json_cache = e.lightbox.serialize_json();
   return e.lightbox_json_cache.c_str();
+}
+
+const char *pchat_ios_side_by_side_diff_json(void) {
+  auto &e = eng();
+  const std::string raw =
+      e.rt.shadow_review.active() ? e.rt.shadow_review.format_unified_diff()
+                                  : (!e.rt.active_diff_text.empty() ? e.rt.active_diff_text
+                                                                    : e.rt.executor.last_diff());
+  const std::string src =
+      raw.empty() ? std::string("@@ -1,2 +1,2 @@\n // pure C++26\n-old\n+new\n") : raw;
+  e.sbs_diff_json_cache = wm::rich_canvas::build_side_by_side_diff(src).serialize_json();
+  return e.sbs_diff_json_cache.c_str();
 }
 
 }  // extern "C"
