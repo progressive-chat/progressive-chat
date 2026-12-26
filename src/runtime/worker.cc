@@ -7313,6 +7313,7 @@ struct runtime_state {
     root.insert_or_assign(
         "audio_srtp_packets",
         core::json::value(static_cast<std::int64_t>(audio_io.total_srtp_audio_packets())));
+    root.insert_or_assign("voyage_rich_ui_v2", core::json::value(true));
     root.insert_or_assign("release_gate_v3_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_v3_passed)));
     root.insert_or_assign("release_gate_v3_total", core::json::value(static_cast<std::int64_t>(20)));
@@ -17029,6 +17030,45 @@ struct command_reply {
     return {true, "Progressive Chat Matrix MSC Catalog (M146): " +
                       std::to_string(proto::matrix::total_implemented_msc_count()) +
                       " MSCs implemented in pure C++26 (Matrix v1.16-v1.20)"};
+  }
+
+  if (cmd == "ui-rich") {
+    core::timeline_event sample;
+    sample.id = core::event_id{"$rich1"};
+    sample.room = room;
+    sample.sender = core::user_id{"@anton:progressive.chat"};
+    sample.sender_display_name = "Anton";
+    sample.encrypted = true;
+    sample.spoiler = true;
+    sample.spoiler_reason = "Benchmark results";
+    sample.spoiler_revealed = true;
+    sample.reply_to = core::event_id{"$prev0"};
+    sample.body = "# Voyage Rich Card\n> Pure C++26 Skia layout\n| Col | Val |\n$$E = mc^2$$";
+    sample.reactions.push_back({"+1", {core::user_id{"@bob:ex"}}, true});
+    core::media_attachment att;
+    att.duration_ms = 2400;
+    att.waveform = {120, 480, 900, 620, 310};
+    sample.attachment = std::move(att);
+
+    const auto card =
+        wm::rich_canvas::build_rich_message_card(sample, 520.0f, 0.0f, true, true, 0xFF00BCD4u);
+    const std::vector<std::string> emojis = {"Dog",  "Cat",    "Rocket", "Lock",
+                                             "Star", "Shield", "Key"};
+    const auto sas = wm::rich_canvas::build_sas_modal_view(
+        {0.0f, 0.0f, 1280.0f, 800.0f}, true, "@peer:progressive.chat", "DEV2", emojis, "Compare");
+    wm::workspace_manager tmp_wm;
+    tmp_wm.apply_tri_pane_preset(room.value);
+    const auto lay = tmp_wm.compute({0.0f, 0.0f, 1280.0f, 800.0f});
+    const auto drag =
+        wm::rich_canvas::compute_wm_drag_visual(lay, 60.0f, 400.0f, true);
+    if (!args.empty() && args[0] == "json")
+      return {true, wm::rich_canvas::serialize_rich_ui_v2_json(card, sas, drag)};
+    return {true, "Voyage Rich UI v2 (M153+M154): card_blocks=" +
+                      std::to_string(card.blocks.size()) +
+                      " badges=" + std::to_string(card.header_badges.size()) +
+                      " waveform=" + std::string(card.has_waveform ? "YES" : "NO") +
+                      " sas_tiles=" + std::to_string(sas.tiles.size()) +
+                      " wm_drop=" + drag.drop_quadrant};
   }
 
   if (cmd == "msc-matrix") {

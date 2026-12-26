@@ -1287,4 +1287,414 @@ struct quick_switch_overlay_model {
   return std::nullopt;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 153: Voyage Rich Message Card Layout Model & Hit-Testing
+//                (Markdown headings/quotes/tables/code, MSC2191 LaTeX Math,
+//                 Clickable Spoilers, Reply Quotes, Reaction Pills,
+//                 MSC3246 Waveform Scrubber, MSC4289 Crown & MSC3489 Beacon)
+// Milestone 154: Interactive E2EE SAS 7-Emoji Verification Overlay Model &
+//                pchat.wm Split-Divider Drag Cursor / Drop-Zone Highlight
+// ---------------------------------------------------------------------------
+
+enum class rich_block_kind : std::uint8_t {
+  plain_text = 0,
+  heading = 1,
+  blockquote = 2,
+  table_row = 3,
+  code_fence = 4,
+  latex_math = 5,
+};
+
+struct rich_card_block {
+  rich_block_kind kind = rich_block_kind::plain_text;
+  std::string text;
+  rect bounds{};
+};
+
+struct reaction_pill_hit {
+  std::string key;
+  std::size_t count = 0;
+  bool self_reacted = false;
+  rect bounds{};
+};
+
+struct rich_card_hit_result {
+  std::string kind;       // "", "card", "reply", "spoiler", "reaction", "waveform"
+  std::string target_id;  // reaction key or reply event_id
+  float value = 0.0f;     // normalized waveform scrub position [0..1]
+};
+
+struct rich_message_card_model {
+  std::string event_id;
+  std::string sender_display;
+  std::uint32_t sender_color_argb = 0xFF00BCD4u;
+  std::vector<std::string> header_badges;  // CROWN, BEACON, SHIELD:OK, EDITED, E2EE
+  rect card_bounds{};
+
+  bool has_reply = false;
+  std::string reply_to_id;
+  std::string reply_preview;
+  rect reply_rect{};
+
+  bool is_spoiler = false;
+  bool spoiler_revealed = false;
+  std::string spoiler_reason;
+  rect spoiler_rect{};
+
+  std::vector<rich_card_block> blocks;
+
+  bool has_waveform = false;
+  std::uint32_t audio_duration_ms = 0;
+  std::vector<std::uint16_t> waveform_bars;
+  float scrub_progress = 0.0f;
+  rect waveform_rect{};
+
+  std::vector<reaction_pill_hit> reactions;
+};
+
+[[nodiscard]] inline rich_message_card_model build_rich_message_card(
+    const core::timeline_event &ev, float max_width, float origin_y, bool is_v12_creator = false,
+    bool has_live_beacon = false, std::uint32_t sender_argb = 0xFF00BCD4u) {
+  rich_message_card_model card;
+  card.event_id = ev.id.value;
+  card.sender_display =
+      ev.sender_display_name.empty() ? ev.sender.value : ev.sender_display_name;
+  card.sender_color_argb = sender_argb;
+
+  if (is_v12_creator)
+    card.header_badges.emplace_back("CROWN");
+  if (has_live_beacon)
+    card.header_badges.emplace_back("BEACON");
+  if (ev.encrypted)
+    card.header_badges.emplace_back("E2EE");
+  if (!ev.edit_history.empty())
+    card.header_badges.emplace_back("EDITED");
+
+  const float w = std::max(240.0f, max_width);
+  const float pad_x = 12.0f;
+  const float inner_w = w - pad_x * 2.0f;
+  float cursor_y = origin_y + 28.0f;  // Header row (sender + badges + timestamp)
+
+  // Reply quote strip
+  if (ev.reply_to && !ev.reply_to->value.empty()) {
+    card.has_reply = true;
+    card.reply_to_id = ev.reply_to->value;
+    card.reply_preview = "Replying to " + ev.reply_to->value;
+    card.reply_rect = {pad_x, cursor_y, inner_w, 24.0f};
+    cursor_y += 28.0f;
+  }
+
+  // Clickable spoiler shield
+  if (ev.spoiler) {
+    card.is_spoiler = true;
+    card.spoiler_revealed = ev.spoiler_revealed;
+    card.spoiler_reason = ev.spoiler_reason.empty() ? "Spoiler (click to reveal)" : ev.spoiler_reason;
+    card.spoiler_rect = {pad_x, cursor_y, inner_w, 26.0f};
+    cursor_y += 30.0f;
+  }
+
+  // Parse body lines into rich blocks (heading, quote, table, code fence, MSC2191 math, plain)
+  if (!card.is_spoiler || card.spoiler_revealed) {
+    std::size_t pos = 0;
+    bool in_code = false;
+    while (pos <= ev.body.size()) {
+      const std::size_t nl = ev.body.find('\n', pos);
+      const std::string_view line =
+          nl == std::string::npos ? std::string_view(ev.body).substr(pos)
+                                  : std::string_view(ev.body).substr(pos, nl - pos);
+      rich_card_block blk;
+      if (line.starts_with("```")) {
+        in_code = !in_code;
+        blk.kind = rich_block_kind::code_fence;
+        blk.text = std::string(line);
+        blk.bounds = {pad_x, cursor_y, inner_w, 20.0f};
+        cursor_y += 22.0f;
+      } else if (in_code) {
+        blk.kind = rich_block_kind::code_fence;
+        blk.text = std::string(line);
+        blk.bounds = {pad_x, cursor_y, inner_w, 18.0f};
+        cursor_y += 20.0f;
+      } else if (line.starts_with("$$") || line.find("data-mx-maths") != std::string_view::npos) {
+        blk.kind = rich_block_kind::latex_math;
+        blk.text = std::string(line);
+        blk.bounds = {pad_x, cursor_y, inner_w, 28.0f};
+        cursor_y += 32.0f;
+      } else if (line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ")) {
+        blk.kind = rich_block_kind::heading;
+        blk.text = std::string(line);
+        blk.bounds = {pad_x, cursor_y, inner_w, 26.0f};
+        cursor_y += 28.0f;
+      } else if (line.starts_with("> ")) {
+        blk.kind = rich_block_kind::blockquote;
+        blk.text = std::string(line.substr(2));
+        blk.bounds = {pad_x + 8.0f, cursor_y, inner_w - 8.0f, 22.0f};
+        cursor_y += 24.0f;
+      } else if (line.size() >= 3u && line.front() == '|' && line.back() == '|') {
+        blk.kind = rich_block_kind::table_row;
+        blk.text = std::string(line);
+        blk.bounds = {pad_x, cursor_y, inner_w, 22.0f};
+        cursor_y += 24.0f;
+      } else {
+        blk.kind = rich_block_kind::plain_text;
+        blk.text = std::string(line);
+        blk.bounds = {pad_x, cursor_y, inner_w, 20.0f};
+        cursor_y += 22.0f;
+      }
+      card.blocks.push_back(std::move(blk));
+      if (nl == std::string::npos)
+        break;
+      pos = nl + 1u;
+    }
+  }
+
+  // MSC3246 voice note waveform scrubber bar
+  if (ev.attachment && !ev.attachment->waveform.empty()) {
+    card.has_waveform = true;
+    card.audio_duration_ms = ev.attachment->duration_ms;
+    card.waveform_bars = ev.attachment->waveform;
+    card.waveform_rect = {pad_x, cursor_y, std::min(320.0f, inner_w), 34.0f};
+    cursor_y += 40.0f;
+  }
+
+  // Reaction pills row with exact per-pill hit-test boxes
+  if (!ev.reactions.empty()) {
+    float rx = pad_x;
+    for (const auto &rg : ev.reactions) {
+      const float pill_w =
+          std::max(44.0f, static_cast<float>(rg.key.size()) * 7.5f + 26.0f);
+      if (rx + pill_w > w - pad_x && rx > pad_x) {
+        rx = pad_x;
+        cursor_y += 26.0f;
+      }
+      card.reactions.push_back(
+          {rg.key, rg.senders.size(), rg.self_reacted, {rx, cursor_y, pill_w, 22.0f}});
+      rx += pill_w + 6.0f;
+    }
+    cursor_y += 28.0f;
+  }
+
+  card.card_bounds = {0.0f, origin_y, w, std::max(48.0f, cursor_y - origin_y + 8.0f)};
+  return card;
+}
+
+[[nodiscard]] inline rich_card_hit_result hit_test_rich_message_card(
+    const rich_message_card_model &card, float px, float py) noexcept {
+  if (!card.card_bounds.contains(px, py))
+    return {};
+  if (card.has_reply && card.reply_rect.contains(px, py))
+    return {"reply", card.reply_to_id, 0.0f};
+  if (card.is_spoiler && card.spoiler_rect.contains(px, py))
+    return {"spoiler", card.event_id, card.spoiler_revealed ? 0.0f : 1.0f};
+  if (card.has_waveform && card.waveform_rect.contains(px, py)) {
+    const float prog =
+        card.waveform_rect.w > 1.0f
+            ? std::clamp((px - card.waveform_rect.x) / card.waveform_rect.w, 0.0f, 1.0f)
+            : 0.0f;
+    return {"waveform", card.event_id, prog};
+  }
+  for (const auto &pill : card.reactions) {
+    if (pill.bounds.contains(px, py))
+      return {"reaction", pill.key, static_cast<float>(pill.count)};
+  }
+  return {"card", card.event_id, 0.0f};
+}
+
+// Milestone 154: Interactive E2EE SAS 7-Emoji Verification Modal View Model.
+struct sas_emoji_tile {
+  std::string label;
+  rect bounds{};
+};
+
+struct sas_modal_view_model {
+  bool visible = false;
+  rect panel_bounds{};
+  std::string title;
+  std::string peer_subtitle;
+  std::string status_text;
+  std::vector<sas_emoji_tile> tiles;  // Up to 7 SAS emoji verification tiles (4+3 grid)
+  rect match_btn{};
+  rect mismatch_btn{};
+  rect cancel_btn{};
+};
+
+[[nodiscard]] inline std::vector<std::string> split_sas_emoji_tokens(std::string_view preview) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos < preview.size() && out.size() < 7u) {
+    while (pos < preview.size() && (preview[pos] == ' ' || preview[pos] == '|' || preview[pos] == ','))
+      ++pos;
+    if (pos >= preview.size())
+      break;
+    std::size_t end = preview.find_first_of("|,", pos);
+    if (end == std::string_view::npos) {
+      // Fallback: whitespace-separated tokens when no '|' separator is present
+      end = preview.find(' ', pos);
+      if (end == std::string_view::npos)
+        end = preview.size();
+    }
+    std::string tok(preview.substr(pos, end - pos));
+    while (!tok.empty() && tok.back() == ' ')
+      tok.pop_back();
+    if (!tok.empty())
+      out.push_back(std::move(tok));
+    pos = end + 1u;
+  }
+  return out;
+}
+
+[[nodiscard]] inline sas_modal_view_model build_sas_modal_view(
+    rect viewport, bool active, std::string_view peer_user, std::string_view peer_device,
+    std::span<const std::string> seven_emojis, std::string_view status_text = {}) {
+  sas_modal_view_model m;
+  m.visible = active;
+  if (!active)
+    return m;
+  const float pw = std::min(520.0f, std::max(320.0f, viewport.w - 36.0f));
+  const float ph = 264.0f;
+  m.panel_bounds = {viewport.x + (viewport.w - pw) * 0.5f,
+                    viewport.y + std::max(48.0f, (viewport.h - ph) * 0.35f), pw, ph};
+  m.title = "Verify Device (SAS v1 -- 7 Symbols)";
+  m.peer_subtitle = std::string(peer_user.empty() ? "@peer:matrix" : peer_user) + " [" +
+                    std::string(peer_device.empty() ? "DEVICE" : peer_device) + "]";
+  m.status_text = status_text.empty() ? "Confirm all 7 symbols match on both devices"
+                                      : std::string(status_text);
+
+  const std::size_t count = std::min<std::size_t>(seven_emojis.size(), 7u);
+  const float tile_w = (pw - 56.0f) / 4.0f;
+  const float tile_h = 44.0f;
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::size_t row = i < 4u ? 0u : 1u;
+    const std::size_t col = i < 4u ? i : (i - 4u);
+    const float row_offset = (row == 1u) ? (tile_w * 0.5f) : 0.0f;
+    m.tiles.push_back({seven_emojis[i],
+                       {m.panel_bounds.x + 16.0f + row_offset + static_cast<float>(col) * (tile_w + 8.0f),
+                        m.panel_bounds.y + 78.0f + static_cast<float>(row) * (tile_h + 10.0f),
+                        tile_w, tile_h}});
+  }
+
+  const float by = m.panel_bounds.y + ph - 44.0f;
+  m.match_btn = {m.panel_bounds.x + 16.0f, by, 148.0f, 30.0f};
+  m.mismatch_btn = {m.panel_bounds.x + 174.0f, by, 128.0f, 30.0f};
+  m.cancel_btn = {m.panel_bounds.x + pw - 92.0f, by, 76.0f, 30.0f};
+  return m;
+}
+
+[[nodiscard]] inline std::string_view hit_test_sas_modal(const sas_modal_view_model &m, float px,
+                                                         float py) noexcept {
+  if (!m.visible || !m.panel_bounds.contains(px, py))
+    return {};
+  if (m.match_btn.contains(px, py))
+    return "match";
+  if (m.mismatch_btn.contains(px, py))
+    return "mismatch";
+  if (m.cancel_btn.contains(px, py))
+    return "cancel";
+  for (const auto &t : m.tiles) {
+    if (t.bounds.contains(px, py))
+      return "tile";
+  }
+  return "card";
+}
+
+// Milestone 154: Quasi-WM Split-Divider Drag Cursor & Live Drop-Zone Highlight Model.
+enum class wm_cursor_kind : std::uint8_t {
+  arrow = 0,
+  resize_ew = 1,
+  resize_ns = 2,
+  grab_split = 3,
+};
+
+[[nodiscard]] constexpr std::string_view wm_cursor_name(wm_cursor_kind c) noexcept {
+  switch (c) {
+    case wm_cursor_kind::arrow:
+      return "arrow";
+    case wm_cursor_kind::resize_ew:
+      return "resize-ew";
+    case wm_cursor_kind::resize_ns:
+      return "resize-ns";
+    case wm_cursor_kind::grab_split:
+      return "grab-split";
+  }
+  return "arrow";
+}
+
+struct wm_drag_visual_model {
+  wm_cursor_kind cursor = wm_cursor_kind::arrow;
+  std::uint32_t hovered_divider_id = 0;
+  rect divider_highlight{};
+  bool drop_zone_active = false;
+  std::uint32_t drop_target_pane_id = 0;
+  std::string drop_quadrant;  // left, right, top, bottom, center
+  rect drop_zone_rect{};
+};
+
+[[nodiscard]] inline wm_drag_visual_model compute_wm_drag_visual(
+    const wm::computed_layout &layout, float px, float py, bool dragging_pane,
+    float divider_hit_slop = 4.0f) {
+  wm_drag_visual_model out;
+  for (const auto &d : layout.dividers) {
+    const rect expanded{d.bounds.x - divider_hit_slop, d.bounds.y - divider_hit_slop,
+                        d.bounds.w + divider_hit_slop * 2.0f, d.bounds.h + divider_hit_slop * 2.0f};
+    if (expanded.contains(px, py)) {
+      out.hovered_divider_id = d.split_node_id;
+      out.divider_highlight = d.bounds;
+      out.cursor = (d.axis == wm::split_axis::horizontal) ? wm_cursor_kind::resize_ew
+                                                          : wm_cursor_kind::resize_ns;
+      return out;
+    }
+  }
+  if (!dragging_pane)
+    return out;
+
+  out.cursor = wm_cursor_kind::grab_split;
+  for (const auto &p : layout.panes) {
+    if (!p.bounds.contains(px, py))
+      continue;
+    out.drop_zone_active = true;
+    out.drop_target_pane_id = p.pane_id;
+    const float rx = (p.bounds.w > 1.0f) ? ((px - p.bounds.x) / p.bounds.w) : 0.5f;
+    const float ry = (p.bounds.h > 1.0f) ? ((py - p.bounds.y) / p.bounds.h) : 0.5f;
+    if (rx < 0.25f) {
+      out.drop_quadrant = "left";
+      out.drop_zone_rect = {p.bounds.x, p.bounds.y, p.bounds.w * 0.5f, p.bounds.h};
+    } else if (rx > 0.75f) {
+      out.drop_quadrant = "right";
+      out.drop_zone_rect = {p.bounds.x + p.bounds.w * 0.5f, p.bounds.y, p.bounds.w * 0.5f, p.bounds.h};
+    } else if (ry < 0.25f) {
+      out.drop_quadrant = "top";
+      out.drop_zone_rect = {p.bounds.x, p.bounds.y, p.bounds.w, p.bounds.h * 0.5f};
+    } else if (ry > 0.75f) {
+      out.drop_quadrant = "bottom";
+      out.drop_zone_rect = {p.bounds.x, p.bounds.y + p.bounds.h * 0.5f, p.bounds.w, p.bounds.h * 0.5f};
+    } else {
+      out.drop_quadrant = "center";
+      out.drop_zone_rect = p.bounds;
+    }
+    break;
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string serialize_rich_ui_v2_json(
+    const rich_message_card_model &card, const sas_modal_view_model &sas,
+    const wm_drag_visual_model &drag) {
+  core::json::object root;
+  root.insert_or_assign("voyage_rich_ui_v2", core::json::value(true));
+  root.insert_or_assign("card_blocks",
+                        core::json::value(static_cast<std::int64_t>(card.blocks.size())));
+  root.insert_or_assign("card_badges",
+                        core::json::value(static_cast<std::int64_t>(card.header_badges.size())));
+  root.insert_or_assign("card_reactions",
+                        core::json::value(static_cast<std::int64_t>(card.reactions.size())));
+  root.insert_or_assign("card_has_waveform", core::json::value(card.has_waveform));
+  root.insert_or_assign("card_is_spoiler", core::json::value(card.is_spoiler));
+  root.insert_or_assign("sas_modal_visible", core::json::value(sas.visible));
+  root.insert_or_assign("sas_emoji_tiles",
+                        core::json::value(static_cast<std::int64_t>(sas.tiles.size())));
+  root.insert_or_assign("wm_cursor", core::json::value(std::string(wm_cursor_name(drag.cursor))));
+  root.insert_or_assign("wm_drop_zone_active", core::json::value(drag.drop_zone_active));
+  root.insert_or_assign("wm_drop_quadrant", core::json::value(drag.drop_quadrant));
+  return core::json::dump_canonical(core::json::value(std::move(root)));
+}
+
 }  // namespace pchat::wm::rich_canvas
