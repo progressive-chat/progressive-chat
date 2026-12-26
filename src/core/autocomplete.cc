@@ -81,7 +81,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/widget", "/widget list|add <id> <https://url> [name]|remove <id>|open <id>"},
     {"/space", "/space create|add|tree [space_id]|list"},
     {"/preview", "/preview <url> [message]"},
-    {"/voice", "/voice <workspace_rel_path> [plain]"},
+    {"/voice", "/voice <file|record|stop|send|vad|devices|loopback|status>"},
     {"/media", "/media list|prune|auth|strip-exif|blurhash <hash>|download <mxc>|cache"},
     {"/threads", "List MSC3440 threads in active room"},
     {"/thread", "/thread <root_id> [msg] | close"},

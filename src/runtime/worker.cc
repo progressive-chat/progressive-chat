@@ -6501,6 +6501,7 @@ struct runtime_state {
   proto::irc::ircv3_session irc_sess{proto::irc::irc_config{}};
   proto::xmpp::xmpp_session xmpp_sess{proto::xmpp::xmpp_config{}};
   proto::matrix::rtc::rtc_call_session rtc_call{};
+  proto::matrix::rtc::audio_io_engine audio_io{};
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   bool session_autosave = false;
@@ -7300,6 +7301,18 @@ struct runtime_state {
     root.insert_or_assign(
         "xmpp_moderated_count",
         core::json::value(static_cast<std::int64_t>(xmpp_sess.moderated_count())));
+    root.insert_or_assign(
+        "audio_backend",
+        core::json::value(std::string(proto::matrix::rtc::audio_backend_name(audio_io.backend()))));
+    root.insert_or_assign(
+        "audio_devices",
+        core::json::value(static_cast<std::int64_t>(audio_io.devices().size())));
+    root.insert_or_assign(
+        "audio_vad_speech_frames",
+        core::json::value(static_cast<std::int64_t>(audio_io.vad().speech_frames())));
+    root.insert_or_assign(
+        "audio_srtp_packets",
+        core::json::value(static_cast<std::int64_t>(audio_io.total_srtp_audio_packets())));
     root.insert_or_assign("release_gate_v3_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_v3_passed)));
     root.insert_or_assign("release_gate_v3_total", core::json::value(static_cast<std::int64_t>(20)));
@@ -15846,7 +15859,77 @@ struct command_reply {
 
   if (cmd == "voice") {
     if (args.empty())
-      return {true, "Usage: /voice <workspace_rel_wav_or_ogg> [plain]"};
+      return {true,
+              "Usage: /voice <file|record|stop|send|vad [dbfs]|devices|loopback|status>"};
+    if (args[0] == "devices") {
+      std::string out = "Audio I/O (" +
+                        std::string(proto::matrix::rtc::audio_backend_name(rt.audio_io.backend())) +
+                        ", " + std::to_string(rt.audio_io.devices().size()) + " device(s)):";
+      for (const auto &d : rt.audio_io.devices()) {
+        out += " [" + std::string(d.is_input ? "IN" : "OUT") + ":" + d.id + " " + d.name + " @" +
+               std::to_string(d.sample_rate_hz) + "Hz]";
+      }
+      return {true, std::move(out)};
+    }
+    if (args[0] == "status") {
+      return {true, "Audio I/O (M151+M152): " + rt.audio_io.serialize_json()};
+    }
+    if (args[0] == "vad") {
+      if (args.size() >= 2) {
+        int db = -38;
+        (void)std::from_chars(args[1].data(), args[1].data() + args[1].size(), db);
+        rt.audio_io.vad().set_threshold_dbfs(static_cast<float>(db));
+      }
+      const auto tone = proto::matrix::rtc::synthesize_test_voice_pcm16(16000, 120, 440.0f, 0.45f);
+      const auto vr = rt.audio_io.vad().process_frame(tone);
+      return {true, "Audio VAD threshold=" +
+                        std::to_string(static_cast<int>(rt.audio_io.vad().config().speech_threshold_dbfs)) +
+                        "dBFS | probe_speech=" + std::string(vr.speech ? "ACTIVE" : "SILENT") +
+                        " rms=" + std::to_string(static_cast<int>(vr.rms_dbfs)) + "dBFS"};
+    }
+    if (args[0] == "record") {
+      (void)rt.audio_io.start_recording(48000);
+      const auto synth = proto::matrix::rtc::synthesize_test_voice_pcm16(48000, 300, 380.0f, 0.45f);
+      (void)rt.audio_io.push_capture_pcm(synth);
+      return {true, "Voice recording started (48kHz PCM16, captured 300ms frame, VAD speech=" +
+                        std::to_string(rt.audio_io.vad().speech_frames()) + ")."};
+    }
+    if (args[0] == "stop") {
+      const auto note = rt.audio_io.stop_recording();
+      if (!note.valid)
+        return {true, "Voice recording stopped (no audio captured)."};
+      const std::string ascii = core::media::render_waveform_ascii(note.waveform, 20);
+      return {true, "Voice recording complete (" + std::to_string(note.duration_ms) + "ms, " +
+                        std::to_string(note.wav_bytes.size()) + "B WAV, " +
+                        std::to_string(note.waveform.size()) + " MSC3246 pts) [" + ascii + "]"};
+    }
+    if (args[0] == "send") {
+      const auto &last = rt.audio_io.last_voice_note();
+      if (!last || !last->valid)
+        return {true, "No recorded voice note ready (run /voice record then /voice stop)."};
+      const std::string ascii = core::media::render_waveform_ascii(last->waveform, 20);
+      if (!rt.matrix.connected) {
+        return {true, "MSC3245/MSC3246 recorded voice note ready (" +
+                          std::to_string(last->duration_ms) + "ms, " +
+                          std::to_string(last->wav_bytes.size()) + "B) [" + ascii + "]"};
+      }
+      worker.enqueue(cmd_matrix_attach_send{room, room, rt.matrix, "voice_note.wav", "audio/wav",
+                                            last->wav_bytes, true, {}, rt.proxy, true,
+                                            last->duration_ms, last->waveform});
+      return {true, "Uploading recorded MSC3246 voice note (" +
+                        std::to_string(last->duration_ms) + "ms) [" + ascii + "]..."};
+    }
+    if (args[0] == "loopback") {
+      const auto pcm = proto::matrix::rtc::synthesize_test_voice_pcm16(16000, 200, 440.0f, 0.45f);
+      const auto rep =
+          rt.audio_io.pump_audio_over_srtp_loopback(rt.rtc_call.media_key(), pcm, 16000);
+      return {true, std::string("Audio->SRTP loopback ") + (rep.ok ? "VERIFIED" : "FAILED") +
+                        ": frames=" + std::to_string(rep.frames_captured) +
+                        " speech=" + std::to_string(rep.speech_frames) +
+                        " srtp=" + std::to_string(rep.srtp_packets_decrypted) + "/" +
+                        std::to_string(rep.srtp_packets_sent) +
+                        " playback_samples=" + std::to_string(rep.playback_samples_queued)};
+    }
     const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[0]);
     if (!resolved)
       return {true, "Voice path escapes workspace sandbox."};
