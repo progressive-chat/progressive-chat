@@ -9350,4 +9350,371 @@ inline constexpr std::array<msc_registry_entry, 12> kExtendedMscsM145M146 = {{
   return json::dump_canonical(json::value(std::move(root)));
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 157: Multi-Account Concurrent Sync Scheduler & Circuit Breaker
+// Milestone 158: MSC3890, MSC3954/3955/3956, MSC4075 & MSC4109 (85 Matrix MSCs!)
+// ---------------------------------------------------------------------------
+
+enum class sync_priority_tier : std::uint8_t {
+  foreground = 0,
+  background_active = 1,
+  mentions_only = 2,
+  mobile_bgtask = 3,
+  paused = 4,
+};
+
+[[nodiscard]] constexpr std::string_view sync_priority_name(sync_priority_tier t) noexcept {
+  switch (t) {
+    case sync_priority_tier::foreground:
+      return "foreground";
+    case sync_priority_tier::background_active:
+      return "background";
+    case sync_priority_tier::mentions_only:
+      return "mentions-only";
+    case sync_priority_tier::mobile_bgtask:
+      return "mobile-bgtask";
+    case sync_priority_tier::paused:
+      return "paused";
+  }
+  return "paused";
+}
+
+[[nodiscard]] constexpr std::int64_t sync_priority_interval_ms(sync_priority_tier t) noexcept {
+  switch (t) {
+    case sync_priority_tier::foreground:
+      return 1000;
+    case sync_priority_tier::background_active:
+      return 5000;
+    case sync_priority_tier::mentions_only:
+      return 15000;
+    case sync_priority_tier::mobile_bgtask:
+      return 60000;
+    case sync_priority_tier::paused:
+      return 86'400'000;
+  }
+  return 60000;
+}
+
+enum class sync_circuit_state : std::uint8_t {
+  closed = 0,
+  open = 1,
+  half_open = 2,
+};
+
+[[nodiscard]] constexpr std::string_view sync_circuit_name(sync_circuit_state s) noexcept {
+  switch (s) {
+    case sync_circuit_state::closed:
+      return "closed";
+    case sync_circuit_state::open:
+      return "open";
+    case sync_circuit_state::half_open:
+      return "half-open";
+  }
+  return "closed";
+}
+
+struct account_sync_slot {
+  std::string account_id;
+  std::string protocol = "matrix";
+  sync_priority_tier priority = sync_priority_tier::foreground;
+  sync_circuit_state circuit = sync_circuit_state::closed;
+  core::moment next_due_ms = 0;
+  core::moment rate_limited_until_ms = 0;
+  core::moment circuit_retry_at_ms = 0;
+  std::int64_t backoff_ms = 0;
+  std::uint32_t consecutive_failures = 0;
+  std::uint64_t success_count = 0;
+  std::uint64_t rate_limit_hits = 0;
+  std::uint32_t tokens_available = 4;
+  std::uint32_t max_tokens = 4;
+};
+
+class multi_account_sync_scheduler {
+ public:
+  void register_account(std::string account_id, std::string protocol = "matrix",
+                        sync_priority_tier priority = sync_priority_tier::foreground,
+                        core::moment now_ms = 0) {
+    account_sync_slot s;
+    s.account_id = account_id;
+    s.protocol = std::move(protocol);
+    s.priority = priority;
+    s.next_due_ms = now_ms;
+    slots_.insert_or_assign(std::move(account_id), std::move(s));
+  }
+
+  bool set_priority(std::string_view account_id, sync_priority_tier priority,
+                    core::moment now_ms = 0) {
+    auto it = slots_.find(account_id);
+    if (it == slots_.end())
+      return false;
+    it->second.priority = priority;
+    if (priority == sync_priority_tier::foreground)
+      it->second.next_due_ms = std::min(it->second.next_due_ms, now_ms);
+    return true;
+  }
+
+  void record_success(std::string_view account_id, core::moment now_ms) {
+    auto it = slots_.find(account_id);
+    if (it == slots_.end())
+      return;
+    auto &s = it->second;
+    s.circuit = sync_circuit_state::closed;
+    s.consecutive_failures = 0;
+    s.backoff_ms = 0;
+    ++s.success_count;
+    s.tokens_available = std::min(s.max_tokens, s.tokens_available + 1u);
+    s.next_due_ms = now_ms + sync_priority_interval_ms(s.priority);
+  }
+
+  void record_rate_limit(std::string_view account_id, std::int64_t retry_after_ms,
+                         core::moment now_ms) {
+    auto it = slots_.find(account_id);
+    if (it == slots_.end())
+      return;
+    auto &s = it->second;
+    const std::int64_t clamped = std::clamp<std::int64_t>(retry_after_ms, 500, 300'000);
+    s.rate_limited_until_ms = now_ms + clamped;
+    s.next_due_ms = std::max(s.next_due_ms, s.rate_limited_until_ms);
+    ++s.rate_limit_hits;
+    if (s.tokens_available > 0)
+      --s.tokens_available;
+  }
+
+  void record_failure(std::string_view account_id, core::moment now_ms) {
+    auto it = slots_.find(account_id);
+    if (it == slots_.end())
+      return;
+    auto &s = it->second;
+    ++s.consecutive_failures;
+    s.backoff_ms = (s.backoff_ms == 0) ? 2000 : std::min<std::int64_t>(s.backoff_ms * 2, 300'000);
+    s.next_due_ms = now_ms + s.backoff_ms;
+    if (s.consecutive_failures >= 3u) {
+      s.circuit = sync_circuit_state::open;
+      s.circuit_retry_at_ms = now_ms + 30'000;
+    }
+  }
+
+  void reset_circuit(std::string_view account_id, core::moment now_ms = 0) {
+    auto it = slots_.find(account_id);
+    if (it == slots_.end())
+      return;
+    auto &s = it->second;
+    s.circuit = sync_circuit_state::closed;
+    s.consecutive_failures = 0;
+    s.backoff_ms = 0;
+    s.rate_limited_until_ms = 0;
+    s.circuit_retry_at_ms = 0;
+    s.next_due_ms = now_ms;
+    s.tokens_available = s.max_tokens;
+  }
+
+  // Pick highest-priority eligible account ready to sync at `now_ms`.
+  [[nodiscard]] std::optional<std::string> pick_next_due(core::moment now_ms) {
+    account_sync_slot *best = nullptr;
+    for (auto &[_, s] : slots_) {
+      if (s.priority == sync_priority_tier::paused)
+        continue;
+      if (now_ms < s.rate_limited_until_ms)
+        continue;
+      if (s.circuit == sync_circuit_state::open) {
+        if (now_ms < s.circuit_retry_at_ms)
+          continue;
+        s.circuit = sync_circuit_state::half_open;
+      }
+      if (now_ms < s.next_due_ms)
+        continue;
+      if (!best || static_cast<std::uint8_t>(s.priority) < static_cast<std::uint8_t>(best->priority) ||
+          (s.priority == best->priority && s.next_due_ms < best->next_due_ms)) {
+        best = &s;
+      }
+    }
+    if (!best)
+      return std::nullopt;
+    if (best->tokens_available > 0)
+      --best->tokens_available;
+    return best->account_id;
+  }
+
+  [[nodiscard]] std::size_t account_count() const noexcept { return slots_.size(); }
+  [[nodiscard]] const account_sync_slot *find(std::string_view id) const noexcept {
+    auto it = slots_.find(id);
+    return it == slots_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] std::string serialize_json(core::moment now_ms = 0) const {
+    json::object root;
+    root.insert_or_assign("accounts", json::value(static_cast<std::int64_t>(slots_.size())));
+    json::array arr;
+    for (const auto &[_, s] : slots_) {
+      json::object o;
+      o.insert_or_assign("account_id", json::value(s.account_id));
+      o.insert_or_assign("protocol", json::value(s.protocol));
+      o.insert_or_assign("priority", json::value(std::string(sync_priority_name(s.priority))));
+      o.insert_or_assign("circuit", json::value(std::string(sync_circuit_name(s.circuit))));
+      o.insert_or_assign("failures", json::value(static_cast<std::int64_t>(s.consecutive_failures)));
+      o.insert_or_assign("successes", json::value(static_cast<std::int64_t>(s.success_count)));
+      o.insert_or_assign("rate_limited", json::value(now_ms < s.rate_limited_until_ms));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("slots", json::value(std::move(arr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, account_sync_slot, std::less<>> slots_;
+};
+
+// MSC3890: Per-Device Local Notification Settings (`m.local_notification_settings.<device_id>`).
+[[nodiscard]] inline net::http_request build_msc3890_local_notif_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view device_id, bool is_silenced) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("is_silenced", json::value(is_silenced));
+  const std::string key = "m.local_notification_settings." + std::string(device_id);
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/account_data/" +
+            net::url_encode(key);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::optional<bool> parse_msc3890_is_silenced(std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  if (!doc->find("is_silenced"))
+    return std::nullopt;
+  return doc->bool_at("is_silenced", false);
+}
+
+// MSC3954 + MSC3955 + MSC3956: Extensible Events v2 (text / emote / notice with legacy fallback).
+struct extensible_text_event {
+  std::string kind = "m.text";  // m.text, m.emote, m.notice
+  std::string plain;
+  std::string html;
+  bool has_legacy_fallback = true;
+};
+
+[[nodiscard]] inline std::string build_msc3954_extensible_event_json(
+    const extensible_text_event &ev) {
+  json::object root;
+  const std::string msgtype = (ev.kind == "m.emote")    ? "m.emote"
+                              : (ev.kind == "m.notice") ? "m.notice"
+                                                        : "m.text";
+  root.insert_or_assign("msgtype", json::value(msgtype));
+  root.insert_or_assign("body", json::value(ev.plain));
+  if (!ev.html.empty()) {
+    root.insert_or_assign("format", json::value(std::string("org.matrix.custom.html")));
+    root.insert_or_assign("formatted_body", json::value(ev.html));
+  }
+  json::array reps;
+  {
+    json::object p;
+    p.insert_or_assign("mimetype", json::value(std::string("text/plain")));
+    p.insert_or_assign("body", json::value(ev.plain));
+    reps.emplace_back(std::move(p));
+  }
+  if (!ev.html.empty()) {
+    json::object h;
+    h.insert_or_assign("mimetype", json::value(std::string("text/html")));
+    h.insert_or_assign("body", json::value(ev.html));
+    reps.emplace_back(std::move(h));
+  }
+  root.insert_or_assign("org.matrix.msc1767.message", json::value(std::move(reps)));
+  if (ev.kind == "m.emote")
+    root.insert_or_assign("org.matrix.msc3954.emote", json::value(json::object{}));
+  else if (ev.kind == "m.notice")
+    root.insert_or_assign("org.matrix.msc3956.notice", json::value(json::object{}));
+  else
+    root.insert_or_assign("org.matrix.msc3955.text", json::value(json::object{}));
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+[[nodiscard]] inline std::optional<extensible_text_event> parse_msc3954_extensible_event_json(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  extensible_text_event out;
+  if (doc->find("org.matrix.msc3954.emote"))
+    out.kind = "m.emote";
+  else if (doc->find("org.matrix.msc3956.notice"))
+    out.kind = "m.notice";
+  else
+    out.kind = "m.text";
+  out.plain = std::string(doc->string_at("body", ""));
+  out.html = std::string(doc->string_at("formatted_body", ""));
+  if (const auto *arr = doc->find("org.matrix.msc1767.message"); arr && arr->is_array()) {
+    for (const auto &item : *arr->as_array()) {
+      if (!item.is_object())
+        continue;
+      const auto mt = item.string_at("mimetype", "");
+      if (mt == "text/plain" && out.plain.empty())
+        out.plain = std::string(item.string_at("body", ""));
+      else if (mt == "text/html" && out.html.empty())
+        out.html = std::string(item.string_at("body", ""));
+    }
+  }
+  out.has_legacy_fallback = !doc->string_at("body", "").empty();
+  return out;
+}
+
+// MSC4075: Push Rules Global Mute / Master Rule Sync.
+[[nodiscard]] inline net::http_request build_msc4075_global_mute_request(
+    std::string_view homeserver_base, std::string_view access_token, bool muted) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("enabled", json::value(muted));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/pushrules/global/override/.m.rule.master/enabled";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC4109 / Server-Side Key Backup Recovery Health Evaluation.
+struct key_backup_health_summary {
+  std::string version;
+  std::string algorithm;
+  std::uint64_t key_count = 0;
+  bool algorithm_supported = false;
+  bool signature_verified = false;
+  bool healthy = false;
+};
+
+[[nodiscard]] inline key_backup_health_summary evaluate_key_backup_health(
+    std::string_view version, std::string_view algorithm, std::uint64_t key_count,
+    bool signature_verified) {
+  key_backup_health_summary h;
+  h.version = std::string(version);
+  h.algorithm = std::string(algorithm);
+  h.key_count = key_count;
+  h.algorithm_supported = (algorithm == "m.megolm_backup.v1.curve25519-aes-sha2");
+  h.signature_verified = signature_verified;
+  h.healthy = !h.version.empty() && h.algorithm_supported && h.signature_verified;
+  return h;
+}
+
+inline constexpr std::array<msc_registry_entry, 5> kExtendedMscsM158 = {{
+    {"MSC3890", "v1.x", "Notifications", "m.local_notification_settings", "Per-device local notification silencing"},
+    {"MSC3954", "v1.x", "Events", "org.matrix.msc3954.emote", "Extensible Events v2 emotes"},
+    {"MSC3955", "v1.x", "Events", "org.matrix.msc3955.text", "Extensible Events v2 text"},
+    {"MSC3956", "v1.x", "Events", "org.matrix.msc3956.notice", "Extensible Events v2 notices"},
+    {"MSC4075", "v1.x", "Notifications", ".m.rule.master", "Server-synced global mute / DND rule"},
+}};
+
+[[nodiscard]] constexpr std::size_t total_implemented_msc_count_v2() noexcept {
+  return total_implemented_msc_count() + kExtendedMscsM158.size();
+}
+
 }  // namespace pchat::proto::matrix

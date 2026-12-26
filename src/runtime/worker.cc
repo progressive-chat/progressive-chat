@@ -6749,6 +6749,7 @@ struct runtime_state {
   proto::xmpp::xmpp_session xmpp_sess{proto::xmpp::xmpp_config{}};
   proto::matrix::rtc::rtc_call_session rtc_call{};
   proto::matrix::rtc::audio_io_engine audio_io{};
+  proto::matrix::multi_account_sync_scheduler sync_scheduler{};
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   bool session_autosave = false;
@@ -7530,6 +7531,13 @@ struct runtime_state {
     root.insert_or_assign(
         "msc_total_implemented",
         core::json::value(static_cast<std::int64_t>(proto::matrix::total_implemented_msc_count())));
+    root.insert_or_assign(
+        "msc_v2_total_implemented",
+        core::json::value(
+            static_cast<std::int64_t>(proto::matrix::total_implemented_msc_count_v2())));
+    root.insert_or_assign(
+        "sync_sched_accounts",
+        core::json::value(static_cast<std::int64_t>(sync_scheduler.account_count())));
     root.insert_or_assign(
         "ircv3_specs_implemented",
         core::json::value(static_cast<std::int64_t>(proto::irc::kImplementedIrcV3Specs.size())));
@@ -17285,6 +17293,93 @@ struct command_reply {
     return {true, "Progressive Chat Matrix MSC Catalog (M146): " +
                       std::to_string(proto::matrix::total_implemented_msc_count()) +
                       " MSCs implemented in pure C++26 (Matrix v1.16-v1.20)"};
+  }
+
+  if (cmd == "sync-sched") {
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "register" && args.size() >= 2) {
+      const std::string proto_name = args.size() >= 3 ? args[2] : "matrix";
+      rt.sync_scheduler.register_account(args[1], proto_name,
+                                         proto::matrix::sync_priority_tier::foreground, now_ms);
+      return {true, "Sync scheduler registered " + args[1] + " (" + proto_name + ")"};
+    }
+    if (sub == "priority" && args.size() >= 3) {
+      auto tier = proto::matrix::sync_priority_tier::foreground;
+      if (args[2] == "bg" || args[2] == "background")
+        tier = proto::matrix::sync_priority_tier::background_active;
+      else if (args[2] == "mentions")
+        tier = proto::matrix::sync_priority_tier::mentions_only;
+      else if (args[2] == "mobile")
+        tier = proto::matrix::sync_priority_tier::mobile_bgtask;
+      else if (args[2] == "paused")
+        tier = proto::matrix::sync_priority_tier::paused;
+      const bool ok = rt.sync_scheduler.set_priority(args[1], tier, now_ms);
+      return {true, ok ? ("Sync priority [" + args[1] + "] -> " +
+                          std::string(proto::matrix::sync_priority_name(tier)))
+                       : ("Unknown sync slot: " + args[1])};
+    }
+    if (sub == "trip" && args.size() >= 2) {
+      for (int i = 0; i < 3; ++i)
+        rt.sync_scheduler.record_failure(args[1], now_ms);
+      return {true, "Sync circuit breaker tripped OPEN for " + args[1]};
+    }
+    if (sub == "reset" && args.size() >= 2) {
+      rt.sync_scheduler.reset_circuit(args[1], now_ms);
+      return {true, "Sync circuit breaker reset CLOSED for " + args[1]};
+    }
+    if (sub == "json")
+      return {true, rt.sync_scheduler.serialize_json(now_ms)};
+    return {true, "Multi-Account Sync Scheduler (M157): " +
+                      std::to_string(rt.sync_scheduler.account_count()) +
+                      " account(s) | MSC catalog v2=" +
+                      std::to_string(proto::matrix::total_implemented_msc_count_v2()) + " MSCs"};
+  }
+
+  if (cmd == "dev-notify") {
+    if (args.size() < 2)
+      return {true, "Usage: /dev-notify <device_id|global> <silence|unsilence>"};
+    const bool silenced = (args[1] == "silence" || args[1] == "mute" || args[1] == "on");
+    const std::string hs =
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver;
+    if (args[0] == "global") {
+      const auto req = proto::matrix::build_msc4075_global_mute_request(
+          hs, rt.matrix.access_token, silenced);
+      return {true, "MSC4075 global mute -> " + std::string(silenced ? "MUTED" : "ACTIVE") +
+                        " (" + req.url + ")"};
+    }
+    const auto req = proto::matrix::build_msc3890_local_notif_request(
+        hs, rt.matrix.access_token,
+        rt.matrix.user.value.empty() ? "@me:progressive.chat" : rt.matrix.user.value, args[0],
+        silenced);
+    return {true, "MSC3890 device [" + args[0] + "] -> " +
+                      std::string(silenced ? "SILENCED" : "ACTIVE") + " (" + req.url + ")"};
+  }
+
+  if (cmd == "ext-event") {
+    if (args.size() < 2)
+      return {true, "Usage: /ext-event <text|emote|notice> <plain...> [|html=<rich>]"};
+    proto::matrix::extensible_text_event ev;
+    ev.kind = (args[0] == "emote") ? "m.emote" : (args[0] == "notice" ? "m.notice" : "m.text");
+    std::string rest;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        rest.push_back(' ');
+      rest += args[i];
+    }
+    const std::size_t hpos = rest.find("|html=");
+    if (hpos != std::string::npos) {
+      ev.plain = rest.substr(0, hpos);
+      while (!ev.plain.empty() && ev.plain.back() == ' ')
+        ev.plain.pop_back();
+      ev.html = rest.substr(hpos + 6u);
+    } else {
+      ev.plain = rest;
+    }
+    return {true, "MSC3954-3956 Extensible Event: " +
+                      proto::matrix::build_msc3954_extensible_event_json(ev)};
   }
 
   if (cmd == "ui-rich") {

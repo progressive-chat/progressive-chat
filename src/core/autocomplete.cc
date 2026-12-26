@@ -263,6 +263,9 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/msc-all", "/msc-all [json] (Full 80-MSC Matrix v1.20 pure C++26 catalog)"},
     {"/ui-rich", "/ui-rich [json] (Voyage Skia Rich Message Cards, SAS 7-Emoji Modal & WM Drag)"},
     {"/parity-matrix", "/parity-matrix [json] (133-spec Matrix+IRCv3+XMPP + Audio + Rich UI audit)"},
+    {"/sync-sched", "/sync-sched [status|register|priority|trip|reset|json] (Multi-account sync)"},
+    {"/dev-notify", "/dev-notify <device_id|global> <silence|unsilence> (MSC3890+MSC4075)"},
+    {"/ext-event", "/ext-event <text|emote|notice> <plain> [|html=<rich>] (MSC3954-3956)"},
 };
 
 struct emoji_entry {
