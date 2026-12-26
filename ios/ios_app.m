@@ -208,6 +208,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 @property(strong, nonatomic) UIView *composerBar;
 @property(strong, nonatomic) UIButton *findBtn;
 @property(strong, nonatomic) UIButton *voiceBtn;
+@property(strong, nonatomic) UIButton *emojiBtn;
 @property(strong, nonatomic) UITextField *composerField;
 @property(strong, nonatomic) UIButton *sendBtn;
 
@@ -344,6 +345,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 
   self.findBtn = [self makeChip:@"Find" action:@selector(onSearchTimeline)];
   self.voiceBtn = [self makeChip:@"Mic" action:@selector(onVoiceRecordToggle)];
+  self.emojiBtn = [self makeChip:@":)" action:@selector(onEmojiPicker)];
   self.composerField = [[UITextField alloc] init];
   self.composerField.translatesAutoresizingMaskIntoConstraints = NO;
   self.composerField.placeholder = @"Message or /help, /login, /e2ee, /eq, /adblock, /agent...";
@@ -359,6 +361,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.sendBtn = [self makeChip:@"Send" action:@selector(onSendTapped)];
   [self.composerBar addSubview:self.findBtn];
   [self.composerBar addSubview:self.voiceBtn];
+  [self.composerBar addSubview:self.emojiBtn];
   [self.composerBar addSubview:self.composerField];
   [self.composerBar addSubview:self.sendBtn];
 
@@ -440,7 +443,9 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     [self.findBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
     [self.voiceBtn.leadingAnchor constraintEqualToAnchor:self.findBtn.trailingAnchor constant:6.0],
     [self.voiceBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
-    [self.composerField.leadingAnchor constraintEqualToAnchor:self.voiceBtn.trailingAnchor constant:8.0],
+    [self.emojiBtn.leadingAnchor constraintEqualToAnchor:self.voiceBtn.trailingAnchor constant:6.0],
+    [self.emojiBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
+    [self.composerField.leadingAnchor constraintEqualToAnchor:self.emojiBtn.trailingAnchor constant:8.0],
     [self.composerField.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
     [self.composerField.trailingAnchor constraintEqualToAnchor:self.sendBtn.leadingAnchor constant:-8.0],
     [self.sendBtn.trailingAnchor constraintEqualToAnchor:self.composerBar.trailingAnchor constant:-10.0],
@@ -511,7 +516,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     baseStatus = [baseStatus stringByAppendingFormat:@" | %s", outbox];
   self.statusLabel.text = baseStatus;
 
-  for (UIButton *b in @[ self.roomsBtn, self.hubBtn, self.radioToggleBtn, self.themeBtn, self.findBtn, self.voiceBtn ]) {
+  for (UIButton *b in @[ self.roomsBtn, self.hubBtn, self.radioToggleBtn, self.themeBtn, self.findBtn, self.voiceBtn, self.emojiBtn ]) {
     b.backgroundColor = cRaised;
     [b setTitleColor:cText forState:UIControlStateNormal];
   }
@@ -666,6 +671,34 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                  (void)action;
                                  (void)pchat_ios_keymap_cycle();
                                  [self refreshUI];
+                               }]];
+  [alert addAction:[UIAlertAction
+                       actionWithTitle:[NSString stringWithFormat:@"Agent Mode (%s -> Cycle)",
+                                                                  pchat_ios_agent_mode()]
+                                 style:UIAlertActionStyleDefault
+                               handler:^(UIAlertAction *action) {
+                                 (void)action;
+                                 (void)pchat_ios_cycle_agent_mode();
+                                 [self refreshUI];
+                               }]];
+  [alert addAction:[UIAlertAction
+                       actionWithTitle:@"Workspace File Explorer (M201)"
+                                 style:UIAlertActionStyleDefault
+                               handler:^(UIAlertAction *action) {
+                                 (void)action;
+                                 const char *wf = pchat_ios_workspace_files_json("");
+                                 NSString *txt =
+                                     wf ? [NSString stringWithUTF8String:wf] : @"{}";
+                                 if (txt.length > 900)
+                                   txt = [[txt substringToIndex:897] stringByAppendingString:@"..."];
+                                 UIAlertController *fa = [UIAlertController
+                                     alertControllerWithTitle:@"Workspace File Tree"
+                                                      message:txt
+                                               preferredStyle:UIAlertControllerStyleAlert];
+                                 [fa addAction:[UIAlertAction actionWithTitle:@"Close"
+                                                                        style:UIAlertActionStyleCancel
+                                                                      handler:nil]];
+                                 [self presentViewController:fa animated:YES completion:nil];
                                }]];
   [alert addAction:[UIAlertAction actionWithTitle:@"Cycle Proxy (Direct/Tor/SOCKS5/I2P)"
                                             style:UIAlertActionStyleDefault
@@ -1019,6 +1052,32 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   int rec = pchat_ios_voice_record_toggle();
   [self.voiceBtn setTitle:(rec ? @"REC" : @"Mic") forState:UIControlStateNormal];
   [self refreshUI];
+}
+
+- (void)onEmojiPicker {
+  pchat_ios_haptic_light();
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Quick React (Voyage Emoji Picker)"
+                                          message:@"Tap to react to latest message:"
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  NSArray<NSString *> *codes = @[ @":+1:", @":fire:", @":rocket:", @":heart:", @":check:", @":eyes:" ];
+  for (NSString *code in codes) {
+    [sheet addAction:[UIAlertAction actionWithTitle:code
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              (void)pchat_ios_pick_emoji(code.UTF8String);
+                                              [self refreshUI];
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  if (sheet.popoverPresentationController) {
+    sheet.popoverPresentationController.sourceView = self.emojiBtn;
+    sheet.popoverPresentationController.sourceRect = self.emojiBtn.bounds;
+  }
+  [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)onComposerChanged {

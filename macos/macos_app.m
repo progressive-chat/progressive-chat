@@ -37,6 +37,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 @property(nonatomic, strong) NSView *topBar;
 @property(nonatomic, strong) NSTextField *brandLabel;
 @property(nonatomic, strong) NSTextField *statusLabel;
+@property(nonatomic, strong) NSButton *agentModeButton;
 @property(nonatomic, strong) NSButton *keymapButton;
 @property(nonatomic, strong) NSView *radioBar;
 @property(nonatomic, strong) NSTextField *radioTitleLabel;
@@ -93,9 +94,14 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
   self.statusLabel = [NSTextField labelWithString:@""];
   self.statusLabel.font = [NSFont systemFontOfSize:12.0];
-  self.statusLabel.frame = NSMakeRect(172, 15, 290, 20);
+  self.statusLabel.frame = NSMakeRect(172, 15, 224, 20);
   self.statusLabel.autoresizingMask = NSViewWidthSizable;
   [self.topBar addSubview:self.statusLabel];
+
+  self.agentModeButton = [NSButton buttonWithTitle:@"build" target:self action:@selector(onCycleAgentMode:)];
+  self.agentModeButton.frame = NSMakeRect(402, 10, 62, 28);
+  self.agentModeButton.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:self.agentModeButton];
 
   self.keymapButton = [NSButton buttonWithTitle:@"KEYS" target:self action:@selector(onCycleKeymap:)];
   self.keymapButton.frame = NSMakeRect(468, 10, 56, 28);
@@ -258,12 +264,16 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   [root addSubview:self.mainSplitView];
   [self.mainSplitView setPosition:250.0 ofDividerAtIndex:0];
 
-  // Voyage classic flat composer (bottom) with Voice Rec button
+  // Voyage classic flat composer (bottom) with Voice Rec & Emoji Picker buttons
   self.voiceButton = [NSButton buttonWithTitle:@"Mic" target:self action:@selector(onVoiceRecord:)];
   self.voiceButton.frame = NSMakeRect(14, 10, 52, 32);
   [root addSubview:self.voiceButton];
 
-  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(72, 10, 962, 32)];
+  NSButton *emojiBtn = [NSButton buttonWithTitle:@":)" target:self action:@selector(onEmojiPicker:)];
+  emojiBtn.frame = NSMakeRect(70, 10, 42, 32);
+  [root addSubview:emojiBtn];
+
+  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(118, 10, 916, 32)];
   self.composerField.placeholderString = @"Message or /help (/login, /e2ee, /eq, /adblock, /provider, /tool, /radio)...";
   self.composerField.autoresizingMask = NSViewWidthSizable;
   self.composerField.delegate = self;
@@ -364,6 +374,8 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   self.radioTitleLabel.textColor = pchat_mac_color(pal.accent);
   self.radioPlayButton.title = pchat_ios_radio_is_playing() ? @"Stop" : @"Play";
   self.radioEqButton.title = [NSString stringWithFormat:@"EQ:%s", eqName ? eqName : "flat"];
+  const char *amode = pchat_ios_agent_mode();
+  self.agentModeButton.title = [NSString stringWithUTF8String:(amode && *amode) ? amode : "build"];
   self.keymapButton.title = [NSString stringWithUTF8String:(kmName && *kmName) ? kmName : "KEYS"];
   self.adblockButton.title =
       (abSummary && strstr(abSummary, "AdBlock ON") != NULL) ? @"Shield:ON" : @"Shield:OFF";
@@ -391,13 +403,16 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     self.drawerTextView.textColor = pchat_mac_color(pal.text_primary);
     const char *reader = pchat_ios_browser_reader_markdown();
     const char *pqJson = pchat_ios_pq_ratchet_json();
+    const char *filesJson = pchat_ios_workspace_files_json("");
     self.drawerTextView.string = [NSString
-        stringWithFormat:@"=== Live Workspace Drawer (M193) ===\n"
-                          "Shield: %s\nKeymap: %s | EQ: %s\n"
+        stringWithFormat:@"=== Live Workspace Drawer (M203) ===\n"
+                          "Agent Mode: %s | Shield: %s\nKeymap: %s | EQ: %s\n"
                           "PQ Ratchet: %s\n\n"
+                          "--- Workspace File Tree (M201) ---\n%.500s\n\n"
                           "--- Progressive Browser Reader ---\n%s\n",
-                         abSummary ? abSummary : "", kmName ? kmName : "DEFAULT",
-                         eqName ? eqName : "flat", pqJson ? pqJson : "{}",
+                         amode ? amode : "build", abSummary ? abSummary : "",
+                         kmName ? kmName : "DEFAULT", eqName ? eqName : "flat",
+                         pqJson ? pqJson : "{}", filesJson ? filesJson : "{}",
                          (reader && *reader) ? reader : "(Open /browse <url> for Reader view)"];
   }
 
@@ -643,6 +658,31 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 - (void)onCycleKeymap:(id)sender {
   (void)sender;
   (void)pchat_ios_keymap_cycle();
+  [self refreshUI];
+}
+
+- (void)onCycleAgentMode:(id)sender {
+  (void)sender;
+  (void)pchat_ios_cycle_agent_mode();
+  [self refreshUI];
+}
+
+- (void)onEmojiPicker:(id)sender {
+  (void)sender;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Quick React (Voyage Emoji Picker)";
+  alert.informativeText = @"Choose a reaction to attach to the latest message:";
+  [alert addButtonWithTitle:@":+1:"];
+  [alert addButtonWithTitle:@":rocket:"];
+  [alert addButtonWithTitle:@":fire:"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSModalResponse resp = [alert runModal];
+  if (resp == NSAlertFirstButtonReturn)
+    (void)pchat_ios_pick_emoji(":+1:");
+  else if (resp == NSAlertSecondButtonReturn)
+    (void)pchat_ios_pick_emoji(":rocket:");
+  else if (resp == NSAlertThirdButtonReturn)
+    (void)pchat_ios_pick_emoji(":fire:");
   [self refreshUI];
 }
 

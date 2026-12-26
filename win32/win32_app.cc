@@ -43,6 +43,8 @@ constexpr int kIdAdBlockBtn = 1020;
 constexpr int kIdPqBtn = 1021;
 constexpr int kIdKeymapBtn = 1022;
 constexpr int kIdVoiceBtn = 1023;
+constexpr int kIdModeBtn = 1024;
+constexpr int kIdEmojiBtn = 1025;
 constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
 
 HWND g_rooms = nullptr;
@@ -55,6 +57,8 @@ HWND g_eq_btn = nullptr;
 HWND g_adblock_btn = nullptr;
 HWND g_keymap_btn = nullptr;
 HWND g_voice_btn = nullptr;
+HWND g_mode_btn = nullptr;
+HWND g_emoji_btn = nullptr;
 HFONT g_ui_font = nullptr;
 HFONT g_mono_font = nullptr;
 HBRUSH g_bg_brush = nullptr;
@@ -229,6 +233,9 @@ void refresh_ui(HWND hwnd) {
   if (g_keymap_btn) {
     ::SetWindowTextW(g_keymap_btn, utf8_to_wide(pchat_ios_keymap_label()).c_str());
   }
+  if (g_mode_btn) {
+    ::SetWindowTextW(g_mode_btn, utf8_to_wide(pchat_ios_agent_mode()).c_str());
+  }
 
   const std::wstring tl = normalize_crlf(utf8_to_wide(pchat_ios_rich_timeline_text()));
   ::SetWindowTextW(g_timeline, tl.c_str());
@@ -266,7 +273,7 @@ void layout_controls(HWND hwnd) {
   const int bottom_h = 46;
   const int body_h = (h - top_h - bottom_h > 100) ? (h - top_h - bottom_h) : 100;
 
-  ::MoveWindow(g_status, 12, 8, (w > 600 ? w - 588 : 120), 24, TRUE);
+  ::MoveWindow(g_status, 12, 8, (w > 670 ? w - 658 : 120), 24, TRUE);
   ::MoveWindow(g_radio_lbl, 316, 42, (w > 860 ? w - 850 : 100), 24, TRUE);
   ::MoveWindow(g_eq_btn, 152, 38, 76, 26, TRUE);
   ::MoveWindow(g_adblock_btn, w - 526, 38, 68, 26, TRUE);
@@ -280,8 +287,10 @@ void layout_controls(HWND hwnd) {
   ::MoveWindow(g_timeline, side_w + 16, top_h, (w - side_w - 24 > 120 ? w - side_w - 24 : 120),
                body_h, TRUE);
   ::MoveWindow(g_voice_btn, 8, top_h + body_h + 8, 52, 30, TRUE);
-  ::MoveWindow(g_composer, 66, top_h + body_h + 8, (w - 166 > 120 ? w - 166 : 120), 30, TRUE);
+  ::MoveWindow(g_emoji_btn, 64, top_h + body_h + 8, 40, 30, TRUE);
+  ::MoveWindow(g_composer, 110, top_h + body_h + 8, (w - 210 > 120 ? w - 210 : 120), 30, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 8, 84, 30, TRUE);
+  ::MoveWindow(g_mode_btn, w - 634, 6, 66, 26, TRUE);
   ::MoveWindow(g_keymap_btn, w - 562, 6, 68, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdPqBtn), w - 488, 6, 62, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdE2eeBtn), w - 420, 6, 66, 26, TRUE);
@@ -453,7 +462,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return c;
       };
 
-      g_status = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 12, 8, 500, 24, kIdStatusLbl, g_ui_font);
+      g_status = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 12, 8, 430, 24, kIdStatusLbl, g_ui_font);
+      g_mode_btn = mk(L"BUTTON", L"build", BS_PUSHBUTTON, 486, 6, 66, 26, kIdModeBtn, g_ui_font);
       g_keymap_btn = mk(L"BUTTON", L"DEFAULT", BS_PUSHBUTTON, 558, 6, 68, 26, kIdKeymapBtn, g_ui_font);
       mk(L"BUTTON", L"PQ Test", BS_PUSHBUTTON, 632, 6, 62, 26, kIdPqBtn, g_ui_font);
       mk(L"BUTTON", L"E2EE", BS_PUSHBUTTON, 700, 6, 66, 26, kIdE2eeBtn, g_ui_font);
@@ -479,7 +489,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_timeline = mk(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                       266, 74, 830, 560, kIdTimeline, g_mono_font);
       g_voice_btn = mk(L"BUTTON", L"Mic", BS_PUSHBUTTON, 8, 642, 52, 30, kIdVoiceBtn, g_ui_font);
-      g_composer = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 66, 642, 932, 30, kIdComposer,
+      g_emoji_btn = mk(L"BUTTON", L":)", BS_PUSHBUTTON, 64, 642, 40, 30, kIdEmojiBtn, g_ui_font);
+      g_composer = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 110, 642, 888, 30, kIdComposer,
                       g_ui_font);
       mk(L"BUTTON", L"Send", BS_DEFPUSHBUTTON, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
 
@@ -624,6 +635,12 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const std::wstring pq = utf8_to_wide(pchat_ios_pq_run_self_test());
         ::MessageBoxW(hwnd, pq.c_str(), L"Post-Quantum Hybrid E2EE Self-Test", MB_OK);
         refresh_ui(hwnd);
+      } else if (id == kIdModeBtn) {
+        (void)pchat_ios_cycle_agent_mode();
+        refresh_ui(hwnd);
+      } else if (id == kIdEmojiBtn) {
+        (void)pchat_ios_pick_emoji(":rocket:");
+        refresh_ui(hwnd);
       }
       return 0;
     }
@@ -691,6 +708,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
       }
       if (msg.wParam == 'H') {
         show_workspace_inspector(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'M') {
+        (void)pchat_ios_cycle_agent_mode();
+        refresh_ui(hwnd);
         continue;
       }
     }

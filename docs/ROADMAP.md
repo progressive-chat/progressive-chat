@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M196`, 106 CTest Suites, 112K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M204`, 110 CTest Suites, 113.7K+ LOC)
 
-Continuous pure C++26 delivery has surpassed **112,000+ lines of pure C++26/ObjC** across **196 incremental milestones** and **106 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **113,700+ lines of pure C++26/ObjC** across **204 incremental milestones** and **110 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M203–M204**: **Live UI v4 Multi-Shell Parity across iOS/iPadOS 15+ UIKit (`ios/ios_app.m`), macOS 14+ AppKit (`macos/macos_app.m`) & Native Win32 (`win32/win32_app.cc`)** — native quick-react Emoji Pickers, 1-click Agent Mode cycling (`Build`/`Plan`/`Explore`), live Workspace File Tree inspector integration, and end-to-end 110-CTest parity verification (**110th CTest**).
+
+- **M201–M202**: **Pure C++26 Live Workspace File Explorer Tree (`workspace_file_tree`: sandboxed scan, `C++`/`ObjC`/`Py`/`CMake`/`MD`/`JSON`/`DIR` badges, folder expand/collapse, fuzzy filter & traversal-guarded file preview)** + **Interactive Agent Mission Control Overlay (`swarm_ecosystem_overlay`: Build/Plan/Explore mode buttons, live `+ Snapshot` & `Rescan FS` buttons, `pchat_ios_workspace_files_json`, `pchat_ios_cycle_agent_mode`)** (109th CTest).
+
+- **M199–M200 (Bicentennial Milestone 200)**: **Categorized Voyage Emoji & MSC2545 Custom Emote Picker with MRU Promotion (`emoji_picker_model` + Skia `emoji_picker_overlay` & outside composer `:)` button) + Interactive MSC3381 Poll Option Vote Bars inside `message_row_node`** + **44-Pillar Bicentennial Release Readiness Gate v9** (`/release-gate v9 [json]`, `/release-report v9 <path.md>`, C ABI `pchat_ios_release_gate_v9_json`, `pchat_ios_emoji_picker_json`, `pchat_ios_pick_emoji`, **108th CTest**).
+
+- **M197–M198**: **Live Timeline Scroll Viewport Engine (`timeline_viewport_state`: clamped scroll, reading-position lock with `unread_below` counter, `jump_to_latest` & floating `Up`/`Dn`/`Latest` buttons)** + **Voyage Compact Reply/Edit/Thread Composer Context Bar (`composer_context_state`) & Message Bubble Live Action Bar (`Reply`, `Edit`, `Thr`, `Pin`, `+1`, `pchat_ios_begin_reply`, `pchat_ios_timeline_scroll`)** (107th CTest).
 
 - **M195–M196**: **Voyage Skia Interactive Theme Studio Overlay (`theme_studio_overlay`: Dark/OLED/Light surfaces, 10 direct Voyage accent swatches + 30-accent cycler, 18 syntax palettes, modal keymap cycler)** + **40-Pillar Live UI v3 Release Readiness Gate v8** (`/release-gate v8 [json]`, sandboxed `/release-report v8 <path.md>`, `/doctor`, Native 6-Tab Inspector & C ABI `pchat_ios_release_gate_v8_json`, **106th CTest**).
 
