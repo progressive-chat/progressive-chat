@@ -155,6 +155,9 @@ struct ios_engine {
   std::string matrix_e2ee_v2_json_cache;
   std::string sticky_threads_json_cache;
   std::string safety_beacons_json_cache;
+  std::string widgets_mod_json_cache;
+  std::string msc_matrix_json_cache;
+  std::string release_gate_v3_json_cache;
 
   void init() {
     if (initialized)
@@ -2110,6 +2113,10 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Release Gate (M120): ") + pchat_ios_release_gate_json() + "\n";
       out += std::string("Release Gate v2 (M132, 16-Pillar): ") +
              pchat_ios_release_gate_v2_json() + "\n";
+      out += std::string("Release Gate v3 (M144, 20-Pillar): ") +
+             pchat_ios_release_gate_v3_json() + "\n";
+      out += std::string("Matrix MSC Matrix (M143, 68 MSCs): ") +
+             pchat_ios_msc_matrix_json() + "\n";
       out += std::string("Chaos Harness (M131): ") + pchat_ios_chaos_report_json() + "\n";
       out += std::string("Room v12 Hydra & Profiles (M133-M134): ") +
              pchat_ios_hydra_profiles_json() + "\n";
@@ -2124,6 +2131,7 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Now Playing: ") + pchat_ios_radio_now_playing() + "\n";
       out += std::string("Local IPC (ABI v1): ") + pchat_ios_ipc_status_json() + "\n";
       out += std::string("Ecosystem Broker (M127): ") + pchat_ios_ecosystem_broker_json() + "\n";
+      out += std::string("Widget API v2 & Moderation (M141-M142): ") + pchat_ios_widgets_mod_json() + "\n";
       out += std::string("Media Plane (STUN+SRTP): ") + pchat_ios_media_plane_json() + "\n";
       out += std::string("VT100 Terminal Mux: ") + pchat_ios_term_mux_json() + "\n";
       out += std::string("Agent-Browse: ") + pchat_ios_agent_browse_status_json() + "\n";
@@ -2444,6 +2452,38 @@ const char *pchat_ios_safety_beacons_json(void) {
       core::json::value(std::string(proto::matrix::account_moderation_name(e.rt.account_mod_state))));
   e.safety_beacons_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.safety_beacons_json_cache.c_str();
+}
+
+const char *pchat_ios_widgets_mod_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign(
+      "widget_api_sessions",
+      core::json::value(static_cast<std::int64_t>(e.rt.widget_host.session_count())));
+  root.insert_or_assign(
+      "widget_rpcs_handled",
+      core::json::value(static_cast<std::int64_t>(e.rt.widget_host.rpcs_handled())));
+  root.insert_or_assign(
+      "mass_redactions_planned",
+      core::json::value(static_cast<std::int64_t>(e.rt.mass_redactions_planned)));
+  root.insert_or_assign(
+      "media_preview_policy",
+      core::json::value(
+          std::string(proto::matrix::media_preview_policy_name(e.rt.media_preview_pol))));
+  e.widgets_mod_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.widgets_mod_json_cache.c_str();
+}
+
+const char *pchat_ios_msc_matrix_json(void) {
+  auto &e = eng();
+  e.msc_matrix_json_cache = proto::matrix::serialize_msc_matrix_json();
+  return e.msc_matrix_json_cache.c_str();
+}
+
+const char *pchat_ios_release_gate_v3_json(void) {
+  auto &e = eng();
+  e.release_gate_v3_json_cache = e.rt.serialize_release_gate_v3_json(e.store);
+  return e.release_gate_v3_json_cache.c_str();
 }
 
 }  // extern "C"

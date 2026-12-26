@@ -4819,6 +4819,12 @@ struct runtime_state {
       proto::matrix::account_moderation_state::active;
   std::size_t safety_reports_filed = 0;
 
+  // Milestone 141-142: MSC1236/2762 Widget API Host, MSC2244 Mass Redactions & MSC4278 Media Preview.
+  proto::matrix::widget_api_host widget_host{};
+  proto::matrix::media_preview_policy media_preview_pol =
+      proto::matrix::media_preview_policy::encrypted_only_bundled;
+  std::size_t mass_redactions_planned = 0;
+
   // Milestone 120: 12-Pillar Release Readiness Gate & Markdown Release Report Exporter.
   struct release_gate_pillar {
     std::string name;
@@ -4841,6 +4847,8 @@ struct runtime_state {
   std::string last_chaos_verdict = "PENDING";
   std::size_t last_release_gate_v2_passed = 0;
   std::string last_release_gate_v2_verdict = "PENDING";
+  std::size_t last_release_gate_v3_passed = 0;
+  std::string last_release_gate_v3_verdict = "PENDING";
 
   // Milestone 131: Deterministic Chaos & Crash-Recovery Harness (8 Scenarios).
   struct chaos_case_result {
@@ -5494,6 +5502,158 @@ struct runtime_state {
     md += "- **Chaos Harness (M131)**: **" + chaos.verdict + "** (" + std::to_string(chaos.passed) +
           "/" + std::to_string(chaos.total) + " scenarios passed)\n\n";
     md += "## 16-Pillar Release Gate v2\n\n";
+    md += "| # | Pillar | Status | Detail |\n";
+    md += "| --- | --- | --- | --- |\n";
+    for (std::size_t i = 0; i < gate.pillars.size(); ++i) {
+      const auto &p = gate.pillars[i];
+      md += "| " + std::to_string(i + 1u) + " | " + p.name + " | " +
+            (p.passed ? "PASS" : "FAIL") + " | " + p.detail + " |\n";
+    }
+    md += "\n## Doctor Diagnostics JSON\n\n```json\n" + run_doctor_diagnostics(chat, wm_mgr) +
+          "\n```\n";
+    return md;
+  }
+
+  // Milestone 144: 20-Pillar Release Readiness Gate v3 (M132 16 Pillars + 4 Matrix v1.16-v1.20
+  //                68-MSC Super-Wave Pillars).
+  struct release_gate_v3_report {
+    std::size_t passed = 0;
+    std::size_t total = 20;
+    std::int64_t elapsed_ms = 0;
+    std::int64_t v3_budget_ms = 2500;
+    bool benchmark_ok = true;
+    std::size_t msc_count = proto::matrix::kImplementedMscs.size();
+    std::string verdict = "READY";
+    std::vector<release_gate_pillar> pillars;
+  };
+
+  [[nodiscard]] release_gate_v3_report run_release_gate_v3(const core::chat_store &chat) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto base = run_release_gate_v2(chat);
+    release_gate_v3_report rep;
+    rep.pillars = base.pillars;
+    rep.passed = base.passed;
+    rep.total = base.total;
+    auto rec = [&](std::string name, bool ok, std::string detail) {
+      ++rep.total;
+      if (ok)
+        ++rep.passed;
+      rep.pillars.push_back({std::move(name), ok, std::move(detail)});
+    };
+
+    // 17. M133-M134: Room v12 Project Hydra (MSC4289/4291/3946) + Profiles/Status/Mutual Rooms
+    {
+      const std::string hid = proto::matrix::compute_room_v12_id(R"({"room_version":"12"})");
+      core::room_summary r;
+      r.id = core::room_id{hid};
+      (void)proto::matrix::apply_room_v12_create_event(
+          r, R"({"sender":"@founder:ex","content":{"room_version":"12","additional_creators":["@co:ex"]}})");
+      proto::matrix::extensible_profile_store ps;
+      ps.set_field("@founder:ex", "m.bio", "Hydra");
+      proto::matrix::user_status_store ss;
+      ss.set("@founder:ex", {"coding", ":laptop:", proto::matrix::user_availability::busy, 1, 9999, {}});
+      const bool ok = proto::matrix::is_room_v12_hash_id(hid) &&
+                      r.powers.is_privileged_creator("@founder:ex") &&
+                      !r.powers.can_modify_user_power("@admin:ex", "@founder:ex", 0) &&
+                      ps.get_field("@founder:ex", "m.bio").value_or("") == "Hydra" &&
+                      ss.active_count(500) == 1u;
+      rec("Hydra-v12-Profiles", ok, ok ? "MSC4289+4291+3946+4133+4426+2666 OK" : "Hydra fail");
+    }
+
+    // 18. M135-M136: Matrix 2.0 E2EE History Sharing, Invisible Crypto & MLS-Matrix
+    {
+      proto::matrix::megolm_keyring kr1, kr2;
+      (void)kr1.ensure_outbound("!h:ex");
+      const auto bun = proto::matrix::collect_room_history_bundle(kr1, "!h:ex", "shared");
+      bool ok = bun.has_value() && !proto::matrix::collect_room_history_bundle(kr1, "!h:ex", "joined").has_value();
+      if (ok) {
+        const auto sealed = proto::matrix::seal_room_key_bundle(*bun, "@b:ex", "D1", "mxc://ex/1");
+        const auto imp = proto::matrix::open_and_import_room_key_bundle(sealed, "!h:ex", kr2);
+        ok = imp.has_value() && *imp == 1u;
+      }
+      const auto filt = proto::matrix::filter_megolm_recipients(
+          {{"@b:ex", "D1", true, true, false, true}, {"@b:ex", "D2", false, false, false, true}}, {});
+      const auto ch = proto::matrix::parse_uia_oauth_challenge(
+          R"({"session":"s1","flows":[{"stages":["m.oauth"]}],"params":{"m.oauth":{"url":"https://a"}}})");
+      ok = ok && filt.allowed.size() == 1u && filt.excluded_non_cross_signed.size() == 1u &&
+           ch.has_value() && ch->supports_m_oauth;
+      rec("E2EE-History-MLS", ok, ok ? "MSC4268+4153+4244+4312+3881 OK" : "E2EE v2 fail");
+    }
+
+    // 19. M137-M138: Matrix v1.20 Sticky Events, RTC Notify, state_after & Thread Subscriptions
+    {
+      proto::matrix::sticky_event_store st;
+      (void)st.ingest_event_json(
+          "!r:ex",
+          R"({"type":"m.rtc.notify","sender":"@a:ex","origin_server_ts":100,"msc4354_sticky":{"duration_ms":5000},"content":{"call_id":"c1"}})",
+          100);
+      proto::matrix::thread_subscription_store tss;
+      (void)tss.ingest_msc4308_extension_json(R"({"subscribed":{"!r:ex":{"$t1":{"automatic":false}}}})");
+      proto::matrix::threaded_receipt_tracker trt;
+      trt.record_thread_message("!r:ex", "$t1", true);
+      trt.mark_thread_read("!r:ex", "$t1", "$e1", true);
+      const bool ok = st.active_count(1000) == 1u && st.active_count(6000) == 0u &&
+                      tss.total_subscribed() == 1u && trt.unread_for_thread("!r:ex", "$t1") == 0u;
+      rec("Sticky-RTC-Threads", ok, ok ? "MSC4354+4310+4222+4306+4308+3771 OK" : "Sticky/Thread fail");
+    }
+
+    // 20. M139-M143: Safety v1.18, Beacons, Restricted Spaces, Widget API v2 & 68-MSC Registry
+    {
+      proto::matrix::invite_permission_config icfg;
+      icfg.default_action = proto::matrix::invite_permission_level::block_unknown_senders;
+      const bool inv_blk = proto::matrix::should_block_invite(icfg, {}, "@stranger:evil", "!r:ex");
+      proto::matrix::widget_api_host wh;
+      const bool cap_blk = wh.negotiate_capabilities("w1", {"org.matrix.msc2762.send:event:m.room.message"}, false).empty();
+      const auto math_sp = proto::matrix::extract_msc2191_math_spans("$x^2+y^2=z^2$");
+      const bool ok = inv_blk && cap_blk && math_sp.size() == 1u &&
+                      proto::matrix::kImplementedMscs.size() >= 68u;
+      rec("Safety-Widgets-68MSC", ok,
+          "68 MSCs + Safety v1.18 + WidgetAPIv2 + LaTeX OK");
+    }
+
+    rep.elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    rep.benchmark_ok = base.benchmark_ok && (rep.elapsed_ms <= rep.v3_budget_ms);
+    rep.verdict = (rep.passed == rep.total && rep.benchmark_ok) ? "READY" : "BLOCKED";
+    return rep;
+  }
+
+  [[nodiscard]] std::string serialize_release_gate_v3_json(const core::chat_store &chat) const {
+    const auto rep = run_release_gate_v3(chat);
+    core::json::object root;
+    root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(144)));
+    root.insert_or_assign("gate_version", core::json::value(static_cast<std::int64_t>(3)));
+    root.insert_or_assign("passed", core::json::value(static_cast<std::int64_t>(rep.passed)));
+    root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(rep.total)));
+    root.insert_or_assign("msc_implemented_count",
+                          core::json::value(static_cast<std::int64_t>(rep.msc_count)));
+    root.insert_or_assign("elapsed_ms", core::json::value(rep.elapsed_ms));
+    root.insert_or_assign("benchmark_ok", core::json::value(rep.benchmark_ok));
+    root.insert_or_assign("verdict", core::json::value(rep.verdict));
+    core::json::array arr;
+    for (const auto &p : rep.pillars) {
+      core::json::object o;
+      o.insert_or_assign("name", core::json::value(p.name));
+      o.insert_or_assign("passed", core::json::value(p.passed));
+      o.insert_or_assign("detail", core::json::value(p.detail));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("pillars", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] std::string format_release_report_v3_markdown(
+      const core::chat_store &chat, const wm::workspace_manager *wm_mgr = nullptr) const {
+    const auto gate = run_release_gate_v3(chat);
+    std::string md;
+    md += "# Progressive Chat -- Milestone 144 Release Readiness Report (20-Pillar Gate v3 + 68 MSCs)\n\n";
+    md += "- **Verdict**: **" + gate.verdict + "** (" + std::to_string(gate.passed) + "/" +
+          std::to_string(gate.total) + " pillars passed in " + std::to_string(gate.elapsed_ms) +
+          " ms)\n";
+    md += "- **Implemented Matrix MSCs**: **" + std::to_string(gate.msc_count) +
+          "** (Matrix v1.16-v1.20 / Matrix 2.0)\n\n";
+    md += "## 20-Pillar Release Gate v3\n\n";
     md += "| # | Pillar | Status | Detail |\n";
     md += "| --- | --- | --- | --- |\n";
     for (std::size_t i = 0; i < gate.pillars.size(); ++i) {
@@ -7109,6 +7269,21 @@ struct runtime_state {
     root.insert_or_assign(
         "account_mod_state",
         core::json::value(std::string(proto::matrix::account_moderation_name(account_mod_state))));
+    root.insert_or_assign("widget_api_sessions",
+                          core::json::value(static_cast<std::int64_t>(widget_host.session_count())));
+    root.insert_or_assign("mass_redactions_planned",
+                          core::json::value(static_cast<std::int64_t>(mass_redactions_planned)));
+    root.insert_or_assign(
+        "media_preview_policy",
+        core::json::value(std::string(proto::matrix::media_preview_policy_name(media_preview_pol))));
+    root.insert_or_assign(
+        "msc_implemented_count",
+        core::json::value(static_cast<std::int64_t>(proto::matrix::kImplementedMscs.size())));
+    root.insert_or_assign("release_gate_v3_passed",
+                          core::json::value(static_cast<std::int64_t>(last_release_gate_v3_passed)));
+    root.insert_or_assign("release_gate_v3_total", core::json::value(static_cast<std::int64_t>(20)));
+    root.insert_or_assign("release_gate_v3_verdict",
+                          core::json::value(last_release_gate_v3_verdict));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -10605,6 +10780,25 @@ struct command_reply {
 
   if (cmd == "widget") {
     const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "cap" && args.size() >= 4) {
+      const bool hitl = (args[2] == "approve");
+      std::vector<std::string> reqs;
+      for (std::size_t i = 3; i < args.size(); ++i)
+        reqs.push_back(args[i]);
+      const auto approved = rt.widget_host.negotiate_capabilities(args[1], reqs, hitl);
+      return {true, "MSC2762 widget '" + args[1] + "' capabilities approved=" +
+                        std::to_string(approved.size()) + "/" + std::to_string(reqs.size()) +
+                        " (hitl=" + std::string(hitl ? "APPROVED" : "DENIED") + ")"};
+    }
+    if (sub == "rpc" && args.size() >= 2) {
+      std::string payload;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          payload.push_back(' ');
+        payload += args[i];
+      }
+      return {true, "MSC1236/MSC2762 RPC: " + rt.widget_host.handle_from_widget(payload)};
+    }
     if (sub == "add") {
       if (args.size() < 3)
         return {true, "Usage: /widget add <id> <https://url> [name...]"};
@@ -16183,6 +16377,70 @@ struct command_reply {
     return {true, std::move(out)};
   }
 
+  if (cmd == "mass-redact") {
+    if (args.empty())
+      return {true, "Usage: /mass-redact <@user:server> [reason...]"};
+    std::string reason;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        reason.push_back(' ');
+      reason += args[i];
+    }
+    const auto plan = proto::matrix::plan_mass_redaction(chat, room.value, args[0], reason);
+    const auto req = proto::matrix::build_msc2244_mass_redaction_request(
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+        rt.matrix.access_token, plan);
+    ++rt.mass_redactions_planned;
+    return {true, "MSC2244 mass redaction plan for " + args[0] + ": events=" +
+                      std::to_string(plan.event_ids.size()) + " (" + req.url + ")"};
+  }
+
+  if (cmd == "restricted-check") {
+    if (args.size() < 2)
+      return {true, "Usage: /restricted-check <restricted|knock_restricted> <allowed_space> [joined_space...]"};
+    proto::matrix::join_rule_policy pol;
+    pol.join_rule = args[0];
+    pol.allow.push_back({"m.room_membership", args[1]});
+    std::set<std::string, std::less<>> joined;
+    for (std::size_t i = 2; i < args.size(); ++i)
+      joined.insert(args[i]);
+    const auto dec = proto::matrix::evaluate_restricted_join(pol, joined, false);
+    return {true, "MSC3083/MSC3787 join check: can_join=" + std::string(dec.can_join ? "yes" : "no") +
+                      " can_knock=" + std::string(dec.can_knock ? "yes" : "no") + " (" +
+                      dec.reason + ")"};
+  }
+
+  if (cmd == "math") {
+    if (args.empty())
+      return {true, "Usage: /math <text with $inline$ or $$display$$ LaTeX>"};
+    std::string txt;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      if (i > 0)
+        txt.push_back(' ');
+      txt += args[i];
+    }
+    const auto spans = proto::matrix::extract_msc2191_math_spans(txt);
+    const std::string html = proto::matrix::format_msc2191_html(txt);
+    return {true, "MSC2191 LaTeX (" + std::to_string(spans.size()) + " span(s)): " + html};
+  }
+
+  if (cmd == "media-preview") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "allow")
+      rt.media_preview_pol = proto::matrix::media_preview_policy::allow_all;
+    else if (sub == "bundled")
+      rt.media_preview_pol = proto::matrix::media_preview_policy::encrypted_only_bundled;
+    else if (sub == "off")
+      rt.media_preview_pol = proto::matrix::media_preview_policy::disabled;
+    const auto *rs = chat.find_room(room.value);
+    const bool enc = rs && rs->encryption != core::encryption_state::none;
+    const auto dec = proto::matrix::evaluate_msc4278_media_preview(rt.media_preview_pol, enc, false);
+    return {true, "MSC4278 Media Preview Policy: " +
+                      std::string(proto::matrix::media_preview_policy_name(rt.media_preview_pol)) +
+                      " | server=" + (dec.allow_server_preview ? "yes" : "no") +
+                      " bundled=" + (dec.allow_client_bundled ? "yes" : "no")};
+  }
+
   if (cmd == "unread") {
     auto *rs = chat.find_room(room.value);
     if (!rs)
@@ -16373,7 +16631,52 @@ struct command_reply {
     return {true, std::move(out)};
   }
 
+  if (cmd == "msc-matrix") {
+    if (!args.empty() && args[0] == "json")
+      return {true, proto::matrix::serialize_msc_matrix_json()};
+    if (!args.empty() && args[0] == "check" && args.size() >= 2) {
+      std::string vjson;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          vjson.push_back(' ');
+        vjson += args[i];
+      }
+      return {true, proto::matrix::serialize_msc_matrix_json(vjson)};
+    }
+    const auto *rs = chat.find_room(room.value);
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    std::string bstr;
+    if (rs) {
+      const auto badges = proto::matrix::build_msc_room_badges(
+          *rs, rt.sticky_events.active_for_room(room.value, now_ms).size(),
+          rt.thread_subs.subscribed_in_room(room.value).size(), rt.beacons.active_count(now_ms),
+          rt.mls_matrix_bound_rooms.contains(room.value));
+      for (const auto &b : badges)
+        bstr += " [" + b + "]";
+    }
+    return {true, "Matrix MSC Compliance Matrix (M143): " +
+                      std::to_string(proto::matrix::kImplementedMscs.size()) +
+                      " MSCs implemented (Matrix v1.16-v1.20)" +
+                      (bstr.empty() ? "" : (" | Active room badges:" + bstr))};
+  }
+
   if (cmd == "release-gate") {
+    if (!args.empty() && args[0] == "v3") {
+      const auto rep3 = rt.run_release_gate_v3(chat);
+      rt.last_release_gate_v3_passed = rep3.passed;
+      rt.last_release_gate_v3_verdict = rep3.verdict;
+      if (args.size() >= 2 && args[1] == "json")
+        return {true, rt.serialize_release_gate_v3_json(chat)};
+      std::string out = "Release Gate v3 (M144): " + std::to_string(rep3.passed) + "/" +
+                        std::to_string(rep3.total) + " pillars " + rep3.verdict +
+                        " (mscs=" + std::to_string(rep3.msc_count) + ", " +
+                        std::to_string(rep3.elapsed_ms) + "ms)";
+      for (const auto &p : rep3.pillars)
+        out += " | " + p.name + ":" + (p.passed ? "OK" : "FAIL");
+      return {true, std::move(out)};
+    }
     if (!args.empty() && args[0] == "v2") {
       const auto rep2 = rt.run_release_gate_v2(chat);
       rt.last_release_gate_v2_passed = rep2.passed;
@@ -16404,11 +16707,12 @@ struct command_reply {
 
   if (cmd == "release-report") {
     if (args.empty())
-      return {true, "Usage: /release-report [v2] <workspace_rel_path.md>"};
+      return {true, "Usage: /release-report [v2|v3] <workspace_rel_path.md>"};
+    const bool is_v3 = (args[0] == "v3");
     const bool is_v2 = (args[0] == "v2");
-    if (is_v2 && args.size() < 2)
-      return {true, "Usage: /release-report v2 <workspace_rel_path.md>"};
-    const std::string &rel_path = is_v2 ? args[1] : args[0];
+    if ((is_v2 || is_v3) && args.size() < 2)
+      return {true, "Usage: /release-report v2|v3 <workspace_rel_path.md>"};
+    const std::string &rel_path = (is_v2 || is_v3) ? args[1] : args[0];
     const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), rel_path);
     if (!resolved)
       return {true, "Release report path escapes workspace sandbox."};
@@ -16416,7 +16720,15 @@ struct command_reply {
     std::size_t passed_n = 0;
     std::size_t total_n = 0;
     std::string verdict;
-    if (is_v2) {
+    if (is_v3) {
+      const auto rep3 = rt.run_release_gate_v3(chat);
+      rt.last_release_gate_v3_passed = rep3.passed;
+      rt.last_release_gate_v3_verdict = rep3.verdict;
+      passed_n = rep3.passed;
+      total_n = rep3.total;
+      verdict = rep3.verdict;
+      md = rt.format_release_report_v3_markdown(chat, wm_mgr);
+    } else if (is_v2) {
       const auto rep2 = rt.run_release_gate_v2(chat);
       rt.last_release_gate_v2_passed = rep2.passed;
       rt.last_release_gate_v2_verdict = rep2.verdict;
@@ -16441,7 +16753,10 @@ struct command_reply {
       return {true, "Failed to write release report: " + rel_path};
     ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
     ofs.flush();
-    return {true, std::string("Exported ") + (is_v2 ? "M132 Release Readiness Report v2 (" : "M120 Release Readiness Report (") +
+    return {true, std::string("Exported ") +
+                      (is_v3 ? "M144 Release Readiness Report v3 ("
+                             : (is_v2 ? "M132 Release Readiness Report v2 ("
+                                      : "M120 Release Readiness Report (")) +
                       std::to_string(md.size()) + " bytes, " + std::to_string(passed_n) + "/" +
                       std::to_string(total_n) + " " + verdict + ") -> " + rel_path};
   }

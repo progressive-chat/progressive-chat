@@ -252,6 +252,11 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/invite-policy", "/invite-policy [allow-all|block-all|block-unknown|trust|check] (MSC4380+MSC3847)"},
     {"/report-room", "/report-room [reason...] (Matrix v1.18 MSC4151 room reporting)"},
     {"/report-user", "/report-user <@user:server> [reason...] (Matrix v1.18 MSC4277 user reporting)"},
+    {"/mass-redact", "/mass-redact <@user:server> [reason...] (MSC2244 batch redactions)"},
+    {"/restricted-check", "/restricted-check <rule> <space> [joined...] (MSC3083+MSC3787)"},
+    {"/math", "/math <$inline$ or $$display$$ LaTeX> (MSC2191 data-mx-maths)"},
+    {"/media-preview", "/media-preview [allow|bundled|off|status] (MSC4278 preview controls)"},
+    {"/msc-matrix", "/msc-matrix [json|check <versions_json>] (68-MSC Matrix v1.20 compliance)"},
 };
 
 struct emoji_entry {

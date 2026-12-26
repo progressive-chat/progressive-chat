@@ -68,10 +68,10 @@ extern "C++" int main() {
 
     // MSC3489 Live Location Sharing
     const std::string guri = proto::matrix::format_geo_uri(52.520008, 13.404954, 12.5);
-    const auto parsed_geo = proto::matrix::parse_geo_uri(guri);
+    const auto parsed_geo = proto::matrix::parse_beacon_geo_uri(guri);
     PCHAT_EXPECT(parsed_geo.has_value() && std::abs(parsed_geo->first - 52.520008) < 1e-4 &&
                  std::abs(parsed_geo->second - 13.404954) < 1e-4);
-    PCHAT_EXPECT(!proto::matrix::parse_geo_uri("geo:999,0").has_value());
+    PCHAT_EXPECT(!proto::matrix::parse_beacon_geo_uri("geo:999,0").has_value());
 
     proto::matrix::live_beacon_tracker bt;
     const std::string bid = bt.start_beacon("!u:ex", "@me:ex", "Evening walk", 60'000, 10'000);
