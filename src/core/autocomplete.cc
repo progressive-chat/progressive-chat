@@ -233,6 +233,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/term", "/term new <name> [local|ssh|code-server|agyremote]|list|attach|send|exec|resize|screen|close"},
     {"/release-gate", "/release-gate [json] (12-pillar M120 release readiness & benchmark gate)"},
     {"/release-report", "/release-report <workspace_rel_path.md> (export M120 Markdown release report)"},
+    {"/sync-mode", "/sync-mode [sliding|classic|lists|fallback|test|status] (MSC4186 multi-list sync)"},
 };
 
 struct emoji_entry {

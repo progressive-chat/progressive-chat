@@ -5918,4 +5918,378 @@ struct federation_check_report {
   return rep;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 124: Matrix MSC4186 Multi-List Sliding Sync Engine + Auto-Fallback
+//                (Named lists: invites/dms/all_rooms, monotonic txn_id, M_UNKNOWN_POS
+//                 cursor reset, automatic HTTP 404 / M_UNRECOGNIZED -> /v3/sync fallback)
+// ---------------------------------------------------------------------------
+
+enum class sync_transport_mode : std::uint8_t {
+  sliding_msc4186 = 0,
+  classic_v3 = 1,
+};
+
+[[nodiscard]] constexpr std::string_view sync_transport_mode_name(sync_transport_mode m) noexcept {
+  return m == sync_transport_mode::sliding_msc4186 ? "sliding_msc4186" : "classic_v3";
+}
+
+struct sliding_list_spec {
+  std::string name;
+  std::vector<std::pair<std::size_t, std::size_t>> ranges = {{0, 19}};
+  std::vector<std::string> sort = {"by_highlight_count", "by_notification_count", "by_recency"};
+  std::optional<bool> is_dm;
+  std::optional<bool> is_invite;
+  std::optional<bool> is_encrypted;
+  std::int32_t timeline_limit = 10;
+};
+
+struct sliding_list_view {
+  std::string name;
+  std::size_t total_count = 0;
+  std::size_t ops_applied = 0;
+  std::vector<std::string> ordered_rooms;
+};
+
+struct multi_list_sync_outcome {
+  bool ok = false;
+  std::string pos;
+  std::string txn_id;
+  std::size_t lists_updated = 0;
+  std::size_t ops_applied = 0;
+  std::size_t rooms_updated = 0;
+  std::size_t events_added = 0;
+  std::string error;
+};
+
+class multi_list_sliding_sync_controller {
+ public:
+  multi_list_sliding_sync_controller() { reset_default_lists(); }
+
+  void reset_default_lists() {
+    lists_.clear();
+    views_.clear();
+    add_list({"invites", {{0, 9}}, {"by_recency"}, std::nullopt, true, std::nullopt, 5});
+    add_list({"dms", {{0, 19}}, {"by_highlight_count", "by_recency"}, true, false, std::nullopt, 15});
+    add_list({"all_rooms",
+              {{0, 29}},
+              {"by_highlight_count", "by_notification_count", "by_recency"},
+              std::nullopt,
+              false,
+              std::nullopt,
+              20});
+  }
+
+  void add_list(sliding_list_spec spec) {
+    if (spec.name.empty())
+      return;
+    const std::string key = spec.name;
+    lists_.insert_or_assign(key, std::move(spec));
+    if (!views_.contains(key))
+      views_.insert_or_assign(key, sliding_list_view{key, 0, 0, {}});
+  }
+
+  bool set_list_ranges(std::string_view list_name,
+                       std::vector<std::pair<std::size_t, std::size_t>> ranges) {
+    const auto it = lists_.find(list_name);
+    if (it == lists_.end())
+      return false;
+    it->second.ranges = std::move(ranges);
+    return true;
+  }
+
+  void set_mode(sync_transport_mode m) noexcept { mode_ = m; }
+  [[nodiscard]] sync_transport_mode mode() const noexcept { return mode_; }
+  [[nodiscard]] const std::string &pos() const noexcept { return pos_; }
+  [[nodiscard]] const std::string &conn_id() const noexcept { return conn_id_; }
+  [[nodiscard]] std::size_t list_count() const noexcept { return lists_.size(); }
+  [[nodiscard]] std::size_t fallback_count() const noexcept { return fallback_count_; }
+  [[nodiscard]] std::size_t pos_reset_count() const noexcept { return pos_reset_count_; }
+  [[nodiscard]] const std::string &last_fallback_reason() const noexcept {
+    return last_fallback_reason_;
+  }
+
+  [[nodiscard]] const sliding_list_view *view_of(std::string_view name) const noexcept {
+    const auto it = views_.find(name);
+    return it == views_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] net::http_request build_request(std::string_view homeserver_base,
+                                                std::string_view access_token,
+                                                std::span<const std::string> room_subs = {},
+                                                std::int32_t timeout_ms = 20000) {
+    std::string base(homeserver_base);
+    while (!base.empty() && base.back() == '/')
+      base.pop_back();
+    std::string url = base + "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+    std::string sep = "?";
+    if (!pos_.empty()) {
+      url += sep + "pos=" + net::url_encode(pos_);
+      sep = "&";
+    }
+    if (timeout_ms > 0)
+      url += sep + "timeout=" + std::to_string(timeout_ms);
+
+    last_txn_id_ = "ss-" + std::to_string(++txn_seq_);
+    json::object body;
+    body.insert_or_assign("conn_id", json::value(conn_id_));
+    body.insert_or_assign("txn_id", json::value(last_txn_id_));
+
+    json::object lists_obj;
+    for (const auto &[lname, spec] : lists_) {
+      json::object lo;
+      json::array rngs;
+      for (const auto &[a, b] : spec.ranges) {
+        json::array pair;
+        pair.emplace_back(static_cast<std::int64_t>(a));
+        pair.emplace_back(static_cast<std::int64_t>(b));
+        rngs.emplace_back(std::move(pair));
+      }
+      lo.insert_or_assign("ranges", json::value(std::move(rngs)));
+      json::array sorts;
+      for (const auto &s : spec.sort)
+        sorts.emplace_back(s);
+      lo.insert_or_assign("sort", json::value(std::move(sorts)));
+      lo.insert_or_assign("timeline_limit", json::value(static_cast<std::int64_t>(spec.timeline_limit)));
+      json::object filters;
+      if (spec.is_dm.has_value())
+        filters.insert_or_assign("is_dm", json::value(*spec.is_dm));
+      if (spec.is_invite.has_value())
+        filters.insert_or_assign("is_invite", json::value(*spec.is_invite));
+      if (spec.is_encrypted.has_value())
+        filters.insert_or_assign("is_encrypted", json::value(*spec.is_encrypted));
+      if (!filters.empty())
+        lo.insert_or_assign("filters", json::value(std::move(filters)));
+      lists_obj.insert_or_assign(lname, json::value(std::move(lo)));
+    }
+    body.insert_or_assign("lists", json::value(std::move(lists_obj)));
+
+    if (!room_subs.empty()) {
+      json::object subs;
+      for (const auto &rid : room_subs) {
+        json::object s;
+        s.insert_or_assign("timeline_limit", json::value(static_cast<std::int64_t>(25)));
+        subs.insert_or_assign(rid, json::value(std::move(s)));
+      }
+      body.insert_or_assign("room_subscriptions", json::value(std::move(subs)));
+    }
+
+    json::object exts;
+    for (const char *ename : {"e2ee", "to_device", "account_data", "receipts", "typing"}) {
+      json::object eobj;
+      eobj.insert_or_assign("enabled", json::value(true));
+      exts.insert_or_assign(ename, json::value(std::move(eobj)));
+    }
+    body.insert_or_assign("extensions", json::value(std::move(exts)));
+
+    net::http_request req;
+    req.method = "POST";
+    req.url = std::move(url);
+    req.headers["Authorization"] = "Bearer " + std::string(access_token);
+    req.headers["Content-Type"] = "application/json";
+    req.body = json::dump_canonical(json::value(std::move(body)));
+    return req;
+  }
+
+  // Handle MSC4186 HTTP error codes: reset cursor on M_UNKNOWN_POS; auto-fallback to /v3/sync on 404/M_UNRECOGNIZED.
+  enum class error_action : std::uint8_t {
+    retry_same_pos = 0,
+    reset_pos_retry_sliding = 1,
+    fallback_to_classic_v3 = 2,
+  };
+
+  [[nodiscard]] error_action on_http_error(int http_status, std::string_view matrix_errcode) {
+    if (matrix_errcode == "M_UNKNOWN_POS" ||
+        (http_status == 400 && matrix_errcode.find("UNKNOWN_POS") != std::string_view::npos)) {
+      pos_.clear();
+      ++pos_reset_count_;
+      return error_action::reset_pos_retry_sliding;
+    }
+    if (http_status == 404 || http_status == 405 || http_status == 501 ||
+        matrix_errcode == "M_UNRECOGNIZED") {
+      mode_ = sync_transport_mode::classic_v3;
+      ++fallback_count_;
+      last_fallback_reason_ =
+          "HTTP " + std::to_string(http_status) +
+          (matrix_errcode.empty() ? std::string{} : (" (" + std::string(matrix_errcode) + ")"));
+      return error_action::fallback_to_classic_v3;
+    }
+    return error_action::retry_same_pos;
+  }
+
+  [[nodiscard]] multi_list_sync_outcome ingest_multi_list(core::chat_store &store,
+                                                          const core::account_id &account,
+                                                          std::string_view self_user_id,
+                                                          std::string_view raw_json) {
+    multi_list_sync_outcome out;
+    auto doc = json::parse(raw_json);
+    if (!doc || !doc->is_object()) {
+      out.error = "invalid MSC4186 multi-list JSON";
+      return out;
+    }
+    out.pos = std::string(doc->string_at("pos", ""));
+    out.txn_id = std::string(doc->string_at("txn_id", ""));
+    if (!out.pos.empty())
+      pos_ = out.pos;
+
+    // 1. Apply differential ops independently for EVERY named list in `lists`.
+    if (const auto *lists = doc->find("lists"); lists && lists->is_object()) {
+      for (const auto &[lname, lval] : *lists->as_object()) {
+        if (!lval.is_object())
+          continue;
+        auto &view = views_[lname];
+        view.name = lname;
+        view.total_count = static_cast<std::size_t>(std::max<std::int64_t>(
+            0, lval.int_at("count", static_cast<std::int64_t>(view.total_count))));
+        if (const auto *ops = lval.find("ops"); ops && ops->is_array()) {
+          for (const auto &op : *ops->as_array()) {
+            if (!op.is_object())
+              continue;
+            const std::string_view kind = op.string_at("op", "");
+            if (kind == "SYNC") {
+              if (const auto *rng = op.find("range");
+                  rng && rng->is_array() && rng->as_array()->size() >= 2) {
+                const std::size_t lo = static_cast<std::size_t>(
+                    std::max<std::int64_t>(0, (*rng->as_array())[0].as_int(0)));
+                if (const auto *rids = op.find("room_ids"); rids && rids->is_array()) {
+                  const std::size_t need = lo + rids->as_array()->size();
+                  if (view.ordered_rooms.size() < need)
+                    view.ordered_rooms.resize(need);
+                  for (std::size_t i = 0; i < rids->as_array()->size(); ++i) {
+                    if ((*rids->as_array())[i].is_string())
+                      view.ordered_rooms[lo + i] = std::string((*rids->as_array())[i].as_string());
+                  }
+                  ++view.ops_applied;
+                  ++out.ops_applied;
+                }
+              }
+            } else if (kind == "INSERT") {
+              const std::size_t idx =
+                  static_cast<std::size_t>(std::max<std::int64_t>(0, op.int_at("index", 0)));
+              const std::string rid(op.string_at("room_id", ""));
+              if (!rid.empty()) {
+                if (idx >= view.ordered_rooms.size())
+                  view.ordered_rooms.push_back(rid);
+                else
+                  view.ordered_rooms.insert(
+                      view.ordered_rooms.begin() + static_cast<std::ptrdiff_t>(idx), rid);
+                ++view.ops_applied;
+                ++out.ops_applied;
+              }
+            } else if (kind == "DELETE") {
+              const std::size_t idx =
+                  static_cast<std::size_t>(std::max<std::int64_t>(0, op.int_at("index", 0)));
+              if (idx < view.ordered_rooms.size()) {
+                view.ordered_rooms.erase(view.ordered_rooms.begin() +
+                                         static_cast<std::ptrdiff_t>(idx));
+                ++view.ops_applied;
+                ++out.ops_applied;
+              }
+            } else if (kind == "INVALIDATE") {
+              if (const auto *rng = op.find("range");
+                  rng && rng->is_array() && rng->as_array()->size() >= 2) {
+                const std::size_t lo = static_cast<std::size_t>(
+                    std::max<std::int64_t>(0, (*rng->as_array())[0].as_int(0)));
+                const std::size_t hi = static_cast<std::size_t>(
+                    std::max<std::int64_t>(0, (*rng->as_array())[1].as_int(0)));
+                for (std::size_t i = lo; i <= hi && i < view.ordered_rooms.size(); ++i)
+                  view.ordered_rooms[i].clear();
+                ++view.ops_applied;
+                ++out.ops_applied;
+              }
+            }
+          }
+        }
+        ++out.lists_updated;
+      }
+    }
+
+    // 2. Upsert room metadata & timeline deltas into chat_store.
+    if (const auto *rooms = doc->find("rooms"); rooms && rooms->is_object()) {
+      for (const auto &[rid, robj] : *rooms->as_object()) {
+        if (!robj.is_object())
+          continue;
+        auto *rs = store.find_room(rid);
+        if (!rs) {
+          core::room_summary fresh;
+          fresh.id = core::room_id{rid};
+          fresh.account = account;
+          fresh.protocol = core::protocol_kind::matrix;
+          fresh.name = std::string(robj.string_at("name", rid));
+          store.rooms.push_back(std::move(fresh));
+          rs = store.find_room(rid);
+        }
+        if (const auto n = robj.string_at("name", ""); !n.empty())
+          rs->name = std::string(n);
+        if (robj.find("notification_count") != nullptr)
+          rs->unread_count = static_cast<std::uint32_t>(
+              std::max<std::int64_t>(0, robj.int_at("notification_count", 0)));
+        if (robj.find("highlight_count") != nullptr)
+          rs->highlight_count = static_cast<std::uint32_t>(
+              std::max<std::int64_t>(0, robj.int_at("highlight_count", 0)));
+        if (const auto *tl = robj.find("timeline"); tl && tl->is_array()) {
+          for (const auto &evj : *tl->as_array()) {
+            if (!evj.is_object() || evj.string_at("type", "") != "m.room.message")
+              continue;
+            const auto *content = evj.find("content");
+            if (!content || !content->is_object())
+              continue;
+            core::timeline_event ev;
+            ev.id = core::event_id{std::string(evj.string_at("event_id", ""))};
+            ev.room = core::room_id{rid};
+            ev.sender = core::user_id{std::string(evj.string_at("sender", ""))};
+            ev.sender_display_name = ev.sender.value;
+            ev.body = std::string(content->string_at("body", ""));
+            ev.origin_server_ts = evj.int_at("origin_server_ts", 0);
+            ev.outgoing = (ev.sender.value == self_user_id);
+            ev.delivery = core::delivery_state::synced;
+            if (!ev.id.value.empty()) {
+              store.append_event(std::move(ev));
+              ++out.events_added;
+            }
+          }
+        }
+        ++out.rooms_updated;
+      }
+    }
+
+    out.ok = true;
+    return out;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("mode", json::value(std::string(sync_transport_mode_name(mode_))));
+    root.insert_or_assign("conn_id", json::value(conn_id_));
+    root.insert_or_assign("pos", json::value(pos_));
+    root.insert_or_assign("last_txn_id", json::value(last_txn_id_));
+    root.insert_or_assign("list_count", json::value(static_cast<std::int64_t>(lists_.size())));
+    root.insert_or_assign("fallbacks", json::value(static_cast<std::int64_t>(fallback_count_)));
+    root.insert_or_assign("pos_resets", json::value(static_cast<std::int64_t>(pos_reset_count_)));
+    root.insert_or_assign("last_fallback_reason", json::value(last_fallback_reason_));
+    json::array larr;
+    for (const auto &[name, v] : views_) {
+      json::object o;
+      o.insert_or_assign("name", json::value(name));
+      o.insert_or_assign("total", json::value(static_cast<std::int64_t>(v.total_count)));
+      o.insert_or_assign("loaded", json::value(static_cast<std::int64_t>(v.ordered_rooms.size())));
+      o.insert_or_assign("ops", json::value(static_cast<std::int64_t>(v.ops_applied)));
+      larr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("lists", json::value(std::move(larr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  sync_transport_mode mode_ = sync_transport_mode::sliding_msc4186;
+  std::string conn_id_ = "pchat-v2";
+  std::string pos_;
+  std::string last_txn_id_;
+  std::uint64_t txn_seq_ = 0;
+  std::size_t fallback_count_ = 0;
+  std::size_t pos_reset_count_ = 0;
+  std::string last_fallback_reason_;
+  std::map<std::string, sliding_list_spec, std::less<>> lists_;
+  std::map<std::string, sliding_list_view, std::less<>> views_;
+};
+
 }  // namespace pchat::proto::matrix

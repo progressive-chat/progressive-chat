@@ -4780,6 +4780,12 @@ struct runtime_state {
   // Milestone 118: Named VT100/ANSI Terminal Multiplexer across Local/SSH/code-server/AgyRemote.
   agent::remote::terminal_mux term_mux{};
 
+  // Milestone 123: Pure C++26 XEP-0384 OMEMO 2 Double Ratchet + XEP-0420 SCE + BTBV Trust Store.
+  proto::xmpp::omemo2_manager omemo2{};
+
+  // Milestone 124: Matrix MSC4186 Multi-List Sliding Sync Engine + Auto-Fallback Controller.
+  proto::matrix::multi_list_sliding_sync_controller sliding_ctrl{};
+
   // Milestone 120: 12-Pillar Release Readiness Gate & Markdown Release Report Exporter.
   struct release_gate_pillar {
     std::string name;
@@ -6530,6 +6536,21 @@ struct runtime_state {
     root.insert_or_assign("term_mux_active", core::json::value(term_mux.active_name()));
     root.insert_or_assign("term_mux_commands",
                           core::json::value(static_cast<std::int64_t>(term_mux.total_commands_executed())));
+    root.insert_or_assign("omemo2_sessions",
+                          core::json::value(static_cast<std::int64_t>(omemo2.session_count())));
+    root.insert_or_assign("omemo2_trusted_devices",
+                          core::json::value(static_cast<std::int64_t>(omemo2.trust().trusted_count())));
+    root.insert_or_assign("omemo2_sce_verified",
+                          core::json::value(static_cast<std::int64_t>(omemo2.sce_verified_count())));
+    root.insert_or_assign(
+        "sliding_sync_mode",
+        core::json::value(std::string(proto::matrix::sync_transport_mode_name(sliding_ctrl.mode()))));
+    root.insert_or_assign("sliding_sync_lists",
+                          core::json::value(static_cast<std::int64_t>(sliding_ctrl.list_count())));
+    root.insert_or_assign("sliding_sync_fallbacks",
+                          core::json::value(static_cast<std::int64_t>(sliding_ctrl.fallback_count())));
+    root.insert_or_assign("sliding_sync_pos_resets",
+                          core::json::value(static_cast<std::int64_t>(sliding_ctrl.pos_reset_count())));
     root.insert_or_assign("release_gate_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_passed)));
     root.insert_or_assign("release_gate_total", core::json::value(static_cast<std::int64_t>(12)));
@@ -12477,6 +12498,50 @@ struct command_reply {
 
   if (cmd == "xmpp") {
     const std::string sub = args.empty() ? "demo" : args[0];
+    if (sub == "omemo") {
+      const std::string op = args.size() >= 2 ? args[1] : "status";
+      if (op == "init") {
+        const std::string jid = args.size() >= 3 ? args[2] : std::string("anton@progressive.chat");
+        rt.omemo2.ensure_initialized(jid, 1337);
+        return {true, "OMEMO 2 (XEP-0384/0420) identity ready for " + rt.omemo2.identity().bare_jid +
+                          " (dev=" + std::to_string(rt.omemo2.identity().device_id) +
+                          ", fp=" + rt.omemo2.identity().fingerprint_hex().substr(0, 16) + "...)"};
+      }
+      if (op == "fingerprint") {
+        rt.omemo2.ensure_initialized();
+        return {true, "OMEMO 2 Fingerprint [" + rt.omemo2.identity().bare_jid + "#" +
+                          std::to_string(rt.omemo2.identity().device_id) + "]: " +
+                          rt.omemo2.identity().fingerprint_hex()};
+      }
+      if (op == "encrypt") {
+        std::string plain;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+          if (i > 2)
+            plain.push_back(' ');
+          plain += args[i];
+        }
+        if (plain.empty())
+          plain = "OMEMO 2 XEP-0420 SCE payload";
+        std::string stanza;
+        const bool ok = rt.omemo2.run_sce_roundtrip(plain, &stanza);
+        return {true, std::string("OMEMO 2 Double Ratchet + SCE round-trip: ") +
+                          (ok ? "VERIFIED" : "FAILED") + " (" + std::to_string(stanza.size()) +
+                          "B XML, sessions=" + std::to_string(rt.omemo2.session_count()) + ")"};
+      }
+      if ((op == "trust" || op == "untrust") && args.size() >= 4) {
+        std::uint32_t dev_id = 0;
+        (void)std::from_chars(args[3].data(), args[3].data() + args[3].size(), dev_id);
+        const auto lvl = (op == "trust") ? proto::xmpp::omemo2_trust_level::verified
+                                         : proto::xmpp::omemo2_trust_level::untrusted;
+        if (!rt.omemo2.trust().set_trust(args[2], dev_id, lvl)) {
+          (void)rt.omemo2.trust().observe_device(args[2], dev_id, "manual-" + args[3]);
+          (void)rt.omemo2.trust().set_trust(args[2], dev_id, lvl);
+        }
+        return {true, "OMEMO 2 trust [" + args[2] + "#" + std::to_string(dev_id) + "] -> " +
+                          std::string(proto::xmpp::omemo2_trust_name(lvl))};
+      }
+      return {true, "OMEMO 2 (M123): " + rt.omemo2.serialize_json()};
+    }
     if (sub == "disconnect") {
       worker.enqueue(cmd_xmpp_disconnect{room});
       return {true, "Closing live XMPP session..."};
@@ -14851,6 +14916,51 @@ struct command_reply {
                       " | bytes=" + std::to_string(st.bytes_on_disk) +
                       " | trigrams=" + std::to_string(st.trigram_terms) +
                       " | integrity=" + std::string(st.verified_ok ? "CLEAN" : "CORRUPT")};
+  }
+
+  if (cmd == "sync-mode") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "sliding" || sub == "msc4186") {
+      rt.sliding_ctrl.set_mode(proto::matrix::sync_transport_mode::sliding_msc4186);
+      rt.prefer_sliding_sync = true;
+      return {true, "Matrix sync mode -> sliding_msc4186 (lists=" +
+                        std::to_string(rt.sliding_ctrl.list_count()) + ")"};
+    }
+    if (sub == "classic" || sub == "v3") {
+      rt.sliding_ctrl.set_mode(proto::matrix::sync_transport_mode::classic_v3);
+      rt.prefer_sliding_sync = false;
+      return {true, "Matrix sync mode -> classic_v3 (/v3/sync)"};
+    }
+    if (sub == "lists") {
+      return {true, "MSC4186 Sliding Sync Lists (M124): " + rt.sliding_ctrl.serialize_json()};
+    }
+    if (sub == "fallback") {
+      const auto act = rt.sliding_ctrl.on_http_error(404, "M_UNRECOGNIZED");
+      if (act == proto::matrix::multi_list_sliding_sync_controller::error_action::fallback_to_classic_v3)
+        rt.prefer_sliding_sync = false;
+      return {true, "MSC4186 fallback triggered -> mode=" +
+                        std::string(proto::matrix::sync_transport_mode_name(rt.sliding_ctrl.mode())) +
+                        " (fallbacks=" + std::to_string(rt.sliding_ctrl.fallback_count()) +
+                        ", reason=" + rt.sliding_ctrl.last_fallback_reason() + ")"};
+    }
+    if (sub == "test") {
+      const std::string sample =
+          R"({"pos":"p124","txn_id":"ss-1","lists":{"invites":{"count":1,"ops":[{"op":"SYNC","range":[0,0],"room_ids":["!inv:ex"]}]},"dms":{"count":1,"ops":[{"op":"SYNC","range":[0,0],"room_ids":["!dm:ex"]}]},"all_rooms":{"count":2,"ops":[{"op":"SYNC","range":[0,1],"room_ids":["!dm:ex","!hq:ex"]}]}},"rooms":{"!hq:ex":{"name":"HQ Sliding","notification_count":2,"highlight_count":1,"timeline":[{"event_id":"$ss124","type":"m.room.message","sender":"@alice:ex","origin_server_ts":1700000,"content":{"body":"MSC4186 multi-list live"}}]}}})";
+      const auto res =
+          rt.sliding_ctrl.ingest_multi_list(chat, core::account_id{"matrix"}, "@me:ex", sample);
+      return {true, "MSC4186 Multi-List Sync Test (M124): " +
+                        std::string(res.ok ? "VERIFIED" : "FAILED") + " | pos=" + res.pos +
+                        " | lists=" + std::to_string(res.lists_updated) +
+                        " | ops=" + std::to_string(res.ops_applied) +
+                        " | rooms=" + std::to_string(res.rooms_updated) +
+                        " | events=" + std::to_string(res.events_added)};
+    }
+    return {true, "Matrix Sync Mode (M124): mode=" +
+                      std::string(proto::matrix::sync_transport_mode_name(rt.sliding_ctrl.mode())) +
+                      " | lists=" + std::to_string(rt.sliding_ctrl.list_count()) +
+                      " | pos=" + (rt.sliding_ctrl.pos().empty() ? "initial" : rt.sliding_ctrl.pos()) +
+                      " | fallbacks=" + std::to_string(rt.sliding_ctrl.fallback_count()) +
+                      " | pos_resets=" + std::to_string(rt.sliding_ctrl.pos_reset_count())};
   }
 
   if (cmd == "release-gate") {
