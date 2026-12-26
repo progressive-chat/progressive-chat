@@ -63,9 +63,21 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M168`, 92 CTest Suites, 103.8K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M180`, 98 CTest Suites, 108K+ LOC)
 
-Continuous pure C++26 delivery has reached **103,800+ lines of pure C++26** across **168 incremental milestones** and **92 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **108,000+ lines of pure C++26** across **180 incremental milestones** and **98 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M179–M180**: **Unified Multi-Protocol Parity Audit v2 (143 Specs: 90 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs) & 32-Pillar Release Readiness Gate v6** (`/release-gate v6 [json]`, sandboxed `/release-report v6 <path.md>`, preserving v1..v5 gates 100% intact, `/doctor`, Native 6-Tab Inspector & C ABI `pchat_ios_release_gate_v6_json`, 98th CTest).
+
+- **M177–M178**: **Progressive Browser EasyList/uBlock Ad & Tracker Filter Engine (`||domain^`, `@@` exceptions, `$third-party`/`$script`/`$tracker`, `##.cosmetic`) + HTML Table/Code Reader Extractor** + **5-Band Parametric Biquad Audio Equalizer DSP (`biquad_filter`, `five_band_eq` with `flat`/`voice_clarity`/`bass_boost`/`radio_warm`/`podcast` presets)** (`/adblock`, `/eq`, C ABI `pchat_ios_ecosystem_v2_json`, 97th CTest).
+
+- **M175–M176**: **Agentic Memory Knowledge Graph (`memory_knowledge_graph`: entity-relation triples, contradiction detection, 2-hop traversal, 64-D L2-normalized dense embeddings & Hybrid Dense+Lexical Reciprocal Rank Fusion)** + **Deterministic Agent Tool Replay Sandbox (`tool_replay_sandbox` with FNV-1a strict drift detection & JSON cassettes)** (`/memgraph`, `/replay`, C ABI `pchat_ios_memgraph_replay_json`, 96th CTest).
+
+- **M173–M174**: **Offline-First CRDT Multi-Device State Sync (`hlc_clock`, `crdt_lww_map`, `crdt_or_set` add-wins proven commutative/associative/idempotent)** + **Zero-Knowledge NIST SP 800-38D AES-256-GCM Sealed CRDT Snapshots** (`/crdt`, C ABI `pchat_ios_crdt_sync_json`, 95th CTest).
+
+- **M171–M172**: **Matrix Room v12 (Hydra) State Resolution v2.1 Auth-Chain DAG Engine (`resolve_state_v21`, Kahn reverse-topo power sort, creator immunity, mainline sort) + 5 Additional Matrix MSCs (`MSC3391`, `MSC3970`, `MSC3874`, `MSC4121`, `MSC4155` -> 90 Matrix MSCs)** + **Bi-Directional Multi-Protocol Room Bridge Engine v2 (Matrix<->IRCv3<->XMPP puppet identity mapper + SHA-256 echo/loop-prevention ring)** (`/stateres`, `/bridge-v2`, C ABI `pchat_ios_bridge_stateres_json`, 94th CTest).
+
+- **M169–M170**: **Pure C++26 Post-Quantum Hash-Based Signatures (`WOTS+` w=16 len=35 + `XMSS-SHAKE-128` Merkle tree signatures built on FIPS 202 `SHAKE256`, stateful OTS leaf exhaustion guard, bit-exact vector verification) + Hybrid Ed25519+XMSS Cross-Signing & Device Attestation** (`/e2ee pq-sign|pq-verify|pq-status`, C ABI `pchat_ios_pq_sig_json`, 93rd CTest).
 
 - **M167–M168**: **Voyage Accessibility Semantic Tree (`a11y_node` VoiceOver/TalkBack/AT-SPI) + Modal Keymap Engine (`default`/`vim`/`emacs` chords & conflict detector)** + **28-Pillar Release Readiness Gate v5** (`/keymap`, `/a11y`, `/release-gate v5 [json]`, `/release-report v5 <path.md>`, Native 6-Tab Inspector & C ABI `pchat_ios_a11y_keymap_json` + `pchat_ios_release_gate_v5_json`, 92nd CTest).
 
