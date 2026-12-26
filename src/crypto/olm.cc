@@ -779,4 +779,373 @@ class megolm_inbound_session {
   key32 signing_pub_{};
 };
 
+// ============================================================================
+// M181: Pure C++26 Post-Quantum Hybrid Double Ratchet (PQXDH + Periodic
+//       FIPS 203 ML-KEM-768 KEM Ratchet + X25519 DH Ratchet + HKDF-SHA-256
+//       Symmetric Chain + NIST SP 800-38D AES-256-GCM AEAD + Skipped-Key
+//       Out-of-Order Recovery & Replay Rejection -- 0% Rust!)
+// ============================================================================
+
+struct pq_dr_header {
+  std::uint32_t pq_epoch = 1;
+  key32 dh_pub{};
+  std::uint32_t prev_n = 0;
+  std::uint32_t msg_n = 0;
+  bool has_pq_kem = false;
+  std::array<std::uint8_t, kMlkem768CtBytes> mlkem_ct{};
+};
+
+struct pq_dr_message {
+  pq_dr_header header{};
+  byte_vec ciphertext_and_tag{};
+};
+
+struct pq_dr_init_bundle {
+  std::array<std::uint8_t, kMlkem768CtBytes> init_mlkem_ct{};
+  key32 init_x25519_ct{};
+};
+
+namespace pqdr_detail {
+
+[[nodiscard]] inline std::pair<key32, key32> kdf_rk(std::span<const std::uint8_t, 32> root_key,
+                                                    std::span<const std::uint8_t, 32> dh_or_pq,
+                                                    std::string_view info_tag) {
+  const auto info = std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t *>(info_tag.data()), info_tag.size());
+  auto out = hkdf_sha256(root_key, dh_or_pq, info, 64u);
+  key32 next_rk{};
+  key32 next_ck{};
+  std::copy_n(out.begin(), 32u, next_rk.begin());
+  std::copy_n(out.begin() + 32, 32u, next_ck.begin());
+  secure_zero(out);
+  return {next_rk, next_ck};
+}
+
+[[nodiscard]] inline std::pair<key32, key32> kdf_ck(std::span<const std::uint8_t, 32> chain_key) {
+  static constexpr std::array<std::uint8_t, 1> kMsgTag = {0x01u};
+  static constexpr std::array<std::uint8_t, 1> kNextTag = {0x02u};
+  const key32 msg_key = hmac_sha256(chain_key, kMsgTag);
+  const key32 next_ck = hmac_sha256(chain_key, kNextTag);
+  return {next_ck, msg_key};
+}
+
+[[nodiscard]] inline byte_vec encode_header_aad(const pq_dr_header &h) {
+  byte_vec aad;
+  aad.reserve(80u);
+  static constexpr std::string_view kPrefix = "PCHAT_PQDR_V1";
+  for (char c : kPrefix)
+    aad.push_back(static_cast<std::uint8_t>(c));
+  auto push_u32 = [&](std::uint32_t v) {
+    aad.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+    aad.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    aad.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    aad.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+  };
+  push_u32(h.pq_epoch);
+  aad.insert(aad.end(), h.dh_pub.begin(), h.dh_pub.end());
+  push_u32(h.prev_n);
+  push_u32(h.msg_n);
+  aad.push_back(h.has_pq_kem ? 1u : 0u);
+  if (h.has_pq_kem) {
+    const auto ct_hash = sha3_256(h.mlkem_ct);
+    aad.insert(aad.end(), ct_hash.begin(), ct_hash.end());
+  }
+  return aad;
+}
+
+[[nodiscard]] inline std::pair<key32, std::array<std::uint8_t, 12>> derive_aead_key_iv(
+    std::span<const std::uint8_t, 32> msg_key) {
+  static constexpr std::string_view kInfo = "PCHAT_PQDR_AEAD_V1";
+  const auto info = std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t *>(kInfo.data()), kInfo.size());
+  std::array<std::uint8_t, 32> zero_salt{};
+  auto mat = hkdf_sha256(zero_salt, msg_key, info, 44u);
+  key32 aes_key{};
+  std::array<std::uint8_t, 12> iv{};
+  std::copy_n(mat.begin(), 32u, aes_key.begin());
+  std::copy_n(mat.begin() + 32, 12u, iv.begin());
+  secure_zero(mat);
+  return {aes_key, iv};
+}
+
+}  // namespace pqdr_detail
+
+class pq_double_ratchet_session {
+ public:
+  static constexpr std::size_t kMaxSkip = 64u;
+
+  pq_double_ratchet_session() = default;
+  pq_double_ratchet_session(const pq_double_ratchet_session &) = default;
+  pq_double_ratchet_session &operator=(const pq_double_ratchet_session &) = default;
+  pq_double_ratchet_session(pq_double_ratchet_session &&) noexcept = default;
+  pq_double_ratchet_session &operator=(pq_double_ratchet_session &&) noexcept = default;
+
+  ~pq_double_ratchet_session() noexcept {
+    secure_zero(root_key_);
+    secure_zero(send_chain_key_);
+    secure_zero(recv_chain_key_);
+    secure_zero(dh_self_.secret);
+    for (auto &[_, k] : skipped_keys_)
+      secure_zero(k);
+  }
+
+  // Initiator (Alice) creates a PQ Double Ratchet session to Responder's (Bob's) hybrid pubkey.
+  [[nodiscard]] static std::optional<std::pair<pq_double_ratchet_session, pq_dr_init_bundle>>
+  create_initiator(std::span<const std::uint8_t, kMlkem768EkBytes> peer_mlkem_ek,
+                   std::span<const std::uint8_t, 32> peer_x25519_pk,
+                   std::span<const std::uint8_t, 32> seed) {
+    const auto exp = shake256(seed, 64u);
+    key32 eph_seed{};
+    key32 dh_sk{};
+    std::copy_n(exp.begin(), 32u, eph_seed.begin());
+    std::copy_n(exp.begin() + 32, 32u, dh_sk.begin());
+
+    const auto enc = pq_hybrid_encaps(peer_mlkem_ek, peer_x25519_pk, eph_seed);
+    if (!enc)
+      return std::nullopt;
+
+    pq_double_ratchet_session sess;
+    sess.root_key_ = enc->shared_secret;
+    sess.dh_self_.secret = dh_sk;
+    sess.dh_self_.public_key = x25519_public_from_secret(sess.dh_self_.secret);
+    std::copy(peer_x25519_pk.begin(), peer_x25519_pk.end(), sess.dh_remote_.begin());
+    sess.has_dh_remote_ = true;
+    std::array<std::uint8_t, kMlkem768EkBytes> ek_copy{};
+    std::copy(peer_mlkem_ek.begin(), peer_mlkem_ek.end(), ek_copy.begin());
+    sess.peer_mlkem_ek_ = ek_copy;
+
+    const auto dh_ss = x25519_ecdh(sess.dh_self_.secret, sess.dh_remote_);
+    if (!dh_ss)
+      return std::nullopt;
+    auto [rk, ck] = pqdr_detail::kdf_rk(sess.root_key_, *dh_ss, "PCHAT_PQDR_DH_V1");
+    sess.root_key_ = rk;
+    sess.send_chain_key_ = ck;
+    sess.send_chain_ready_ = true;
+    sess.pq_epoch_ = 1u;
+
+    pq_dr_init_bundle bundle;
+    bundle.init_mlkem_ct = enc->mlkem_ct;
+    bundle.init_x25519_ct = enc->x25519_ct;
+    return std::make_pair(std::move(sess), std::move(bundle));
+  }
+
+  // Responder (Bob) creates a matching PQ Double Ratchet session from Alice's init bundle.
+  [[nodiscard]] static std::optional<pq_double_ratchet_session> create_responder(
+      const pq_hybrid_keypair &self_hybrid_kp, const pq_dr_init_bundle &bundle) {
+    const auto ss = pq_hybrid_decaps(self_hybrid_kp, bundle.init_mlkem_ct, bundle.init_x25519_ct);
+    if (!ss)
+      return std::nullopt;
+    pq_double_ratchet_session sess;
+    sess.root_key_ = *ss;
+    sess.dh_self_ = self_hybrid_kp.x25519;
+    sess.mlkem_self_ = self_hybrid_kp.mlkem;
+    sess.send_chain_ready_ = false;
+    sess.recv_chain_ready_ = false;
+    sess.pq_epoch_ = 1u;
+    return sess;
+  }
+
+  void set_peer_mlkem_ek(std::span<const std::uint8_t, kMlkem768EkBytes> ek) {
+    std::array<std::uint8_t, kMlkem768EkBytes> copy{};
+    std::copy(ek.begin(), ek.end(), copy.begin());
+    peer_mlkem_ek_ = copy;
+  }
+
+  [[nodiscard]] std::optional<pq_dr_message> encrypt(
+      std::span<const std::uint8_t> plaintext,
+      std::optional<std::array<std::uint8_t, 32>> pq_rekey_seed = std::nullopt) {
+    if (!has_dh_remote_)
+      return std::nullopt;
+
+    bool did_dh = false;
+    if (!send_chain_ready_) {
+      prev_send_n_ = send_n_;
+      send_n_ = 0;
+      // Derive fresh X25519 ratchet keypair deterministically from root_key + ratchet counter.
+      byte_vec mat(root_key_.begin(), root_key_.end());
+      const std::uint64_t rc = ++dh_ratchet_counter_;
+      for (int i = 0; i < 8; ++i)
+        mat.push_back(static_cast<std::uint8_t>((rc >> (i * 8)) & 0xFFu));
+      if (pq_rekey_seed)
+        mat.insert(mat.end(), pq_rekey_seed->begin(), pq_rekey_seed->end());
+      const auto sk_bytes = shake256(mat, 32u);
+      std::copy_n(sk_bytes.begin(), 32u, dh_self_.secret.begin());
+      dh_self_.public_key = x25519_public_from_secret(dh_self_.secret);
+      const auto dh_ss = x25519_ecdh(dh_self_.secret, dh_remote_);
+      if (!dh_ss)
+        return std::nullopt;
+      auto [rk, ck] = pqdr_detail::kdf_rk(root_key_, *dh_ss, "PCHAT_PQDR_DH_V1");
+      root_key_ = rk;
+      send_chain_key_ = ck;
+      send_chain_ready_ = true;
+      did_dh = true;
+    }
+
+    pq_dr_message out;
+    if (pq_rekey_seed && peer_mlkem_ek_) {
+      const auto pq_enc = mlkem768_encaps_deterministic(*peer_mlkem_ek_, *pq_rekey_seed);
+      if (!pq_enc)
+        return std::nullopt;
+      if (!did_dh)
+        prev_send_n_ = send_n_;
+      send_n_ = 0;
+      ++pq_epoch_;
+      auto [rk, ck] = pqdr_detail::kdf_rk(root_key_, pq_enc->shared_secret, "PCHAT_PQDR_PQ_V1");
+      root_key_ = rk;
+      send_chain_key_ = ck;
+      out.header.has_pq_kem = true;
+      out.header.mlkem_ct = pq_enc->ciphertext;
+    }
+
+    auto [next_ck, msg_key] = pqdr_detail::kdf_ck(send_chain_key_);
+    send_chain_key_ = next_ck;
+
+    out.header.pq_epoch = pq_epoch_;
+    out.header.dh_pub = dh_self_.public_key;
+    out.header.prev_n = prev_send_n_;
+    out.header.msg_n = send_n_++;
+
+    const auto aad = pqdr_detail::encode_header_aad(out.header);
+    auto [aes_key, iv] = pqdr_detail::derive_aead_key_iv(msg_key);
+    out.ciphertext_and_tag = aes256_gcm_encrypt(aes_key, iv, aad, plaintext);
+    secure_zero(msg_key);
+    secure_zero(aes_key);
+    ++messages_encrypted_;
+    return out;
+  }
+
+  [[nodiscard]] std::optional<byte_vec> decrypt(const pq_dr_message &msg) {
+    const auto aad = pqdr_detail::encode_header_aad(msg.header);
+
+    // 1. Check skipped message keys cache first (out-of-order delivery).
+    const skip_key sk{msg.header.dh_pub, msg.header.pq_epoch, msg.header.msg_n};
+    if (const auto it = skipped_keys_.find(sk); it != skipped_keys_.end()) {
+      auto [aes_key, iv] = pqdr_detail::derive_aead_key_iv(it->second);
+      auto plain = aes256_gcm_decrypt(aes_key, iv, aad, msg.ciphertext_and_tag);
+      secure_zero(aes_key);
+      if (!plain)
+        return std::nullopt;
+      secure_zero(it->second);
+      skipped_keys_.erase(it);
+      ++messages_decrypted_;
+      ++out_of_order_recovered_;
+      return plain;
+    }
+
+    const bool need_dh = !recv_chain_ready_ || !has_dh_remote_ ||
+                         !constant_time_equal(msg.header.dh_pub, dh_remote_);
+    const bool need_pq = msg.header.has_pq_kem && (msg.header.pq_epoch > pq_epoch_);
+
+    // 2. Reject replay of already-consumed message index on current chain.
+    if (!need_dh && !need_pq && msg.header.msg_n < recv_n_)
+      return std::nullopt;
+
+    // 3. Perform DH and/or PQ ML-KEM-768 ratchet if sender advanced epoch.
+    if (need_dh || need_pq) {
+      if (recv_chain_ready_ && msg.header.prev_n > recv_n_) {
+        if (!skip_recv_keys(msg.header.prev_n))
+          return std::nullopt;
+      }
+      if (need_dh) {
+        const auto dh_ss = x25519_ecdh(dh_self_.secret, msg.header.dh_pub);
+        if (!dh_ss)
+          return std::nullopt;
+        auto [rk, ck] = pqdr_detail::kdf_rk(root_key_, *dh_ss, "PCHAT_PQDR_DH_V1");
+        root_key_ = rk;
+        recv_chain_key_ = ck;
+        dh_remote_ = msg.header.dh_pub;
+        has_dh_remote_ = true;
+        recv_n_ = 0;
+        recv_pq_epoch_ = msg.header.pq_epoch;
+        recv_chain_ready_ = true;
+        send_chain_ready_ = false;
+      }
+      if (need_pq) {
+        if (!mlkem_self_)
+          return std::nullopt;
+        const key32 pq_ss = mlkem768_decaps(mlkem_self_->dk, msg.header.mlkem_ct);
+        auto [rk, ck] = pqdr_detail::kdf_rk(root_key_, pq_ss, "PCHAT_PQDR_PQ_V1");
+        root_key_ = rk;
+        recv_chain_key_ = ck;
+        pq_epoch_ = msg.header.pq_epoch;
+        recv_pq_epoch_ = msg.header.pq_epoch;
+        recv_n_ = 0;
+        recv_chain_ready_ = true;
+        send_chain_ready_ = false;
+      }
+    }
+
+    // 4. Advance receiving chain to msg.header.msg_n, caching skipped keys (DoS bounded).
+    if (msg.header.msg_n > recv_n_) {
+      if (!skip_recv_keys(msg.header.msg_n))
+        return std::nullopt;
+    }
+
+    auto [next_ck, msg_key] = pqdr_detail::kdf_ck(recv_chain_key_);
+    auto [aes_key, iv] = pqdr_detail::derive_aead_key_iv(msg_key);
+    auto plain = aes256_gcm_decrypt(aes_key, iv, aad, msg.ciphertext_and_tag);
+    secure_zero(msg_key);
+    secure_zero(aes_key);
+    if (!plain)
+      return std::nullopt;
+
+    recv_chain_key_ = next_ck;
+    ++recv_n_;
+    ++messages_decrypted_;
+    return plain;
+  }
+
+  [[nodiscard]] std::uint32_t pq_epoch() const noexcept { return pq_epoch_; }
+  [[nodiscard]] std::uint64_t messages_encrypted() const noexcept { return messages_encrypted_; }
+  [[nodiscard]] std::uint64_t messages_decrypted() const noexcept { return messages_decrypted_; }
+  [[nodiscard]] std::uint64_t out_of_order_recovered() const noexcept {
+    return out_of_order_recovered_;
+  }
+  [[nodiscard]] std::size_t skipped_key_cache_size() const noexcept { return skipped_keys_.size(); }
+
+ private:
+  struct skip_key {
+    key32 dh_pub{};
+    std::uint32_t pq_epoch = 0;
+    std::uint32_t msg_n = 0;
+    auto operator<=>(const skip_key &) const = default;
+  };
+
+  [[nodiscard]] bool skip_recv_keys(std::uint32_t until_n) {
+    if (until_n < recv_n_)
+      return false;
+    const std::uint32_t gap = until_n - recv_n_;
+    if (gap > kMaxSkip || skipped_keys_.size() + gap > kMaxSkip * 2u)
+      return false;
+    while (recv_n_ < until_n) {
+      auto [next_ck, mk] = pqdr_detail::kdf_ck(recv_chain_key_);
+      recv_chain_key_ = next_ck;
+      skipped_keys_[{dh_remote_, recv_pq_epoch_, recv_n_}] = mk;
+      ++recv_n_;
+    }
+    return true;
+  }
+
+  key32 root_key_{};
+  key32 send_chain_key_{};
+  key32 recv_chain_key_{};
+  x25519_keypair dh_self_{};
+  key32 dh_remote_{};
+  bool has_dh_remote_ = false;
+  bool send_chain_ready_ = false;
+  bool recv_chain_ready_ = false;
+  std::optional<mlkem768_keypair> mlkem_self_{};
+  std::optional<std::array<std::uint8_t, kMlkem768EkBytes>> peer_mlkem_ek_{};
+  std::uint32_t pq_epoch_ = 1;
+  std::uint32_t recv_pq_epoch_ = 1;
+  std::uint32_t send_n_ = 0;
+  std::uint32_t recv_n_ = 0;
+  std::uint32_t prev_send_n_ = 0;
+  std::uint64_t dh_ratchet_counter_ = 0;
+  std::uint64_t messages_encrypted_ = 0;
+  std::uint64_t messages_decrypted_ = 0;
+  std::uint64_t out_of_order_recovered_ = 0;
+  std::map<skip_key, key32> skipped_keys_;
+};
+
 }  // namespace pchat::crypto::olm

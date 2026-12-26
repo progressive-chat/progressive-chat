@@ -182,6 +182,7 @@ const char *pchat_ios_crdt_sync_json(void);
 const char *pchat_ios_memgraph_replay_json(void);
 const char *pchat_ios_ecosystem_v2_json(void);
 const char *pchat_ios_release_gate_v6_json(void);
+const char *pchat_ios_pq_ratchet_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
