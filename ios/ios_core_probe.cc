@@ -200,8 +200,10 @@ struct ios_engine {
   wm::rich_canvas::connect_wizard_model connect_wizard{};
   wm::rich_canvas::agent_run_stepper_model agent_stepper{};
   wm::rich_canvas::thread_drawer_model thread_drawer{};
+  wm::rich_canvas::room_settings_drawer_model room_settings{};
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
+  std::string room_settings_json_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string room_roster_json_cache;
@@ -3394,6 +3396,29 @@ const char *pchat_ios_sota_pipeline_json(void) {
   auto &e = eng();
   e.sota_pipeline_json_cache = e.rt.serialize_sota_pipeline_json();
   return e.sota_pipeline_json_cache.c_str();
+}
+
+const char *pchat_ios_room_settings_json(const char *room_id) {
+  auto &e = eng();
+  const std::string rid =
+      (room_id && *room_id)
+          ? std::string(room_id)
+          : (e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix"));
+  if (!e.room_settings.is_open()) {
+    const auto *rs = e.store.find_room(rid);
+    e.room_settings.open_for_room(rid, rs ? rs->name : rid,
+                                  rs ? rs->topic : std::string("Pure C++26 SOTA Room"), true, false);
+  }
+  e.room_settings_json_cache = e.room_settings.serialize_json();
+  return e.room_settings_json_cache.c_str();
+}
+
+const char *pchat_ios_room_settings_action(const char *action, const char *arg) {
+  auto &e = eng();
+  (void)e.room_settings.apply_action(action ? std::string_view(action) : std::string_view{},
+                                     arg ? std::string_view(arg) : std::string_view{});
+  e.room_settings_json_cache = e.room_settings.serialize_json();
+  return e.room_settings_json_cache.c_str();
 }
 
 }  // extern "C"

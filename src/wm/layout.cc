@@ -3851,4 +3851,121 @@ class room_live_status_model {
   std::map<std::string, std::set<std::string, std::less<>>, std::less<>> read_receipts_;
 };
 
+// ============================================================================
+// M254: Interactive Room Settings & E2EE Shield Drawer Model
+//       (Rich Topic MSC3765, Join Rules, History Visibility, MSC3414/MSC4362
+//        Encrypted State Toggle, Retention Days & Per-Room Device Trust Shield)
+// ============================================================================
+
+struct room_settings_device {
+  std::string user_id;
+  std::string device_id;
+  std::string shield = "unverified";  // verified | unverified | blacklisted
+};
+
+class room_settings_drawer_model {
+ public:
+  void open_for_room(std::string room_id, std::string name, std::string rich_topic,
+                     bool e2ee_enabled = true, bool encrypted_state = false) {
+    open_ = true;
+    room_id_ = std::move(room_id);
+    name_ = std::move(name);
+    rich_topic_ = std::move(rich_topic);
+    e2ee_enabled_ = e2ee_enabled;
+    encrypted_state_ = encrypted_state;
+  }
+
+  void add_device(room_settings_device dev) { devices_.push_back(std::move(dev)); }
+
+  bool apply_action(std::string_view action, std::string_view arg = {}) {
+    if (action == "close") {
+      open_ = false;
+      return true;
+    }
+    if (action == "toggle_enc_state") {
+      encrypted_state_ = !encrypted_state_;
+      return true;
+    }
+    if (action == "cycle_join_rule") {
+      if (join_rule_ == "invite") join_rule_ = "knock";
+      else if (join_rule_ == "knock") join_rule_ = "restricted";
+      else if (join_rule_ == "restricted") join_rule_ = "public";
+      else join_rule_ = "invite";
+      return true;
+    }
+    if (action == "cycle_history_vis") {
+      if (history_vis_ == "shared") history_vis_ = "invited";
+      else if (history_vis_ == "invited") history_vis_ = "joined";
+      else history_vis_ = "shared";
+      return true;
+    }
+    if (action == "set_topic") {
+      rich_topic_ = std::string(arg);
+      return true;
+    }
+    if (action == "set_retention_days") {
+      std::uint32_t d = 0;
+      const auto r = std::from_chars(arg.data(), arg.data() + arg.size(), d);
+      if (r.ec == std::errc{}) {
+        retention_days_ = std::min<std::uint32_t>(d, 3650u);
+        return true;
+      }
+      return false;
+    }
+    if (action == "verify_device" || action == "blacklist_device") {
+      for (auto &d : devices_) {
+        if (d.device_id == arg) {
+          d.shield = (action == "verify_device") ? "verified" : "blacklisted";
+          return true;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return open_; }
+  [[nodiscard]] bool encrypted_state() const noexcept { return encrypted_state_; }
+  [[nodiscard]] const std::string &join_rule() const noexcept { return join_rule_; }
+  [[nodiscard]] const std::string &history_vis() const noexcept { return history_vis_; }
+  [[nodiscard]] std::uint32_t retention_days() const noexcept { return retention_days_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    std::size_t ver = 0, unver = 0, blk = 0;
+    for (const auto &d : devices_) {
+      if (d.shield == "verified") ++ver;
+      else if (d.shield == "blacklisted") ++blk;
+      else ++unver;
+    }
+    core::json::object root;
+    root.insert_or_assign("open", core::json::value(open_));
+    root.insert_or_assign("room_id", core::json::value(room_id_));
+    root.insert_or_assign("name", core::json::value(name_));
+    root.insert_or_assign("rich_topic", core::json::value(rich_topic_));
+    root.insert_or_assign("e2ee_enabled", core::json::value(e2ee_enabled_));
+    root.insert_or_assign("msc3414_encrypted_state", core::json::value(encrypted_state_));
+    root.insert_or_assign("join_rule", core::json::value(join_rule_));
+    root.insert_or_assign("history_visibility", core::json::value(history_vis_));
+    root.insert_or_assign("retention_days",
+                          core::json::value(static_cast<std::int64_t>(retention_days_)));
+    root.insert_or_assign("verified_devices", core::json::value(static_cast<std::int64_t>(ver)));
+    root.insert_or_assign("unverified_devices",
+                          core::json::value(static_cast<std::int64_t>(unver)));
+    root.insert_or_assign("blacklisted_devices", core::json::value(static_cast<std::int64_t>(blk)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  bool open_ = false;
+  std::string room_id_;
+  std::string name_;
+  std::string rich_topic_;
+  bool e2ee_enabled_ = true;
+  bool encrypted_state_ = false;
+  std::string join_rule_ = "invite";
+  std::string history_vis_ = "shared";
+  std::uint32_t retention_days_ = 0u;
+  std::vector<room_settings_device> devices_;
+};
+
 }  // namespace pchat::wm::rich_canvas
