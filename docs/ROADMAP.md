@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M224`, 120 CTest Suites, 117.7K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M232`, 124 CTest Suites, 119.1K+ LOC)
 
-Continuous pure C++26 delivery has surpassed **117,700+ lines of pure C++26/ObjC** across **224 incremental milestones** and **120 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **119,100+ lines of pure C++26/ObjC** across **232 incremental milestones** and **124 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M231–M232**: **Live UI v8 Multi-Shell Parity across iOS/iPadOS 15+ (`ios/ios_app.m`), macOS 14+ (`macos/macos_app.m`) & Win32 (`win32/win32_app.cc`) — Connect Wizard (`Cmd/Ctrl+N`), Media Lightbox & Side-by-Side Diff (`Cmd/Ctrl+L`), Live Agentic Stepper HUD** + **60-Pillar Live UI v8 Release Readiness Gate v13** (`/release-gate v13 [json]`, `/release-report v13 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v13_json`, **124th CTest**).
+
+- **M229–M230**: **Visual Side-by-Side Diff Toggle & Dual-Column Rendering inside Skia `code_diff` Pane (`Split`/`Unified` toggle, aligned left/right line numbers & red/green highlights)** + **Clickable MSC4095 Encrypted OpenGraph Link Preview Cards inside `message_row_node` (`Open` button launching directly into compiled-in Progressive Browser, 123rd CTest)**.
+
+- **M227–M228**: **Live Agentic Run Stepper & Token/Cost/Latency Live HUD (`agent_run_stepper_model`: `Thinking` -> `Tool Call` -> `Shadow Diff` -> `Verifying` -> `Done`/`Cancelled` + Voyage Skia `agent_run_stepper_bar` with 1-click `IDE Diff` & `Stop` cancel trigger + C ABI `pchat_ios_agent_stepper_json`, `pchat_ios_agent_stepper_step`, 122nd CTest)**.
+
+- **M225–M226**: **Interactive Multi-Protocol & AI Connect Wizard (`connect_wizard_model` + Voyage Skia `connect_wizard_overlay` + `+ Connect` sidebar trigger: 5 tabs Matrix/IRCv3/XMPP/AI/Proxy, 15 curated presets including OIDC PKCE, MSC4108 QR, TLS+SASL, OMEMO 2, Anthropic/DeepSeek/Gemini & Tor/I2P, injection-safe custom command builder + C ABI `pchat_ios_connect_wizard_json`, `pchat_ios_connect_wizard_apply`, 121st CTest)**.
 
 - **M223–M224**: **Pure C++26 Side-by-Side Unified Diff Alignment Engine (`build_side_by_side_diff`: hunk header line-number parsing, paired `-`/`+` -> `modified` alignment rows & `pchat_ios_side_by_side_diff_json`)** + **56-Pillar Live UI v7 Release Readiness Gate v12** (`/release-gate v12 [json]`, `/release-report v12 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v12_json`, **120th CTest**).
 

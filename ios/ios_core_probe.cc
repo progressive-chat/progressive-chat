@@ -185,6 +185,7 @@ struct ios_engine {
   std::string release_gate_v10_json_cache;
   std::string release_gate_v11_json_cache;
   std::string release_gate_v12_json_cache;
+  std::string release_gate_v13_json_cache;
   std::string sbs_diff_json_cache;
   std::string connect_wizard_json_cache;
   std::string agent_stepper_json_cache;
@@ -2199,6 +2200,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_release_gate_v11_json() + "\n";
       out += std::string("Release Gate v12 (M224 Live UI v7, 120 CTests, 56-Pillar): ") +
              pchat_ios_release_gate_v12_json() + "\n";
+      out += std::string("Release Gate v13 (M232 Live UI v8, 124 CTests, 60-Pillar): ") +
+             pchat_ios_release_gate_v13_json() + "\n";
       out += std::string("PQ Hybrid E2EE (M159-M160, FIPS 203): ") +
              pchat_ios_pq_e2ee_json() + "\n";
       out += std::string("PQ Hybrid Signatures (M169-M170, Ed25519+XMSS-SHAKE-128): ") +
@@ -2896,6 +2899,12 @@ const char *pchat_ios_release_gate_v12_json(void) {
   auto &e = eng();
   e.release_gate_v12_json_cache = e.rt.serialize_release_gate_v12_json(e.store);
   return e.release_gate_v12_json_cache.c_str();
+}
+
+const char *pchat_ios_release_gate_v13_json(void) {
+  auto &e = eng();
+  e.release_gate_v13_json_cache = e.rt.serialize_release_gate_v13_json(e.store);
+  return e.release_gate_v13_json_cache.c_str();
 }
 
 const char *pchat_ios_dissector_media_json(void) {

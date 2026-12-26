@@ -338,6 +338,17 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                                                keyEquivalent:@"g"];
   spacesItem.target = self;
   [appMenu addItem:spacesItem];
+  NSMenuItem *connectItem =
+      [[NSMenuItem alloc] initWithTitle:@"Connect Wizard (Matrix/IRC/XMPP/AI/Proxy)..."
+                                 action:@selector(onConnectWizard:)
+                          keyEquivalent:@"n"];
+  connectItem.target = self;
+  [appMenu addItem:connectItem];
+  NSMenuItem *lbItem = [[NSMenuItem alloc] initWithTitle:@"Media Lightbox & Side-by-Side Diff..."
+                                                  action:@selector(onMediaLightbox:)
+                                           keyEquivalent:@"l"];
+  lbItem.target = self;
+  [appMenu addItem:lbItem];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Progressive Chat"
                      action:@selector(terminate:)
@@ -746,6 +757,52 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     (void)pchat_ios_call_set_simulcast("h");
   else if (resp == NSAlertThirdButtonReturn)
     (void)pchat_ios_call_set_simulcast("f");
+  [self refreshUI];
+}
+
+- (void)onConnectWizard:(id)sender {
+  (void)sender;
+  const char *wiz = pchat_ios_connect_wizard_json("matrix");
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Multi-Protocol & AI Connect Wizard (Cmd+N)";
+  alert.informativeText = [NSString stringWithUTF8String:(wiz && *wiz) ? wiz : "{}"];
+  [alert addButtonWithTitle:@"Matrix OIDC"];
+  [alert addButtonWithTitle:@"IRCv3 Libera"];
+  [alert addButtonWithTitle:@"DeepSeek AI"];
+  [alert addButtonWithTitle:@"Tor Proxy"];
+  [alert addButtonWithTitle:@"Close"];
+  NSModalResponse resp = [alert runModal];
+  if (resp == NSAlertFirstButtonReturn)
+    (void)pchat_ios_connect_wizard_apply("matrix_oidc");
+  else if (resp == NSAlertSecondButtonReturn)
+    (void)pchat_ios_connect_wizard_apply("irc_libera");
+  else if (resp == NSAlertThirdButtonReturn)
+    (void)pchat_ios_connect_wizard_apply("ai_deepseek");
+  else if (resp == NSAlertThirdButtonReturn + 1)
+    (void)pchat_ios_connect_wizard_apply("proxy_tor");
+  [self refreshUI];
+}
+
+- (void)onMediaLightbox:(id)sender {
+  (void)sender;
+  (void)pchat_ios_open_media_lightbox("");
+  const char *lb = pchat_ios_media_lightbox_json();
+  const char *sbs = pchat_ios_side_by_side_diff_json();
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Media Lightbox & Side-by-Side Diff (Cmd+L)";
+  alert.informativeText =
+      [NSString stringWithFormat:@"Lightbox:\n%s\n\nSide-by-Side Diff:\n%s",
+                                 lb ? lb : "{}", sbs ? sbs : "{}"];
+  [alert addButtonWithTitle:@"Zoom +"];
+  [alert addButtonWithTitle:@"Rotate 90"];
+  [alert addButtonWithTitle:@"Close"];
+  NSModalResponse resp = [alert runModal];
+  if (resp == NSAlertFirstButtonReturn)
+    (void)pchat_ios_lightbox_action("zoom_in");
+  else if (resp == NSAlertSecondButtonReturn)
+    (void)pchat_ios_lightbox_action("rotate");
+  else
+    (void)pchat_ios_lightbox_action("close");
   [self refreshUI];
 }
 

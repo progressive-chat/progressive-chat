@@ -918,6 +918,18 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                              input:@"g"
                      modifierFlags:UIKeyModifierCommand
                       propertyList:nil],
+    [UIKeyCommand commandWithTitle:@"Connect Wizard"
+                             image:nil
+                            action:@selector(onConnectWizard)
+                             input:@"n"
+                     modifierFlags:UIKeyModifierCommand
+                      propertyList:nil],
+    [UIKeyCommand commandWithTitle:@"Media Lightbox & Diff"
+                             image:nil
+                            action:@selector(onMediaLightboxAndDiff)
+                             input:@"l"
+                     modifierFlags:UIKeyModifierCommand
+                      propertyList:nil],
   ];
 }
 
@@ -1127,6 +1139,18 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                             (void)action;
                                             [self onSpacesAndCallSheet];
                                           }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Connect Wizard (Matrix/IRC/XMPP/AI/Tor)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onConnectWizard];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Media Lightbox & Side-by-Side Diff"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onMediaLightboxAndDiff];
+                                          }]];
   [sheet addAction:[UIAlertAction actionWithTitle:@"Clear Staged Attachments"
                                             style:UIAlertActionStyleDestructive
                                           handler:^(UIAlertAction *action) {
@@ -1169,6 +1193,81 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [sheet addAction:[UIAlertAction actionWithTitle:@"Close"
                                             style:UIAlertActionStyleCancel
                                           handler:nil]];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)onConnectWizard {
+  pchat_ios_haptic_light();
+  const char *wiz = pchat_ios_connect_wizard_json("matrix");
+  NSString *msg = wiz ? [NSString stringWithUTF8String:wiz] : @"{}";
+  if (msg.length > 260)
+    msg = [[msg substringToIndex:257] stringByAppendingString:@"..."];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Connect Wizard (Cmd+N)"
+                                          message:msg
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  NSDictionary<NSString *, NSString *> *presets = @{
+    @"Matrix.org (OIDC PKCE)" : @"matrix_oidc",
+    @"Matrix QR Sign-In (MSC4108)" : @"matrix_qr",
+    @"Libera.Chat (IRCv3 TLS)" : @"irc_libera",
+    @"Conversations.im (XMPP OMEMO 2)" : @"xmpp_conv",
+    @"DeepSeek Reasoner (AI Harness)" : @"ai_deepseek",
+    @"Tor SOCKS5h Proxy (127.0.0.1:9050)" : @"proxy_tor",
+  };
+  for (NSString *title in presets) {
+    NSString *pid = presets[title];
+    [sheet addAction:[UIAlertAction actionWithTitle:title
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              (void)pchat_ios_connect_wizard_apply(pid.UTF8String);
+                                              [self refreshUI];
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  if (sheet.popoverPresentationController) {
+    sheet.popoverPresentationController.sourceView = self.attachBtn;
+    sheet.popoverPresentationController.sourceRect = self.attachBtn.bounds;
+  }
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)onMediaLightboxAndDiff {
+  pchat_ios_haptic_light();
+  (void)pchat_ios_open_media_lightbox("");
+  const char *lb = pchat_ios_media_lightbox_json();
+  const char *sbs = pchat_ios_side_by_side_diff_json();
+  NSString *body =
+      [NSString stringWithFormat:@"Lightbox:\n%s\n\nSide-by-Side Diff:\n%s",
+                                 lb ? lb : "{}", sbs ? sbs : "{}"];
+  if (body.length > 520)
+    body = [[body substringToIndex:517] stringByAppendingString:@"..."];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Media Lightbox & Diff (Cmd+L)"
+                                          message:body
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Zoom +"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_lightbox_action("zoom_in");
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Rotate 90"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_lightbox_action("rotate");
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Close"
+                                            style:UIAlertActionStyleCancel
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_lightbox_action("close");
+                                          }]];
   [self presentViewController:sheet animated:YES completion:nil];
 }
 

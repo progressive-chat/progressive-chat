@@ -752,6 +752,33 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         refresh_ui(hwnd);
         continue;
       }
+      if (msg.wParam == 'N') {
+        const std::string wiz = pchat_ios_connect_wizard_json("matrix");
+        const int ans = ::MessageBoxW(
+            hwnd,
+            utf8_to_wide(("Multi-Protocol & AI Connect Wizard (Ctrl+N)\n\n" + wiz.substr(0, 420) +
+                          "\n\nYes = Apply DeepSeek Reasoner Harness\nNo = Enable Tor SOCKS5h Proxy")
+                             .c_str())
+                .c_str(),
+            L"Progressive Chat Connect Wizard", MB_YESNOCANCEL | MB_ICONINFORMATION);
+        if (ans == IDYES)
+          (void)pchat_ios_connect_wizard_apply("ai_deepseek");
+        else if (ans == IDNO)
+          (void)pchat_ios_connect_wizard_apply("proxy_tor");
+        refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'L') {
+        (void)pchat_ios_open_media_lightbox("");
+        const std::string lb = pchat_ios_media_lightbox_json();
+        const std::string sbs = pchat_ios_side_by_side_diff_json();
+        const std::string body = "Media Lightbox:\n" + lb.substr(0, 260) +
+                                 "\n\nSide-by-Side Diff:\n" + sbs.substr(0, 320);
+        ::MessageBoxW(hwnd, utf8_to_wide(body.c_str()).c_str(),
+                      L"Media Lightbox & Side-by-Side Diff (Ctrl+L)", MB_OK);
+        (void)pchat_ios_lightbox_action("close");
+        continue;
+      }
     }
     ::TranslateMessage(&msg);
     ::DispatchMessageW(&msg);
