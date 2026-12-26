@@ -2914,7 +2914,8 @@ struct backup_restore_result {
 [[nodiscard]] inline net::http_request build_device_signing_upload_request(
     std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
     const crypto::e2ee::cross_signing_bundle &bundle,
-    const crypto::olm::olm_account *signing_device = nullptr, std::string_view device_id = {}) {
+    const crypto::olm::olm_account *signing_device = nullptr, std::string_view device_id = {},
+    bool include_dummy_uia_auth = false) {
   std::string base(homeserver_base);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
@@ -2956,6 +2957,11 @@ struct backup_restore_result {
   sign_by_master(usk);
 
   json::object body;
+  if (include_dummy_uia_auth) {
+    json::object auth;
+    auth.insert_or_assign("type", json::value("m.login.dummy"));
+    body.insert_or_assign("auth", json::value(std::move(auth)));
+  }
   body.insert_or_assign("master_key", json::value(std::move(msk)));
   body.insert_or_assign("self_signing_key", json::value(std::move(ssk)));
   body.insert_or_assign("user_signing_key", json::value(std::move(usk)));
@@ -11444,5 +11450,268 @@ struct matrix_rate_limit_info {
   }
   return out;
 }
+
+// ============================================================================
+// M261-M262: Multi-Device Cross-Signing Peer USK Upload & Olm-Encrypted
+//            SSSS Secret Gossip (`m.secret.request` / `m.secret.send`)
+// ============================================================================
+
+// POST /_matrix/client/v3/keys/signatures/upload (sign peer user's Master Key with our USK).
+[[nodiscard]] inline net::http_request build_peer_master_signature_upload_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view self_user_id,
+    std::string_view peer_user_id, std::string_view peer_master_pub_b64,
+    const crypto::e2ee::cross_signing_bundle &self_bundle) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::object keys;
+  keys.insert_or_assign("ed25519:" + std::string(peer_master_pub_b64),
+                        json::value(std::string(peer_master_pub_b64)));
+  json::array usage;
+  usage.emplace_back("master");
+  json::object peer_msk;
+  peer_msk.insert_or_assign("keys", json::value(std::move(keys)));
+  peer_msk.insert_or_assign("usage", json::value(std::move(usage)));
+  peer_msk.insert_or_assign("user_id", json::value(std::string(peer_user_id)));
+
+  const std::string canon = canonical_signing_json(peer_msk);
+  const std::string usk_sig = self_bundle.sign_peer_master(canon);
+
+  json::object usigs;
+  usigs.insert_or_assign("ed25519:" + self_bundle.user_signing_b64(), json::value(usk_sig));
+  json::object sigs;
+  sigs.insert_or_assign(std::string(self_user_id), json::value(std::move(usigs)));
+  peer_msk.insert_or_assign("signatures", json::value(std::move(sigs)));
+
+  json::object key_map;
+  key_map.insert_or_assign(std::string(peer_master_pub_b64), json::value(std::move(peer_msk)));
+  json::object body;
+  body.insert_or_assign(std::string(peer_user_id), json::value(std::move(key_map)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/keys/signatures/upload";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+class secret_gossip_orchestrator {
+ public:
+  void configure(std::string homeserver_base, std::string access_token, std::string self_user,
+                 std::string self_device) {
+    homeserver_ = std::move(homeserver_base);
+    access_token_ = std::move(access_token);
+    self_user_ = std::move(self_user);
+    self_device_ = std::move(self_device);
+  }
+
+  void store_local_secret(std::string secret_name, std::string secret_value) {
+    if (!secret_name.empty() && !secret_value.empty())
+      local_secrets_.insert_or_assign(std::move(secret_name), std::move(secret_value));
+  }
+
+  [[nodiscard]] std::optional<std::string> get_local_secret(std::string_view secret_name) const {
+    auto it = local_secrets_.find(secret_name);
+    if (it == local_secrets_.end())
+      return std::nullopt;
+    return it->second;
+  }
+
+  // New Device: broadcast `m.secret.request` to our own other devices.
+  [[nodiscard]] net::http_request build_secret_request(std::string request_id,
+                                                       std::string secret_name) {
+    pending_requests_.insert_or_assign(request_id, secret_name);
+    json::object payload;
+    payload.insert_or_assign("action", json::value("request"));
+    payload.insert_or_assign("name", json::value(secret_name));
+    payload.insert_or_assign("request_id", json::value(request_id));
+    payload.insert_or_assign("requesting_device_id", json::value(self_device_));
+    return build_send_to_device_request(homeserver_, access_token_, "m.secret.request",
+                                        "sreq_" + request_id, self_user_, "*", payload);
+  }
+
+  // New Device: cancel fulfilled request across all own devices.
+  [[nodiscard]] net::http_request build_secret_request_cancellation(std::string_view request_id) {
+    pending_requests_.erase(std::string(request_id));
+    json::object payload;
+    payload.insert_or_assign("action", json::value("request_cancellation"));
+    payload.insert_or_assign("request_id", json::value(std::string(request_id)));
+    payload.insert_or_assign("requesting_device_id", json::value(self_device_));
+    return build_send_to_device_request(homeserver_, access_token_, "m.secret.request",
+                                        "scancel_" + std::string(request_id), self_user_, "*",
+                                        payload);
+  }
+
+  // Verified Existing Device: strictly validate requesting device trust, then encrypt
+  // `m.secret.send` inside real Olm 3DH (`m.olm.v1.curve25519-aes-sha2`) to-device event.
+  [[nodiscard]] std::optional<net::http_request> handle_secret_request_and_build_olm_send(
+      std::string_view request_content_json, std::string_view sender_user,
+      const crypto::olm::olm_account &self_olm, e2ee_auto_manager &auto_mgr) {
+    auto doc = json::parse(request_content_json);
+    if (!doc || !doc->is_object())
+      return std::nullopt;
+    if (doc->string_at("action", "") != "request")
+      return std::nullopt;
+    // STRICT SECURITY GATE: only gossip secrets to our OWN verified devices!
+    if (sender_user != self_user_) {
+      ++requests_rejected_untrusted_;
+      return std::nullopt;
+    }
+    const std::string req_dev(doc->string_at("requesting_device_id", ""));
+    const std::string req_id(doc->string_at("request_id", ""));
+    const std::string sname(doc->string_at("name", ""));
+    if (req_dev.empty() || req_id.empty() || sname.empty() || req_dev == self_device_)
+      return std::nullopt;
+
+    const auto *dev = auto_mgr.find_device(self_user_, req_dev);
+    if (!dev || !dev->verified || dev->blacklisted || !dev->signature_valid) {
+      ++requests_rejected_untrusted_;
+      return std::nullopt;
+    }
+    auto sit = local_secrets_.find(sname);
+    if (sit == local_secrets_.end())
+      return std::nullopt;
+    if (dev->claimed_otk_b64.empty())
+      return std::nullopt;
+
+    const auto c25519 = crypto::base64_decode(dev->curve25519_b64);
+    const auto otk = crypto::base64_decode(dev->claimed_otk_b64);
+    if (!c25519 || c25519->size() != 32u || !otk || otk->size() != 32u)
+      return std::nullopt;
+    crypto::key32 peer_c25519{};
+    crypto::key32 peer_otk{};
+    std::copy(c25519->begin(), c25519->end(), peer_c25519.begin());
+    std::copy(otk->begin(), otk->end(), peer_otk.begin());
+
+    auto olm = crypto::olm::olm_session::create_outbound(self_olm, peer_c25519, peer_otk);
+    if (!olm)
+      return std::nullopt;
+
+    json::object secret_content;
+    secret_content.insert_or_assign("request_id", json::value(req_id));
+    secret_content.insert_or_assign("secret", json::value(sit->second));
+
+    json::object sender_keys;
+    sender_keys.insert_or_assign("ed25519", json::value(self_olm.ed25519_b64()));
+    json::object recip_keys;
+    recip_keys.insert_or_assign("ed25519", json::value(dev->ed25519_b64));
+
+    json::object inner;
+    inner.insert_or_assign("type", json::value("m.secret.send"));
+    inner.insert_or_assign("sender", json::value(self_user_));
+    inner.insert_or_assign("sender_device", json::value(self_device_));
+    inner.insert_or_assign("keys", json::value(std::move(sender_keys)));
+    inner.insert_or_assign("recipient", json::value(self_user_));
+    inner.insert_or_assign("recipient_keys", json::value(std::move(recip_keys)));
+    inner.insert_or_assign("content", json::value(std::move(secret_content)));
+
+    const auto ct = olm->encrypt_text(json::dump_canonical(json::value(std::move(inner))));
+
+    json::object ct_entry;
+    ct_entry.insert_or_assign("type", json::value(static_cast<std::int64_t>(ct.type)));
+    ct_entry.insert_or_assign("body", json::value(ct.body_b64));
+    json::object ct_map;
+    ct_map.insert_or_assign(dev->curve25519_b64, json::value(std::move(ct_entry)));
+
+    json::object olm_payload;
+    olm_payload.insert_or_assign("algorithm", json::value("m.olm.v1.curve25519-aes-sha2"));
+    olm_payload.insert_or_assign("sender_key", json::value(self_olm.curve25519_b64()));
+    olm_payload.insert_or_assign("ciphertext", json::value(std::move(ct_map)));
+
+    (void)auto_mgr.consume_claimed_otk(self_user_, req_dev);
+    ++secrets_sent_;
+    return build_send_to_device_request(homeserver_, access_token_, "m.room.encrypted",
+                                        "ssend_" + req_id, self_user_, req_dev, olm_payload);
+  }
+
+  // New Device: decrypt Olm `m.room.encrypted` to-device payload, verify recipient binding
+  // and matching `request_id`, and store the received secret locally.
+  [[nodiscard]] std::optional<std::pair<std::string, std::string>> receive_olm_secret_send(
+      crypto::olm::olm_account &self_olm, const json::value &olm_content) {
+    if (!olm_content.is_object() ||
+        olm_content.string_at("algorithm", "") != "m.olm.v1.curve25519-aes-sha2") {
+      return std::nullopt;
+    }
+    const json::value *ct_map = olm_content.find("ciphertext");
+    if (!ct_map || !ct_map->is_object())
+      return std::nullopt;
+    const json::value *mine = ct_map->find(self_olm.curve25519_b64());
+    if (!mine || !mine->is_object())
+      return std::nullopt;
+
+    crypto::olm::olm_ciphertext ct;
+    ct.type = static_cast<std::uint8_t>(mine->int_at("type", 0));
+    ct.body_b64 = std::string(mine->string_at("body", ""));
+    if (ct.body_b64.empty())
+      return std::nullopt;
+
+    auto dec = crypto::olm::olm_session::create_inbound_and_decrypt(self_olm, ct);
+    if (!dec)
+      return std::nullopt;
+
+    const std::string_view plain(reinterpret_cast<const char *>(dec->second.data()),
+                                 dec->second.size());
+    auto inner = json::parse(plain);
+    if (!inner || !inner->is_object() || inner->string_at("type", "") != "m.secret.send")
+      return std::nullopt;
+    if (inner->string_at("recipient", "") != self_user_)
+      return std::nullopt;
+    const json::value *rkeys = inner->find("recipient_keys");
+    if (!rkeys || rkeys->string_at("ed25519", "") != self_olm.ed25519_b64())
+      return std::nullopt;
+
+    const json::value *sc = inner->find("content");
+    if (!sc || !sc->is_object())
+      return std::nullopt;
+    const std::string req_id(sc->string_at("request_id", ""));
+    const std::string sval(sc->string_at("secret", ""));
+    auto pit = pending_requests_.find(req_id);
+    if (pit == pending_requests_.end() || sval.empty())
+      return std::nullopt;
+    const std::string sname = pit->second;
+    pending_requests_.erase(pit);
+    local_secrets_.insert_or_assign(sname, sval);
+    ++secrets_received_;
+    return std::pair{sname, sval};
+  }
+
+  [[nodiscard]] std::size_t local_secret_count() const noexcept { return local_secrets_.size(); }
+  [[nodiscard]] std::size_t pending_request_count() const noexcept {
+    return pending_requests_.size();
+  }
+  [[nodiscard]] std::uint64_t secrets_sent() const noexcept { return secrets_sent_; }
+  [[nodiscard]] std::uint64_t secrets_received() const noexcept { return secrets_received_; }
+  [[nodiscard]] std::uint64_t requests_rejected_untrusted() const noexcept {
+    return requests_rejected_untrusted_;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("local_secrets",
+                          json::value(static_cast<std::int64_t>(local_secrets_.size())));
+    root.insert_or_assign("pending_requests",
+                          json::value(static_cast<std::int64_t>(pending_requests_.size())));
+    root.insert_or_assign("secrets_sent", json::value(static_cast<std::int64_t>(secrets_sent_)));
+    root.insert_or_assign("secrets_received",
+                          json::value(static_cast<std::int64_t>(secrets_received_)));
+    root.insert_or_assign("requests_rejected_untrusted",
+                          json::value(static_cast<std::int64_t>(requests_rejected_untrusted_)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::string homeserver_;
+  std::string access_token_;
+  std::string self_user_;
+  std::string self_device_;
+  std::map<std::string, std::string, std::less<>> local_secrets_;
+  std::map<std::string, std::string, std::less<>> pending_requests_;
+  std::uint64_t secrets_sent_ = 0;
+  std::uint64_t secrets_received_ = 0;
+  std::uint64_t requests_rejected_untrusted_ = 0;
+};
 
 }  // namespace pchat::proto::matrix

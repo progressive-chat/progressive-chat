@@ -5518,6 +5518,7 @@ struct runtime_state {
   proto::matrix::media::disk_authenticated_media_cache disk_media_cache{};
   live_matrix_sync_driver sync_driver{};
   matrix_push_notification_dispatcher push_dispatcher{};
+  proto::matrix::secret_gossip_orchestrator secret_gossip{};
   std::uint64_t chaos_federation_runs = 0;
   proto::matrix::media::dedup_blob_store media_dedup{};
   std::uint64_t packets_dissected = 0;
@@ -8560,6 +8561,13 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(push_dispatcher.suppressed_policy())));
     root.insert_or_assign("push_suppressed_ignored",
                           core::json::value(static_cast<std::int64_t>(push_dispatcher.suppressed_ignored())));
+    root.insert_or_assign("secret_gossip_sent",
+                          core::json::value(static_cast<std::int64_t>(secret_gossip.secrets_sent())));
+    root.insert_or_assign("secret_gossip_received",
+                          core::json::value(static_cast<std::int64_t>(secret_gossip.secrets_received())));
+    root.insert_or_assign(
+        "secret_gossip_rejected_untrusted",
+        core::json::value(static_cast<std::int64_t>(secret_gossip.requests_rejected_untrusted())));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -10636,6 +10644,13 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(push_dispatcher.suppressed_policy())));
     root.insert_or_assign("push_suppressed_ignored",
                           core::json::value(static_cast<std::int64_t>(push_dispatcher.suppressed_ignored())));
+    root.insert_or_assign("secret_gossip_sent",
+                          core::json::value(static_cast<std::int64_t>(secret_gossip.secrets_sent())));
+    root.insert_or_assign("secret_gossip_received",
+                          core::json::value(static_cast<std::int64_t>(secret_gossip.secrets_received())));
+    root.insert_or_assign(
+        "secret_gossip_rejected_untrusted",
+        core::json::value(static_cast<std::int64_t>(secret_gossip.requests_rejected_untrusted())));
     root.insert_or_assign("chaos_federation_runs",
                           core::json::value(static_cast<std::int64_t>(chaos_federation_runs)));
     root.insert_or_assign(
@@ -21010,6 +21025,10 @@ struct command_reply {
 
   if (cmd == "push-dispatch") {
     return {true, rt.push_dispatcher.serialize_json()};
+  }
+
+  if (cmd == "secret-gossip") {
+    return {true, rt.secret_gossip.serialize_json()};
   }
 
   if (cmd == "sync-driver") {

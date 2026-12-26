@@ -209,6 +209,7 @@ struct ios_engine {
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
   std::string push_rules_json_cache;
+  std::string cross_signing_json_cache;
   std::string room_roster_json_cache;
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
@@ -3444,6 +3445,12 @@ const char *pchat_ios_push_rules_json(void) {
   auto &e = eng();
   e.push_rules_json_cache = e.rt.push_dispatcher.serialize_json();
   return e.push_rules_json_cache.c_str();
+}
+
+const char *pchat_ios_cross_signing_status_json(void) {
+  auto &e = eng();
+  e.cross_signing_json_cache = e.rt.secret_gossip.serialize_json();
+  return e.cross_signing_json_cache.c_str();
 }
 
 }  // extern "C"
