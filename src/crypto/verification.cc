@@ -636,6 +636,14 @@ struct mls_key_package {
   [[nodiscard]] bool verify() const noexcept {
     if (credential_id.empty())
       return false;
+    auto nonzero = [](const key32 &k) noexcept {
+      std::uint8_t acc = 0;
+      for (std::uint8_t b : k)
+        acc |= b;
+      return acc != 0;
+    };
+    if (!nonzero(init_key_pub) || !nonzero(encryption_key_pub) || !nonzero(signature_key_pub))
+      return false;
     const byte_vec tbs = tbs_bytes();
     return ed25519_verify(signature_key_pub, tbs, signature);
   }
