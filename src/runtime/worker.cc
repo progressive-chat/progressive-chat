@@ -5520,6 +5520,7 @@ struct runtime_state {
   live_matrix_sync_driver sync_driver{};
   matrix_push_notification_dispatcher push_dispatcher{};
   proto::matrix::secret_gossip_orchestrator secret_gossip{};
+  proto::matrix::rtc::matrix_rtc_call_engine rtc_engine{};
   std::uint64_t chaos_federation_runs = 0;
   proto::matrix::media::dedup_blob_store media_dedup{};
   std::uint64_t packets_dissected = 0;
@@ -8569,6 +8570,13 @@ struct runtime_state {
     root.insert_or_assign(
         "secret_gossip_rejected_untrusted",
         core::json::value(static_cast<std::int64_t>(secret_gossip.requests_rejected_untrusted())));
+    root.insert_or_assign("rtc_in_call", core::json::value(rtc_engine.in_call()));
+    root.insert_or_assign("rtc_participants",
+                          core::json::value(static_cast<std::int64_t>(rtc_engine.participant_count())));
+    root.insert_or_assign("rtc_sframe_epoch",
+                          core::json::value(static_cast<std::int64_t>(rtc_engine.sframe_epoch())));
+    root.insert_or_assign("rtc_auto_ratchets",
+                          core::json::value(static_cast<std::int64_t>(rtc_engine.auto_ratchets())));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -10827,6 +10835,13 @@ struct runtime_state {
     root.insert_or_assign(
         "secret_gossip_rejected_untrusted",
         core::json::value(static_cast<std::int64_t>(secret_gossip.requests_rejected_untrusted())));
+    root.insert_or_assign("rtc_in_call", core::json::value(rtc_engine.in_call()));
+    root.insert_or_assign("rtc_participants",
+                          core::json::value(static_cast<std::int64_t>(rtc_engine.participant_count())));
+    root.insert_or_assign("rtc_sframe_epoch",
+                          core::json::value(static_cast<std::int64_t>(rtc_engine.sframe_epoch())));
+    root.insert_or_assign("rtc_auto_ratchets",
+                          core::json::value(static_cast<std::int64_t>(rtc_engine.auto_ratchets())));
     root.insert_or_assign("chaos_federation_runs",
                           core::json::value(static_cast<std::int64_t>(chaos_federation_runs)));
     root.insert_or_assign(
@@ -21205,6 +21220,14 @@ struct command_reply {
 
   if (cmd == "secret-gossip") {
     return {true, rt.secret_gossip.serialize_json()};
+  }
+
+  if (cmd == "rtc-call") {
+    if (!args.empty() && args[0] == "ratchet") {
+      rt.rtc_engine.ratchet_tx_and_peer();
+      return {true, "MatrixRTC SFrame epoch ratcheted: " + rt.rtc_engine.serialize_json()};
+    }
+    return {true, rt.rtc_engine.serialize_json()};
   }
 
   if (cmd == "sync-driver") {

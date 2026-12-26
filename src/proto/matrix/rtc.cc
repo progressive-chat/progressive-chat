@@ -3232,4 +3232,281 @@ class sframe_cipher {
   std::uint64_t replays_blocked_ = 0u;
 };
 
+// ============================================================================
+// M265-M266: Live MatrixRTC Call Session Engine (MSC4143 `m.call.member`
+//            State HTTP Builders, Participant Sync + Auto SFrame Epoch Ratchet,
+//            LiveKit RFC 6455 Signaling Helpers & RTP-over-UDP SFrame Framing)
+// ============================================================================
+
+[[nodiscard]] inline net::http_request build_call_member_join_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view state_key, const call_membership &m) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/state/org.matrix.msc3401.call.member/" + net::url_encode(state_key);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = build_call_member_state_json(m);
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_call_member_leave_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view state_key) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/state/org.matrix.msc3401.call.member/" + net::url_encode(state_key);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = R"({"memberships":[]})";
+  return req;
+}
+
+[[nodiscard]] inline std::vector<call_membership> parse_call_member_state_events(
+    std::string_view raw_json, std::string_view room_id = {}, core::moment now_ms = 0) {
+  std::map<std::string, std::vector<call_membership>, std::less<>> by_state_key;
+  auto doc = json::parse(raw_json);
+  if (!doc)
+    return {};
+
+  auto consume_ev_array = [&](const json::value *arr) {
+    if (!arr || !arr->is_array())
+      return;
+    for (const auto &ev : *arr->as_array()) {
+      if (!ev.is_object())
+        continue;
+      const std::string_view etype = ev.string_at("type", "");
+      if (etype != "org.matrix.msc3401.call.member" && etype != "m.call.member")
+        continue;
+      const std::string skey(ev.string_at("state_key", ev.string_at("sender", "")));
+      const std::string sender(ev.string_at("sender", ""));
+      const auto *content = ev.find("content");
+      std::vector<call_membership> list;
+      if (content && content->is_object()) {
+        if (const auto *marr = content->find("memberships"); marr && marr->is_array()) {
+          for (const auto &mo : *marr->as_array()) {
+            if (!mo.is_object())
+              continue;
+            call_membership cm;
+            cm.user_id = sender;
+            cm.device_id = std::string(mo.string_at("device_id", ""));
+            cm.call_id = std::string(mo.string_at("call_id", ""));
+            cm.application = std::string(mo.string_at("application", "m.call"));
+            cm.scope = std::string(mo.string_at("scope", "m.room"));
+            cm.created_ts = mo.int_at("created_ts", 0);
+            cm.expires_ts = mo.int_at("expires", mo.int_at("expires_ts", 0));
+            if (now_ms > 0 && cm.is_expired(now_ms))
+              continue;
+            if (!cm.device_id.empty())
+              list.push_back(std::move(cm));
+          }
+        }
+      }
+      by_state_key.insert_or_assign(skey, std::move(list));
+    }
+  };
+
+  if (doc->is_array()) {
+    consume_ev_array(&*doc);
+  } else if (doc->is_object()) {
+    const auto *rooms = doc->find("rooms");
+    const auto *join = rooms ? rooms->find("join") : nullptr;
+    if (join && join->is_object()) {
+      for (const auto &[rid, rdata] : *join->as_object()) {
+        if (!room_id.empty() && rid != room_id)
+          continue;
+        if (!rdata.is_object())
+          continue;
+        if (const auto *st = rdata.find("state"); st && st->is_object())
+          consume_ev_array(st->find("events"));
+        if (const auto *tl = rdata.find("timeline"); tl && tl->is_object())
+          consume_ev_array(tl->find("events"));
+      }
+    }
+  }
+
+  std::vector<call_membership> out;
+  for (auto &[_, vec] : by_state_key) {
+    for (auto &m : vec)
+      out.push_back(std::move(m));
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string build_livekit_ws_upgrade_request(std::string_view host,
+                                                                  std::uint16_t port,
+                                                                  std::string_view path_and_query,
+                                                                  std::string_view sec_ws_key) {
+  return "GET " + std::string(path_and_query.empty() ? "/rtc" : path_and_query) +
+         " HTTP/1.1\r\nHost: " + std::string(host) + ":" + std::to_string(port) +
+         "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " +
+         std::string(sec_ws_key) + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+}
+
+[[nodiscard]] inline std::string build_livekit_signal_json(std::string_view signal_type,
+                                                           std::string_view room_id,
+                                                           std::string_view payload_text = {},
+                                                           bool muted = false) {
+  json::object root;
+  root.insert_or_assign("muted", json::value(muted));
+  root.insert_or_assign("payload", json::value(std::string(payload_text)));
+  root.insert_or_assign("room", json::value(std::string(room_id)));
+  root.insert_or_assign("type", json::value(std::string(signal_type)));
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+class matrix_rtc_call_engine {
+ public:
+  void join_call(std::string room_id, std::string user_id, std::string device_id,
+                 std::string call_id, std::span<const std::uint8_t, 32> sframe_base_key) {
+    in_call_ = true;
+    room_id_ = std::move(room_id);
+    self_user_ = std::move(user_id);
+    self_device_ = std::move(device_id);
+    call_id_ = std::move(call_id);
+    tx_cipher_.set_base_key(0u, sframe_base_key);
+    participants_.clear();
+    participants_.insert(self_user_ + "|" + self_device_);
+  }
+
+  void leave_call() {
+    in_call_ = false;
+    participants_.clear();
+    rx_ciphers_.clear();
+  }
+
+  void register_peer_cipher(std::string peer_id, std::uint8_t kid,
+                            std::span<const std::uint8_t, 32> base_key) {
+    sframe_cipher c;
+    c.set_base_key(kid, base_key);
+    rx_ciphers_.insert_or_assign(std::move(peer_id), std::move(c));
+  }
+
+  // Reconcile active `m.call.member` list -> automatically ratchet SFrame epoch whenever
+  // ANY participant leaves so departing members lose forward access immediately!
+  bool reconcile_participants(const std::vector<call_membership> &active) {
+    std::set<std::string, std::less<>> next;
+    for (const auto &m : active)
+      next.insert(m.user_id + "|" + m.device_id);
+    bool someone_left = false;
+    for (const auto &prev : participants_) {
+      if (!next.contains(prev)) {
+        someone_left = true;
+        rx_ciphers_.erase(prev);
+      }
+    }
+    participants_ = std::move(next);
+    if (someone_left && in_call_) {
+      tx_cipher_.ratchet_epoch();
+      ++auto_ratchets_;
+      return true;
+    }
+    return false;
+  }
+
+  void ratchet_tx_and_peer(std::string_view peer_id = {}) {
+    tx_cipher_.ratchet_epoch();
+    ++auto_ratchets_;
+    if (!peer_id.empty()) {
+      if (auto it = rx_ciphers_.find(peer_id); it != rx_ciphers_.end())
+        it->second.ratchet_epoch();
+    }
+  }
+
+  void ratchet_peer_rx(std::string_view peer_id) {
+    if (auto it = rx_ciphers_.find(peer_id); it != rx_ciphers_.end())
+      it->second.ratchet_epoch();
+  }
+
+  // Wrap RFC 9605 SFrame AEAD ciphertext inside an RFC 3550 12-byte RTP v2 packet.
+  [[nodiscard]] std::optional<crypto::byte_vec> encrypt_rtp_sframe_packet(
+      std::uint8_t payload_type, std::uint16_t seq, std::uint32_t timestamp, std::uint32_t ssrc,
+      std::span<const std::uint8_t> media_plaintext) {
+    const auto sf = tx_cipher_.encrypt_frame(media_plaintext);
+    if (!sf)
+      return std::nullopt;
+    crypto::byte_vec rtp(12u + sf->size());
+    rtp[0] = 0x80u;  // RTP v2, no padding/ext/CSRC
+    rtp[1] = static_cast<std::uint8_t>(payload_type & 0x7Fu);
+    rtp[2] = static_cast<std::uint8_t>((seq >> 8) & 0xFFu);
+    rtp[3] = static_cast<std::uint8_t>(seq & 0xFFu);
+    rtp[4] = static_cast<std::uint8_t>((timestamp >> 24) & 0xFFu);
+    rtp[5] = static_cast<std::uint8_t>((timestamp >> 16) & 0xFFu);
+    rtp[6] = static_cast<std::uint8_t>((timestamp >> 8) & 0xFFu);
+    rtp[7] = static_cast<std::uint8_t>(timestamp & 0xFFu);
+    rtp[8] = static_cast<std::uint8_t>((ssrc >> 24) & 0xFFu);
+    rtp[9] = static_cast<std::uint8_t>((ssrc >> 16) & 0xFFu);
+    rtp[10] = static_cast<std::uint8_t>((ssrc >> 8) & 0xFFu);
+    rtp[11] = static_cast<std::uint8_t>(ssrc & 0xFFu);
+    std::copy(sf->begin(), sf->end(), rtp.begin() + 12u);
+    ++frames_tx_;
+    return rtp;
+  }
+
+  // Parse RFC 3550 RTP v2 packet & decrypt inner RFC 9605 SFrame AEAD frame for `peer_id`.
+  [[nodiscard]] std::optional<crypto::byte_vec> decrypt_rtp_sframe_packet(
+      std::string_view peer_id, std::span<const std::uint8_t> rtp_packet) {
+    if (rtp_packet.size() < 12u + 18u || ((rtp_packet[0] >> 6) & 0x03u) != 2u)
+      return std::nullopt;
+    auto it = rx_ciphers_.find(peer_id);
+    if (it == rx_ciphers_.end())
+      return std::nullopt;
+    const std::size_t csrc_n = static_cast<std::size_t>(rtp_packet[0] & 0x0Fu);
+    const std::size_t hdr_len = 12u + csrc_n * 4u;
+    if (rtp_packet.size() <= hdr_len)
+      return std::nullopt;
+    auto plain = it->second.decrypt_frame(rtp_packet.subspan(hdr_len));
+    if (plain)
+      ++frames_rx_;
+    return plain;
+  }
+
+  [[nodiscard]] bool in_call() const noexcept { return in_call_; }
+  [[nodiscard]] const std::string &room_id() const noexcept { return room_id_; }
+  [[nodiscard]] std::size_t participant_count() const noexcept { return participants_.size(); }
+  [[nodiscard]] std::uint64_t sframe_epoch() const noexcept { return tx_cipher_.epoch(); }
+  [[nodiscard]] std::uint8_t sframe_kid() const noexcept { return tx_cipher_.kid(); }
+  [[nodiscard]] std::uint64_t auto_ratchets() const noexcept { return auto_ratchets_; }
+  [[nodiscard]] std::uint64_t frames_tx() const noexcept { return frames_tx_; }
+  [[nodiscard]] std::uint64_t frames_rx() const noexcept { return frames_rx_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("in_call", json::value(in_call_));
+    root.insert_or_assign("room_id", json::value(room_id_));
+    root.insert_or_assign("call_id", json::value(call_id_));
+    root.insert_or_assign("participants",
+                          json::value(static_cast<std::int64_t>(participants_.size())));
+    root.insert_or_assign("sframe_epoch",
+                          json::value(static_cast<std::int64_t>(tx_cipher_.epoch())));
+    root.insert_or_assign("sframe_kid", json::value(static_cast<std::int64_t>(tx_cipher_.kid())));
+    root.insert_or_assign("auto_ratchets",
+                          json::value(static_cast<std::int64_t>(auto_ratchets_)));
+    root.insert_or_assign("frames_tx", json::value(static_cast<std::int64_t>(frames_tx_)));
+    root.insert_or_assign("frames_rx", json::value(static_cast<std::int64_t>(frames_rx_)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  bool in_call_ = false;
+  std::string room_id_;
+  std::string self_user_;
+  std::string self_device_;
+  std::string call_id_;
+  std::set<std::string, std::less<>> participants_;
+  sframe_cipher tx_cipher_{};
+  std::map<std::string, sframe_cipher, std::less<>> rx_ciphers_;
+  std::uint64_t auto_ratchets_ = 0u;
+  std::uint64_t frames_tx_ = 0u;
+  std::uint64_t frames_rx_ = 0u;
+};
+
 }  // namespace pchat::proto::matrix::rtc
