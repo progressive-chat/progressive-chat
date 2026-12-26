@@ -405,7 +405,12 @@ struct sliding_sync_outcome {
   const std::string_view etype = ev.string_at("type", "");
 
   if (etype == "m.room.redaction") {
-    const std::string_view target = ev.string_at("redacts", "");
+    std::string_view target = ev.string_at("redacts", "");
+    if (target.empty()) {
+      // Matrix Room v11 (MSC2174 / v1.8+): `redacts` lives inside `content.redacts`.
+      if (const json::value *content = ev.find("content"); content && content->is_object())
+        target = content->string_at("redacts", "");
+    }
     auto it = store.timelines.find(rid);
     if (!target.empty() && it != store.timelines.end()) {
       for (auto &existing : it->second) {
@@ -1321,6 +1326,42 @@ class sliding_sync_session {
           if (metrics)
             ++metrics->limited_gaps_seen;
           out.gaps.push_back(std::move(gap));
+        }
+      }
+
+      // Ephemeral room events (`m.typing` & `m.receipt`) for live typing banners and read sync.
+      if (const json::value *eph = rdata.find("ephemeral"); eph && eph->is_object()) {
+        if (const json::value *eevs = eph->find("events"); eevs && eevs->is_array()) {
+          for (const auto &eev : *eevs->as_array()) {
+            if (!eev.is_object())
+              continue;
+            const std::string_view etype = eev.string_at("type", "");
+            const json::value *content = eev.find("content");
+            if (!content || !content->is_object())
+              continue;
+            if (etype == "m.typing") {
+              room->typing_users.clear();
+              if (const json::value *uids = content->find("user_ids"); uids && uids->is_array()) {
+                for (const auto &u : *uids->as_array())
+                  if (u.is_string() && u.as_string() != self_user_id)
+                    room->typing_users.emplace_back(u.as_string());
+              }
+            } else if (etype == "m.receipt" && !self_user_id.empty()) {
+              for (const auto &[ev_id, types_obj] : *content->as_object()) {
+                (void)ev_id;
+                if (!types_obj.is_object())
+                  continue;
+                for (const char *rk : {"m.read", "m.read.private"}) {
+                  if (const json::value *users = types_obj.find(rk); users && users->is_object()) {
+                    if (users->find(self_user_id) != nullptr) {
+                      room->unread_count = 0;
+                      room->highlight_count = 0;
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
 

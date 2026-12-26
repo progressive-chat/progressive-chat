@@ -4195,6 +4195,169 @@ class live_matrix_sync_driver {
   std::shared_ptr<bg_control> bg_;
 };
 
+// ============================================================================
+// M259-M260: Live Push Rules + Ignored User + MSC2313 Moderation Policy
+//            Notification Dispatcher (UnifiedPush, APNs, WNS Toast, D-Bus)
+// ============================================================================
+
+struct native_push_dispatch_result {
+  bool dispatched = false;
+  bool highlight = false;
+  bool play_sound = false;
+  std::string matched_rule;
+  std::string suppressed_reason;
+  std::string unifiedpush_json;
+  std::string apns_json;
+  std::string wns_toast_xml;
+  std::string dbus_summary;
+};
+
+class matrix_push_notification_dispatcher {
+ public:
+  [[nodiscard]] static std::string xml_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (char c : s) {
+      if (c == '&') out += "&amp;";
+      else if (c == '<') out += "&lt;";
+      else if (c == '>') out += "&gt;";
+      else if (c == '"') out += "&quot;";
+      else if (c == '\'') out += "&apos;";
+      else out.push_back(c);
+    }
+    return out;
+  }
+
+  [[nodiscard]] native_push_dispatch_result evaluate_and_format(
+      const core::chat_store &store, const core::notifications::push_rules_engine &rules,
+      const core::room_summary &room, const core::timeline_event &ev,
+      std::string_view push_app_id = "chat.progressive.app") {
+    ++evaluated_total_;
+    native_push_dispatch_result out;
+
+    // 1. Suppress events from locally ignored users (`m.ignored_user_list`).
+    if (store.is_user_ignored(ev.sender.value)) {
+      ++suppressed_ignored_;
+      out.suppressed_reason = "ignored_user";
+      return out;
+    }
+
+    // 2. Suppress events matched by MSC2313 Draupnir/Mjolnir moderation policy rules.
+    if (const auto *u_rule = proto::matrix::match_policy_rule(store, "user", ev.sender.value)) {
+      ++suppressed_policy_;
+      out.suppressed_reason = "msc2313_policy_user:" + u_rule->entity_glob;
+      return out;
+    }
+    if (const auto colon = ev.sender.value.find(':'); colon != std::string::npos) {
+      const std::string_view srv = std::string_view(ev.sender.value).substr(colon + 1u);
+      if (const auto *s_rule = proto::matrix::match_policy_rule(store, "server", srv)) {
+        ++suppressed_policy_;
+        out.suppressed_reason = "msc2313_policy_server:" + s_rule->entity_glob;
+        return out;
+      }
+    }
+    if (const auto *r_rule = proto::matrix::match_policy_rule(store, "room", room.id.value)) {
+      ++suppressed_policy_;
+      out.suppressed_reason = "msc2313_policy_room:" + r_rule->entity_glob;
+      return out;
+    }
+
+    // 3. Evaluate official Matrix Spec 11.13 push rule hierarchy.
+    const auto dec = rules.evaluate(room, ev);
+    out.matched_rule = dec.matched_rule;
+    if (!dec.notify) {
+      ++suppressed_push_rule_;
+      out.suppressed_reason = "push_rule:" + dec.matched_rule;
+      return out;
+    }
+
+    out.dispatched = true;
+    out.highlight = dec.highlight;
+    out.play_sound = dec.play_sound;
+    ++dispatched_total_;
+
+    const std::string title = room.name.empty() ? room.id.value : room.name;
+    const std::string sender = ev.sender_display_name.empty() ? ev.sender.value : ev.sender_display_name;
+    const std::string safe_body =
+        ev.encrypted ? std::string("Encrypted message") : ev.body;
+    const std::string local_body = sender + ": " + ev.body;
+
+    // 4A. UnifiedPush / Matrix Push Gateway v1 JSON payload.
+    {
+      core::json::object counts;
+      counts.insert_or_assign("unread", core::json::value(static_cast<std::int64_t>(room.unread_count + 1u)));
+      core::json::object notif;
+      notif.insert_or_assign("counts", core::json::value(std::move(counts)));
+      notif.insert_or_assign("event_id", core::json::value(ev.id.value));
+      notif.insert_or_assign("prio", core::json::value(dec.highlight ? "high" : "low"));
+      notif.insert_or_assign("room_id", core::json::value(room.id.value));
+      notif.insert_or_assign("room_name", core::json::value(title));
+      notif.insert_or_assign("sender", core::json::value(ev.sender.value));
+      notif.insert_or_assign("type", core::json::value(ev.encrypted ? "m.room.encrypted" : "m.room.message"));
+      core::json::object root;
+      root.insert_or_assign("app_id", core::json::value(std::string(push_app_id)));
+      root.insert_or_assign("notification", core::json::value(std::move(notif)));
+      out.unifiedpush_json = core::json::dump_canonical(core::json::value(std::move(root)));
+    }
+
+    // 4B. Apple APNs privacy-preserving JSON payload (`mutable-content: 1` for NSE decrypt).
+    {
+      core::json::object alert;
+      alert.insert_or_assign("body", core::json::value(safe_body));
+      alert.insert_or_assign("title", core::json::value(title));
+      core::json::object aps;
+      aps.insert_or_assign("alert", core::json::value(std::move(alert)));
+      aps.insert_or_assign("badge", core::json::value(static_cast<std::int64_t>(room.unread_count + 1u)));
+      aps.insert_or_assign("mutable-content", core::json::value(static_cast<std::int64_t>(1)));
+      if (dec.play_sound)
+        aps.insert_or_assign("sound", core::json::value("default"));
+      core::json::object root;
+      root.insert_or_assign("aps", core::json::value(std::move(aps)));
+      root.insert_or_assign("event_id", core::json::value(ev.id.value));
+      root.insert_or_assign("room_id", core::json::value(room.id.value));
+      out.apns_json = core::json::dump_canonical(core::json::value(std::move(root)));
+    }
+
+    // 4C. Windows WNS Toast XML payload.
+    out.wns_toast_xml =
+        "<toast><visual><binding template=\"ToastGeneric\"><text>" + xml_escape(title) +
+        "</text><text>" + xml_escape(local_body) + "</text></binding></visual></toast>";
+
+    // 4D. Linux FreeDesktop org.freedesktop.Notifications summary.
+    out.dbus_summary = std::string(dec.highlight ? "[CRITICAL] " : "[NORMAL] ") + title + " - " +
+                       local_body;
+    return out;
+  }
+
+  [[nodiscard]] std::uint64_t evaluated_total() const noexcept { return evaluated_total_; }
+  [[nodiscard]] std::uint64_t dispatched_total() const noexcept { return dispatched_total_; }
+  [[nodiscard]] std::uint64_t suppressed_ignored() const noexcept { return suppressed_ignored_; }
+  [[nodiscard]] std::uint64_t suppressed_policy() const noexcept { return suppressed_policy_; }
+  [[nodiscard]] std::uint64_t suppressed_push_rule() const noexcept { return suppressed_push_rule_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("evaluated_total",
+                          core::json::value(static_cast<std::int64_t>(evaluated_total_)));
+    root.insert_or_assign("dispatched_total",
+                          core::json::value(static_cast<std::int64_t>(dispatched_total_)));
+    root.insert_or_assign("suppressed_ignored",
+                          core::json::value(static_cast<std::int64_t>(suppressed_ignored_)));
+    root.insert_or_assign("suppressed_policy",
+                          core::json::value(static_cast<std::int64_t>(suppressed_policy_)));
+    root.insert_or_assign("suppressed_push_rule",
+                          core::json::value(static_cast<std::int64_t>(suppressed_push_rule_)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::uint64_t evaluated_total_ = 0;
+  std::uint64_t dispatched_total_ = 0;
+  std::uint64_t suppressed_ignored_ = 0;
+  std::uint64_t suppressed_policy_ = 0;
+  std::uint64_t suppressed_push_rule_ = 0;
+};
+
 // State bundle mutated by slash commands and worker callbacks.
 struct runtime_state {
   net::proxy_config proxy{};
@@ -5354,6 +5517,7 @@ struct runtime_state {
   store::wal::disk_room_index_store disk_index{};
   proto::matrix::media::disk_authenticated_media_cache disk_media_cache{};
   live_matrix_sync_driver sync_driver{};
+  matrix_push_notification_dispatcher push_dispatcher{};
   std::uint64_t chaos_federation_runs = 0;
   proto::matrix::media::dedup_blob_store media_dedup{};
   std::uint64_t packets_dissected = 0;
@@ -8390,6 +8554,12 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(sync_driver.rate_limits_handled())));
     root.insert_or_assign("sync_driver_e2ee_sends",
                           core::json::value(static_cast<std::int64_t>(sync_driver.e2ee_sends_completed())));
+    root.insert_or_assign("push_dispatched_total",
+                          core::json::value(static_cast<std::int64_t>(push_dispatcher.dispatched_total())));
+    root.insert_or_assign("push_suppressed_policy",
+                          core::json::value(static_cast<std::int64_t>(push_dispatcher.suppressed_policy())));
+    root.insert_or_assign("push_suppressed_ignored",
+                          core::json::value(static_cast<std::int64_t>(push_dispatcher.suppressed_ignored())));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -10460,6 +10630,12 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(sync_driver.rate_limits_handled())));
     root.insert_or_assign("sync_driver_e2ee_sends",
                           core::json::value(static_cast<std::int64_t>(sync_driver.e2ee_sends_completed())));
+    root.insert_or_assign("push_dispatched_total",
+                          core::json::value(static_cast<std::int64_t>(push_dispatcher.dispatched_total())));
+    root.insert_or_assign("push_suppressed_policy",
+                          core::json::value(static_cast<std::int64_t>(push_dispatcher.suppressed_policy())));
+    root.insert_or_assign("push_suppressed_ignored",
+                          core::json::value(static_cast<std::int64_t>(push_dispatcher.suppressed_ignored())));
     root.insert_or_assign("chaos_federation_runs",
                           core::json::value(static_cast<std::int64_t>(chaos_federation_runs)));
     root.insert_or_assign(
@@ -20830,6 +21006,10 @@ struct command_reply {
 
   if (cmd == "sota-sync-status") {
     return {true, rt.serialize_sota_pipeline_json()};
+  }
+
+  if (cmd == "push-dispatch") {
+    return {true, rt.push_dispatcher.serialize_json()};
   }
 
   if (cmd == "sync-driver") {

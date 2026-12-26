@@ -242,6 +242,7 @@ const char *pchat_ios_sota_pipeline_json(void);
 const char *pchat_ios_room_settings_json(const char *room_id);
 const char *pchat_ios_room_settings_action(const char *action, const char *arg);
 const char *pchat_ios_sync_driver_json(void);
+const char *pchat_ios_push_rules_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
