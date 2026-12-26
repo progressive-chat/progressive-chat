@@ -224,6 +224,8 @@ int pchat_ios_open_media_lightbox(const char *event_id);
 const char *pchat_ios_lightbox_action(const char *action);
 const char *pchat_ios_media_lightbox_json(void);
 const char *pchat_ios_side_by_side_diff_json(void);
+const char *pchat_ios_connect_wizard_json(const char *tab_name);
+const char *pchat_ios_connect_wizard_apply(const char *preset_id);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

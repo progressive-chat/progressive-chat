@@ -186,6 +186,8 @@ struct ios_engine {
   std::string release_gate_v11_json_cache;
   std::string release_gate_v12_json_cache;
   std::string sbs_diff_json_cache;
+  std::string connect_wizard_json_cache;
+  wm::rich_canvas::connect_wizard_model connect_wizard{};
   std::string room_roster_json_cache;
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
@@ -3238,6 +3240,28 @@ const char *pchat_ios_side_by_side_diff_json(void) {
       raw.empty() ? std::string("@@ -1,2 +1,2 @@\n // pure C++26\n-old\n+new\n") : raw;
   e.sbs_diff_json_cache = wm::rich_canvas::build_side_by_side_diff(src).serialize_json();
   return e.sbs_diff_json_cache.c_str();
+}
+
+const char *pchat_ios_connect_wizard_json(const char *tab_name) {
+  auto &e = eng();
+  if (tab_name && *tab_name)
+    (void)e.connect_wizard.set_tab_by_name(tab_name);
+  e.connect_wizard_json_cache = e.connect_wizard.serialize_json();
+  return e.connect_wizard_json_cache.c_str();
+}
+
+const char *pchat_ios_connect_wizard_apply(const char *preset_id) {
+  auto &e = eng();
+  const core::room_id target =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  if (const auto *p =
+          e.connect_wizard.find_preset(preset_id ? std::string_view(preset_id) : std::string_view{})) {
+    const auto rep =
+        runtime::handle_slash_command(p->slash_command, target, e.store, e.rt, e.worker, &e.wm);
+    e.connect_wizard.record_attempt(p->id, rep.message.empty() ? p->label : rep.message);
+  }
+  e.connect_wizard_json_cache = e.connect_wizard.serialize_json();
+  return e.connect_wizard_json_cache.c_str();
 }
 
 }  // extern "C"

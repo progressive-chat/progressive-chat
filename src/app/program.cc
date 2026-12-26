@@ -161,6 +161,8 @@ class program {
   wm::rich_canvas::call_grid_model call_grid_{};
   wm::rich_canvas::media_lightbox_model lightbox_{};
   bool call_grid_open_ = false;
+  bool connect_wizard_open_ = false;
+  wm::rich_canvas::connect_wizard_model connect_wizard_{};
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -1743,6 +1745,24 @@ class program {
               [&](const lightbox_step_req &r) { lightbox_.step(r.delta); },
               [&](const close_media_lightbox_req &) { lightbox_.close(); },
               [&](const toggle_call_grid_req &) { call_grid_open_ = !call_grid_open_; },
+              [&](const toggle_connect_wizard &) { connect_wizard_open_ = !connect_wizard_open_; },
+              [&](const connect_wizard_select_tab &r) {
+                connect_wizard_.set_tab(
+                    static_cast<wm::rich_canvas::connect_wizard_tab>(r.tab % 5u));
+              },
+              [&](const connect_wizard_apply_preset &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                if (const auto *p = connect_wizard_.find_preset(r.preset_id)) {
+                  const auto rep = runtime::handle_slash_command(
+                      p->slash_command, target, store_, rt_, worker_, &wm_);
+                  const std::string msg = rep.message.empty()
+                                              ? ("Applied preset: " + p->label)
+                                              : rep.message;
+                  connect_wizard_.record_attempt(p->id, msg);
+                  append_system_notice(target, "Connect Wizard [" + p->label + "]: " + msg);
+                }
+              },
               [&](const jump_to_event_req &r) {
                 if (store_.active_room) {
                   if (const auto *tl = store_.timeline_of(store_.active_room->value)) {
@@ -2192,11 +2212,19 @@ class program {
       lb_view.total = lightbox_.total();
     }
 
+    ui::connect_wizard_view cw_view;
+    cw_view.visible = connect_wizard_open_;
+    if (cw_view.visible) {
+      cw_view.active_tab = static_cast<std::uint8_t>(connect_wizard_.active_tab());
+      cw_view.status_line = connect_wizard_.last_status();
+      cw_view.presets = connect_wizard_.presets_for_active_tab();
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
                        tview, dview, aview, sview, rdir, accts_view, sbox_view, cnv_view, qs_view,
-                       ts_view, ep_view, mbr_view, lb_view, media_badges, decoded_media_images_,
-                       rt_.custom_emoji_shortcodes, agents_hint_text, rt_.i18n, drawer_open_,
-                       width_, height_, &requests_);
+                       ts_view, ep_view, mbr_view, lb_view, cw_view, media_badges,
+                       decoded_media_images_, rt_.custom_emoji_shortcodes, agents_hint_text,
+                       rt_.i18n, drawer_open_, width_, height_, &requests_);
   }
 };
 

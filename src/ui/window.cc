@@ -4347,6 +4347,126 @@ struct call_grid_overlay : scene::Node {
   }
 };
 
+// M226: Interactive Multi-Protocol & AI Connect Wizard Overlay (Matrix/IRCv3/XMPP/AI/Proxy).
+struct connect_wizard_view {
+  bool visible = false;
+  std::uint8_t active_tab = 0;
+  std::string status_line;
+  std::vector<wm::rich_canvas::connect_wizard_preset> presets;
+};
+
+struct connect_wizard_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"Connect Wizard (Matrix | IRCv3 | XMPP | AI | Proxy)", 14.0f, 0u, true};
+  nodes::Text status_lbl{"", 11.5f, 0u, false};
+  std::array<label_button, 5> tab_btns{};
+  std::array<label_button, 3> preset_btns{};
+  std::array<nodes::Text, 3> preset_notes = {
+      nodes::Text{"", 10.5f, 0u, false},
+      nodes::Text{"", 10.5f, 0u, false},
+      nodes::Text{"", 10.5f, 0u, false},
+  };
+  label_button close_btn{};
+
+  connect_wizard_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+  }
+
+  void sync(const theme::palette &pal, const connect_wizard_view &v, float win_w, float win_h,
+            app::request_queue *q) {
+    if (!v.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float cw = std::clamp(win_w - 64.0f, 400.0f, 580.0f);
+    const float ch = 318.0f;
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = (win_w - cw) * 0.5f,
+                 .y = std::max(54.0f, (win_h - ch) * 0.5f),
+                 .width = cw,
+                 .height = ch,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.accent);
+    heading.setColour(pal.text_primary);
+
+    static constexpr std::array<const char *, 5> kTabLbls = {
+        "Matrix", "IRCv3", "XMPP", "AI", "Proxy"};
+    const float tw = (cw - 56.0f) / 5.0f;
+    for (std::size_t ti = 0; ti < 5u; ++ti) {
+      const bool sel = (v.active_tab == static_cast<std::uint8_t>(ti));
+      tab_btns[ti].sync(
+          q, app::connect_wizard_select_tab{static_cast<std::uint8_t>(ti)},
+          {.anchor = scene::anchor::kTopLeft,
+           .x = 16.0f + static_cast<float>(ti) * (tw + 6.0f),
+           .y = 42.0f,
+           .width = tw,
+           .height = 26.0f},
+          kTabLbls[ti], sel ? pal.accent_fill : pal.toolbar,
+          sel ? pal.on_accent : pal.text_primary, 4.0f);
+    }
+
+    for (std::size_t pi = 0; pi < 3u; ++pi) {
+      if (pi < v.presets.size()) {
+        const auto &p = v.presets[pi];
+        const float py = 82.0f + static_cast<float>(pi) * 58.0f;
+        preset_btns[pi].sync(
+            q, app::connect_wizard_apply_preset{p.id},
+            {.anchor = scene::anchor::kTopLeft,
+             .x = 16.0f,
+             .y = py,
+             .width = cw - 32.0f,
+             .height = 30.0f},
+            p.label + "  [" + p.endpoint + "]", pal.toolbar, pal.accent, 6.0f);
+        preset_notes[pi].apply({.anchor = scene::anchor::kTopLeft,
+                                .x = 22.0f,
+                                .y = py + 34.0f,
+                                .visible = true});
+        preset_notes[pi].setText(p.security_note + " | " + p.slash_command);
+        preset_notes[pi].setColour(pal.text_secondary);
+      } else {
+        preset_btns[pi].setVisible(false);
+        preset_notes[pi].setVisible(false);
+      }
+    }
+
+    std::string st = v.status_line;
+    if (st.size() > 74u)
+      st = st.substr(0, 71u) + "...";
+    status_lbl.apply({.anchor = scene::anchor::kBottomLeft,
+                      .origin = scene::anchor::kBottomLeft,
+                      .x = 16.0f,
+                      .y = -44.0f,
+                      .visible = true});
+    status_lbl.setText(st);
+    status_lbl.setColour(pal.thought_green);
+
+    close_btn.sync(q, app::toggle_connect_wizard{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -16.0f,
+                    .y = -12.0f,
+                    .width = 72.0f,
+                    .height = 26.0f},
+                   "Close", pal.accent_fill, pal.on_accent);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(status_lbl);
+    for (auto &tb : tab_btns) f(tb);
+    for (auto &pb : preset_btns) f(pb);
+    for (auto &pn : preset_notes) f(pn);
+    f(close_btn);
+  }
+};
+
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
   nodes::Box<> top_chrome{0u};
@@ -4378,6 +4498,7 @@ struct voyage_window : scene::Node {
   nodes::Box<> sidebar_bg{0u};
   nodes::Box<> sidebar_divider{0u};
   nodes::Text sidebar_heading{"ALL CHATS", 11.5f, 0u, true};
+  label_button connect_wizard_btn{};
   std::array<label_button, 4> folder_chips{};
   std::array<room_row_node, kMaxRooms> room_rows{};
 
@@ -4401,6 +4522,7 @@ struct voyage_window : scene::Node {
   members_roster_overlay members_overlay{};
   media_lightbox_overlay lightbox_overlay{};
   call_grid_overlay call_grid_view{};
+  connect_wizard_overlay connect_overlay{};
   sas_modal_overlay sas_overlay{};
 
   voyage_window() {
@@ -4422,7 +4544,7 @@ struct voyage_window : scene::Node {
             const search_panel_view &search_info, const canvas_overlay_view &canvas_info,
             const quick_switcher_view &qs_info, const theme_studio_view &theme_info,
             const emoji_picker_view &emoji_info, const members_roster_view &members_info,
-            const media_lightbox_view &lightbox_info,
+            const media_lightbox_view &lightbox_info, const connect_wizard_view &connect_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             const std::map<std::string, std::string, std::less<>> &custom_emoji,
@@ -4645,6 +4767,19 @@ struct voyage_window : scene::Node {
                            .visible = show_nav});
     sidebar_heading.setVisible(show_nav);
     sidebar_heading.setColour(pal.text_tertiary);
+    if (show_nav && list_w >= 160.0f) {
+      connect_wizard_btn.sync(
+          q, app::toggle_connect_wizard{},
+          {.anchor = scene::anchor::kTopLeft,
+           .x = rail_w + list_w - 72.0f,
+           .y = top_h + 6.0f,
+           .width = 64.0f,
+           .height = 20.0f},
+          "+ Connect", connect_info.visible ? pal.accent_fill : pal.surface_raised,
+          connect_info.visible ? pal.on_accent : pal.accent, 4.0f);
+    } else {
+      connect_wizard_btn.setVisible(false);
+    }
 
     wm::rich_canvas::space_tree_model st_tree;
     st_tree.rebuild(store);
@@ -4782,6 +4917,7 @@ struct voyage_window : scene::Node {
     members_overlay.sync(pal, members_info, w, q);
     lightbox_overlay.sync(pal, lightbox_info, decoded_images, w, h, q);
     call_grid_view.sync(pal, call_info, w, h, q);
+    connect_overlay.sync(pal, connect_info, w, h, q);
     sas_overlay.sync(pal, e2ee_info, w, h, q);
   }
 
@@ -4803,6 +4939,7 @@ struct voyage_window : scene::Node {
     f(sidebar_bg);
     f(sidebar_divider);
     f(sidebar_heading);
+    f(connect_wizard_btn);
     for (auto &fc : folder_chips)
       f(fc);
     for (auto &rr : room_rows)
@@ -4840,6 +4977,7 @@ struct voyage_window : scene::Node {
     f(members_overlay);
     f(lightbox_overlay);
     f(call_grid_view);
+    f(connect_overlay);
     f(sas_overlay);
   }
 };

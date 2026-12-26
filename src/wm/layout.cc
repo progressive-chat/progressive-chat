@@ -3307,4 +3307,224 @@ struct side_by_side_diff_view {
   return out;
 }
 
+// ============================================================================
+// M225-M226: Interactive Multi-Protocol & AI Connect Wizard Engine
+//            (Matrix OIDC/Password/QR MSC4108, IRCv3 TLS+SASL, XMPP OMEMO 2,
+//             Direct AI Providers OpenAI/Anthropic/Gemini/DeepSeek/Ollama,
+//             and Transport Privacy Proxy Direct/Tor/I2P/Yggdrasil)
+// ============================================================================
+
+enum class connect_wizard_tab : std::uint8_t {
+  matrix = 0,
+  irc = 1,
+  xmpp = 2,
+  ai = 3,
+  proxy = 4,
+};
+
+[[nodiscard]] constexpr std::string_view connect_wizard_tab_name(connect_wizard_tab t) noexcept {
+  switch (t) {
+    case connect_wizard_tab::matrix: return "Matrix";
+    case connect_wizard_tab::irc: return "IRCv3";
+    case connect_wizard_tab::xmpp: return "XMPP";
+    case connect_wizard_tab::ai: return "AI";
+    case connect_wizard_tab::proxy: return "Proxy";
+  }
+  return "Matrix";
+}
+
+struct connect_wizard_preset {
+  std::string id;
+  connect_wizard_tab tab = connect_wizard_tab::matrix;
+  std::string label;
+  std::string endpoint;
+  std::string auth_mode;
+  std::string slash_command;
+  std::string security_note;
+};
+
+class connect_wizard_model {
+ public:
+  connect_wizard_model() {
+    presets_ = {
+        // Matrix (MSC3861 OIDC PKCE, MSC4108 QR Rendezvous, Room v12 + PQ E2EE)
+        {"matrix_oidc", connect_wizard_tab::matrix, "Matrix.org (OIDC PKCE)", "https://matrix.org",
+         "oidc", "/oidc https://matrix.org", "MSC3861 OIDC + Olm/Megolm + PQ"},
+        {"matrix_qr", connect_wizard_tab::matrix, "Matrix QR Sign-In (MSC4108)",
+         "https://matrix.org", "qr_msc4108", "/login-qr generate https://matrix.org",
+         "Scan QR from verified device"},
+        {"matrix_fed", connect_wizard_tab::matrix, "Check Federation & .well-known",
+         "https://matrix.org", "discovery", "/federation-check matrix.org",
+         "Verify MatrixRTC + Sliding Sync"},
+
+        // IRCv3 (TLS 1.3 + SASL + STS + CHATHISTORY)
+        {"irc_libera", connect_wizard_tab::irc, "Libera.Chat (IRCv3 TLS 6697)",
+         "irc.libera.chat:6697", "sasl_tls", "/irc connect irc.libera.chat 6697 pchat_user",
+         "TLS 1.3 + CAP 302 + SASL"},
+        {"irc_oftc", connect_wizard_tab::irc, "OFTC (IRCv3 TLS 6697)", "irc.oftc.net:6697",
+         "sasl_tls", "/irc connect irc.oftc.net 6697 pchat_user", "TLS 1.3 + message-tags"},
+        {"irc_ergo", connect_wizard_tab::irc, "Ergo / Soju Bouncer (Local)", "127.0.0.1:6697",
+         "bouncer", "/irc connect 127.0.0.1 6697 pchat_user", "CHATHISTORY + draft/reply"},
+
+        // XMPP (RFC 6120/6121 + OMEMO 2 + MAM + Carbons)
+        {"xmpp_conv", connect_wizard_tab::xmpp, "Conversations.im (OMEMO 2)", "conversations.im",
+         "omemo2", "/xmpp connect conversations.im pchat@conversations.im",
+         "SASL2 + XEP-0384 OMEMO 2"},
+        {"xmpp_jabber", connect_wizard_tab::xmpp, "Jabber.org (XMPP TLS)", "jabber.org",
+         "sasl2_tls", "/xmpp connect jabber.org pchat@jabber.org", "XEP-0198 SM + XEP-0313 MAM"},
+        {"xmpp_local", connect_wizard_tab::xmpp, "Local Prosody / ejabberd", "localhost",
+         "local_tls", "/xmpp connect localhost pchat@localhost", "MUC + Jingle A/V"},
+
+        // Direct AI Providers & Harnesses (Zero-Telemetry Direct API)
+        {"ai_anthropic", connect_wizard_tab::ai, "Anthropic Claude (Prompt Cache)",
+         "api.anthropic.com", "api_key", "/provider set anthropic claude-sonnet-4-6",
+         "Adaptive thinking + Cordis HITL"},
+        {"ai_deepseek", connect_wizard_tab::ai, "DeepSeek Reasoner (Harness)",
+         "api.deepseek.com", "api_key", "/provider set deepseek deepseek-reasoner",
+         "Streaming CoT + shadow diff"},
+        {"ai_gemini", connect_wizard_tab::ai, "Google Gemini / Local Ollama",
+         "generativelanguage.googleapis.com", "api_key", "/provider set gemini gemini-2.5-pro",
+         "1M context + /mode build|plan"},
+
+        // Transport Privacy Proxy (Per-Account Tor / I2P / Yggdrasil / Direct)
+        {"proxy_tor", connect_wizard_tab::proxy, "Tor SOCKS5h (127.0.0.1:9050)",
+         "socks5h://127.0.0.1:9050", "tor_socks5", "/proxy tor 127.0.0.1 9050",
+         "Remote DNS + .onion routing"},
+        {"proxy_i2p", connect_wizard_tab::proxy, "I2P HTTP Tunnel (127.0.0.1:4444)",
+         "http://127.0.0.1:4444", "i2p_http", "/proxy i2p 127.0.0.1 4444",
+         "Garlic-routed .i2p endpoints"},
+        {"proxy_direct", connect_wizard_tab::proxy, "Direct Native TLS 1.3", "direct://tls13",
+         "direct", "/proxy direct", "OpenSSL 3 native ALPN + TLS 1.3"},
+    };
+  }
+
+  void set_tab(connect_wizard_tab t) noexcept { active_tab_ = t; }
+
+  bool set_tab_by_name(std::string_view name) noexcept {
+    if (name == "matrix" || name == "Matrix") {
+      active_tab_ = connect_wizard_tab::matrix;
+      return true;
+    }
+    if (name == "irc" || name == "IRCv3" || name == "ircv3") {
+      active_tab_ = connect_wizard_tab::irc;
+      return true;
+    }
+    if (name == "xmpp" || name == "XMPP") {
+      active_tab_ = connect_wizard_tab::xmpp;
+      return true;
+    }
+    if (name == "ai" || name == "AI" || name == "provider") {
+      active_tab_ = connect_wizard_tab::ai;
+      return true;
+    }
+    if (name == "proxy" || name == "Proxy" || name == "tor") {
+      active_tab_ = connect_wizard_tab::proxy;
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] connect_wizard_tab active_tab() const noexcept { return active_tab_; }
+
+  [[nodiscard]] std::vector<connect_wizard_preset> presets_for_active_tab() const {
+    std::vector<connect_wizard_preset> out;
+    for (const auto &p : presets_)
+      if (p.tab == active_tab_)
+        out.push_back(p);
+    return out;
+  }
+
+  [[nodiscard]] const connect_wizard_preset *find_preset(std::string_view id) const noexcept {
+    for (const auto &p : presets_)
+      if (p.id == id)
+        return &p;
+    return nullptr;
+  }
+
+  [[nodiscard]] static std::optional<std::string> build_custom_command(
+      connect_wizard_tab tab, std::string_view host_or_provider, std::string_view user_or_model,
+      std::string_view auth_mode = "") {
+    auto safe = [](std::string_view sv) {
+      if (sv.empty() || sv.size() > 160u)
+        return false;
+      for (char c : sv) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x21u || u == 0x7Fu)
+          return false;
+      }
+      return true;
+    };
+    if (!safe(host_or_provider))
+      return std::nullopt;
+    switch (tab) {
+      case connect_wizard_tab::matrix:
+        if (auth_mode == "oidc")
+          return "/oidc " + std::string(host_or_provider);
+        if (auth_mode == "qr_msc4108")
+          return "/login-qr generate " + std::string(host_or_provider);
+        if (!safe(user_or_model))
+          return std::nullopt;
+        return "/login " + std::string(host_or_provider) + " " + std::string(user_or_model);
+      case connect_wizard_tab::irc:
+        if (!safe(user_or_model))
+          return std::nullopt;
+        return "/irc connect " + std::string(host_or_provider) + " 6697 " +
+               std::string(user_or_model);
+      case connect_wizard_tab::xmpp:
+        if (!safe(user_or_model))
+          return std::nullopt;
+        return "/xmpp connect " + std::string(host_or_provider) + " " + std::string(user_or_model);
+      case connect_wizard_tab::ai:
+        if (!safe(user_or_model))
+          return std::nullopt;
+        return "/provider set " + std::string(host_or_provider) + " " + std::string(user_or_model);
+      case connect_wizard_tab::proxy:
+        if (host_or_provider == "direct")
+          return std::string("/proxy direct");
+        if (!safe(user_or_model))
+          return "/proxy " + std::string(host_or_provider);
+        return "/proxy " + std::string(host_or_provider) + " " + std::string(user_or_model);
+    }
+    return std::nullopt;
+  }
+
+  void record_attempt(std::string_view preset_id, std::string status_msg) {
+    last_preset_id_ = std::string(preset_id);
+    last_status_ = std::move(status_msg);
+  }
+
+  [[nodiscard]] const std::string &last_status() const noexcept { return last_status_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    const auto list = presets_for_active_tab();
+    core::json::object root;
+    root.insert_or_assign("tab", core::json::value(static_cast<std::int64_t>(active_tab_)));
+    root.insert_or_assign("tab_name",
+                          core::json::value(std::string(connect_wizard_tab_name(active_tab_))));
+    root.insert_or_assign("total_presets",
+                          core::json::value(static_cast<std::int64_t>(presets_.size())));
+    root.insert_or_assign("last_preset", core::json::value(last_preset_id_));
+    root.insert_or_assign("last_status", core::json::value(last_status_));
+    core::json::array arr;
+    for (const auto &p : list) {
+      core::json::object o;
+      o.insert_or_assign("id", core::json::value(p.id));
+      o.insert_or_assign("label", core::json::value(p.label));
+      o.insert_or_assign("endpoint", core::json::value(p.endpoint));
+      o.insert_or_assign("auth_mode", core::json::value(p.auth_mode));
+      o.insert_or_assign("command", core::json::value(p.slash_command));
+      o.insert_or_assign("security_note", core::json::value(p.security_note));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("presets", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  connect_wizard_tab active_tab_ = connect_wizard_tab::matrix;
+  std::vector<connect_wizard_preset> presets_;
+  std::string last_preset_id_;
+  std::string last_status_ = "Choose a protocol tab and click a preset to connect.";
+};
+
 }  // namespace pchat::wm::rich_canvas
