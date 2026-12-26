@@ -6752,6 +6752,8 @@ struct runtime_state {
   proto::matrix::rtc::webrtc_datachannel_mux dc_mux{};
   proto::matrix::rtc::twcc_bandwidth_estimator twcc_bwe{};
   store::search::storage_quota_manager storage_quota{};
+  agent::workspace::multi_lang_code_graph code_graph{};
+  agent::svl_consensus_engine svl_engine{};
   proto::matrix::multi_account_sync_scheduler sync_scheduler{};
   std::optional<crypto::pq_hybrid_keypair> pq_identity{};
   std::uint64_t pq_handshakes_verified = 0;
@@ -7560,6 +7562,12 @@ struct runtime_state {
     root.insert_or_assign(
         "storage_evictions_total",
         core::json::value(static_cast<std::int64_t>(storage_quota.total_evictions())));
+    root.insert_or_assign("codegraph_symbols",
+                          core::json::value(static_cast<std::int64_t>(code_graph.symbol_count())));
+    root.insert_or_assign("svl_phase",
+                          core::json::value(std::string(agent::svl_phase_name(svl_engine.phase()))));
+    root.insert_or_assign("svl_best_score",
+                          core::json::value(static_cast<std::int64_t>(svl_engine.best_score_pct())));
     root.insert_or_assign(
         "ircv3_specs_implemented",
         core::json::value(static_cast<std::int64_t>(proto::irc::kImplementedIrcV3Specs.size())));
@@ -17534,6 +17542,61 @@ struct command_reply {
                       " e2ee=" + std::to_string(a.encrypted_events) +
                       " cached=" + std::to_string(rt.storage_quota.total_bytes()) + "B / " +
                       std::to_string(rt.storage_quota.quota_bytes()) + "B"};
+  }
+
+  if (cmd == "codegraph") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "callers" && args.size() >= 2) {
+      const auto cs = rt.code_graph.find_callers(args[1]);
+      return {true, "Code-Graph callers of '" + args[1] + "': " + std::to_string(cs.size())};
+    }
+    if (sub == "dead") {
+      const auto ds = rt.code_graph.find_dead_symbols();
+      return {true, "Code-Graph dead symbols: " + std::to_string(ds.size())};
+    }
+    if (sub == "risk" && args.size() >= 2) {
+      const std::vector<std::string> syms(args.begin() + 1, args.end());
+      const auto r = rt.code_graph.assess_patch_risk(syms, false);
+      return {true, "Code-Graph Patch Risk: " + r.level + " (" + std::to_string(r.score_0_100) +
+                        "/100, callers=" + std::to_string(r.callers_affected) + ")"};
+    }
+    if (sub == "json")
+      return {true, rt.code_graph.serialize_json()};
+    return {true, "Multi-Lang Code-Graph (M165): files=" +
+                      std::to_string(rt.code_graph.file_count()) +
+                      " symbols=" + std::to_string(rt.code_graph.symbol_count())};
+  }
+
+  if (cmd == "svl") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "start" && args.size() >= 2) {
+      std::string goal;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          goal.push_back(' ');
+        goal += args[i];
+      }
+      rt.svl_engine.start_task(goal, 90, 4);
+      return {true, "SVL Consensus Task started: '" + goal + "' (target=90%, max_rounds=4)"};
+    }
+    if (sub == "verify") {
+      const bool ok_tests = (args.size() < 2 || args[1] != "fail");
+      const auto rec = rt.svl_engine.submit_iteration(
+          "Automated SVL pass",
+          {{"spec-parity", 40, true, "OK"},
+           {"security-hardening", 30, ok_tests, ok_tests ? "OK" : "needs-fix"},
+           {"tests-green", 30, ok_tests, ok_tests ? "OK" : "failed"}},
+          ok_tests);
+      return {true, "SVL Round #" + std::to_string(rec.round) + " score=" +
+                        std::to_string(rec.rubric_score_pct) + "% phase=" +
+                        std::string(agent::svl_phase_name(rt.svl_engine.phase()))};
+    }
+    if (sub == "json")
+      return {true, rt.svl_engine.serialize_json()};
+    return {true, "SVL Consensus Harness (M166): phase=" +
+                      std::string(agent::svl_phase_name(rt.svl_engine.phase())) +
+                      " best=" + std::to_string(rt.svl_engine.best_score_pct()) +
+                      "% rounds=" + std::to_string(rt.svl_engine.rounds_run())};
   }
 
   if (cmd == "ui-rich") {

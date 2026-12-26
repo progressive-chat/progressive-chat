@@ -268,6 +268,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/ext-event", "/ext-event <text|emote|notice> <plain> [|html=<rich>] (MSC3954-3956)"},
     {"/search-bm25", "/search-bm25 <query with from:/in:/has:/\"phrase\"/-exclude> (BM25 search)"},
     {"/storage", "/storage [stats|quota <mb>|gc|json] (Local analytics & LRU cache GC)"},
+    {"/codegraph", "/codegraph [status|callers <sym>|dead|risk <sym>|json] (Multi-lang AST graph)"},
+    {"/svl", "/svl [start <goal>|verify [fail]|status|json] (Solve-Verify-Loop consensus)"},
 };
 
 struct emoji_entry {

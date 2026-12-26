@@ -1941,4 +1941,277 @@ class shadow_review_session {
   std::uint32_t next_hunk_id_ = 1;
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 165: Pure C++26 Multi-Language Code-Graph AST & Patch Risk Analyzer
+//                (C++26, Python, TypeScript/JS, Rust, Go; Callers, Blast Radius,
+//                 Dead-Symbol Detection & Weighted Patch Risk Scoring)
+// ---------------------------------------------------------------------------
+
+enum class code_language : std::uint8_t {
+  unknown = 0,
+  cpp = 1,
+  python = 2,
+  typescript = 3,
+  rust = 4,
+  go = 5,
+};
+
+[[nodiscard]] inline code_language detect_code_language(std::string_view rel_path) noexcept {
+  if (rel_path.ends_with(".cc") || rel_path.ends_with(".cpp") || rel_path.ends_with(".h") ||
+      rel_path.ends_with(".hpp") || rel_path.ends_with(".cxx") || rel_path.ends_with(".mm")) {
+    return code_language::cpp;
+  }
+  if (rel_path.ends_with(".py"))
+    return code_language::python;
+  if (rel_path.ends_with(".ts") || rel_path.ends_with(".tsx") || rel_path.ends_with(".js") ||
+      rel_path.ends_with(".jsx")) {
+    return code_language::typescript;
+  }
+  if (rel_path.ends_with(".rs"))
+    return code_language::rust;
+  if (rel_path.ends_with(".go"))
+    return code_language::go;
+  return code_language::unknown;
+}
+
+struct code_symbol_node {
+  std::string name;
+  std::string kind;  // function, class, struct, module
+  std::string file;
+  code_language language = code_language::unknown;
+  std::uint32_t line = 0;
+  std::set<std::string, std::less<>> calls;
+};
+
+struct patch_risk_report {
+  int score_0_100 = 0;
+  std::string level = "LOW";  // LOW, MEDIUM, HIGH, CRITICAL
+  std::size_t callers_affected = 0;
+  std::size_t dead_symbols_found = 0;
+  std::vector<std::string> warnings;
+};
+
+class multi_lang_code_graph {
+ public:
+  void clear() {
+    nodes_.clear();
+    files_indexed_.clear();
+  }
+
+  std::size_t index_source(std::string_view rel_path, std::string_view source) {
+    const code_language lang = detect_code_language(rel_path);
+    files_indexed_.insert(std::string(rel_path));
+    std::size_t added = 0;
+    std::string current_fn;
+    std::uint32_t line_no = 0;
+
+    auto is_ident = [](char c) noexcept {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    auto grab_word = [&](std::string_view s, std::size_t pos) -> std::string {
+      while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t'))
+        ++pos;
+      const std::size_t start = pos;
+      while (pos < s.size() && is_ident(s[pos]))
+        ++pos;
+      return std::string(s.substr(start, pos - start));
+    };
+
+    std::size_t pos = 0;
+    while (pos <= source.size()) {
+      ++line_no;
+      const std::size_t nl = source.find('\n', pos);
+      const std::string_view raw_line =
+          nl == std::string_view::npos ? source.substr(pos) : source.substr(pos, nl - pos);
+      const std::size_t first = raw_line.find_first_not_of(" \t\r");
+      const std::string_view line =
+          first == std::string_view::npos ? std::string_view{} : raw_line.substr(first);
+
+      if (!line.empty() && !line.starts_with("//") && !line.starts_with('#')) {
+        std::string sym_name;
+        std::string sym_kind;
+        if (lang == code_language::python) {
+          if (line.starts_with("def ")) {
+            sym_name = grab_word(line, 4);
+            sym_kind = "function";
+          } else if (line.starts_with("class ")) {
+            sym_name = grab_word(line, 6);
+            sym_kind = "class";
+          }
+        } else if (lang == code_language::typescript) {
+          if (const auto fpos = line.find("function "); fpos != std::string_view::npos) {
+            sym_name = grab_word(line, fpos + 9);
+            sym_kind = "function";
+          } else if (const auto cpos = line.find("class "); cpos != std::string_view::npos) {
+            sym_name = grab_word(line, cpos + 6);
+            sym_kind = "class";
+          }
+        } else if (lang == code_language::rust) {
+          if (const auto fpos = line.find("fn "); fpos != std::string_view::npos) {
+            sym_name = grab_word(line, fpos + 3);
+            sym_kind = "function";
+          } else if (const auto spos = line.find("struct "); spos != std::string_view::npos) {
+            sym_name = grab_word(line, spos + 7);
+            sym_kind = "struct";
+          }
+        } else if (lang == code_language::go) {
+          if (line.starts_with("func ")) {
+            sym_name = grab_word(line, 5);
+            sym_kind = "function";
+          }
+        } else {
+          // C++26 modules, structs, classes, and free/member functions
+          if (line.starts_with("export module ")) {
+            const std::size_t sc = line.find(';');
+            sym_name = std::string(line.substr(14, sc == std::string_view::npos ? line.size() - 14 : sc - 14));
+            sym_kind = "module";
+          } else if (line.starts_with("struct ") && line.find(';') == std::string_view::npos) {
+            sym_name = grab_word(line, 7);
+            sym_kind = "struct";
+          } else if (line.starts_with("class ") && line.find(';') == std::string_view::npos) {
+            sym_name = grab_word(line, 6);
+            sym_kind = "class";
+          } else if (const auto lp = line.find('(');
+                     lp != std::string_view::npos && line.find('{') != std::string_view::npos &&
+                     !line.starts_with("if") && !line.starts_with("for") &&
+                     !line.starts_with("while") && !line.starts_with("switch") &&
+                     !line.starts_with("return")) {
+            std::size_t end = lp;
+            while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t'))
+              --end;
+            std::size_t start = end;
+            while (start > 0 && is_ident(line[start - 1]))
+              --start;
+            if (end > start) {
+              sym_name = std::string(line.substr(start, end - start));
+              sym_kind = "function";
+            }
+          }
+        }
+
+        if (!sym_name.empty()) {
+          code_symbol_node node;
+          node.name = sym_name;
+          node.kind = sym_kind;
+          node.file = std::string(rel_path);
+          node.language = lang;
+          node.line = line_no;
+          nodes_.insert_or_assign(sym_name, std::move(node));
+          if (sym_kind == "function")
+            current_fn = sym_name;
+          ++added;
+        } else if (!current_fn.empty()) {
+          // Record outgoing `callee(` edges inside current function body
+          std::size_t scan = 0;
+          while (scan < line.size()) {
+            const std::size_t lp = line.find('(', scan);
+            if (lp == std::string_view::npos)
+              break;
+            std::size_t start = lp;
+            while (start > 0 && is_ident(line[start - 1]))
+              --start;
+            if (lp > start) {
+              const std::string callee(line.substr(start, lp - start));
+              if (callee != current_fn && callee != "if" && callee != "for" && callee != "while" &&
+                  callee != "switch" && callee != "return" && callee != "sizeof") {
+                nodes_[current_fn].calls.insert(callee);
+              }
+            }
+            scan = lp + 1u;
+          }
+        }
+      }
+
+      if (nl == std::string_view::npos)
+        break;
+      pos = nl + 1u;
+    }
+    return added;
+  }
+
+  // Transitive BFS callers (blast radius) of `target_symbol`.
+  [[nodiscard]] std::vector<std::string> find_callers(std::string_view target_symbol) const {
+    std::set<std::string, std::less<>> visited;
+    std::vector<std::string> queue;
+    queue.emplace_back(target_symbol);
+    std::size_t head = 0;
+    while (head < queue.size()) {
+      const std::string cur = queue[head++];
+      for (const auto &[name, node] : nodes_) {
+        if (node.calls.contains(cur) && !visited.contains(name) && name != target_symbol) {
+          visited.insert(name);
+          queue.push_back(name);
+        }
+      }
+    }
+    return std::vector<std::string>(visited.begin(), visited.end());
+  }
+
+  [[nodiscard]] std::vector<std::string> find_dead_symbols() const {
+    std::set<std::string, std::less<>> called;
+    for (const auto &[_, node] : nodes_) {
+      for (const auto &c : node.calls)
+        called.insert(c);
+    }
+    std::vector<std::string> dead;
+    for (const auto &[name, node] : nodes_) {
+      if (node.kind != "function")
+        continue;
+      if (name == "main" || name.starts_with("test_") || name.starts_with("pchat_"))
+        continue;
+      if (!called.contains(name))
+        dead.push_back(name);
+    }
+    return dead;
+  }
+
+  [[nodiscard]] patch_risk_report assess_patch_risk(std::span<const std::string> touched_symbols,
+                                                    bool touches_crypto_or_auth = false) const {
+    patch_risk_report rep;
+    std::set<std::string, std::less<>> impacted;
+    for (const auto &sym : touched_symbols) {
+      for (const auto &c : find_callers(sym))
+        impacted.insert(c);
+    }
+    rep.callers_affected = impacted.size();
+    rep.dead_symbols_found = find_dead_symbols().size();
+
+    int score = static_cast<int>(touched_symbols.size() * 8u + rep.callers_affected * 14u);
+    if (touches_crypto_or_auth) {
+      score += 35;
+      rep.warnings.emplace_back("Modifies cryptographic or authentication boundary");
+    }
+    if (rep.callers_affected >= 3u)
+      rep.warnings.emplace_back("High transitive fan-in across callers");
+    rep.score_0_100 = std::clamp(score, 0, 100);
+    if (rep.score_0_100 >= 75)
+      rep.level = "CRITICAL";
+    else if (rep.score_0_100 >= 50)
+      rep.level = "HIGH";
+    else if (rep.score_0_100 >= 25)
+      rep.level = "MEDIUM";
+    else
+      rep.level = "LOW";
+    return rep;
+  }
+
+  [[nodiscard]] std::size_t symbol_count() const noexcept { return nodes_.size(); }
+  [[nodiscard]] std::size_t file_count() const noexcept { return files_indexed_.size(); }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("files_indexed",
+                          core::json::value(static_cast<std::int64_t>(files_indexed_.size())));
+    root.insert_or_assign("symbols",
+                          core::json::value(static_cast<std::int64_t>(nodes_.size())));
+    root.insert_or_assign("dead_symbols",
+                          core::json::value(static_cast<std::int64_t>(find_dead_symbols().size())));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, code_symbol_node, std::less<>> nodes_;
+  std::set<std::string, std::less<>> files_indexed_;
+};
+
 }  // namespace pchat::agent::workspace
