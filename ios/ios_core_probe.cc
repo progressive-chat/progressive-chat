@@ -170,6 +170,8 @@ struct ios_engine {
   std::string webrtc_data_json_cache;
   std::string storage_bm25_json_cache;
   std::string svl_codegraph_json_cache;
+  std::string a11y_keymap_json_cache;
+  std::string release_gate_v5_json_cache;
 
   void init() {
     if (initialized)
@@ -2129,6 +2131,15 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_release_gate_v3_json() + "\n";
       out += std::string("Release Gate v4 (M156, 24-Pillar, 100K+ LOC): ") +
              pchat_ios_release_gate_v4_json() + "\n";
+      out += std::string("Release Gate v5 (M168, 28-Pillar + PQ ML-KEM-768): ") +
+             pchat_ios_release_gate_v5_json() + "\n";
+      out += std::string("PQ Hybrid E2EE (M159-M160, FIPS 203): ") +
+             pchat_ios_pq_e2ee_json() + "\n";
+      out += std::string("Sync Scheduler (M157, 85 MSCs): ") + pchat_ios_sync_sched_json() + "\n";
+      out += std::string("WebRTC SCTP & Simulcast (M161-M162): ") + pchat_ios_webrtc_data_json() + "\n";
+      out += std::string("Storage & BM25 (M163-M164): ") + pchat_ios_storage_bm25_json() + "\n";
+      out += std::string("CodeGraph & SVL (M165-M166): ") + pchat_ios_svl_codegraph_json() + "\n";
+      out += std::string("A11y & Keymap (M167): ") + pchat_ios_a11y_keymap_json() + "\n";
       out += std::string("Unified Parity Matrix (M155, 133 Specs): ") +
              pchat_ios_parity_matrix_json() + "\n";
       out += std::string("Matrix MSC Catalog (M146, 80 MSCs): ") +
@@ -2621,6 +2632,27 @@ const char *pchat_ios_svl_codegraph_json(void) {
                         core::json::value(static_cast<std::int64_t>(e.rt.svl_engine.best_score_pct())));
   e.svl_codegraph_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.svl_codegraph_json_cache.c_str();
+}
+
+const char *pchat_ios_a11y_keymap_json(void) {
+  auto &e = eng();
+  const auto lay = e.wm.compute({0.0f, 0.0f, 1280.0f, 800.0f});
+  const auto nodes = wm::rich_canvas::build_a11y_tree(lay, "Workspace", false);
+  core::json::object root;
+  root.insert_or_assign("a11y_nodes", core::json::value(static_cast<std::int64_t>(nodes.size())));
+  root.insert_or_assign(
+      "keymap_profile",
+      core::json::value(std::string(wm::rich_canvas::keymap_profile_name(e.rt.keymap.profile()))));
+  root.insert_or_assign("keymap_bindings",
+                        core::json::value(static_cast<std::int64_t>(e.rt.keymap.binding_count())));
+  e.a11y_keymap_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.a11y_keymap_json_cache.c_str();
+}
+
+const char *pchat_ios_release_gate_v5_json(void) {
+  auto &e = eng();
+  e.release_gate_v5_json_cache = e.rt.serialize_release_gate_v5_json(e.store);
+  return e.release_gate_v5_json_cache.c_str();
 }
 
 }  // extern "C"

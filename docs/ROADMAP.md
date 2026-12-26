@@ -63,9 +63,21 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M156`, 86 CTest Suites, 100K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M168`, 92 CTest Suites, 103.8K+ LOC)
 
-Continuous pure C++26 delivery has surpassed **100,000+ lines of pure C++26** across **156 incremental milestones** and **86 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has reached **103,800+ lines of pure C++26** across **168 incremental milestones** and **92 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M167–M168**: **Voyage Accessibility Semantic Tree (`a11y_node` VoiceOver/TalkBack/AT-SPI) + Modal Keymap Engine (`default`/`vim`/`emacs` chords & conflict detector)** + **28-Pillar Release Readiness Gate v5** (`/keymap`, `/a11y`, `/release-gate v5 [json]`, `/release-report v5 <path.md>`, Native 6-Tab Inspector & C ABI `pchat_ios_a11y_keymap_json` + `pchat_ios_release_gate_v5_json`, 92nd CTest).
+
+- **M165–M166**: **Multi-Language Code-Graph AST Analyzer (`multi_lang_code_graph` across C++26/Python/TS/Rust/Go with transitive caller blast-radius, dead-symbol detection & patch risk scoring)** + **Solve-Verify-Loop (SVL) Multi-Pass Critic Consensus Harness (`svl_consensus_engine` with weighted rubrics & monotonic regression guard)** (`/codegraph`, `/svl`, C ABI `pchat_ios_svl_codegraph_json`, 91st CTest).
+
+- **M163–M164**: **Okapi BM25 Relevance Search Engine & Rich Query DSL (`from:`, `in:`, `before:`, `after:`, `has:media|e2ee|code|link|voice`, `"exact phrase"`, `-exclude`)** + **Multi-Room Local Analytics & Storage Quota Manager with Automatic LRU Media/WAL Cache Eviction** (`/search-bm25`, `/storage`, C ABI `pchat_ios_storage_bm25_json`, 90th CTest).
+
+- **M161–M162**: **Pure C++26 RFC 4960 SCTP Packet Codec (Castagnoli CRC-32C) + RFC 8832 WebRTC DCEP DataChannels** + **Real-Time Video RTP Packetizer (VP8/AV1), Simulcast Layer Selector (`q`/`h`/`f`), TWCC Bandwidth Estimator & Screen-Share Dirty-Tile Diff Codec** (`/call datachannel|simulcast|video-stats`, C ABI `pchat_ios_webrtc_data_json`, 89th CTest).
+
+- **M159–M160**: **Pure C++26 Post-Quantum Hybrid E2EE (0% Rust)** — **FIPS 202 Keccak-f[1600]** (`SHA3-256`, `SHA3-512`, `SHAKE128`, `SHAKE256`), **FIPS 203 ML-KEM-768** (Kyber-768 NTT/CBD/FO implicit rejection, `ek=1184B`/`dk=2400B`/`ct=1088B`), and **X-Wing Hybrid X25519+ML-KEM-768 KEM** integrated into `/e2ee pq-keygen|pq-test|pq-status` & `/mls pq-handshake` (C ABI `pchat_ios_pq_e2ee_json`, 88th CTest).
+
+- **M157–M158**: **Multi-Account Priority Sync Scheduler & Circuit Breaker** (`foreground`/`background`/`mentions-only`/`mobile-bgtask`/`paused` tiers, HTTP 429 `Retry-After` token bucket, closed/open/half-open circuit breaker) + **5 additional Matrix MSCs (`MSC3890`, `MSC3954`/`MSC3955`/`MSC3956`, `MSC4075` + `MSC4109`) -> 85 total Matrix MSCs** (`/sync-sched`, `/dev-notify`, `/ext-event`, C ABI `pchat_ios_sync_sched_json`, 87th CTest).
 
 - **M155–M156**: **100K+ LOC Unified Multi-Protocol Parity Audit & 24-Pillar Release Gate v4** — `/parity-matrix [json]` aggregating **133 protocol specifications** (**80 Matrix MSCs** + **25 IRCv3 specs** + **28 XMPP XEPs** + 8 Agent Harnesses + Audio/SRTP + Voyage Rich UI v2, 0% Rust, Zero JVM UI) + **24-Pillar Release Readiness Gate v4** (`/release-gate v4 [json]`, sandboxed `/release-report v4 <path.md>`, `/doctor` telemetry, and Native C ABI `pchat_ios_parity_matrix_json` + `pchat_ios_release_gate_v4_json`, 86th CTest).
 

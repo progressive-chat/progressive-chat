@@ -1697,4 +1697,235 @@ struct wm_drag_visual_model {
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 167: Voyage Accessibility Semantic Tree (ARIA/VoiceOver/TalkBack)
+//                & Customizable Modal Keymap Engine (Default / Vim / Emacs)
+// ---------------------------------------------------------------------------
+
+enum class a11y_role : std::uint8_t {
+  window = 0,
+  navigation = 1,
+  list = 2,
+  list_item = 3,
+  region = 4,
+  button = 5,
+  text_input = 6,
+  dialog = 7,
+  alert = 8,
+};
+
+[[nodiscard]] constexpr std::string_view a11y_role_name(a11y_role r) noexcept {
+  switch (r) {
+    case a11y_role::window:
+      return "window";
+    case a11y_role::navigation:
+      return "navigation";
+    case a11y_role::list:
+      return "list";
+    case a11y_role::list_item:
+      return "list-item";
+    case a11y_role::region:
+      return "region";
+    case a11y_role::button:
+      return "button";
+    case a11y_role::text_input:
+      return "text-input";
+    case a11y_role::dialog:
+      return "dialog";
+    case a11y_role::alert:
+      return "alert";
+  }
+  return "region";
+}
+
+struct a11y_node {
+  std::uint32_t id = 0;
+  a11y_role role = a11y_role::region;
+  std::string label;
+  std::string hint;
+  rect bounds{};
+  bool focusable = false;
+  bool focused = false;
+  std::vector<std::uint32_t> children;
+};
+
+[[nodiscard]] inline std::vector<a11y_node> build_a11y_tree(
+    const wm::computed_layout &layout, std::string_view active_room_name,
+    bool sas_modal_open = false) {
+  std::vector<a11y_node> nodes;
+  a11y_node root;
+  root.id = 1;
+  root.role = a11y_role::window;
+  root.label = "Progressive Chat (" +
+               std::string(active_room_name.empty() ? "Workspace" : active_room_name) + ")";
+  root.bounds = {0.0f, 0.0f, 1280.0f, 800.0f};
+
+  std::uint32_t next_id = 2;
+  for (const auto &p : layout.panes) {
+    a11y_node pn;
+    pn.id = next_id++;
+    pn.role = a11y_role::region;
+    pn.label = (p.leaf && p.leaf->current_tab()) ? p.leaf->current_tab()->title
+                                                 : ("Pane " + std::to_string(p.pane_id));
+    pn.hint = "Focusable workspace pane";
+    pn.bounds = p.bounds;
+    pn.focusable = true;
+    pn.focused = p.focused;
+    root.children.push_back(pn.id);
+    nodes.push_back(std::move(pn));
+  }
+
+  a11y_node composer;
+  composer.id = next_id++;
+  composer.role = a11y_role::text_input;
+  composer.label = "Message Composer";
+  composer.hint = "Type message or / command";
+  composer.focusable = true;
+  root.children.push_back(composer.id);
+  nodes.push_back(std::move(composer));
+
+  if (sas_modal_open) {
+    a11y_node dlg;
+    dlg.id = next_id++;
+    dlg.role = a11y_role::dialog;
+    dlg.label = "SAS 7-Emoji Device Verification";
+    dlg.hint = "Compare 7 symbols and choose Match or Mismatch";
+    dlg.focusable = true;
+    dlg.focused = true;
+    root.children.push_back(dlg.id);
+    nodes.push_back(std::move(dlg));
+  }
+
+  nodes.insert(nodes.begin(), std::move(root));
+  return nodes;
+}
+
+[[nodiscard]] inline std::string serialize_a11y_tree_json(std::span<const a11y_node> nodes) {
+  core::json::object root;
+  root.insert_or_assign("node_count", core::json::value(static_cast<std::int64_t>(nodes.size())));
+  core::json::array arr;
+  for (const auto &n : nodes) {
+    core::json::object o;
+    o.insert_or_assign("id", core::json::value(static_cast<std::int64_t>(n.id)));
+    o.insert_or_assign("role", core::json::value(std::string(a11y_role_name(n.role))));
+    o.insert_or_assign("label", core::json::value(n.label));
+    o.insert_or_assign("focusable", core::json::value(n.focusable));
+    o.insert_or_assign("focused", core::json::value(n.focused));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("nodes", core::json::value(std::move(arr)));
+  return core::json::dump_canonical(core::json::value(std::move(root)));
+}
+
+enum class keymap_profile : std::uint8_t {
+  voyage_default = 0,
+  vim_modal = 1,
+  emacs_chords = 2,
+};
+
+[[nodiscard]] constexpr std::string_view keymap_profile_name(keymap_profile p) noexcept {
+  switch (p) {
+    case keymap_profile::voyage_default:
+      return "default";
+    case keymap_profile::vim_modal:
+      return "vim";
+    case keymap_profile::emacs_chords:
+      return "emacs";
+  }
+  return "default";
+}
+
+struct key_binding {
+  std::string chord;
+  std::string action;
+  std::string context = "global";  // global, normal, insert, timeline
+};
+
+class keymap_engine {
+ public:
+  keymap_engine() { load_profile(keymap_profile::voyage_default); }
+
+  void load_profile(keymap_profile p) {
+    profile_ = p;
+    bindings_.clear();
+    // Shared core shortcuts
+    bind("Ctrl+K", "quick_switch", "global");
+    bind("Ctrl+Shift+H", "workspace_hub", "global");
+    bind("Ctrl+T", "new_pane_tab", "global");
+    bind("Alt+1", "focus_pane_1", "global");
+    bind("Alt+2", "focus_pane_2", "global");
+    bind("Ctrl+F", "search_bm25", "global");
+
+    if (p == keymap_profile::vim_modal) {
+      bind("g g", "scroll_top", "normal");
+      bind("G", "scroll_bottom", "normal");
+      bind("j", "next_message", "normal");
+      bind("k", "prev_message", "normal");
+      bind("i", "enter_insert_composer", "normal");
+      bind("Ctrl+W v", "split_vertical", "normal");
+      bind("Ctrl+W s", "split_horizontal", "normal");
+    } else if (p == keymap_profile::emacs_chords) {
+      bind("C-x 3", "split_vertical", "global");
+      bind("C-x 2", "split_horizontal", "global");
+      bind("M-x", "quick_switch", "global");
+      bind("C-s", "search_bm25", "global");
+      bind("C-n", "next_message", "global");
+      bind("C-p", "prev_message", "global");
+    } else {
+      bind("Ctrl+\\", "split_vertical", "global");
+      bind("Ctrl+Shift+\\", "split_horizontal", "global");
+      bind("Alt+Down", "next_unread", "global");
+    }
+  }
+
+  void bind(std::string chord, std::string action, std::string context = "global") {
+    bindings_.push_back({std::move(chord), std::move(action), std::move(context)});
+  }
+
+  [[nodiscard]] std::optional<std::string> resolve(std::string_view chord,
+                                                   std::string_view context = "global") const {
+    // Prefer context-specific match, then fall back to global
+    for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it) {
+      if (it->chord == chord && it->context == context)
+        return it->action;
+    }
+    if (context != "global") {
+      for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it) {
+        if (it->chord == chord && it->context == "global")
+          return it->action;
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::vector<std::string> detect_conflicts() const {
+    std::map<std::string, std::size_t, std::less<>> counts;
+    for (const auto &b : bindings_)
+      ++counts[b.context + "::" + b.chord];
+    std::vector<std::string> conflicts;
+    for (const auto &[k, n] : counts) {
+      if (n > 1u)
+        conflicts.push_back(k);
+    }
+    return conflicts;
+  }
+
+  [[nodiscard]] keymap_profile profile() const noexcept { return profile_; }
+  [[nodiscard]] std::size_t binding_count() const noexcept { return bindings_.size(); }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("profile", core::json::value(std::string(keymap_profile_name(profile_))));
+    root.insert_or_assign("bindings",
+                          core::json::value(static_cast<std::int64_t>(bindings_.size())));
+    root.insert_or_assign("conflicts",
+                          core::json::value(static_cast<std::int64_t>(detect_conflicts().size())));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  keymap_profile profile_ = keymap_profile::voyage_default;
+  std::vector<key_binding> bindings_;
+};
+
 }  // namespace pchat::wm::rich_canvas

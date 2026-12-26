@@ -270,6 +270,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/storage", "/storage [stats|quota <mb>|gc|json] (Local analytics & LRU cache GC)"},
     {"/codegraph", "/codegraph [status|callers <sym>|dead|risk <sym>|json] (Multi-lang AST graph)"},
     {"/svl", "/svl [start <goal>|verify [fail]|status|json] (Solve-Verify-Loop consensus)"},
+    {"/keymap", "/keymap [profile default|vim|emacs|bind|resolve|conflicts|json] (Modal keymaps)"},
+    {"/a11y", "/a11y [json] (Voyage VoiceOver/TalkBack/AT-SPI semantic accessibility tree)"},
 };
 
 struct emoji_entry {
