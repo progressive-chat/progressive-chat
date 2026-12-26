@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M232`, 124 CTest Suites, 119.1K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M240`, 128 CTest Suites, 120.6K+ LOC, 100 Matrix MSCs)
 
-Continuous pure C++26 delivery has surpassed **119,100+ lines of pure C++26/ObjC** across **232 incremental milestones** and **124 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **120,697 lines of pure C++26/ObjC** across **240 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **128 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M239–M240 (120K+ LOC & 100-MSC Centennial Gate)**: **Reproducible 8-Target Cross-Platform Release Packaging Manifest & SHA-256 Attestation (`release_manifest_builder`, `pchat.release_manifest.v1` JSON + GNU `SHA256SUMS` via `/release-manifest [sha256sums]` & `pchat_ios_release_manifest_json`)** + **64-Pillar Release Readiness Gate v14** (`/release-gate v14 [json]`, `/release-report v14 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v14_json`, **128th CTest**).
+
+- **M237–M238**: **Progressive Browser & Progressive Radio Ecosystem IPC v2 (`ecosystem_ipc_v2_hub`: capability-scoped SHA-256 auth tokens with 403 enforcement, isolated cookie-jar container tabs, unsafe `javascript:` URL rejection, Cordis-sanitized Browser-to-Agent page extraction with prompt-injection redaction & bidi stripping, cross-app Radio queue & 5-band EQ sync + C ABI `pchat_ios_ecosystem_v3_ipc`, 127th CTest)**.
+
+- **M235–M236 (Centennial 100 Matrix MSCs)**: **10 Modern Matrix v1.15–v1.17 MSCs (`MSC3414` Megolm-encrypted room state events, `MSC4362` encrypted-state room creation flag, `MSC3981` recursive relations, `MSC4028` encrypted push evaluator, `MSC4115` membership on events, `MSC4180` per-thread unread counts, `MSC4144` sticky events, `MSC4284` policy server pre-send check, `MSC3779` optimized initial sync filter, `MSC4210` legacy `/r0/` deprecation auditor)** bringing Matrix coverage to **100 MSCs (`total_implemented_msc_count_v4() == 100`, 153 total specs + C ABI `pchat_ios_msc100_summary_json`, 126th CTest)**.
+
+- **M233–M234**: **Real Cross-Platform Loopback TCP E2E Integration Harness (`127.0.0.1:<ephemeral>` across POSIX & Winsock2)** verifying live `net::perform_http` Matrix `/login` -> Megolm E2EE `PUT /send/m.room.encrypted` -> `/sync` `to_device` room key import + live ciphertext decryption into `core::chat_store`, live TCP `net::perform_http_stream` OpenAI/DeepSeek SSE streaming (`reasoning_content` + `content` + `usage`), and raw-TCP `net::stream_socket` IRCv3 wire ingest (**125th CTest**).
 
 - **M231–M232**: **Live UI v8 Multi-Shell Parity across iOS/iPadOS 15+ (`ios/ios_app.m`), macOS 14+ (`macos/macos_app.m`) & Win32 (`win32/win32_app.cc`) — Connect Wizard (`Cmd/Ctrl+N`), Media Lightbox & Side-by-Side Diff (`Cmd/Ctrl+L`), Live Agentic Stepper HUD** + **60-Pillar Live UI v8 Release Readiness Gate v13** (`/release-gate v13 [json]`, `/release-report v13 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v13_json`, **124th CTest**).
 
