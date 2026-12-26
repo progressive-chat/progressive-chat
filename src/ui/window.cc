@@ -320,6 +320,7 @@ struct message_row_node : scene::Node {
       nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
   };
   label_button voice_play_btn{};
+  label_button link_open_btn{};
 
   message_row_node() {
     media_thumb.keepBox(true);
@@ -350,7 +351,11 @@ struct message_row_node : scene::Node {
     const bool has_poll = ev.poll.has_value() && !ev.poll->choices.empty();
     const auto rich_vm = wm::rich_canvas::build_inline_rich_card(
         ev, canvas.playing_voice_event_id, canvas.voice_playhead);
-    const bool has_rich = (rich_vm.kind != wm::rich_canvas::rich_inline_card_kind::none);
+    const auto link_vm = (rich_vm.kind == wm::rich_canvas::rich_inline_card_kind::none)
+                             ? wm::rich_canvas::build_link_preview_card(ev)
+                             : wm::rich_canvas::link_preview_card_view{};
+    const bool has_rich =
+        (rich_vm.kind != wm::rich_canvas::rich_inline_card_kind::none) || link_vm.valid;
     const float poll_extra = has_poll ? 76.0f : 0.0f;
     const float rich_extra = has_rich ? 56.0f : 0.0f;
     const float trace_extra = (trace_expanded ? 18.0f : 0.0f) + (inline_hitl ? 26.0f : 0.0f);
@@ -787,9 +792,11 @@ struct message_row_node : scene::Node {
         pb.setVisible(false);
     }
 
-    // M205-M206: Render Inline MSC2191 LaTeX Math, Markdown Table or MSC3246 Voice Waveform Card.
+    // M205-M206 & M230: Inline MSC2191 Math, Markdown Table, MSC3246 Voice Waveform, or MSC4095 Link Card.
     const float rich_y = poll_y + poll_extra;
     if (has_rich) {
+      const bool is_link_card =
+          (rich_vm.kind == wm::rich_canvas::rich_inline_card_kind::none) && link_vm.valid;
       rich_card.apply({.anchor = scene::anchor::kTopLeft,
                        .x = 12.0f,
                        .y = rich_y,
@@ -807,14 +814,38 @@ struct message_row_node : scene::Node {
                          .relativeSize = scene::axes::kNone,
                          .cornerRadius = 1.5f,
                          .background =
-                             (rich_vm.kind == wm::rich_canvas::rich_inline_card_kind::voice_waveform)
+                             (rich_vm.kind == wm::rich_canvas::rich_inline_card_kind::voice_waveform ||
+                              (is_link_card && link_vm.embedded_encrypted))
                                  ? pal.thought_green
                                  : pal.accent,
                          .visible = true});
       rich_hdr.apply({.anchor = scene::anchor::kTopLeft, .x = 22.0f, .y = rich_y + 4.0f, .visible = true});
-      rich_hdr.setText(rich_vm.header);
-      rich_hdr.setColour(pal.accent);
-      if (rich_vm.kind == wm::rich_canvas::rich_inline_card_kind::voice_waveform) {
+      rich_hdr.setText(is_link_card ? (link_vm.badge + " " + link_vm.site_name) : rich_vm.header);
+      rich_hdr.setColour(is_link_card && link_vm.embedded_encrypted ? pal.thought_green : pal.accent);
+      if (is_link_card) {
+        voice_play_btn.setVisible(false);
+        for (auto &vb : voice_bars)
+          vb.setVisible(false);
+        rich_lines[0].apply({.anchor = scene::anchor::kTopLeft, .x = 22.0f, .y = rich_y + 19.0f, .visible = true});
+        rich_lines[0].setText(link_vm.title);
+        rich_lines[0].setColour(pal.text_primary);
+        rich_lines[1].apply({.anchor = scene::anchor::kTopLeft, .x = 22.0f, .y = rich_y + 34.0f, .visible = true});
+        rich_lines[1].setText(link_vm.description);
+        rich_lines[1].setColour(pal.text_secondary);
+        if (box_w >= 240.0f && !link_vm.url.empty()) {
+          link_open_btn.sync(q, app::browser_open_url{link_vm.url},
+                             {.anchor = scene::anchor::kTopRight,
+                              .origin = scene::anchor::kTopRight,
+                              .x = -18.0f,
+                              .y = rich_y + 14.0f,
+                              .width = 52.0f,
+                              .height = 22.0f},
+                             "Open", pal.accent_fill, pal.on_accent, 4.0f);
+        } else {
+          link_open_btn.setVisible(false);
+        }
+      } else if (rich_vm.kind == wm::rich_canvas::rich_inline_card_kind::voice_waveform) {
+        link_open_btn.setVisible(false);
         rich_lines[0].setVisible(false);
         rich_lines[1].setVisible(false);
         voice_play_btn.sync(q, app::toggle_voice_play_req{ev.id},
@@ -841,6 +872,7 @@ struct message_row_node : scene::Node {
                                 .visible = true});
         }
       } else {
+        link_open_btn.setVisible(false);
         voice_play_btn.setVisible(false);
         for (auto &vb : voice_bars)
           vb.setVisible(false);
@@ -867,6 +899,7 @@ struct message_row_node : scene::Node {
       rich_lines[0].setVisible(false);
       rich_lines[1].setVisible(false);
       voice_play_btn.setVisible(false);
+      link_open_btn.setVisible(false);
       for (auto &vb : voice_bars)
         vb.setVisible(false);
     }
@@ -935,6 +968,7 @@ struct message_row_node : scene::Node {
     for (auto &vb : voice_bars)
       f(vb);
     f(voice_play_btn);
+    f(link_open_btn);
   }
 };
 
@@ -1368,6 +1402,8 @@ struct diff_view {
   std::size_t pending_hunk_count = 0;
   std::string preview_file_path;
   std::vector<std::pair<std::string, std::string>> quick_files;  // (rel_path, badge)
+  bool side_by_side = false;
+  wm::rich_canvas::side_by_side_diff_view sbs_view;
 };
 
 struct directory_room_item {
@@ -1440,6 +1476,12 @@ struct wm_pane_node : scene::Node {
       nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
       nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
   };
+  std::array<nodes::Text, kMaxCodeLines> code_lines_right{
+      nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.5f, 0u, false}, nodes::Text{"", 11.5f, 0u, false},
+  };
+  label_button diff_mode_btn{};
   label_button term_demo_btn{};
   label_button term_env_btn{};
   label_button term_kill_btn{};
@@ -1502,7 +1544,9 @@ struct wm_pane_node : scene::Node {
     for (std::size_t i = 0; i < kMaxCodeLines; ++i) {
       code_lines[i].apply(
           {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 72.0f + static_cast<float>(i) * 18.0f, .visible = false});
+      code_lines_right[i].setVisible(false);
     }
+    diff_mode_btn.setVisible(false);
     term_demo_btn.setVisible(false);
     term_env_btn.setVisible(false);
     term_kill_btn.setVisible(false);
@@ -1791,8 +1835,9 @@ struct wm_pane_node : scene::Node {
             const bool has_media = ev.attachment.has_value();
             const bool has_poll = ev.poll.has_value() && !ev.poll->choices.empty();
             const bool has_rich =
-                wm::rich_canvas::build_inline_rich_card(ev).kind !=
-                wm::rich_canvas::rich_inline_card_kind::none;
+                (wm::rich_canvas::build_inline_rich_card(ev).kind !=
+                 wm::rich_canvas::rich_inline_card_kind::none) ||
+                wm::rich_canvas::build_link_preview_card(ev).valid;
             const float step = (ev.agent_meta ? 82.0f : 62.0f) + (trace_exp ? 18.0f : 0.0f) +
                                (inline_hitl ? 26.0f : 0.0f) + (has_code ? 26.0f : 0.0f) +
                                (has_media ? 48.0f : 0.0f) + (has_poll ? 76.0f : 0.0f) +
@@ -2046,20 +2091,56 @@ struct wm_pane_node : scene::Node {
       if (diff.lines.empty()) {
         applet_detail.setText("Run /worktree review <worker> or apply_patch to inspect unified diffs.");
       } else {
-        for (std::size_t i = 0; i < kMaxCodeLines && i < diff.lines.size(); ++i) {
-          std::string ln = diff.lines[i];
-          if (ln.size() > 84)
-            ln = ln.substr(0, 81) + "...";
-          code_lines[i].setText(ln);
-          if (ln.starts_with("+"))
-            code_lines[i].setColour(pal.thought_green);
-          else if (ln.starts_with("-"))
-            code_lines[i].setColour(pal.highlight_bg);
-          else if (ln.starts_with("@@"))
-            code_lines[i].setColour(pal.accent);
-          else
-            code_lines[i].setColour(pal.text_secondary);
-          code_lines[i].setVisible(true);
+        if (pane.bounds.w >= 260.0f) {
+          diff_mode_btn.sync(
+              q, app::toggle_diff_split_mode{},
+              {.anchor = scene::anchor::kTopRight,
+               .origin = scene::anchor::kTopRight,
+               .x = -14.0f,
+               .y = 44.0f,
+               .width = 64.0f,
+               .height = 20.0f},
+              diff.side_by_side ? "Split" : "Unified",
+              diff.side_by_side ? pal.accent_fill : pal.surface_raised,
+              diff.side_by_side ? pal.on_accent : pal.accent, 4.0f);
+        }
+        if (diff.side_by_side && !diff.sbs_view.rows.empty() && pane.bounds.w >= 400.0f) {
+          const float half_x = pane.bounds.w * 0.5f + 6.0f;
+          for (std::size_t i = 0; i < kMaxCodeLines && i < diff.sbs_view.rows.size(); ++i) {
+            const auto &r = diff.sbs_view.rows[i];
+            std::string ltxt = (r.left_line > 0u ? (std::to_string(r.left_line) + " ") : "") + r.left_text;
+            std::string rtxt = (r.right_line > 0u ? (std::to_string(r.right_line) + " ") : "") + r.right_text;
+            if (ltxt.size() > 38u) ltxt = ltxt.substr(0, 35u) + "...";
+            if (rtxt.size() > 38u) rtxt = rtxt.substr(0, 35u) + "...";
+            const bool is_hunk = (r.kind == wm::rich_canvas::diff_row_kind::hunk);
+            const bool is_rem = (r.kind == wm::rich_canvas::diff_row_kind::removed ||
+                                 r.kind == wm::rich_canvas::diff_row_kind::modified);
+            const bool is_add = (r.kind == wm::rich_canvas::diff_row_kind::added ||
+                                 r.kind == wm::rich_canvas::diff_row_kind::modified);
+            code_lines[i].setText(ltxt);
+            code_lines[i].setColour(is_hunk ? pal.accent : (is_rem ? pal.highlight_bg : pal.text_secondary));
+            code_lines[i].setVisible(!ltxt.empty());
+            code_lines_right[i].apply(
+                {.anchor = scene::anchor::kTopLeft, .x = half_x, .y = 72.0f + static_cast<float>(i) * 18.0f, .visible = !rtxt.empty()});
+            code_lines_right[i].setText(rtxt);
+            code_lines_right[i].setColour(is_hunk ? pal.accent : (is_add ? pal.thought_green : pal.text_secondary));
+          }
+        } else {
+          for (std::size_t i = 0; i < kMaxCodeLines && i < diff.lines.size(); ++i) {
+            std::string ln = diff.lines[i];
+            if (ln.size() > 84)
+              ln = ln.substr(0, 81) + "...";
+            code_lines[i].setText(ln);
+            if (ln.starts_with("+"))
+              code_lines[i].setColour(pal.thought_green);
+            else if (ln.starts_with("-"))
+              code_lines[i].setColour(pal.highlight_bg);
+            else if (ln.starts_with("@@"))
+              code_lines[i].setColour(pal.accent);
+            else
+              code_lines[i].setColour(pal.text_secondary);
+            code_lines[i].setVisible(true);
+          }
         }
       }
       if (diff.has_shadow_hunks && pane.bounds.h >= 210.0f) {
@@ -2156,6 +2237,9 @@ struct wm_pane_node : scene::Node {
     f(ctx_banner_btn);
     for (auto &cl : code_lines)
       f(cl);
+    for (auto &cr : code_lines_right)
+      f(cr);
+    f(diff_mode_btn);
     f(term_demo_btn);
     f(term_env_btn);
     f(term_kill_btn);

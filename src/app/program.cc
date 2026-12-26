@@ -161,6 +161,7 @@ class program {
   wm::rich_canvas::call_grid_model call_grid_{};
   wm::rich_canvas::media_lightbox_model lightbox_{};
   bool call_grid_open_ = false;
+  bool diff_side_by_side_ = false;
   bool connect_wizard_open_ = false;
   wm::rich_canvas::connect_wizard_model connect_wizard_{};
   wm::rich_canvas::agent_run_stepper_model agent_stepper_{};
@@ -1786,6 +1787,7 @@ class program {
                     store_.active_room ? *store_.active_room : core::room_id{"agent:pchat-core"};
                 append_system_notice(target, "Cancelled active agent run.");
               },
+              [&](const toggle_diff_split_mode &) { diff_side_by_side_ = !diff_side_by_side_; },
               [&](const jump_to_event_req &r) {
                 if (store_.active_room) {
                   if (const auto *tl = store_.timeline_of(store_.active_room->value)) {
@@ -1969,12 +1971,15 @@ class program {
         }
       }
     }
+    dview.side_by_side = diff_side_by_side_;
     if (show_file_preview) {
       dview.lines = active_preview_lines_;
     } else {
       const std::string raw_diff =
           has_shadow_rev ? rt_.shadow_review.format_unified_diff()
                          : (has_wt_diff ? rt_.active_diff_text : rt_.executor.last_diff());
+      if (diff_side_by_side_ && !raw_diff.empty())
+        dview.sbs_view = wm::rich_canvas::build_side_by_side_diff(raw_diff);
       std::size_t pos = 0;
       while (pos < raw_diff.size() && dview.lines.size() < ui::kMaxCodeLines) {
         const std::size_t nl = raw_diff.find('\n', pos);

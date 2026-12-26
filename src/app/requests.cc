@@ -316,6 +316,7 @@ struct connect_wizard_apply_preset {
   std::string preset_id;
 };
 struct agent_run_cancel_req {};
+struct toggle_diff_split_mode {};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -359,7 +360,7 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              lightbox_rotate_req, lightbox_step_req, close_media_lightbox_req,
                              toggle_call_grid_req, jump_to_event_req, toggle_connect_wizard,
                              connect_wizard_select_tab, connect_wizard_apply_preset,
-                             agent_run_cancel_req>;
+                             agent_run_cancel_req, toggle_diff_split_mode>;
 
 class request_queue {
  public:
