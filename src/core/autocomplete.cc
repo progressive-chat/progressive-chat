@@ -277,6 +277,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/crdt", "/crdt [status|pin <room>|unpin <room>|set <k> <v>|seal <key>|verify <key>|json]"},
     {"/memgraph", "/memgraph [add <s> <p> <o>|query <q...>|neighbors <e>|status|json] (Memory KG+RRF)"},
     {"/replay", "/replay [record <name>|call <tool> <args>|run|status|json] (Tool Replay Sandbox)"},
+    {"/adblock", "/adblock [status|defaults|add <rule>|check <url> [host] [type]|json] (Privacy filter)"},
+    {"/eq", "/eq [status|preset <flat|voice_clarity|bass_boost|radio_warm|podcast>|band <i> <db>|json]"},
 };
 
 struct emoji_entry {

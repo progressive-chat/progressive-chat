@@ -176,6 +176,7 @@ struct ios_engine {
   std::string bridge_stateres_json_cache;
   std::string crdt_sync_json_cache;
   std::string memgraph_replay_json_cache;
+  std::string ecosystem_v2_json_cache;
 
   void init() {
     if (initialized)
@@ -2179,6 +2180,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Widget API v2 & Moderation (M141-M142): ") + pchat_ios_widgets_mod_json() + "\n";
       out += std::string("Media Plane (STUN+SRTP): ") + pchat_ios_media_plane_json() + "\n";
       out += std::string("Audio I/O & VAD (M151-M152): ") + pchat_ios_audio_io_json() + "\n";
+      out += std::string("AdBlock & 5-Band Biquad EQ (M177-M178): ") +
+             pchat_ios_ecosystem_v2_json() + "\n";
       out += std::string("Voyage Rich UI v2 (M153-M154): ") + pchat_ios_rich_ui_v2_json() + "\n";
       out += std::string("VT100 Terminal Mux: ") + pchat_ios_term_mux_json() + "\n";
       out += std::string("Agent-Browse: ") + pchat_ios_agent_browse_status_json() + "\n";
@@ -2752,6 +2755,22 @@ const char *pchat_ios_memgraph_replay_json(void) {
       core::json::value(static_cast<std::int64_t>(e.rt.replay_sandbox.drift_mismatches())));
   e.memgraph_replay_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.memgraph_replay_json_cache.c_str();
+}
+
+const char *pchat_ios_ecosystem_v2_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("adblock_rules",
+                        core::json::value(static_cast<std::int64_t>(e.rt.adblock.rule_count())));
+  root.insert_or_assign(
+      "adblock_blocked",
+      core::json::value(static_cast<std::int64_t>(e.rt.adblock.requests_blocked())));
+  root.insert_or_assign("audio_eq_preset", core::json::value(e.rt.audio_eq.preset()));
+  root.insert_or_assign(
+      "audio_eq_samples",
+      core::json::value(static_cast<std::int64_t>(e.rt.audio_eq.samples_processed())));
+  e.ecosystem_v2_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.ecosystem_v2_json_cache.c_str();
 }
 
 }  // extern "C"
