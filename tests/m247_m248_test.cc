@@ -188,8 +188,8 @@ extern "C++" int main() {
   // 1. M248: 68-Pillar SOTA Matrix Release Readiness Gate v15 + `/release-report v15` + `/doctor`.
   {
     core::chat_store chat;
-    runtime::live_runtime rt;
-    runtime::async_worker worker;
+    runtime::runtime_state rt;
+    runtime::live_worker worker;
     wm::workspace_manager wmm;
     const core::room_id rid{"!m248:progressive.chat"};
 

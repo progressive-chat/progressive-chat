@@ -50,8 +50,8 @@ extern "C++" int main() {
   // 2. M240: 64-Pillar Release Readiness Gate v14 + `/release-manifest` + `/release-report v14`.
   {
     core::chat_store chat;
-    runtime::live_runtime rt;
-    runtime::async_worker worker;
+    runtime::runtime_state rt;
+    runtime::live_worker worker;
     wm::workspace_manager wmm;
     const core::room_id rid{"!m240:progressive.chat"};
 
