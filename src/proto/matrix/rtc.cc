@@ -541,18 +541,6 @@ enum class call_phase : std::uint8_t {
 // XMPP Jingle A/V (XEP-0166 / XEP-0167 / XEP-0176 / XEP-0320) Signaling Bridge
 // ---------------------------------------------------------------------------
 
-struct ice_candidate {
-  std::string foundation = "1";
-  std::string component = "1";
-  std::string protocol = "udp";
-  std::uint32_t priority = 2113937151u;
-  std::string address = "127.0.0.1";
-  std::uint16_t port = 50000;
-  std::string type = "host";  // "host" | "srflx" | "relay"
-  std::string mid = "0";
-  std::uint16_t mline_index = 0;
-};
-
 struct media_codec {
   std::uint8_t payload_type = 111;
   std::string name = "opus";
@@ -603,46 +591,11 @@ struct sdp_session_description {
 }
 
 [[nodiscard]] inline std::string format_ice_candidate_line(const ice_candidate &c) {
-  return "candidate:" + c.foundation + " " + c.component + " " + c.protocol + " " +
-         std::to_string(c.priority) + " " + c.address + " " + std::to_string(c.port) + " typ " +
-         c.type;
+  return format_ice_candidate(c);
 }
 
 [[nodiscard]] inline std::optional<ice_candidate> parse_ice_candidate_line(std::string_view line) {
-  if (line.starts_with("a="))
-    line.remove_prefix(2);
-  if (line.starts_with("candidate:"))
-    line.remove_prefix(10);
-  std::vector<std::string_view> toks;
-  std::size_t i = 0;
-  while (i < line.size()) {
-    while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r'))
-      ++i;
-    if (i >= line.size())
-      break;
-    std::size_t j = i;
-    while (j < line.size() && line[j] != ' ' && line[j] != '\t' && line[j] != '\r')
-      ++j;
-    toks.push_back(line.substr(i, j - i));
-    i = j;
-  }
-  if (toks.size() < 8u || toks[6] != "typ")
-    return std::nullopt;
-  ice_candidate c;
-  c.foundation = std::string(toks[0]);
-  c.component = std::string(toks[1]);
-  c.protocol = std::string(toks[2]);
-  std::uint32_t prio = 0;
-  (void)std::from_chars(toks[3].data(), toks[3].data() + toks[3].size(), prio);
-  c.priority = prio;
-  c.address = std::string(toks[4]);
-  std::uint16_t port = 0;
-  (void)std::from_chars(toks[5].data(), toks[5].data() + toks[5].size(), port);
-  c.port = port;
-  c.type = std::string(toks[7]);
-  if (c.address.empty() || c.port == 0)
-    return std::nullopt;
-  return c;
+  return parse_ice_candidate(line);
 }
 
 [[nodiscard]] inline sdp_session_description build_local_sdp(
@@ -668,7 +621,7 @@ struct sdp_session_description {
     ms.port = audio_port;
     ms.codecs.push_back({111, "opus", 48000, 2});
     ms.candidates.push_back(
-        {"1", "1", "udp", 2113937151u, std::string(ice_host), audio_port, "host", ms.mid, mid_idx});
+        {"1", 1, "udp", 2113937151u, std::string(ice_host), audio_port, "host"});
     desc.media.push_back(std::move(ms));
     ++mid_idx;
   }
@@ -684,7 +637,7 @@ struct sdp_session_description {
     ms.codecs.push_back({96, "VP9", 90000, 0});
     ms.codecs.push_back({98, "AV1", 90000, 0});
     ms.candidates.push_back(
-        {"2", "1", "udp", 2113937150u, std::string(ice_host), video_port, "host", ms.mid, mid_idx});
+        {"2", 1, "udp", 2113937150u, std::string(ice_host), video_port, "host"});
     desc.media.push_back(std::move(ms));
   }
   return desc;
@@ -819,8 +772,6 @@ struct sdp_session_description {
         }
       } else if (attr.starts_with("candidate:")) {
         if (auto c = parse_ice_candidate_line(attr)) {
-          c->mid = cur->mid;
-          c->mline_index = static_cast<std::uint16_t>(desc.media.size() - 1u);
           cur->candidates.push_back(std::move(*c));
         }
       }
@@ -860,10 +811,10 @@ struct sdp_session_description {
              m.dtls_setup + "'>" + m.dtls_fingerprint_sha256 + "</fingerprint>";
     }
     for (const auto &cand : m.candidates) {
-      out += "<candidate component='" + cand.component + "' foundation='" + cand.foundation +
-             "' ip='" + cand.address + "' port='" + std::to_string(cand.port) + "' priority='" +
-             std::to_string(cand.priority) + "' protocol='" + cand.protocol + "' type='" +
-             cand.type + "'/>";
+      out += "<candidate component='" + std::to_string(cand.component) + "' foundation='" +
+             cand.foundation + "' ip='" + cand.address + "' port='" + std::to_string(cand.port) +
+             "' priority='" + std::to_string(cand.priority) + "' protocol='" + cand.protocol +
+             "' type='" + cand.type + "'/>";
     }
     out += "</transport></content>";
   }
