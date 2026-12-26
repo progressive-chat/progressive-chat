@@ -39,6 +39,7 @@ import pchat.agent.scheduler;
 import pchat.agent.workspace;
 import pchat.runtime.worker;
 import pchat.wm.layout;
+import pchat.wm.ecosystem;
 import pchat.theme.palette;
 
 namespace {
