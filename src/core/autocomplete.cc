@@ -218,6 +218,11 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/xmpp", "/xmpp connect|say|join|leave|nick|subject|correct|retract|react|carbons|mam"},
     {"/lang", "/lang en|ru"},
     {"/status", "Show engine and transport status"},
+    {"/thread-export", "/thread-export <root_event_id> <rel_path.md> (export MSC3440 thread)"},
+    {"/mark-all-read", "/mark-all-read [all|matrix|irc|xmpp|<account>] (clear unread & markers)"},
+    {"/bridge-health", "Inspect cross-protocol relay bridge rules, orphans & transport status"},
+    {"/context-plan", "/context-plan <prompt...> (simulate agent context budget & compaction)"},
+    {"/patch-history", "/patch-history [clear] (list applied atomic patches & /rewind snapshots)"},
 };
 
 struct emoji_entry {

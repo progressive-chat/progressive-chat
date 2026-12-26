@@ -4449,6 +4449,54 @@ struct runtime_state {
 
   agent_profile_registry agent_profiles{};
 
+  // Milestone 107: Cross-Protocol Bridge Health Inspector.
+  struct bridge_health_report {
+    std::string status = "IDLE";
+    std::size_t rules = 0;
+    std::size_t orphan_rules = 0;
+    std::size_t forwarded = 0;
+    std::size_t loop_blocked = 0;
+    std::size_t auto_relayed = 0;
+    bool matrix_up = false;
+    bool irc_up = false;
+    bool xmpp_up = false;
+  };
+
+  [[nodiscard]] bridge_health_report evaluate_bridge_health(
+      const core::chat_store &chat, const live_worker *worker = nullptr) const {
+    bridge_health_report rep;
+    rep.rules = relays.size();
+    rep.forwarded = relays.forwarded_count();
+    rep.loop_blocked = relays.loop_blocked_count();
+    rep.auto_relayed = relayed_event_ids.size();
+    rep.matrix_up = matrix.connected;
+    rep.irc_up = worker ? worker->irc_live_connected() : false;
+    rep.xmpp_up = worker ? worker->xmpp_live_connected() : false;
+    for (const auto &r : relays.rules()) {
+      if (!r.enabled)
+        continue;
+      if (chat.find_room(r.src_room) == nullptr || chat.find_room(r.dst_room) == nullptr)
+        ++rep.orphan_rules;
+    }
+    if (rep.orphan_rules > 0)
+      rep.status = "DEGRADED";
+    else if (rep.rules == 0)
+      rep.status = "IDLE";
+    else
+      rep.status = "HEALTHY";
+    return rep;
+  }
+
+  // Milestone 108: Atomic Patch Rollback History (linked to pre-apply snapshot IDs).
+  struct patch_history_entry {
+    std::size_t seq = 0;
+    std::string rel_path;
+    std::string snapshot_id;
+    std::int64_t timestamp_ms = 0;
+  };
+
+  std::vector<patch_history_entry> patch_history{};
+
   [[nodiscard]] static std::optional<agent::harness_profile> parse_harness_name(
       std::string_view raw) noexcept {
     std::string low(raw);
@@ -5660,6 +5708,12 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(megolm_rotation.max_days)));
     root.insert_or_assign("agent_profiles",
                           core::json::value(static_cast<std::int64_t>(agent_profiles.size())));
+    const auto bh = evaluate_bridge_health(chat, nullptr);
+    root.insert_or_assign("bridge_status", core::json::value(bh.status));
+    root.insert_or_assign("bridge_orphans",
+                          core::json::value(static_cast<std::int64_t>(bh.orphan_rules)));
+    root.insert_or_assign("patch_history_count",
+                          core::json::value(static_cast<std::int64_t>(patch_history.size())));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -6077,7 +6131,7 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /tool-stats [reset|json] | /playbook create|list|show|dry-run|run|delete | /profile-agent save|use|list|delete | /refactor-preview <old> <new> | /apply-patch <path> <old>|<new> | /workspace-health | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /tool-stats [reset|json] | /playbook create|list|show|dry-run|run|delete | /profile-agent save|use|list|delete | /refactor-preview <old> <new> | /apply-patch <path> <old>|<new> | /patch-history [clear] | /context-plan <prompt...> | /workspace-health | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -6088,7 +6142,7 @@ struct command_reply {
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|dispatch|stats|clear | /sync-stats [reset] | /room-backup <path.json> | /room-restore <path.json> | /room-template save|list|apply|delete | /mod-sweep [dry-run|apply] | /inbox [account|unread|mentions] | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|dispatch|stats|clear | /bridge-health | /sync-stats [reset] | /room-backup <path.json> | /room-restore <path.json> | /room-template save|list|apply|delete | /mod-sweep [dry-run|apply] | /inbox [account|unread|mentions] | /mark-all-read [scope] | /thread-export <root> <path.md> | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -10165,6 +10219,148 @@ struct command_reply {
                       std::to_string(total_occ) + " | " + file_list + diff_preview};
   }
 
+  if (cmd == "thread-export") {
+    if (args.size() < 2)
+      return {true, "Usage: /thread-export <root_event_id> <workspace_rel_path.md>"};
+    const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+    if (!resolved)
+      return {true, "Thread export path escapes workspace sandbox."};
+    const auto evs = chat.thread_events(room.value, args[0]);
+    if (evs.empty())
+      return {true, "Thread not found in active room: " + args[0]};
+    const auto *rs = chat.find_room(room.value);
+    const std::string rname = rs ? theme::sanitize_bidi_overrides(rs->name) : room.value;
+    std::string md = "# Thread Export: " + rname + " (" + args[0] + ")\n\n";
+    md += "- **Room**: `" + room.value + "`\n";
+    md += "- **Root Event**: `" + args[0] + "`\n";
+    md += "- **Messages**: " + std::to_string(evs.size()) + "\n\n";
+    for (std::size_t i = 0; i < evs.size(); ++i) {
+      const auto *ev = evs[i];
+      const std::string sender =
+          theme::sanitize_bidi_overrides(ev->sender_display_name.empty() ? ev->sender.value
+                                                                         : ev->sender_display_name);
+      const std::string body = ev->kind == core::message_kind::redacted
+                                   ? std::string("_Message redacted_")
+                                   : theme::sanitize_bidi_overrides(ev->body);
+      md += "### [" + std::to_string(i + 1) + "] " + sender + " (`" + ev->id.value + "`)\n\n" +
+            body + "\n\n";
+    }
+    std::error_code ec;
+    if (resolved->has_parent_path())
+      std::filesystem::create_directories(resolved->parent_path(), ec);
+    std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+    if (!ofs)
+      return {true, "Failed to write thread export to " + args[1]};
+    ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
+    return {true, "Exported thread " + args[0] + " (" + std::to_string(evs.size()) +
+                      " message(s), " + std::to_string(md.size()) + " bytes) to " + args[1]};
+  }
+
+  if (cmd == "mark-all-read") {
+    const std::string scope = args.empty() ? "all" : args[0];
+    std::size_t cleared_rooms = 0;
+    std::size_t cleared_unread = 0;
+    std::size_t cleared_mentions = 0;
+    std::size_t remote_markers = 0;
+    for (auto &rs : chat.rooms) {
+      if (scope != "all" && scope != "*") {
+        const bool proto_match =
+            (scope == "matrix" && rs.protocol == core::protocol_kind::matrix) ||
+            (scope == "irc" && rs.protocol == core::protocol_kind::irc) ||
+            (scope == "xmpp" && rs.protocol == core::protocol_kind::xmpp) ||
+            (scope == "agent" && rs.protocol == core::protocol_kind::agent);
+        const bool acct_match = (rs.account.value == scope);
+        if (!proto_match && !acct_match)
+          continue;
+      }
+      if (rs.unread_count == 0 && rs.highlight_count == 0)
+        continue;
+      cleared_unread += rs.unread_count;
+      cleared_mentions += rs.highlight_count;
+      rs.unread_count = 0;
+      rs.highlight_count = 0;
+      ++cleared_rooms;
+      if (const auto *tl = chat.timeline_of(rs.id.value); tl && !tl->empty()) {
+        const std::string &last_ev = tl->back().id.value;
+        rs.fully_read_event_id = core::event_id{last_ev};
+        if (rs.protocol == core::protocol_kind::matrix && rt.matrix.connected && !last_ev.empty()) {
+          worker.enqueue(cmd_matrix_room_op{rs.id, matrix_room_op_kind::set_read_markers,
+                                            rt.matrix, last_ev, {}, true, rt.proxy});
+          ++remote_markers;
+        }
+      }
+    }
+    return {true, "Marked " + std::to_string(cleared_rooms) + " room(s) read (cleared " +
+                      std::to_string(cleared_unread) + " unread, " +
+                      std::to_string(cleared_mentions) + " mentions, remote_markers=" +
+                      std::to_string(remote_markers) + ")."};
+  }
+
+  if (cmd == "bridge-health") {
+    const auto bh = rt.evaluate_bridge_health(chat, &worker);
+    return {true, "Bridge Health [" + bh.status + "]: rules=" + std::to_string(bh.rules) +
+                      " (orphans=" + std::to_string(bh.orphan_rules) +
+                      "), forwarded=" + std::to_string(bh.forwarded) +
+                      ", loop_blocked=" + std::to_string(bh.loop_blocked) +
+                      ", auto_relayed=" + std::to_string(bh.auto_relayed) +
+                      " | transports: matrix=" + (bh.matrix_up ? "up" : "down") +
+                      ", irc=" + (bh.irc_up ? "up" : "down") +
+                      ", xmpp=" + (bh.xmpp_up ? "up" : "down")};
+  }
+
+  if (cmd == "context-plan") {
+    auto est_tok = [](std::size_t bytes) -> std::uint64_t {
+      return bytes == 0 ? 0u : static_cast<std::uint64_t>((bytes + 3u) / 4u);
+    };
+    const std::uint64_t sys_tok =
+        rt.custom_system_prompt.empty() ? 120u : est_tok(rt.custom_system_prompt.size());
+    const std::uint64_t rules_tok = est_tok(rt.loaded_rules.merged_prompt.size());
+    const std::string pinned = rt.memory.format_pinned_context();
+    const std::uint64_t mem_tok = est_tok(pinned.size());
+    std::uint64_t hist_tok = 0;
+    if (const auto *tl = chat.timeline_of(room.value)) {
+      for (const auto &ev : *tl)
+        hist_tok += est_tok(ev.body.size());
+    }
+    const std::uint64_t prompt_tok = est_tok(parsed->args.size());
+    const std::uint64_t total_in = sys_tok + rules_tok + mem_tok + hist_tok + prompt_tok;
+    std::uint64_t limit = 200'000;
+    if (const auto *rs = chat.find_room(room.value); rs && rs->context_limit_tokens > 0)
+      limit = rs->context_limit_tokens;
+    const std::uint64_t pct = (total_in * 100u) / std::max<std::uint64_t>(1u, limit);
+    const bool will_compact = rt.compaction_policy.should_compact(total_in, limit);
+    const std::string active_m = rt.effective_agent_model();
+    agent::client::token_usage_ledger probe;
+    probe.record(total_in, 1024u, 0u);
+    const double usd = probe.estimated_cost_usd(active_m);
+    const std::uint64_t micro = static_cast<std::uint64_t>(std::max(0.0, usd) * 10000.0 + 0.5);
+    std::string frac = std::to_string(micro % 10000u);
+    while (frac.size() < 4u)
+      frac.insert(frac.begin(), '0');
+    const std::string cost_str = "$" + std::to_string(micro / 10000u) + "." + frac;
+    return {true, "Context Plan [model=" + active_m + ", limit=" + std::to_string(limit) +
+                      "]: total=" + std::to_string(total_in) + " tok (sys=" +
+                      std::to_string(sys_tok) + ", rules=" + std::to_string(rules_tok) +
+                      ", mem=" + std::to_string(mem_tok) + ", history=" +
+                      std::to_string(hist_tok) + ", prompt=" + std::to_string(prompt_tok) +
+                      ") | usage=" + std::to_string(pct) + "%, compact=" +
+                      (will_compact ? "YES" : "NO") + " | est_cost=" + cost_str};
+  }
+
+  if (cmd == "patch-history") {
+    if (!args.empty() && args[0] == "clear") {
+      rt.patch_history.clear();
+      return {true, "Cleared patch rollback history."};
+    }
+    if (rt.patch_history.empty())
+      return {true, "Patch Rollback History: 0 patches applied. Use /apply-patch <path> <old>|<new>."};
+    std::string out = "Patch Rollback History (" + std::to_string(rt.patch_history.size()) + "):";
+    for (const auto &e : rt.patch_history)
+      out += " | #" + std::to_string(e.seq) + " " + e.rel_path + " (rewind: /rewind " +
+             e.snapshot_id + ")";
+    return {true, std::move(out)};
+  }
+
   if (cmd == "tool-stats") {
     if (!args.empty() && args[0] == "reset") {
       rt.tool_telemetry.clear();
@@ -10580,6 +10776,7 @@ struct command_reply {
     if (!res.ok)
       return {true, "Patch apply failed: " + res.error};
     (void)rt.tool_hooks.evaluate(agent::hook_event::post_tool_use, "edit_file");
+    rt.patch_history.push_back({rt.patch_history.size() + 1u, rel, snap_id, now_ms});
     (void)rt.agent_log.append(rt.current_round, 0, now_ms, agent::cordis::log_entry_kind::tool_result,
                               "patch:apply", rel + " (pre-snapshot=" + snap_id + ")");
     return {true, "Applied atomic patch to " + rel + " (pre-snapshot " + snap_id +
