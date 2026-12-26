@@ -38,7 +38,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 
   UILabel *title = [[UILabel alloc] init];
   title.translatesAutoresizingMaskIntoConstraints = NO;
-  title.text = @"Workspace Inspector (M115-M116)";
+  title.text = @"Workspace Inspector (M115-M130)";
   title.font = [UIFont boldSystemFontOfSize:16.0];
   title.textColor = PChatColorFromARGB(pal.text_primary);
   [self.view addSubview:title];
@@ -52,7 +52,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [self.view addSubview:closeBtn];
 
   self.tabControl = [[UISegmentedControl alloc]
-      initWithItems:@[@"Inbox", @"E2EE/MLS", @"Agent/HITL", @"Bridge/WAL", @"Radio/Web"]];
+      initWithItems:@[@"Inbox", @"E2EE", @"Agent", @"WAL", @"IPC", @"VT100"]];
   self.tabControl.translatesAutoresizingMaskIntoConstraints = NO;
   self.tabControl.selectedSegmentIndex = 0;
   [self.tabControl addTarget:self
@@ -82,10 +82,10 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   actions.distribution = UIStackViewDistributionFillEqually;
   [self.view addSubview:actions];
 
-  NSArray<NSString *> *labels = @[@"Approve", @"Always", @"Deny", @"Snapshot", @"Refresh"];
-  SEL sels[5] = {@selector(onHitlApprove), @selector(onHitlAlways), @selector(onHitlDeny),
-                 @selector(onSnapshotNow), @selector(onRefreshTab)};
-  for (NSUInteger i = 0; i < 5; ++i) {
+  NSArray<NSString *> *labels = @[@"Approve", @"Always", @"Deny", @"Quick", @"VT100", @"Refresh"];
+  SEL sels[6] = {@selector(onHitlApprove), @selector(onHitlAlways), @selector(onHitlDeny),
+                 @selector(onQuickSwitchPopup), @selector(onOpenVt100Tab), @selector(onRefreshTab)};
+  for (NSUInteger i = 0; i < 6; ++i) {
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
     [btn setTitle:labels[i] forState:UIControlStateNormal];
     btn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
@@ -149,6 +149,22 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 - (void)onSnapshotNow {
   (void)pchat_ios_create_snapshot("ios-inspector");
   [self onRefreshTab];
+}
+
+- (void)onOpenVt100Tab {
+  self.tabControl.selectedSegmentIndex = 5;
+  [self onRefreshTab];
+}
+
+- (void)onQuickSwitchPopup {
+  const char *qs = pchat_ios_quick_switch_json("");
+  NSString *msg = (qs && *qs) ? [NSString stringWithUTF8String:qs] : @"{}";
+  UIAlertController *ac =
+      [UIAlertController alertControllerWithTitle:@"Quick Switch (4 Indexes)"
+                                          message:msg
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+  [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)onClose {
@@ -457,7 +473,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 
   self.timelineView.backgroundColor = cCanvas;
   self.timelineView.textColor = cText;
-  const char *tl = pchat_ios_active_timeline_text();
+  const char *tl = pchat_ios_rich_timeline_text();
   self.timelineView.text = tl ? [NSString stringWithUTF8String:tl] : @"";
   if (self.timelineView.text.length > 0) {
     NSRange end = NSMakeRange(self.timelineView.text.length - 1, 1);

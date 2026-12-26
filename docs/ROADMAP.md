@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M128`, 72 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M130`, 73 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **128 incremental milestones** across **72 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **130 incremental milestones** across **73 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M129–M130**: Native Rich Timeline & 6-Tab Workspace Inspector across iOS/iPadOS (`ios_app.m`), macOS (`macos_app.m`), and Win32 (`win32_app.cc`) with structured JSON/rich-text C ABI (`pchat_ios_structured_timeline_json`, `pchat_ios_rich_timeline_text`), live VT100 terminal tab (`pchat_ios_vt100_screen_text`) & Quick Switch buttons + Pure C++26 UnifiedPush/APNs `PPW1` Payload Decryptor (X25519 + HKDF-SHA256 + CTR + 16B HMAC-SHA256), overnight Quiet Hours/DND & LRU deduplication (`/quiet-hours`, `/push-decrypt`) and Crash-Safe WAL-Backed Persistent Outbox over `PWF1` (`/outbox wal-*`, `pchat_ios_push_outbox_json`, 73rd CTest).
 
 - **M127–M128**: Cross-App Live Ecosystem IPC Broker (`ecosystem_broker`: socket directory peer discovery, HMAC-SHA256 challenge-response local auth with anti-replay nonces, bi-directional pub/sub `ecosystem.event` delivery over OS Local IPC, exponential backoff, cross-app `ecosystem.handoff` & `/ecosystem discover|peers|auth|subscribe|publish|handoff|broker`, `pchat_ios_ecosystem_broker_json`) + Live Skiff/Skia Voyage GUI integration (`call_pip_card` floating MatrixRTC/Jingle PiP overlay, live `vt100_pane_view_model` ANSI-16 terminal rendering, Shadow Review diff display & `quick_switch_overlay_model` hit-testing, 72nd CTest).
 
