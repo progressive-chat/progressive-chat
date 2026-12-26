@@ -120,6 +120,8 @@ struct ios_engine {
   std::string relays_json_cache;
   std::string tool_stats_json_cache;
   std::string playbooks_json_cache;
+  std::string workspace_health_json_cache;
+  std::string inbox_json_cache;
 
   void init() {
     if (initialized)
@@ -302,6 +304,7 @@ struct ios_engine {
                     rt.e2ee_account ? &(*rt.e2ee_account) : nullptr);
                 if (res.ok && !res.next_batch.empty())
                   rt.matrix.since_token = res.next_batch;
+                (void)rt.auto_relay_new_events(store, worker);
                 (void)runtime::evaluate_store_notifications(store, rt);
                 rt.refresh_banner();
                 append_notice(sy.reply_room,
@@ -365,6 +368,7 @@ struct ios_engine {
                 }
                 for (const auto &l : il.lines)
                   (void)rt.irc_sess.on_line(l, store);
+                (void)rt.auto_relay_new_events(store, worker);
                 append_notice(il.reply_room, "IRCv3 " + il.server_host + ": processed " +
                                                  std::to_string(il.lines.size()) + " line(s).");
               },
@@ -377,6 +381,7 @@ struct ios_engine {
                 for (const auto &st : xs.stanzas)
                   if (rt.xmpp_sess.ingest_xml(st, store, 0))
                     ++ingested;
+                (void)rt.auto_relay_new_events(store, worker);
                 if (ingested == 0) {
                   append_notice(xs.reply_room, "XMPP " + xs.domain + ": received " +
                                                    std::to_string(xs.stanzas.size()) + " frame(s).");
@@ -1836,6 +1841,63 @@ const char *pchat_ios_playbooks_json(void) {
   auto &e = eng();
   e.playbooks_json_cache = e.rt.playbooks.serialize_json();
   return e.playbooks_json_cache.c_str();
+}
+
+const char *pchat_ios_workspace_health_json(void) {
+  auto &e = eng();
+  const auto h =
+      e.rt.evaluate_workspace_health(e.store, e.store.active_room.value_or(core::room_id{}));
+  core::json::object root;
+  root.insert_or_assign("score", core::json::value(static_cast<std::int64_t>(h.score)));
+  root.insert_or_assign("grade", core::json::value(h.grade));
+  root.insert_or_assign("verify_passed",
+                        core::json::value(static_cast<std::int64_t>(h.verify_passed)));
+  root.insert_or_assign("verify_total",
+                        core::json::value(static_cast<std::int64_t>(h.verify_total)));
+  root.insert_or_assign("e2ee_score", core::json::value(static_cast<std::int64_t>(h.e2ee_score)));
+  root.insert_or_assign("e2ee_grade", core::json::value(h.e2ee_grade));
+  root.insert_or_assign("cordis_denied",
+                        core::json::value(static_cast<std::int64_t>(h.cordis_denied)));
+  root.insert_or_assign("cordis_ask", core::json::value(static_cast<std::int64_t>(h.cordis_ask)));
+  root.insert_or_assign("sync_consec_errors",
+                        core::json::value(static_cast<std::int64_t>(h.sync_consec_errors)));
+  root.insert_or_assign("outbox_pending",
+                        core::json::value(static_cast<std::int64_t>(h.outbox_pending)));
+  root.insert_or_assign("indexed_files",
+                        core::json::value(static_cast<std::int64_t>(h.indexed_files)));
+  e.workspace_health_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.workspace_health_json_cache.c_str();
+}
+
+const char *pchat_ios_inbox_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  core::json::array arr;
+  std::size_t total_unread = 0;
+  std::size_t total_mentions = 0;
+  for (const auto &r : e.store.rooms) {
+    if (r.unread_count == 0 && r.highlight_count == 0)
+      continue;
+    total_unread += r.unread_count;
+    total_mentions += r.highlight_count;
+    core::json::object o;
+    o.insert_or_assign("room_id", core::json::value(r.id.value));
+    o.insert_or_assign("name", core::json::value(r.name));
+    o.insert_or_assign("account",
+                       core::json::value(r.account.value.empty() ? std::string("default")
+                                                                 : r.account.value));
+    o.insert_or_assign("protocol", core::json::value(std::string(core::protocol_badge(r.protocol))));
+    o.insert_or_assign("unread", core::json::value(static_cast<std::int64_t>(r.unread_count)));
+    o.insert_or_assign("mentions", core::json::value(static_cast<std::int64_t>(r.highlight_count)));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("unread_rooms", core::json::value(static_cast<std::int64_t>(arr.size())));
+  root.insert_or_assign("total_unread", core::json::value(static_cast<std::int64_t>(total_unread)));
+  root.insert_or_assign("total_mentions",
+                        core::json::value(static_cast<std::int64_t>(total_mentions)));
+  root.insert_or_assign("rooms", core::json::value(std::move(arr)));
+  e.inbox_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.inbox_json_cache.c_str();
 }
 
 }  // extern "C"
