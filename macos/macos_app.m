@@ -37,11 +37,20 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 @property(nonatomic, strong) NSView *topBar;
 @property(nonatomic, strong) NSTextField *brandLabel;
 @property(nonatomic, strong) NSTextField *statusLabel;
+@property(nonatomic, strong) NSButton *keymapButton;
 @property(nonatomic, strong) NSView *radioBar;
 @property(nonatomic, strong) NSTextField *radioTitleLabel;
 @property(nonatomic, strong) NSButton *radioPlayButton;
+@property(nonatomic, strong) NSButton *radioEqButton;
+@property(nonatomic, strong) NSButton *adblockButton;
+@property(nonatomic, strong) NSArray<NSView *> *spectrumBars;
+@property(nonatomic, strong) NSSplitView *mainSplitView;
+@property(nonatomic, strong) NSScrollView *drawerScroll;
+@property(nonatomic, strong) NSTextView *drawerTextView;
+@property(nonatomic, assign) BOOL drawerVisible;
 @property(nonatomic, strong) NSTableView *roomTable;
 @property(nonatomic, strong) NSTextView *timelineView;
+@property(nonatomic, strong) NSButton *voiceButton;
 @property(nonatomic, strong) NSTextField *composerField;
 @property(nonatomic, strong) NSTimer *pollTimer;
 @property(nonatomic, strong) AVPlayer *radioPlayer;
@@ -84,9 +93,19 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
   self.statusLabel = [NSTextField labelWithString:@""];
   self.statusLabel.font = [NSFont systemFontOfSize:12.0];
-  self.statusLabel.frame = NSMakeRect(172, 15, 396, 20);
+  self.statusLabel.frame = NSMakeRect(172, 15, 290, 20);
   self.statusLabel.autoresizingMask = NSViewWidthSizable;
   [self.topBar addSubview:self.statusLabel];
+
+  self.keymapButton = [NSButton buttonWithTitle:@"KEYS" target:self action:@selector(onCycleKeymap:)];
+  self.keymapButton.frame = NSMakeRect(468, 10, 56, 28);
+  self.keymapButton.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:self.keymapButton];
+
+  NSButton *pqBtn = [NSButton buttonWithTitle:@"PQ" target:self action:@selector(onPQSelfTest:)];
+  pqBtn.frame = NSMakeRect(528, 10, 42, 28);
+  pqBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:pqBtn];
 
   NSButton *proxyBtn = [NSButton buttonWithTitle:@"Proxy" target:self action:@selector(onCycleProxy:)];
   proxyBtn.frame = NSMakeRect(576, 10, 56, 28);
@@ -146,11 +165,36 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   nextBtn.frame = NSMakeRect(146, 7, 56, 28);
   [self.radioBar addSubview:nextBtn];
 
+  self.radioEqButton = [NSButton buttonWithTitle:@"EQ:flat" target:self action:@selector(onRadioCycleEQ:)];
+  self.radioEqButton.frame = NSMakeRect(208, 7, 74, 28);
+  [self.radioBar addSubview:self.radioEqButton];
+
+  // M193: Live 8-bar FFT audio spectrum meter inside the Radio bar.
+  NSMutableArray<NSView *> *spec = [NSMutableArray arrayWithCapacity:8];
+  for (NSInteger bi = 0; bi < 8; ++bi) {
+    NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(288.0 + bi * 8.0, 9.0, 5.0, 6.0)];
+    bar.wantsLayer = YES;
+    bar.layer.cornerRadius = 2.0;
+    [self.radioBar addSubview:bar];
+    [spec addObject:bar];
+  }
+  self.spectrumBars = spec;
+
   self.radioTitleLabel = [NSTextField labelWithString:@"Progressive Radio"];
   self.radioTitleLabel.font = [NSFont systemFontOfSize:12.5];
-  self.radioTitleLabel.frame = NSMakeRect(216, 11, 646, 20);
+  self.radioTitleLabel.frame = NSMakeRect(360, 11, 376, 20);
   self.radioTitleLabel.autoresizingMask = NSViewWidthSizable;
   [self.radioBar addSubview:self.radioTitleLabel];
+
+  self.adblockButton = [NSButton buttonWithTitle:@"Shield:ON" target:self action:@selector(onToggleAdBlock:)];
+  self.adblockButton.frame = NSMakeRect(740, 7, 72, 28);
+  self.adblockButton.autoresizingMask = NSViewMinXMargin;
+  [self.radioBar addSubview:self.adblockButton];
+
+  NSButton *drawerBtn = [NSButton buttonWithTitle:@"Split" target:self action:@selector(onToggleSideDrawer:)];
+  drawerBtn.frame = NSMakeRect(816, 7, 50, 28);
+  drawerBtn.autoresizingMask = NSViewMinXMargin;
+  [self.radioBar addSubview:drawerBtn];
 
   NSButton *hubBtn = [NSButton buttonWithTitle:@"Hub" target:self action:@selector(onWorkspaceHub:)];
   hubBtn.frame = NSMakeRect(870, 7, 52, 28);
@@ -172,35 +216,55 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   exportBtn.autoresizingMask = NSViewMinXMargin;
   [self.radioBar addSubview:exportBtn];
 
-  // Sidebar room list (left)
-  NSScrollView *sideScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 52, 260, 598)];
-  sideScroll.autoresizingMask = NSViewHeightSizable;
+  // M193: Draggable NSSplitView (Sidebar | Timeline | Live Browser/PQ Drawer)
+  self.mainSplitView = [[NSSplitView alloc] initWithFrame:NSMakeRect(0, 52, 1140, 598)];
+  self.mainSplitView.vertical = YES;
+  self.mainSplitView.dividerStyle = NSSplitViewDividerStyleThin;
+  self.mainSplitView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+  // Sidebar room list (left pane)
+  NSScrollView *sideScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 250, 598)];
   sideScroll.hasVerticalScroller = YES;
   self.roomTable = [[NSTableView alloc] initWithFrame:sideScroll.bounds];
   NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"room"];
   col.title = @"All Chats & Agents";
-  col.width = 240;
+  col.width = 232;
   [self.roomTable addTableColumn:col];
   self.roomTable.dataSource = self;
   self.roomTable.delegate = self;
   self.roomTable.rowHeight = 32.0;
   sideScroll.documentView = self.roomTable;
-  [root addSubview:sideScroll];
+  [self.mainSplitView addArrangedSubview:sideScroll];
 
-  // Timeline view (right)
-  NSScrollView *tlScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(262, 52, 878, 598)];
-  tlScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  // Timeline view (center pane)
+  NSScrollView *tlScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 888, 598)];
   tlScroll.hasVerticalScroller = YES;
   self.timelineView = [[NSTextView alloc] initWithFrame:tlScroll.bounds];
   self.timelineView.editable = NO;
   self.timelineView.font = [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular];
   self.timelineView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   tlScroll.documentView = self.timelineView;
-  [root addSubview:tlScroll];
+  [self.mainSplitView addArrangedSubview:tlScroll];
 
-  // Voyage classic flat composer (bottom)
-  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(14, 10, 1020, 32)];
-  self.composerField.placeholderString = @"Message or /help (/login, /provider, /ssh probe, /tool, /radio)...";
+  // Optional 3rd live split drawer (Browser Reader + AdBlock + PQ Telemetry)
+  self.drawerScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 300, 598)];
+  self.drawerScroll.hasVerticalScroller = YES;
+  self.drawerTextView = [[NSTextView alloc] initWithFrame:self.drawerScroll.bounds];
+  self.drawerTextView.editable = NO;
+  self.drawerTextView.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+  self.drawerTextView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  self.drawerScroll.documentView = self.drawerTextView;
+  self.drawerVisible = NO;
+  [root addSubview:self.mainSplitView];
+  [self.mainSplitView setPosition:250.0 ofDividerAtIndex:0];
+
+  // Voyage classic flat composer (bottom) with Voice Rec button
+  self.voiceButton = [NSButton buttonWithTitle:@"Mic" target:self action:@selector(onVoiceRecord:)];
+  self.voiceButton.frame = NSMakeRect(14, 10, 52, 32);
+  [root addSubview:self.voiceButton];
+
+  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(72, 10, 962, 32)];
+  self.composerField.placeholderString = @"Message or /help (/login, /e2ee, /eq, /adblock, /provider, /tool, /radio)...";
   self.composerField.autoresizingMask = NSViewWidthSizable;
   self.composerField.delegate = self;
   [root addSubview:self.composerField];
@@ -230,6 +294,21 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                                             keyEquivalent:@"H"];
   hubItem.target = self;
   [appMenu addItem:hubItem];
+  NSMenuItem *splitItem = [[NSMenuItem alloc] initWithTitle:@"Toggle Live Split Drawer"
+                                                     action:@selector(onToggleSideDrawer:)
+                                              keyEquivalent:@"D"];
+  splitItem.target = self;
+  [appMenu addItem:splitItem];
+  NSMenuItem *eqItem = [[NSMenuItem alloc] initWithTitle:@"Cycle 5-Band EQ Preset"
+                                                  action:@selector(onRadioCycleEQ:)
+                                           keyEquivalent:@"E"];
+  eqItem.target = self;
+  [appMenu addItem:eqItem];
+  NSMenuItem *pqItem = [[NSMenuItem alloc] initWithTitle:@"Run Post-Quantum Self-Test"
+                                                  action:@selector(onPQSelfTest:)
+                                           keyEquivalent:@"P"];
+  pqItem.target = self;
+  [appMenu addItem:pqItem];
   NSMenuItem *themeItem = [[NSMenuItem alloc] initWithTitle:@"Cycle Theme"
                                                      action:@selector(onTheme:)
                                               keyEquivalent:@"t"];
@@ -276,11 +355,51 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
   NSString *station = [NSString stringWithUTF8String:pchat_ios_radio_station_name()];
   NSString *nowPlaying = [NSString stringWithUTF8String:pchat_ios_radio_now_playing()];
+  const char *eqName = pchat_ios_eq_preset_name();
+  const char *kmName = pchat_ios_keymap_label();
+  const char *abSummary = pchat_ios_adblock_summary();
   self.radioTitleLabel.stringValue =
       [NSString stringWithFormat:@"%@  |  %@ (%d%%)", station, nowPlaying,
                                  pchat_ios_radio_volume_pct()];
   self.radioTitleLabel.textColor = pchat_mac_color(pal.accent);
   self.radioPlayButton.title = pchat_ios_radio_is_playing() ? @"Stop" : @"Play";
+  self.radioEqButton.title = [NSString stringWithFormat:@"EQ:%s", eqName ? eqName : "flat"];
+  self.keymapButton.title = [NSString stringWithUTF8String:(kmName && *kmName) ? kmName : "KEYS"];
+  self.adblockButton.title =
+      (abSummary && strstr(abSummary, "AdBlock ON") != NULL) ? @"Shield:ON" : @"Shield:OFF";
+
+  // Update live 8-bar FFT audio spectrum meter.
+  const char *specRaw = pchat_ios_spectrum_16_json();
+  NSData *specData = specRaw ? [NSData dataWithBytes:specRaw length:strlen(specRaw)] : nil;
+  NSDictionary *specDoc =
+      specData ? [NSJSONSerialization JSONObjectWithData:specData options:0 error:nil] : nil;
+  NSArray *bars = [specDoc isKindOfClass:[NSDictionary class]] ? specDoc[@"bars"] : nil;
+  CGColorRef cAccent = pchat_mac_color(pal.accent).CGColor;
+  CGColorRef cGreen = pchat_mac_color(pal.thought_green).CGColor;
+  for (NSUInteger bi = 0; bi < self.spectrumBars.count; ++bi) {
+    NSView *bv = self.spectrumBars[bi];
+    double lvl = (bi * 2 < bars.count) ? [bars[bi * 2] doubleValue] : 0.1;
+    CGFloat bh = (CGFloat)(lvl * 24.0);
+    if (bh < 3.0) bh = 3.0;
+    if (bh > 24.0) bh = 24.0;
+    bv.frame = NSMakeRect(288.0 + bi * 8.0, 9.0, 5.0, bh);
+    bv.layer.backgroundColor = (lvl > 0.55) ? cAccent : cGreen;
+  }
+
+  if (self.drawerVisible && self.drawerTextView) {
+    self.drawerTextView.backgroundColor = pchat_mac_color(pal.sidebar);
+    self.drawerTextView.textColor = pchat_mac_color(pal.text_primary);
+    const char *reader = pchat_ios_browser_reader_markdown();
+    const char *pqJson = pchat_ios_pq_ratchet_json();
+    self.drawerTextView.string = [NSString
+        stringWithFormat:@"=== Live Workspace Drawer (M193) ===\n"
+                          "Shield: %s\nKeymap: %s | EQ: %s\n"
+                          "PQ Ratchet: %s\n\n"
+                          "--- Progressive Browser Reader ---\n%s\n",
+                         abSummary ? abSummary : "", kmName ? kmName : "DEFAULT",
+                         eqName ? eqName : "flat", pqJson ? pqJson : "{}",
+                         (reader && *reader) ? reader : "(Open /browse <url> for Reader view)"];
+  }
 
   [self.roomTable reloadData];
   NSInteger activeIdx = (NSInteger)pchat_ios_active_room_index();
@@ -332,7 +451,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
 - (void)onPollTick:(NSTimer *)timer {
   (void)timer;
-  if (pchat_ios_poll_worker())
+  if (pchat_ios_poll_worker() || pchat_ios_radio_is_playing())
     [self refreshUI];
 }
 
@@ -485,15 +604,76 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
 - (void)onQuickSwitch:(id)sender {
   (void)sender;
+  const char *qsRaw = pchat_ios_quick_switch_json("");
+  NSData *qsData = qsRaw ? [NSData dataWithBytes:qsRaw length:strlen(qsRaw)] : nil;
+  NSDictionary *qsDoc =
+      qsData ? [NSJSONSerialization JSONObjectWithData:qsData options:0 error:nil] : nil;
+  NSArray *hits = [qsDoc isKindOfClass:[NSDictionary class]] ? qsDoc[@"hits"] : nil;
+  NSMutableString *hint = [NSMutableString stringWithString:@"Enter room, alias, or /command:\n"];
+  NSUInteger shown = 0;
+  for (NSDictionary *h in hits) {
+    if (shown++ >= 5)
+      break;
+    [hint appendFormat:@"  * [%@] %@\n", h[@"kind"] ?: @"", h[@"title"] ?: h[@"id"] ?: @""];
+  }
   NSAlert *qAlert = [[NSAlert alloc] init];
-  qAlert.messageText = @"Quick Switch (/go)";
-  qAlert.informativeText = @"Enter room name, alias, or ID:";
-  NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+  qAlert.messageText = @"Quick Switch (Cmd+K)";
+  qAlert.informativeText = hint;
+  NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
   qAlert.accessoryView = input;
   [qAlert addButtonWithTitle:@"Jump"];
   [qAlert addButtonWithTitle:@"Cancel"];
   if ([qAlert runModal] == NSAlertFirstButtonReturn && input.stringValue.length > 0)
     (void)pchat_ios_quick_switch(input.stringValue.UTF8String);
+  [self refreshUI];
+}
+
+- (void)onRadioCycleEQ:(id)sender {
+  (void)sender;
+  (void)pchat_ios_eq_cycle_preset();
+  [self refreshUI];
+}
+
+- (void)onToggleAdBlock:(id)sender {
+  (void)sender;
+  (void)pchat_ios_adblock_toggle();
+  [self refreshUI];
+}
+
+- (void)onCycleKeymap:(id)sender {
+  (void)sender;
+  (void)pchat_ios_keymap_cycle();
+  [self refreshUI];
+}
+
+- (void)onVoiceRecord:(id)sender {
+  (void)sender;
+  int rec = pchat_ios_voice_record_toggle();
+  self.voiceButton.title = rec ? @"REC" : @"Mic";
+  [self refreshUI];
+}
+
+- (void)onPQSelfTest:(id)sender {
+  (void)sender;
+  const char *res = pchat_ios_pq_run_self_test();
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Post-Quantum Hybrid E2EE Self-Test";
+  alert.informativeText = [NSString stringWithUTF8String:(res && *res) ? res : "OK"];
+  [alert runModal];
+  [self refreshUI];
+}
+
+- (void)onToggleSideDrawer:(id)sender {
+  (void)sender;
+  self.drawerVisible = !self.drawerVisible;
+  if (self.drawerVisible) {
+    if (self.drawerScroll.superview != self.mainSplitView)
+      [self.mainSplitView addArrangedSubview:self.drawerScroll];
+  } else {
+    if (self.drawerScroll.superview == self.mainSplitView)
+      [self.drawerScroll removeFromSuperview];
+  }
+  [self.mainSplitView adjustSubviews];
   [self refreshUI];
 }
 

@@ -10,6 +10,7 @@
 #endif
 #include <windows.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -37,6 +38,11 @@ constexpr int kIdAgentsBtn = 1015;
 constexpr int kIdAcctsBtn = 1016;
 constexpr int kIdFindBtn = 1017;
 constexpr int kIdHubBtn = 1018;
+constexpr int kIdEqBtn = 1019;
+constexpr int kIdAdBlockBtn = 1020;
+constexpr int kIdPqBtn = 1021;
+constexpr int kIdKeymapBtn = 1022;
+constexpr int kIdVoiceBtn = 1023;
 constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
 
 HWND g_rooms = nullptr;
@@ -45,6 +51,10 @@ HWND g_composer = nullptr;
 HWND g_status = nullptr;
 HWND g_radio_lbl = nullptr;
 HWND g_radio_play = nullptr;
+HWND g_eq_btn = nullptr;
+HWND g_adblock_btn = nullptr;
+HWND g_keymap_btn = nullptr;
+HWND g_voice_btn = nullptr;
 HFONT g_ui_font = nullptr;
 HFONT g_mono_font = nullptr;
 HBRUSH g_bg_brush = nullptr;
@@ -52,8 +62,49 @@ HBRUSH g_panel_brush = nullptr;
 COLORREF g_bg_col = RGB(14, 17, 23);
 COLORREF g_panel_col = RGB(22, 27, 34);
 COLORREF g_fg_col = RGB(230, 237, 243);
+COLORREF g_accent_col = RGB(0, 188, 212);
+COLORREF g_green_col = RGB(129, 199, 132);
 int g_lang_idx = 0;
 int g_account_cycle_idx = 0;
+
+// M194: Dynamic Windows 10/11 Immersive Dark Titlebar via dwmapi.dll (zero extra link libs).
+void apply_immersive_dark_titlebar(HWND hwnd, bool dark_mode) {
+  HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll");
+  if (!dwm)
+    return;
+  using fn_dwm_set_attr = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+  auto fn = reinterpret_cast<fn_dwm_set_attr>(::GetProcAddress(dwm, "DwmSetWindowAttribute"));
+  if (fn) {
+    BOOL val = dark_mode ? TRUE : FALSE;
+    // Attribute 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11); fallback 19 for 1903.
+    if (FAILED(fn(hwnd, 20u, &val, sizeof(val))))
+      (void)fn(hwnd, 19u, &val, sizeof(val));
+  }
+  ::FreeLibrary(dwm);
+}
+
+// Parse up to 16 float levels from `pchat_ios_spectrum_16_json()` without external JSON deps.
+std::vector<float> parse_spectrum_bars(const char *json_raw) {
+  std::vector<float> bars;
+  if (!json_raw || !*json_raw)
+    return bars;
+  const std::string s(json_raw);
+  const auto p = s.find("\"bars\":[");
+  if (p == std::string::npos)
+    return bars;
+  std::size_t i = p + 8u;
+  while (i < s.size() && s[i] != ']' && bars.size() < 16u) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == ','))
+      ++i;
+    char *endp = nullptr;
+    const float v = std::strtof(s.c_str() + i, &endp);
+    if (endp == s.c_str() + i)
+      break;
+    bars.push_back(v);
+    i = static_cast<std::size_t>(endp - s.c_str());
+  }
+  return bars;
+}
 
 std::wstring utf8_to_wide(const char *s) {
   if (!s || !*s)
@@ -111,7 +162,7 @@ void apply_composer_autocomplete() {
   ::GetWindowTextW(g_composer, buf.data(), len + 1);
   buf.resize(static_cast<std::size_t>(len));
   const std::string utf8 = wide_to_utf8(buf);
-  const char *raw = pchat_ios_autocomplete_json(utf8.c_str());
+  const char *raw = pchat_ios_autocomplete_candidates_json(utf8.c_str());
   if (!raw || !*raw)
     return;
   const std::string json_s(raw);
@@ -137,6 +188,10 @@ void refresh_ui(HWND hwnd) {
   g_bg_col = argb_to_colorref(pal.canvas);
   g_panel_col = argb_to_colorref(pal.toolbar);
   g_fg_col = argb_to_colorref(pal.text_primary);
+  g_accent_col = argb_to_colorref(pal.accent);
+  g_green_col = argb_to_colorref(pal.thought_green);
+  const int canvas_luma = (GetRValue(g_bg_col) + GetGValue(g_bg_col) + GetBValue(g_bg_col)) / 3;
+  apply_immersive_dark_titlebar(hwnd, canvas_luma < 128);
   if (g_bg_brush)
     ::DeleteObject(g_bg_brush);
   if (g_panel_brush)
@@ -162,6 +217,18 @@ void refresh_ui(HWND hwnd) {
                                  std::to_string(pchat_ios_radio_volume_pct()) + "%)";
   ::SetWindowTextW(g_radio_lbl, utf8_to_wide(radio_line.c_str()).c_str());
   ::SetWindowTextW(g_radio_play, pchat_ios_radio_is_playing() ? L"Stop" : L"Play");
+  if (g_eq_btn) {
+    const std::string eq_lbl = std::string("EQ:") + pchat_ios_eq_preset_name();
+    ::SetWindowTextW(g_eq_btn, utf8_to_wide(eq_lbl.c_str()).c_str());
+  }
+  if (g_adblock_btn) {
+    const char *ab = pchat_ios_adblock_summary();
+    ::SetWindowTextW(g_adblock_btn,
+                     (ab && std::strstr(ab, "AdBlock ON") != nullptr) ? L"Shield:ON" : L"Shield:OFF");
+  }
+  if (g_keymap_btn) {
+    ::SetWindowTextW(g_keymap_btn, utf8_to_wide(pchat_ios_keymap_label()).c_str());
+  }
 
   const std::wstring tl = normalize_crlf(utf8_to_wide(pchat_ios_rich_timeline_text()));
   ::SetWindowTextW(g_timeline, tl.c_str());
@@ -199,8 +266,10 @@ void layout_controls(HWND hwnd) {
   const int bottom_h = 46;
   const int body_h = (h - top_h - bottom_h > 100) ? (h - top_h - bottom_h) : 100;
 
-  ::MoveWindow(g_status, 12, 8, (w > 460 ? w - 450 : 120), 24, TRUE);
-  ::MoveWindow(g_radio_lbl, 160, 42, (w > 636 ? w - 624 : 100), 24, TRUE);
+  ::MoveWindow(g_status, 12, 8, (w > 600 ? w - 588 : 120), 24, TRUE);
+  ::MoveWindow(g_radio_lbl, 316, 42, (w > 860 ? w - 850 : 100), 24, TRUE);
+  ::MoveWindow(g_eq_btn, 152, 38, 76, 26, TRUE);
+  ::MoveWindow(g_adblock_btn, w - 526, 38, 68, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdHubBtn), w - 452, 38, 54, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdAcctsBtn), w - 392, 38, 62, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdFindBtn), w - 324, 38, 62, 26, TRUE);
@@ -210,8 +279,11 @@ void layout_controls(HWND hwnd) {
   ::MoveWindow(g_rooms, 8, top_h, side_w, body_h, TRUE);
   ::MoveWindow(g_timeline, side_w + 16, top_h, (w - side_w - 24 > 120 ? w - side_w - 24 : 120),
                body_h, TRUE);
-  ::MoveWindow(g_composer, 8, top_h + body_h + 8, (w - 108 > 120 ? w - 108 : 120), 30, TRUE);
+  ::MoveWindow(g_voice_btn, 8, top_h + body_h + 8, 52, 30, TRUE);
+  ::MoveWindow(g_composer, 66, top_h + body_h + 8, (w - 166 > 120 ? w - 166 : 120), 30, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 8, 84, 30, TRUE);
+  ::MoveWindow(g_keymap_btn, w - 562, 6, 68, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdPqBtn), w - 488, 6, 62, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdE2eeBtn), w - 420, 6, 66, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdThemeBtn), w - 348, 6, 74, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdAccentBtn), w - 268, 6, 78, 26, TRUE);
@@ -381,7 +453,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return c;
       };
 
-      g_status = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 12, 8, 560, 24, kIdStatusLbl, g_ui_font);
+      g_status = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 12, 8, 500, 24, kIdStatusLbl, g_ui_font);
+      g_keymap_btn = mk(L"BUTTON", L"DEFAULT", BS_PUSHBUTTON, 558, 6, 68, 26, kIdKeymapBtn, g_ui_font);
+      mk(L"BUTTON", L"PQ Test", BS_PUSHBUTTON, 632, 6, 62, 26, kIdPqBtn, g_ui_font);
       mk(L"BUTTON", L"E2EE", BS_PUSHBUTTON, 700, 6, 66, 26, kIdE2eeBtn, g_ui_font);
       mk(L"BUTTON", L"Theme", BS_PUSHBUTTON, 772, 6, 74, 26, kIdThemeBtn, g_ui_font);
       mk(L"BUTTON", L"Accent", BS_PUSHBUTTON, 852, 6, 78, 26, kIdAccentBtn, g_ui_font);
@@ -389,8 +463,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
       g_radio_play = mk(L"BUTTON", L"Play", BS_PUSHBUTTON, 12, 38, 64, 26, kIdRadioPlayBtn, g_ui_font);
       mk(L"BUTTON", L"Next", BS_PUSHBUTTON, 82, 38, 64, 26, kIdRadioNextBtn, g_ui_font);
-      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 160, 42, 480, 24, kIdRadioLbl,
+      g_eq_btn = mk(L"BUTTON", L"EQ:flat", BS_PUSHBUTTON, 152, 38, 76, 26, kIdEqBtn, g_ui_font);
+      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 316, 42, 300, 24, kIdRadioLbl,
                        g_ui_font);
+      g_adblock_btn = mk(L"BUTTON", L"Shield:ON", BS_PUSHBUTTON, 594, 38, 68, 26, kIdAdBlockBtn, g_ui_font);
       mk(L"BUTTON", L"Hub", BS_PUSHBUTTON, 668, 38, 54, 26, kIdHubBtn, g_ui_font);
       mk(L"BUTTON", L"Accts", BS_PUSHBUTTON, 728, 38, 62, 26, kIdAcctsBtn, g_ui_font);
       mk(L"BUTTON", L"Find", BS_PUSHBUTTON, 796, 38, 62, 26, kIdFindBtn, g_ui_font);
@@ -402,7 +478,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                    kIdRoomList, g_ui_font);
       g_timeline = mk(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                       266, 74, 830, 560, kIdTimeline, g_mono_font);
-      g_composer = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 8, 642, 990, 30, kIdComposer,
+      g_voice_btn = mk(L"BUTTON", L"Mic", BS_PUSHBUTTON, 8, 642, 52, 30, kIdVoiceBtn, g_ui_font);
+      g_composer = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 66, 642, 932, 30, kIdComposer,
                       g_ui_font);
       mk(L"BUTTON", L"Send", BS_DEFPUSHBUTTON, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
 
@@ -415,9 +492,30 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       layout_controls(hwnd);
       return 0;
     case WM_TIMER:
-      if (wp == kPollTimerId && pchat_ios_poll_worker())
+      if (wp == kPollTimerId && (pchat_ios_poll_worker() || pchat_ios_radio_is_playing()))
         refresh_ui(hwnd);
       return 0;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC hdc = ::BeginPaint(hwnd, &ps);
+      // M194: Render live 8-bar GDI FFT audio spectrum visualizer between EQ button and Radio label.
+      const auto bars = parse_spectrum_bars(pchat_ios_spectrum_16_json());
+      HBRUSH br_accent = ::CreateSolidBrush(g_accent_col);
+      HBRUSH br_green = ::CreateSolidBrush(g_green_col);
+      for (std::size_t bi = 0; bi < 8u; ++bi) {
+        const float lvl = (bi * 2u < bars.size()) ? bars[bi * 2u] : 0.12f;
+        int bh = static_cast<int>(lvl * 22.0f);
+        if (bh < 3) bh = 3;
+        if (bh > 22) bh = 22;
+        RECT r{static_cast<LONG>(236 + bi * 9), static_cast<LONG>(62 - bh),
+               static_cast<LONG>(242 + bi * 9), 62};
+        ::FillRect(hdc, &r, (lvl > 0.55f) ? br_accent : br_green);
+      }
+      ::DeleteObject(br_accent);
+      ::DeleteObject(br_green);
+      ::EndPaint(hwnd, &ps);
+      return 0;
+    }
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
@@ -509,6 +607,23 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == kIdHubBtn) {
         show_workspace_inspector(hwnd);
         refresh_ui(hwnd);
+      } else if (id == kIdEqBtn) {
+        (void)pchat_ios_eq_cycle_preset();
+        refresh_ui(hwnd);
+      } else if (id == kIdAdBlockBtn) {
+        (void)pchat_ios_adblock_toggle();
+        refresh_ui(hwnd);
+      } else if (id == kIdKeymapBtn) {
+        (void)pchat_ios_keymap_cycle();
+        refresh_ui(hwnd);
+      } else if (id == kIdVoiceBtn) {
+        const int rec = pchat_ios_voice_record_toggle();
+        ::SetWindowTextW(g_voice_btn, rec ? L"REC" : L"Mic");
+        refresh_ui(hwnd);
+      } else if (id == kIdPqBtn) {
+        const std::wstring pq = utf8_to_wide(pchat_ios_pq_run_self_test());
+        ::MessageBoxW(hwnd, pq.c_str(), L"Post-Quantum Hybrid E2EE Self-Test", MB_OK);
+        refresh_ui(hwnd);
       }
       return 0;
     }
@@ -567,6 +682,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
       if (msg.wParam == 'T') {
         pchat_ios_cycle_theme();
         refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'E') {
+        (void)pchat_ios_eq_cycle_preset();
+        refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'H') {
+        show_workspace_inspector(hwnd);
         continue;
       }
     }
