@@ -156,6 +156,8 @@ class program {
   bool theme_studio_open_ = false;
   bool emoji_picker_open_ = false;
   bool members_panel_open_ = false;
+  bool attach_tray_open_ = false;
+  wm::rich_canvas::composer_attachment_tray attach_tray_{};
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -764,6 +766,22 @@ class program {
       composer_ctx_.clear();
     } else if (store_.active_thread) {
       ev.thread_root = *store_.active_thread;
+    }
+    if (!attach_tray_.empty()) {
+      const auto &st = attach_tray_.items().front();
+      core::media_attachment att;
+      att.mxc_url = "mxc://progressive.chat/" + st.id;
+      att.filename = st.filename;
+      att.mimetype = st.mimetype;
+      att.size_bytes = st.size_bytes;
+      att.blurhash = st.blurhash_dc_hex;
+      att.encrypted = st.encrypt_e2ee;
+      if (att.mimetype.starts_with("audio/"))
+        att.duration_ms = 4800u;
+      ev.attachment = std::move(att);
+      ev.encrypted = st.encrypt_e2ee;
+      attach_tray_.clear();
+      attach_tray_open_ = false;
     }
     timeline_vp_.jump_to_latest();
     const auto mentions = core::markdown::extract_mentions(msg.text);
@@ -1652,6 +1670,13 @@ class program {
                     store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
                 append_system_notice(target, "Selected member mention: " + r.user_id);
               },
+              [&](const toggle_attach_tray &) { attach_tray_open_ = !attach_tray_open_; },
+              [&](const stage_attachment_req &r) {
+                (void)attach_tray_.stage(r.filename, r.size_bytes, attach_tray_.default_e2ee());
+                attach_tray_open_ = false;
+              },
+              [&](const clear_attachments_req &) { attach_tray_.clear(); },
+              [&](const toggle_attachment_e2ee &) { attach_tray_.toggle_all_e2ee(); },
           },
           req);
     }
@@ -1981,6 +2006,9 @@ class program {
       }
       cnv_view.playing_voice_event_id = playing_voice_event_id_;
       cnv_view.voice_playhead = voice_playhead_;
+      cnv_view.attach_tray_open = attach_tray_open_;
+      cnv_view.attach_e2ee = attach_tray_.default_e2ee();
+      cnv_view.staged_attach_summary = attach_tray_.compact_summary();
     }
 
     ui::quick_switcher_view qs_view;

@@ -254,6 +254,9 @@ struct canvas_overlay_view {
   bool timeline_scrolled_up = false;
   std::string playing_voice_event_id;
   float voice_playhead = 0.0f;
+  bool attach_tray_open = false;
+  bool attach_e2ee = true;
+  std::string staged_attach_summary;
 };
 
 struct quick_switcher_hit_view {
@@ -1029,6 +1032,13 @@ struct classic_composer : scene::Node {
   nodes::Box<> ctx_bar{0u};
   nodes::Text ctx_label{"", 11.5f, 0u, false};
   label_button ctx_cancel_btn{};
+  // M209-M210: Live Attachment Staging Popover & Live Draft Preview Strip.
+  nodes::Box<> attach_bg{0u};
+  label_button attach_img_btn{};
+  label_button attach_voice_btn{};
+  label_button attach_e2ee_btn{};
+  label_button attach_clear_btn{};
+  nodes::Text draft_preview_lbl{"", 10.5f, 0u, false};
 
   classic_composer() {
     bg.apply({.fill = true});
@@ -1070,13 +1080,13 @@ struct classic_composer : scene::Node {
       sink->pending_text.reset();
     }
 
-    attach_btn.sync(q, app::cycle_harness{},
+    attach_btn.sync(q, app::toggle_attach_tray{},
                     {.anchor = scene::anchor::kCentreLeft,
                      .origin = scene::anchor::kCentreLeft,
                      .x = 8.0f,
                      .width = 32.0f,
                      .height = 32.0f},
-                    0u, pal.accent);
+                    0u, canvas.attach_tray_open ? pal.thought_green : pal.accent);
 
     widgets::Theme wt{};
     wt.fSurface = pal.composer_bg;
@@ -1125,7 +1135,9 @@ struct classic_composer : scene::Node {
     const core::room_id *active_rid = room ? &room->id : nullptr;
     const auto ac =
         core::autocomplete::complete_composer_input(cur_txt, store, active_rid, custom_emoji, 4);
-    const bool has_ctx = !canvas.composer_ctx_banner.empty();
+    const bool has_ctx = !canvas.composer_ctx_banner.empty() || !canvas.staged_attach_summary.empty();
+    const bool showing_att_summary =
+        canvas.composer_ctx_banner.empty() && !canvas.staged_attach_summary.empty();
     if (has_ctx) {
       ctx_bg.apply({.anchor = scene::anchor::kTopLeft,
                     .x = 0.0f,
@@ -1142,24 +1154,86 @@ struct classic_composer : scene::Node {
                      .height = 20.0f,
                      .relativeSize = scene::axes::kNone,
                      .cornerRadius = 1.5f,
-                     .background = canvas.composer_ctx_is_edit ? pal.thought_green : pal.accent,
+                     .background = (canvas.composer_ctx_is_edit || showing_att_summary)
+                                       ? pal.thought_green
+                                       : pal.accent,
                      .visible = true});
       ctx_label.apply({.anchor = scene::anchor::kTopLeft, .x = 18.0f, .y = -21.0f, .visible = true});
-      ctx_label.setText(canvas.composer_ctx_banner);
-      ctx_label.setColour(canvas.composer_ctx_is_edit ? pal.thought_green : pal.accent);
-      ctx_cancel_btn.sync(q, app::cancel_composer_context{},
-                          {.anchor = scene::anchor::kTopRight,
-                           .origin = scene::anchor::kTopRight,
-                           .x = -8.0f,
-                           .y = -25.0f,
-                           .width = 56.0f,
-                           .height = 22.0f},
-                          "Cancel", pal.toolbar, pal.text_secondary, 4.0f);
+      ctx_label.setText(showing_att_summary ? canvas.staged_attach_summary
+                                            : canvas.composer_ctx_banner);
+      ctx_label.setColour((canvas.composer_ctx_is_edit || showing_att_summary) ? pal.thought_green
+                                                                               : pal.accent);
+      if (showing_att_summary) {
+        ctx_cancel_btn.sync(q, app::clear_attachments_req{},
+                            {.anchor = scene::anchor::kTopRight,
+                             .origin = scene::anchor::kTopRight,
+                             .x = -8.0f,
+                             .y = -25.0f,
+                             .width = 56.0f,
+                             .height = 22.0f},
+                            "Clear", pal.toolbar, pal.text_secondary, 4.0f);
+      } else {
+        ctx_cancel_btn.sync(q, app::cancel_composer_context{},
+                            {.anchor = scene::anchor::kTopRight,
+                             .origin = scene::anchor::kTopRight,
+                             .x = -8.0f,
+                             .y = -25.0f,
+                             .width = 56.0f,
+                             .height = 22.0f},
+                            "Cancel", pal.toolbar, pal.text_secondary, 4.0f);
+      }
     } else {
       ctx_bg.setVisible(false);
       ctx_bar.setVisible(false);
       ctx_label.setVisible(false);
       ctx_cancel_btn.setVisible(false);
+    }
+
+    // M209-M210: Interactive `+` Attachment Tray Popover & Real-Time Markdown Draft Badge.
+    if (canvas.attach_tray_open) {
+      const float ty = has_ctx ? -64.0f : -36.0f;
+      attach_bg.apply({.anchor = scene::anchor::kTopLeft,
+                       .x = 8.0f,
+                       .y = ty,
+                       .width = std::min(340.0f, std::max(240.0f, w - 16.0f)),
+                       .height = 30.0f,
+                       .relativeSize = scene::axes::kNone,
+                       .cornerRadius = 6.0f,
+                       .background = pal.surface_raised,
+                       .visible = true});
+      attach_img_btn.sync(q, app::stage_attachment_req{"photo_blurhash.png", 48200u},
+                          {.anchor = scene::anchor::kTopLeft, .x = 14.0f, .y = ty + 4.0f, .width = 72.0f, .height = 22.0f},
+                          "+ Image", pal.toolbar, pal.accent, 4.0f);
+      attach_voice_btn.sync(q, app::stage_attachment_req{"voice_note.ogg", 16400u},
+                            {.anchor = scene::anchor::kTopLeft, .x = 92.0f, .y = ty + 4.0f, .width = 72.0f, .height = 22.0f},
+                            "+ Voice", pal.toolbar, pal.thought_green, 4.0f);
+      attach_e2ee_btn.sync(q, app::toggle_attachment_e2ee{},
+                           {.anchor = scene::anchor::kTopLeft, .x = 170.0f, .y = ty + 4.0f, .width = 78.0f, .height = 22.0f},
+                           canvas.attach_e2ee ? "E2EE:ON" : "E2EE:OFF",
+                           canvas.attach_e2ee ? pal.thought_green : pal.toolbar,
+                           canvas.attach_e2ee ? 0xFF000000u : pal.text_secondary, 4.0f);
+      attach_clear_btn.sync(q, app::cycle_harness{},
+                            {.anchor = scene::anchor::kTopLeft, .x = 254.0f, .y = ty + 4.0f, .width = 76.0f, .height = 22.0f},
+                            "Harness", pal.toolbar, pal.text_primary, 4.0f);
+    } else {
+      attach_bg.setVisible(false);
+      attach_img_btn.setVisible(false);
+      attach_voice_btn.setVisible(false);
+      attach_e2ee_btn.setVisible(false);
+      attach_clear_btn.setVisible(false);
+    }
+
+    const auto md_prev = wm::rich_canvas::analyze_markdown_draft(cur_txt);
+    if (!cur_txt.empty() && !md_prev.badge_strip.empty() && w >= 320.0f) {
+      draft_preview_lbl.apply({.anchor = scene::anchor::kBottomRight,
+                               .origin = scene::anchor::kBottomRight,
+                               .x = -80.0f,
+                               .y = -3.0f,
+                               .visible = true});
+      draft_preview_lbl.setText(md_prev.badge_strip);
+      draft_preview_lbl.setColour(md_prev.has_secret_warning ? pal.highlight_bg : pal.text_tertiary);
+    } else {
+      draft_preview_lbl.setVisible(false);
     }
     const float ac_y = has_ctx ? -58.0f : -30.0f;
     float px = 46.0f;
@@ -1199,6 +1273,12 @@ struct classic_composer : scene::Node {
     f(ctx_bar);
     f(ctx_label);
     f(ctx_cancel_btn);
+    f(attach_bg);
+    f(attach_img_btn);
+    f(attach_voice_btn);
+    f(attach_e2ee_btn);
+    f(attach_clear_btn);
+    f(draft_preview_lbl);
   }
 };
 

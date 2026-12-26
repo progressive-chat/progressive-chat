@@ -2422,4 +2422,167 @@ struct room_roster_entry {
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
 
+// ============================================================================
+// M209-M210: Live Composer Attachment Staging Tray (BlurHash + E2EE) &
+//            Real-Time Markdown / Secret / Bidi Composer Draft Preview
+// ============================================================================
+
+struct staged_attachment {
+  std::string id;
+  std::string filename;
+  std::string mimetype;
+  std::uint64_t size_bytes = 0;
+  std::string blurhash_dc_hex = "00BCD4";
+  bool encrypt_e2ee = true;
+};
+
+class composer_attachment_tray {
+ public:
+  [[nodiscard]] static std::string infer_mimetype(std::string_view filename) {
+    auto ends = [&](std::string_view ext) {
+      return filename.size() >= ext.size() &&
+             filename.substr(filename.size() - ext.size()) == ext;
+    };
+    if (ends(".png")) return "image/png";
+    if (ends(".jpg") || ends(".jpeg")) return "image/jpeg";
+    if (ends(".webp")) return "image/webp";
+    if (ends(".ogg") || ends(".opus")) return "audio/ogg";
+    if (ends(".mp3")) return "audio/mpeg";
+    if (ends(".mp4")) return "video/mp4";
+    if (ends(".pdf")) return "application/pdf";
+    if (ends(".cc") || ends(".h") || ends(".md") || ends(".txt")) return "text/plain";
+    return "application/octet-stream";
+  }
+
+  bool stage(std::string filename, std::uint64_t size_bytes, bool encrypt_e2ee = true,
+             std::string blurhash_dc = "00BCD4") {
+    if (filename.empty() || items_.size() >= 4u)
+      return false;
+    staged_attachment a;
+    a.id = "att-" + std::to_string(++next_id_);
+    a.filename = std::move(filename);
+    a.mimetype = infer_mimetype(a.filename);
+    a.size_bytes = size_bytes;
+    a.blurhash_dc_hex = std::move(blurhash_dc);
+    a.encrypt_e2ee = encrypt_e2ee;
+    items_.push_back(std::move(a));
+    return true;
+  }
+
+  bool remove(std::string_view id) {
+    const auto old = items_.size();
+    std::erase_if(items_, [&](const staged_attachment &a) { return a.id == id; });
+    return items_.size() < old;
+  }
+
+  void toggle_all_e2ee() {
+    default_e2ee_ = !default_e2ee_;
+    for (auto &a : items_)
+      a.encrypt_e2ee = default_e2ee_;
+  }
+
+  void clear() { items_.clear(); }
+
+  [[nodiscard]] bool default_e2ee() const noexcept { return default_e2ee_; }
+  [[nodiscard]] const std::vector<staged_attachment> &items() const noexcept { return items_; }
+  [[nodiscard]] bool empty() const noexcept { return items_.empty(); }
+
+  [[nodiscard]] std::string compact_summary() const {
+    if (items_.empty())
+      return {};
+    std::string out = "Staged (" + std::to_string(items_.size()) +
+                      (default_e2ee_ ? " E2EE): " : " Plain): ");
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+      if (i > 0u)
+        out += ", ";
+      out += items_[i].filename;
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(items_.size())));
+    root.insert_or_assign("default_e2ee", core::json::value(default_e2ee_));
+    core::json::array arr;
+    for (const auto &a : items_) {
+      core::json::object o;
+      o.insert_or_assign("id", core::json::value(a.id));
+      o.insert_or_assign("filename", core::json::value(a.filename));
+      o.insert_or_assign("mimetype", core::json::value(a.mimetype));
+      o.insert_or_assign("size_bytes", core::json::value(static_cast<std::int64_t>(a.size_bytes)));
+      o.insert_or_assign("blurhash_dc", core::json::value(a.blurhash_dc_hex));
+      o.insert_or_assign("e2ee", core::json::value(a.encrypt_e2ee));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("items", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::uint64_t next_id_ = 0;
+  bool default_e2ee_ = true;
+  std::vector<staged_attachment> items_;
+};
+
+struct markdown_draft_preview {
+  std::size_t char_count = 0;
+  std::size_t est_tokens = 0;
+  bool has_code = false;
+  bool has_math = false;
+  bool has_table = false;
+  bool has_quote = false;
+  bool has_mention = false;
+  bool has_secret_warning = false;
+  std::string badge_strip;
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("chars", core::json::value(static_cast<std::int64_t>(char_count)));
+    root.insert_or_assign("est_tokens", core::json::value(static_cast<std::int64_t>(est_tokens)));
+    root.insert_or_assign("has_code", core::json::value(has_code));
+    root.insert_or_assign("has_math", core::json::value(has_math));
+    root.insert_or_assign("has_table", core::json::value(has_table));
+    root.insert_or_assign("has_quote", core::json::value(has_quote));
+    root.insert_or_assign("has_mention", core::json::value(has_mention));
+    root.insert_or_assign("secret_warning", core::json::value(has_secret_warning));
+    root.insert_or_assign("badges", core::json::value(badge_strip));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+};
+
+[[nodiscard]] inline markdown_draft_preview analyze_markdown_draft(std::string_view draft) {
+  markdown_draft_preview p;
+  p.char_count = draft.size();
+  p.est_tokens = (draft.size() + 3u) / 4u;
+  p.has_code = (draft.find("```") != std::string_view::npos ||
+                draft.find('`') != std::string_view::npos);
+  p.has_math = (draft.find("$$") != std::string_view::npos ||
+                (draft.find('$') != std::string_view::npos &&
+                 draft.find('\\') != std::string_view::npos));
+  p.has_table = (draft.find('|') != std::string_view::npos &&
+                 draft.find("---") != std::string_view::npos);
+  p.has_quote = (draft.starts_with("> ") || draft.find("\n> ") != std::string_view::npos);
+  p.has_mention = (draft.find('@') != std::string_view::npos);
+  p.has_secret_warning =
+      (draft.find("sk-") != std::string_view::npos ||
+       draft.find("ghp_") != std::string_view::npos ||
+       draft.find("BEGIN PRIVATE KEY") != std::string_view::npos);
+
+  auto add = [&](std::string_view b) {
+    if (!p.badge_strip.empty())
+      p.badge_strip += " ";
+    p.badge_strip += b;
+  };
+  if (p.has_code) add("[CODE]");
+  if (p.has_math) add("[MATH]");
+  if (p.has_table) add("[TABLE]");
+  if (p.has_quote) add("[QUOTE]");
+  if (p.has_mention) add("[@]");
+  if (p.has_secret_warning) add("[!SECRET]");
+  if (p.badge_strip.empty() && !draft.empty())
+    p.badge_strip = std::to_string(p.char_count) + "c / ~" + std::to_string(p.est_tokens) + "tok";
+  return p;
+}
+
 }  // namespace pchat::wm::rich_canvas

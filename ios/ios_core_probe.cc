@@ -184,6 +184,9 @@ struct ios_engine {
   std::string release_gate_v9_json_cache;
   std::string release_gate_v10_json_cache;
   std::string room_roster_json_cache;
+  std::string attachment_tray_json_cache;
+  std::string md_preview_json_cache;
+  wm::rich_canvas::composer_attachment_tray attach_tray{};
   std::string emoji_picker_json_cache;
   std::string workspace_files_json_cache;
   wm::rich_canvas::emoji_picker_model emoji_picker{};
@@ -3101,6 +3104,27 @@ const char *pchat_ios_room_roster_json(const char *filter) {
   e.room_roster_json_cache = wm::rich_canvas::serialize_room_roster_json(
       *rs, e.store.presences, filter ? std::string_view(filter) : std::string_view{}, 32u);
   return e.room_roster_json_cache.c_str();
+}
+
+int pchat_ios_stage_attachment(const char *filename, uint64_t size_bytes, int encrypt_e2ee) {
+  auto &e = eng();
+  return e.attach_tray.stage(filename ? filename : "", size_bytes, encrypt_e2ee != 0) ? 1 : 0;
+}
+
+void pchat_ios_clear_attachments(void) { eng().attach_tray.clear(); }
+
+const char *pchat_ios_attachment_tray_json(void) {
+  auto &e = eng();
+  e.attachment_tray_json_cache = e.attach_tray.serialize_json();
+  return e.attachment_tray_json_cache.c_str();
+}
+
+const char *pchat_ios_markdown_preview_json(const char *draft) {
+  auto &e = eng();
+  e.md_preview_json_cache =
+      wm::rich_canvas::analyze_markdown_draft(draft ? std::string_view(draft) : std::string_view{})
+          .serialize_json();
+  return e.md_preview_json_cache.c_str();
 }
 
 }  // extern "C"
