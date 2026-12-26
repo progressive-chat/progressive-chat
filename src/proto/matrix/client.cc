@@ -10601,7 +10601,7 @@ class e2ee_auto_manager {
       for (const auto &v : *ch->as_array()) {
         if (!v.is_string())
           continue;
-        dirty_users_.insert(v.as_string());
+        dirty_users_.insert(std::string(v.as_string()));
         ++updates;
       }
     }
@@ -10609,7 +10609,7 @@ class e2ee_auto_manager {
       for (const auto &v : *lf->as_array()) {
         if (!v.is_string())
           continue;
-        const std::string &uid = v.as_string();
+        const std::string uid(v.as_string());
         std::erase_if(devices_, [&](const auto &kv) { return kv.second.user_id == uid; });
         for (const auto &[rid, members] : room_members_) {
           if (members.contains(uid)) {

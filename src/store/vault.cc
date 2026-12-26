@@ -1960,7 +1960,7 @@ class disk_room_index_store {
       rs.last_preview = m.last_preview;
       rs.last_activity_ts = m.last_activity_ts;
       if (m.encrypted)
-        rs.encryption = core::encryption_state::megolm_v1;
+        rs.encryption = core::encryption_state::unverified;
       store.rooms.push_back(std::move(rs));
       ++added;
     }
