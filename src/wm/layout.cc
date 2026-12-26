@@ -2321,4 +2321,105 @@ struct inline_rich_card_view {
   return out;
 }
 
+// ============================================================================
+// M207: Power-Level Sorted Room Members Roster & Presence View Model
+// ============================================================================
+
+struct room_roster_entry {
+  std::string user_id;
+  std::string display_name;
+  std::int32_t power_level = 0;
+  bool is_creator = false;
+  std::string role_badge;      // "CREATOR", "ADMIN", "MOD", "USER"
+  std::string presence_badge;  // "ON", "AWAY", "BUSY", "OFF"
+};
+
+[[nodiscard]] inline std::vector<room_roster_entry> build_room_roster(
+    const core::room_summary &room,
+    const std::map<std::string, core::user_presence, std::less<>> &presences,
+    std::string_view filter = "", std::size_t limit = 32u) {
+  auto lower = [](std::string_view sv) {
+    std::string s;
+    s.reserve(sv.size());
+    for (char c : sv)
+      s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return s;
+  };
+  const std::string fl = lower(filter);
+  std::vector<room_roster_entry> out;
+  out.reserve(room.members.size());
+  for (const auto &[uid, dname] : room.members) {
+    if (!fl.empty() && lower(uid).find(fl) == std::string::npos &&
+        lower(dname).find(fl) == std::string::npos) {
+      continue;
+    }
+    room_roster_entry e;
+    e.user_id = uid;
+    e.display_name = dname.empty() ? uid : dname;
+    e.is_creator = room.powers.is_privileged_creator(uid);
+    e.power_level = room.powers.level_of(uid);
+    if (e.is_creator)
+      e.role_badge = "CREATOR";
+    else if (e.power_level >= 100)
+      e.role_badge = "ADMIN";
+    else if (e.power_level >= 50)
+      e.role_badge = "MOD";
+    else
+      e.role_badge = "USER";
+    e.presence_badge = "OFF";
+    if (const auto pit = presences.find(uid); pit != presences.end()) {
+      switch (pit->second.status) {
+        case core::presence_kind::online:
+          e.presence_badge = "ON";
+          break;
+        case core::presence_kind::away:
+          e.presence_badge = "AWAY";
+          break;
+        case core::presence_kind::busy:
+          e.presence_badge = "BUSY";
+          break;
+        default:
+          e.presence_badge = "OFF";
+          break;
+      }
+    }
+    out.push_back(std::move(e));
+  }
+  std::sort(out.begin(), out.end(), [](const room_roster_entry &a, const room_roster_entry &b) {
+    if (a.is_creator != b.is_creator)
+      return a.is_creator > b.is_creator;
+    if (a.power_level != b.power_level)
+      return a.power_level > b.power_level;
+    return a.display_name < b.display_name;
+  });
+  if (out.size() > limit)
+    out.resize(limit);
+  return out;
+}
+
+[[nodiscard]] inline std::string serialize_room_roster_json(
+    const core::room_summary &room,
+    const std::map<std::string, core::user_presence, std::less<>> &presences,
+    std::string_view filter = "", std::size_t limit = 32u) {
+  const auto roster = build_room_roster(room, presences, filter, limit);
+  core::json::object root;
+  root.insert_or_assign("room_id", core::json::value(room.id.value));
+  root.insert_or_assign("room_name", core::json::value(room.name));
+  root.insert_or_assign("pinned_count",
+                        core::json::value(static_cast<std::int64_t>(room.pinned_events.size())));
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(roster.size())));
+  core::json::array arr;
+  for (const auto &m : roster) {
+    core::json::object o;
+    o.insert_or_assign("user_id", core::json::value(m.user_id));
+    o.insert_or_assign("name", core::json::value(m.display_name));
+    o.insert_or_assign("power_level", core::json::value(static_cast<std::int64_t>(m.power_level)));
+    o.insert_or_assign("role", core::json::value(m.role_badge));
+    o.insert_or_assign("presence", core::json::value(m.presence_badge));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("members", core::json::value(std::move(arr)));
+  return core::json::dump_canonical(core::json::value(std::move(root)));
+}
+
 }  // namespace pchat::wm::rich_canvas

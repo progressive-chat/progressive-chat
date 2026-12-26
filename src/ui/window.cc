@@ -1317,6 +1317,7 @@ struct wm_pane_node : scene::Node {
   label_button btn_add_term{};
   label_button btn_add_diff{};
   label_button btn_add_web{};
+  label_button btn_members{};
   icon_button btn_split_h{icons::split_h()};
   icon_button btn_split_v{icons::split_v()};
   icon_button btn_max{icons::maximize()};
@@ -1517,6 +1518,19 @@ struct wm_pane_node : scene::Node {
                        i18n.tr("btn.web", "Web"), pal.surface_raised, pal.text_secondary);
     } else {
       btn_add_web.setVisible(false);
+    }
+    if (pane.bounds.w >= 310.0f &&
+        (kind == wm::applet_kind::chat_timeline || kind == wm::applet_kind::agent_session)) {
+      btn_members.sync(q, app::toggle_members_panel{},
+                       {.anchor = scene::anchor::kTopRight,
+                        .origin = scene::anchor::kTopRight,
+                        .x = -168.0f,
+                        .y = 6.0f,
+                        .width = 38.0f,
+                        .height = 22.0f},
+                       "Mbr", pal.surface_raised, pal.accent);
+    } else {
+      btn_members.setVisible(false);
     }
 
     btn_split_h.sync(q, app::wm_split{pane.pane_id, wm::split_axis::horizontal,
@@ -1979,6 +1993,7 @@ struct wm_pane_node : scene::Node {
     f(btn_add_term);
     f(btn_add_diff);
     f(btn_add_web);
+    f(btn_members);
     f(btn_split_h);
     f(btn_split_v);
     f(btn_max);
@@ -3721,6 +3736,118 @@ struct emoji_picker_overlay : scene::Node {
   }
 };
 
+struct members_roster_view {
+  bool visible = false;
+  core::room_id room_id;
+  std::string room_name;
+  std::vector<wm::rich_canvas::room_roster_entry> members;
+  std::vector<std::pair<core::event_id, std::string>> pinned_items;
+};
+
+// M207: Interactive Room Members Roster (Creator/Admin/Mod/User Power Levels) & Pins Overlay.
+struct members_roster_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"Room Members & Pins", 13.5f, 0u, true};
+  nodes::Text subtitle{"", 11.0f, 0u, false};
+  std::array<label_button, 6> member_btns{};
+  nodes::Text pins_hdr{"Pinned Events", 11.5f, 0u, true};
+  std::array<label_button, 2> unpin_btns{};
+  label_button close_btn{};
+
+  members_roster_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 14.0f, .y = 12.0f});
+    subtitle.apply({.anchor = scene::anchor::kTopLeft, .x = 14.0f, .y = 32.0f});
+    pins_hdr.apply({.anchor = scene::anchor::kTopLeft, .x = 14.0f, .y = 228.0f});
+  }
+
+  void sync(const theme::palette &pal, const members_roster_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float pw = std::min(380.0f, std::max(300.0f, win_w - 32.0f));
+    const float ph = 312.0f;
+    this->apply({.anchor = scene::anchor::kTopRight,
+                 .origin = scene::anchor::kTopRight,
+                 .x = -16.0f,
+                 .y = 54.0f,
+                 .width = pw,
+                 .height = ph,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.accent);
+    heading.setColour(pal.text_primary);
+    subtitle.setText(info.room_name + " | " + std::to_string(info.members.size()) +
+                     " member(s) | " + std::to_string(info.pinned_items.size()) + " pin(s)");
+    subtitle.setColour(pal.text_secondary);
+    pins_hdr.setColour(pal.accent);
+
+    close_btn.sync(q, app::toggle_members_panel{},
+                   {.anchor = scene::anchor::kTopRight,
+                    .origin = scene::anchor::kTopRight,
+                    .x = -10.0f,
+                    .y = 10.0f,
+                    .width = 50.0f,
+                    .height = 22.0f},
+                   "Close", pal.toolbar, pal.text_secondary, 4.0f);
+
+    for (std::size_t i = 0; i < 6u; ++i) {
+      if (i < info.members.size()) {
+        const auto &m = info.members[i];
+        std::string lbl = "[" + m.role_badge + "] " + m.display_name + " (" + m.presence_badge + ")";
+        if (lbl.size() > 42u)
+          lbl = lbl.substr(0, 39u) + "...";
+        const std::uint32_t fg = m.is_creator ? pal.highlight_bg
+                                              : (m.power_level >= 50 ? pal.accent : pal.text_primary);
+        member_btns[i].sync(q, app::insert_mention_req{m.user_id},
+                            {.anchor = scene::anchor::kTopLeft,
+                             .x = 14.0f,
+                             .y = 54.0f + static_cast<float>(i) * 28.0f,
+                             .width = pw - 28.0f,
+                             .height = 24.0f},
+                            lbl, pal.toolbar, fg, 4.0f);
+      } else {
+        member_btns[i].setVisible(false);
+      }
+    }
+
+    for (std::size_t i = 0; i < 2u; ++i) {
+      if (i < info.pinned_items.size()) {
+        std::string pv = info.pinned_items[i].second;
+        if (pv.size() > 34u)
+          pv = pv.substr(0, 31u) + "...";
+        unpin_btns[i].sync(q, app::toggle_pin_event_req{info.room_id, info.pinned_items[i].first},
+                           {.anchor = scene::anchor::kTopLeft,
+                            .x = 14.0f,
+                            .y = 248.0f + static_cast<float>(i) * 28.0f,
+                            .width = pw - 28.0f,
+                            .height = 24.0f},
+                           "Unpin: " + pv, pal.toolbar, pal.thought_green, 4.0f);
+      } else {
+        unpin_btns[i].setVisible(false);
+      }
+    }
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(subtitle);
+    f(close_btn);
+    for (auto &mb : member_btns)
+      f(mb);
+    f(pins_hdr);
+    for (auto &ub : unpin_btns)
+      f(ub);
+  }
+};
+
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
   nodes::Box<> top_chrome{0u};
@@ -3769,6 +3896,7 @@ struct voyage_window : scene::Node {
   e2ee_inspector_overlay e2ee_overlay{};
   theme_studio_overlay theme_overlay{};
   emoji_picker_overlay emoji_overlay{};
+  members_roster_overlay members_overlay{};
   sas_modal_overlay sas_overlay{};
 
   voyage_window() {
@@ -3789,7 +3917,7 @@ struct voyage_window : scene::Node {
             const rooms_panel_view &rooms_info, const accounts_panel_view &accounts_info,
             const search_panel_view &search_info, const canvas_overlay_view &canvas_info,
             const quick_switcher_view &qs_info, const theme_studio_view &theme_info,
-            const emoji_picker_view &emoji_info,
+            const emoji_picker_view &emoji_info, const members_roster_view &members_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             const std::map<std::string, std::string, std::less<>> &custom_emoji,
@@ -4133,6 +4261,7 @@ struct voyage_window : scene::Node {
     e2ee_overlay.sync(pal, e2ee_info, w, q);
     theme_overlay.sync(pal, theme_info, w, q);
     emoji_overlay.sync(pal, emoji_info, w, q);
+    members_overlay.sync(pal, members_info, w, q);
     sas_overlay.sync(pal, e2ee_info, w, h, q);
   }
 
@@ -4186,6 +4315,7 @@ struct voyage_window : scene::Node {
     f(e2ee_overlay);
     f(theme_overlay);
     f(emoji_overlay);
+    f(members_overlay);
     f(sas_overlay);
   }
 };

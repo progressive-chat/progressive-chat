@@ -186,6 +186,7 @@ const char *pchat_ios_pq_ratchet_json(void);
 const char *pchat_ios_release_gate_v7_json(void);
 const char *pchat_ios_release_gate_v8_json(void);
 const char *pchat_ios_release_gate_v9_json(void);
+const char *pchat_ios_release_gate_v10_json(void);
 const char *pchat_ios_dissector_media_json(void);
 const char *pchat_ios_import_playlist_json(void);
 
@@ -208,6 +209,7 @@ const char *pchat_ios_emoji_picker_json(const char *category, const char *query)
 const char *pchat_ios_pick_emoji(const char *shortcode);
 const char *pchat_ios_workspace_files_json(const char *filter);
 const char *pchat_ios_cycle_agent_mode(void);
+const char *pchat_ios_room_roster_json(const char *filter);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

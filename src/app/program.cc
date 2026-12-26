@@ -155,6 +155,7 @@ class program {
   bool quick_switcher_open_ = false;
   bool theme_studio_open_ = false;
   bool emoji_picker_open_ = false;
+  bool members_panel_open_ = false;
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -1644,6 +1645,13 @@ class program {
                   voice_playhead_ = 0.08f;
                 }
               },
+              [&](const toggle_members_panel &) { members_panel_open_ = !members_panel_open_; },
+              [&](const insert_mention_req &r) {
+                members_panel_open_ = false;
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                append_system_notice(target, "Selected member mention: " + r.user_id);
+              },
           },
           req);
     }
@@ -2006,9 +2014,32 @@ class program {
     if (ep_view.visible)
       ep_view.items = emoji_picker_.query(emoji_category_, "", 12u);
 
+    ui::members_roster_view mbr_view;
+    mbr_view.visible = members_panel_open_;
+    if (mbr_view.visible && store_.active_room) {
+      if (const auto *rs = store_.find_room(store_.active_room->value)) {
+        mbr_view.room_id = rs->id;
+        mbr_view.room_name = rs->name;
+        mbr_view.members = wm::rich_canvas::build_room_roster(*rs, store_.presences, "", 6u);
+        const auto *tl = store_.timeline_of(rs->id.value);
+        for (const auto &peid : rs->pinned_events) {
+          std::string body = peid.value;
+          if (tl) {
+            for (const auto &ev : *tl) {
+              if (ev.id == peid) {
+                body = ev.body;
+                break;
+              }
+            }
+          }
+          mbr_view.pinned_items.push_back({peid, std::move(body)});
+        }
+      }
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
                        tview, dview, aview, sview, rdir, accts_view, sbox_view, cnv_view, qs_view,
-                       ts_view, ep_view, media_badges, decoded_media_images_,
+                       ts_view, ep_view, mbr_view, media_badges, decoded_media_images_,
                        rt_.custom_emoji_shortcodes, agents_hint_text, rt_.i18n, drawer_open_,
                        width_, height_, &requests_);
   }

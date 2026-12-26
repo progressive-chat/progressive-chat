@@ -182,6 +182,8 @@ struct ios_engine {
   std::string release_gate_v7_json_cache;
   std::string release_gate_v8_json_cache;
   std::string release_gate_v9_json_cache;
+  std::string release_gate_v10_json_cache;
+  std::string room_roster_json_cache;
   std::string emoji_picker_json_cache;
   std::string workspace_files_json_cache;
   wm::rich_canvas::emoji_picker_model emoji_picker{};
@@ -2174,6 +2176,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_release_gate_v8_json() + "\n";
       out += std::string("Release Gate v9 (M200 Bicentennial Live UI v4, 44-Pillar): ") +
              pchat_ios_release_gate_v9_json() + "\n";
+      out += std::string("Release Gate v10 (M208 Live UI v5, 112 CTests, 48-Pillar): ") +
+             pchat_ios_release_gate_v10_json() + "\n";
       out += std::string("PQ Hybrid E2EE (M159-M160, FIPS 203): ") +
              pchat_ios_pq_e2ee_json() + "\n";
       out += std::string("PQ Hybrid Signatures (M169-M170, Ed25519+XMSS-SHAKE-128): ") +
@@ -2855,6 +2859,12 @@ const char *pchat_ios_release_gate_v9_json(void) {
   return e.release_gate_v9_json_cache.c_str();
 }
 
+const char *pchat_ios_release_gate_v10_json(void) {
+  auto &e = eng();
+  e.release_gate_v10_json_cache = e.rt.serialize_release_gate_v10_json(e.store);
+  return e.release_gate_v10_json_cache.c_str();
+}
+
 const char *pchat_ios_dissector_media_json(void) {
   auto &e = eng();
   core::json::object root;
@@ -3078,6 +3088,19 @@ const char *pchat_ios_cycle_agent_mode(void) {
   const char *next = (cur == "build") ? "plan" : (cur == "plan" ? "explore" : "build");
   (void)pchat_ios_set_agent_mode(next);
   return pchat_ios_agent_mode();
+}
+
+const char *pchat_ios_room_roster_json(const char *filter) {
+  auto &e = eng();
+  const core::room_summary *rs =
+      e.store.active_room ? e.store.find_room(e.store.active_room->value) : nullptr;
+  if (!rs) {
+    e.room_roster_json_cache = "{\"count\":0,\"members\":[]}";
+    return e.room_roster_json_cache.c_str();
+  }
+  e.room_roster_json_cache = wm::rich_canvas::serialize_room_roster_json(
+      *rs, e.store.presences, filter ? std::string_view(filter) : std::string_view{}, 32u);
+  return e.room_roster_json_cache.c_str();
 }
 
 }  // extern "C"

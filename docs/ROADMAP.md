@@ -63,9 +63,13 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M204`, 110 CTest Suites, 113.7K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M208`, 112 CTest Suites, 114.7K+ LOC)
 
-Continuous pure C++26 delivery has surpassed **113,700+ lines of pure C++26/ObjC** across **204 incremental milestones** and **110 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **114,700+ lines of pure C++26/ObjC** across **208 incremental milestones** and **112 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M207–M208**: **Power-Level Sorted Room Members Roster & Pins Overlay (`build_room_roster`, `members_roster_overlay` with `[CREATOR]`/`[ADMIN]`/`[MOD]`/`[USER]` badges, live presence & 1-click Unpin, `Mbr` pane header trigger)** + **48-Pillar Live UI v5 Release Readiness Gate v10** (`/release-gate v10 [json]`, `/release-report v10 <path.md>`, C ABI `pchat_ios_room_roster_json`, `pchat_ios_release_gate_v10_json`, **112th CTest**).
+
+- **M205–M206**: **Live Inline Rich Message Cards inside Skia `message_row_node` (`build_inline_rich_card`, `downsample_msc3246_waveform_12`)** — MSC2191 LaTeX Display/Inline Math Cards, Markdown Pipe Table Cards & Interactive MSC3246 12-Bar Voice Note Waveform Scrubber with Play/Stop toggle (111th CTest).
 
 - **M203–M204**: **Live UI v4 Multi-Shell Parity across iOS/iPadOS 15+ UIKit (`ios/ios_app.m`), macOS 14+ AppKit (`macos/macos_app.m`) & Native Win32 (`win32/win32_app.cc`)** — native quick-react Emoji Pickers, 1-click Agent Mode cycling (`Build`/`Plan`/`Explore`), live Workspace File Tree inspector integration, and end-to-end 110-CTest parity verification (**110th CTest**).
 

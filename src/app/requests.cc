@@ -276,6 +276,10 @@ struct workspace_rescan_files {};
 struct toggle_voice_play_req {
   core::event_id event;
 };
+struct toggle_members_panel {};
+struct insert_mention_req {
+  std::string user_id;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -312,7 +316,7 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              timeline_scroll_req, timeline_jump_latest, toggle_emoji_picker,
                              select_emoji_category, pick_emoji_req, vote_poll_req,
                              set_agent_mode_req, create_snapshot_req, workspace_rescan_files,
-                             toggle_voice_play_req>;
+                             toggle_voice_play_req, toggle_members_panel, insert_mention_req>;
 
 class request_queue {
  public:
