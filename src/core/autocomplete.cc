@@ -275,6 +275,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/stateres", "/stateres [demo|json] (Matrix Room v12 Hydra State Resolution v2.1 DAG engine)"},
     {"/bridge-v2", "/bridge-v2 [link|relay|status|json] (Matrix<->IRCv3<->XMPP bridge + loop guard)"},
     {"/crdt", "/crdt [status|pin <room>|unpin <room>|set <k> <v>|seal <key>|verify <key>|json]"},
+    {"/memgraph", "/memgraph [add <s> <p> <o>|query <q...>|neighbors <e>|status|json] (Memory KG+RRF)"},
+    {"/replay", "/replay [record <name>|call <tool> <args>|run|status|json] (Tool Replay Sandbox)"},
 };
 
 struct emoji_entry {

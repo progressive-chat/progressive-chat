@@ -2214,4 +2214,297 @@ class multi_lang_code_graph {
   std::set<std::string, std::less<>> files_indexed_;
 };
 
+// ============================================================================
+// M175: Pure C++26 Agentic Memory Knowledge Graph (Entity-Relation Triples,
+//       Contradiction Detection, 2-Hop Traversal, 64-D Signed Hash Embeddings
+//       & Hybrid Dense+Lexical Reciprocal Rank Fusion)
+// ============================================================================
+
+using embedding_vec64 = std::array<double, 64>;
+
+namespace mem_detail {
+
+[[nodiscard]] inline std::uint64_t fnv1a_64(std::string_view sv) noexcept {
+  std::uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : sv) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+[[nodiscard]] inline std::string lower_ascii(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (char c : sv)
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  return out;
+}
+
+[[nodiscard]] inline std::vector<std::string> tokenize_words(std::string_view sv) {
+  std::vector<std::string> toks;
+  std::string cur;
+  for (char c : sv) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    if (std::isalnum(uc) || c == '_' || c == '-') {
+      cur.push_back(static_cast<char>(std::tolower(uc)));
+    } else if (!cur.empty()) {
+      toks.push_back(std::move(cur));
+      cur.clear();
+    }
+  }
+  if (!cur.empty())
+    toks.push_back(std::move(cur));
+  return toks;
+}
+
+}  // namespace mem_detail
+
+[[nodiscard]] inline embedding_vec64 embed_text_64d(std::string_view text) {
+  embedding_vec64 v{};
+  const std::string low = mem_detail::lower_ascii(text);
+  // Word-level feature hashing (weight 2.0)
+  for (const auto &tok : mem_detail::tokenize_words(low)) {
+    const std::uint64_t h = mem_detail::fnv1a_64(tok);
+    const std::size_t idx = static_cast<std::size_t>(h & 63ULL);
+    const double sign = ((h >> 6) & 1ULL) ? 1.0 : -1.0;
+    v[idx] += 2.0 * sign;
+  }
+  // Char-trigram feature hashing (weight 0.75) for morphological / typo resilience
+  if (low.size() >= 3u) {
+    for (std::size_t i = 0; i + 3u <= low.size(); ++i) {
+      const std::uint64_t h = mem_detail::fnv1a_64(std::string_view(low.data() + i, 3u));
+      const std::size_t idx = static_cast<std::size_t>(h & 63ULL);
+      const double sign = ((h >> 7) & 1ULL) ? 1.0 : -1.0;
+      v[idx] += 0.75 * sign;
+    }
+  }
+  double norm2 = 0.0;
+  for (double x : v)
+    norm2 += x * x;
+  if (norm2 > 1e-12) {
+    const double inv = 1.0 / std::sqrt(norm2);
+    for (double &x : v)
+      x *= inv;
+  }
+  return v;
+}
+
+[[nodiscard]] inline double cosine_similarity(const embedding_vec64 &a,
+                                              const embedding_vec64 &b) noexcept {
+  double dot = 0.0;
+  for (std::size_t i = 0; i < 64u; ++i)
+    dot += a[i] * b[i];
+  return std::clamp(dot, -1.0, 1.0);
+}
+
+struct memory_triple {
+  std::uint64_t id = 0;
+  std::string subject;
+  std::string predicate;
+  std::string object;
+  std::string source_ref;
+  double confidence = 1.0;
+  std::int64_t created_ms = 0;
+  std::uint32_t access_count = 0;
+  bool superseded = false;
+  embedding_vec64 embedding{};
+};
+
+struct memory_contradiction {
+  std::uint64_t existing_id = 0;
+  std::uint64_t new_id = 0;
+  std::string subject;
+  std::string predicate;
+  std::string old_object;
+  std::string new_object;
+};
+
+struct memory_rrf_hit {
+  std::uint64_t triple_id = 0;
+  std::string subject;
+  std::string predicate;
+  std::string object;
+  double dense_score = 0.0;
+  double lexical_score = 0.0;
+  double rrf_score = 0.0;
+};
+
+class memory_knowledge_graph {
+ public:
+  std::uint64_t assert_fact(std::string subject, std::string predicate, std::string object,
+                            std::string source_ref = {}, double confidence = 1.0,
+                            std::int64_t now_ms = 0, bool exclusive_predicate = true) {
+    const std::string sub_l = mem_detail::lower_ascii(subject);
+    const std::string pred_l = mem_detail::lower_ascii(predicate);
+    const std::string obj_l = mem_detail::lower_ascii(object);
+
+    // Check existing active facts for duplicate or contradiction.
+    for (auto &t : triples_) {
+      if (t.superseded)
+        continue;
+      if (mem_detail::lower_ascii(t.subject) == sub_l &&
+          mem_detail::lower_ascii(t.predicate) == pred_l) {
+        if (mem_detail::lower_ascii(t.object) == obj_l) {
+          t.confidence = std::clamp(std::max(t.confidence, confidence), 0.05, 1.0);
+          ++t.access_count;
+          return t.id;
+        }
+        if (exclusive_predicate) {
+          t.superseded = true;
+          contradictions_.push_back(
+              {t.id, next_id_, subject, predicate, t.object, object});
+        }
+      }
+    }
+
+    memory_triple nt;
+    nt.id = next_id_++;
+    nt.subject = std::move(subject);
+    nt.predicate = std::move(predicate);
+    nt.object = std::move(object);
+    nt.source_ref = std::move(source_ref);
+    nt.confidence = std::clamp(confidence, 0.05, 1.0);
+    nt.created_ms = now_ms;
+    nt.embedding = embed_text_64d(nt.subject + " " + nt.predicate + " " + nt.object);
+    triples_.push_back(std::move(nt));
+    return triples_.back().id;
+  }
+
+  [[nodiscard]] std::vector<memory_triple> neighbors(std::string_view entity,
+                                                     std::size_t max_hops = 2u) const {
+    const std::string start = mem_detail::lower_ascii(entity);
+    std::set<std::string, std::less<>> visited{start};
+    std::vector<std::pair<std::string, std::size_t>> frontier{{start, 0u}};
+    std::set<std::uint64_t> collected_ids;
+    std::vector<memory_triple> out;
+
+    for (std::size_t qi = 0; qi < frontier.size(); ++qi) {
+      const auto [cur, hop] = frontier[qi];
+      if (hop >= max_hops)
+        continue;
+      for (const auto &t : triples_) {
+        if (t.superseded)
+          continue;
+        const std::string sl = mem_detail::lower_ascii(t.subject);
+        const std::string ol = mem_detail::lower_ascii(t.object);
+        if (sl == cur || ol == cur) {
+          if (collected_ids.insert(t.id).second)
+            out.push_back(t);
+          const std::string &other = (sl == cur) ? ol : sl;
+          if (visited.insert(other).second)
+            frontier.emplace_back(other, hop + 1u);
+        }
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::vector<memory_rrf_hit> query_hybrid_rrf(std::string_view query,
+                                                             std::size_t limit = 10u,
+                                                             double rrf_k = 60.0) const {
+    std::vector<std::size_t> active_indices;
+    for (std::size_t i = 0; i < triples_.size(); ++i)
+      if (!triples_[i].superseded)
+        active_indices.push_back(i);
+    if (active_indices.empty())
+      return {};
+
+    const embedding_vec64 q_emb = embed_text_64d(query);
+    const auto q_toks = mem_detail::tokenize_words(query);
+    const std::set<std::string, std::less<>> q_set(q_toks.begin(), q_toks.end());
+
+    struct scored_item {
+      std::size_t idx = 0;
+      double dense = 0.0;
+      double lex = 0.0;
+    };
+    std::vector<scored_item> items;
+    items.reserve(active_indices.size());
+    for (std::size_t idx : active_indices) {
+      const auto &t = triples_[idx];
+      const double dscore = cosine_similarity(q_emb, t.embedding);
+      const auto d_toks = mem_detail::tokenize_words(t.subject + " " + t.predicate + " " + t.object);
+      double overlap = 0.0;
+      for (const auto &dt : d_toks)
+        if (q_set.contains(dt))
+          overlap += 1.0;
+      const double lscore = q_set.empty() ? 0.0 : (overlap / static_cast<double>(q_set.size()));
+      items.push_back({idx, dscore, lscore});
+    }
+
+    std::vector<std::size_t> dense_order(items.size());
+    std::vector<std::size_t> lex_order(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      dense_order[i] = i;
+      lex_order[i] = i;
+    }
+    std::sort(dense_order.begin(), dense_order.end(), [&](std::size_t a, std::size_t b) {
+      if (items[a].dense != items[b].dense)
+        return items[a].dense > items[b].dense;
+      return triples_[items[a].idx].id < triples_[items[b].idx].id;
+    });
+    std::sort(lex_order.begin(), lex_order.end(), [&](std::size_t a, std::size_t b) {
+      if (items[a].lex != items[b].lex)
+        return items[a].lex > items[b].lex;
+      return triples_[items[a].idx].id < triples_[items[b].idx].id;
+    });
+
+    std::vector<std::size_t> dense_rank(items.size(), 0u);
+    std::vector<std::size_t> lex_rank(items.size(), 0u);
+    for (std::size_t r = 0; r < items.size(); ++r) {
+      dense_rank[dense_order[r]] = r + 1u;
+      lex_rank[lex_order[r]] = r + 1u;
+    }
+
+    std::vector<memory_rrf_hit> hits;
+    hits.reserve(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const auto &t = triples_[items[i].idx];
+      const double rrf = ((1.0 / (rrf_k + static_cast<double>(dense_rank[i]))) +
+                          (1.0 / (rrf_k + static_cast<double>(lex_rank[i])))) *
+                         t.confidence;
+      hits.push_back({t.id, t.subject, t.predicate, t.object, items[i].dense, items[i].lex, rrf});
+    }
+    std::sort(hits.begin(), hits.end(), [](const memory_rrf_hit &a, const memory_rrf_hit &b) {
+      if (a.rrf_score != b.rrf_score)
+        return a.rrf_score > b.rrf_score;
+      return a.triple_id < b.triple_id;
+    });
+    if (hits.size() > limit)
+      hits.resize(limit);
+    return hits;
+  }
+
+  [[nodiscard]] std::size_t active_count() const noexcept {
+    std::size_t c = 0;
+    for (const auto &t : triples_)
+      if (!t.superseded)
+        ++c;
+    return c;
+  }
+  [[nodiscard]] std::size_t total_count() const noexcept { return triples_.size(); }
+  [[nodiscard]] std::size_t contradiction_count() const noexcept { return contradictions_.size(); }
+  [[nodiscard]] const std::vector<memory_contradiction> &contradictions() const noexcept {
+    return contradictions_;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("active_triples",
+                          core::json::value(static_cast<std::int64_t>(active_count())));
+    root.insert_or_assign("total_triples",
+                          core::json::value(static_cast<std::int64_t>(triples_.size())));
+    root.insert_or_assign("contradictions",
+                          core::json::value(static_cast<std::int64_t>(contradictions_.size())));
+    root.insert_or_assign("embedding_dims", core::json::value(static_cast<std::int64_t>(64)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::uint64_t next_id_ = 1;
+  std::vector<memory_triple> triples_;
+  std::vector<memory_contradiction> contradictions_;
+};
+
 }  // namespace pchat::agent::workspace
