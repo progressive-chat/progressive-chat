@@ -158,6 +158,7 @@ class program {
   bool members_panel_open_ = false;
   bool attach_tray_open_ = false;
   wm::rich_canvas::composer_attachment_tray attach_tray_{};
+  wm::rich_canvas::call_grid_model call_grid_{};
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -1329,6 +1330,14 @@ class program {
               },
               [&](const call_toggle_mute &) { rt_.rtc_call.toggle_mute(); },
               [&](const call_toggle_video &) { rt_.rtc_call.toggle_video(); },
+              [&](const call_set_simulcast_req &r) {
+                if (call_grid_.set_simulcast_layer(r.layer)) {
+                  const core::room_id target =
+                      store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                  append_system_notice(target,
+                                       "MatrixRTC Simulcast -> " + call_grid_.simulcast_label());
+                }
+              },
               [&](const approve_pending_tool &r) {
                 const core::room_id target = rt_.pending_approval.active
                                                  ? rt_.pending_approval.room
@@ -1798,9 +1807,11 @@ class program {
       cview.summary = "MatrixRTC [" + cview.phase_label +
                       "] " + rt_.rtc_call.room().value + " | " +
                       std::to_string(cview.participants) +
-                      " peer(s) | E2EE #" + std::to_string(cview.e2ee_epoch);
+                      " peer(s) | E2EE #" + std::to_string(cview.e2ee_epoch) +
+                      " | " + call_grid_.simulcast_label();
       cview.muted = rt_.rtc_call.muted();
       cview.video_on = rt_.rtc_call.video_enabled();
+      cview.simulcast_layer = call_grid_.simulcast_layer();
     }
 
     ui::terminal_view tview;

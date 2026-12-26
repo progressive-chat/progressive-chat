@@ -187,6 +187,10 @@ struct ios_engine {
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
   std::string file_preview_cache;
+  std::string space_tree_json_cache;
+  std::string call_grid_json_cache;
+  wm::rich_canvas::space_tree_model space_tree{};
+  wm::rich_canvas::call_grid_model call_grid{};
   wm::rich_canvas::composer_attachment_tray attach_tray{};
   std::string emoji_picker_json_cache;
   std::string workspace_files_json_cache;
@@ -3134,6 +3138,39 @@ const char *pchat_ios_preview_workspace_file(const char *rel_path) {
   const auto pv = e.file_tree.preview_file(rel_path ? std::string_view(rel_path) : std::string_view{}, 40u);
   e.file_preview_cache = pv ? *pv : std::string{};
   return e.file_preview_cache.c_str();
+}
+
+const char *pchat_ios_space_tree_json(void) {
+  auto &e = eng();
+  e.space_tree.rebuild(e.store);
+  e.space_tree_json_cache = e.space_tree.serialize_json();
+  return e.space_tree_json_cache.c_str();
+}
+
+const char *pchat_ios_call_grid_json(void) {
+  auto &e = eng();
+  std::vector<wm::rich_canvas::call_grid_participant> peers;
+  for (const auto &m : e.rt.rtc_call.participants()) {
+    wm::rich_canvas::call_grid_participant p;
+    p.user_id = m.user_id;
+    p.display_name = m.user_id;
+    p.muted = false;
+    p.video_on = e.rt.rtc_call.video_enabled();
+    p.speaking_db = -24.0f;
+    peers.push_back(std::move(p));
+  }
+  if (peers.empty()) {
+    peers.push_back({"@anton:progressive.chat", "Anton", e.rt.rtc_call.muted(),
+                     e.rt.rtc_call.video_enabled(), false, -20.0f});
+  }
+  e.call_grid_json_cache = e.call_grid.serialize_json(peers);
+  return e.call_grid_json_cache.c_str();
+}
+
+int pchat_ios_call_set_simulcast(const char *layer) {
+  auto &e = eng();
+  return e.call_grid.set_simulcast_layer(layer ? std::string_view(layer) : std::string_view{}) ? 1
+                                                                                                : 0;
 }
 
 }  // extern "C"

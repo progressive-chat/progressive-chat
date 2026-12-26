@@ -1326,6 +1326,8 @@ struct call_view {
   std::uint32_t rtt_ms = 0;
   bool muted = false;
   bool video_on = false;
+  std::string simulcast_layer = "h";
+  std::string active_speaker;
 };
 
 // Snapshots for Quasi-WM Terminal PTY (M118/M121/M128) and Code Diff viewer applets.
@@ -2177,6 +2179,9 @@ struct call_status_bar : scene::Node {
   nodes::Text summary{"", 12.0f, 0u, true};
   label_button mute_btn{};
   label_button cam_btn{};
+  label_button sim_q_btn{};
+  label_button sim_h_btn{};
+  label_button sim_f_btn{};
   label_button leave_btn{};
 
   call_status_bar() {
@@ -2202,6 +2207,36 @@ struct call_status_bar : scene::Node {
     bg.setColour(pal.surface_raised);
     summary.setText(call.summary);
     summary.setColour(pal.thought_green);
+    if (w >= 540.0f) {
+      sim_q_btn.sync(q, app::call_set_simulcast_req{"q"},
+                     {.anchor = scene::anchor::kCentreRight,
+                      .origin = scene::anchor::kCentreRight,
+                      .x = -256.0f,
+                      .width = 24.0f,
+                      .height = 24.0f},
+                     "Q", call.simulcast_layer == "q" ? pal.accent_fill : pal.toolbar,
+                     call.simulcast_layer == "q" ? pal.on_accent : pal.text_secondary, 4.0f);
+      sim_h_btn.sync(q, app::call_set_simulcast_req{"h"},
+                     {.anchor = scene::anchor::kCentreRight,
+                      .origin = scene::anchor::kCentreRight,
+                      .x = -228.0f,
+                      .width = 24.0f,
+                      .height = 24.0f},
+                     "H", call.simulcast_layer == "h" ? pal.accent_fill : pal.toolbar,
+                     call.simulcast_layer == "h" ? pal.on_accent : pal.text_secondary, 4.0f);
+      sim_f_btn.sync(q, app::call_set_simulcast_req{"f"},
+                     {.anchor = scene::anchor::kCentreRight,
+                      .origin = scene::anchor::kCentreRight,
+                      .x = -200.0f,
+                      .width = 24.0f,
+                      .height = 24.0f},
+                     "F", call.simulcast_layer == "f" ? pal.accent_fill : pal.toolbar,
+                     call.simulcast_layer == "f" ? pal.on_accent : pal.text_secondary, 4.0f);
+    } else {
+      sim_q_btn.setVisible(false);
+      sim_h_btn.setVisible(false);
+      sim_f_btn.setVisible(false);
+    }
     mute_btn.sync(q, app::call_toggle_mute{},
                   {.anchor = scene::anchor::kCentreRight,
                    .origin = scene::anchor::kCentreRight,
@@ -2230,6 +2265,9 @@ struct call_status_bar : scene::Node {
   void forEachChild(auto &&f) {
     f(bg);
     f(summary);
+    f(sim_q_btn);
+    f(sim_h_btn);
+    f(sim_f_btn);
     f(mute_btn);
     f(cam_btn);
     f(leave_btn);

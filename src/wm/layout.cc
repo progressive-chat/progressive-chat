@@ -2599,4 +2599,332 @@ struct markdown_draft_preview {
   return p;
 }
 
+// ============================================================================
+// M213-M214: Hierarchical MSC1772 Nested Space Tree (Cascading Unreads + Reorder)
+//            & Interactive MatrixRTC/WebRTC Live Call Grid (VAD + Simulcast Q/H/F)
+// ============================================================================
+
+struct space_tree_item {
+  std::string id;
+  std::string name;
+  std::string icon_label;
+  std::string parent_id;
+  std::uint32_t depth = 0;
+  bool has_children = false;
+  bool expanded = true;
+  std::size_t direct_room_count = 0;
+  std::uint32_t total_unread = 0;
+  std::uint32_t total_highlights = 0;
+};
+
+class space_tree_model {
+ public:
+  void rebuild(const core::chat_store &store) {
+    // Preserve custom drag-reorder order for existing spaces and append any new ones.
+    std::vector<std::string> next_order;
+    std::set<std::string, std::less<>> present;
+    for (const auto &sp : store.spaces)
+      present.insert(sp.id.value);
+    for (const auto &id : order_) {
+      if (present.contains(id))
+        next_order.push_back(id);
+    }
+    for (const auto &sp : store.spaces) {
+      if (std::find(next_order.begin(), next_order.end(), sp.id.value) == next_order.end())
+        next_order.push_back(sp.id.value);
+    }
+    order_ = std::move(next_order);
+
+    std::map<std::string, const core::space_node *, std::less<>> by_id;
+    for (const auto &sp : store.spaces)
+      by_id.insert_or_assign(sp.id.value, &sp);
+
+    // Direct room & unread aggregation per space.
+    struct agg {
+      std::size_t direct_rooms = 0;
+      std::uint32_t unread = 0;
+      std::uint32_t highlights = 0;
+      std::vector<std::string> children;
+    };
+    std::map<std::string, agg, std::less<>> aggs;
+    for (const auto &sp : store.spaces) {
+      auto &a = aggs[sp.id.value];
+      a.unread += sp.unread_count;
+      a.highlights += sp.highlight_count;
+    }
+    for (const auto &rm : store.rooms) {
+      std::set<std::string, std::less<>> parents;
+      for (const auto &ps : rm.parent_spaces)
+        parents.insert(ps.value);
+      for (const auto &sp : store.spaces) {
+        if (std::find(sp.child_rooms.begin(), sp.child_rooms.end(), rm.id) != sp.child_rooms.end())
+          parents.insert(sp.id.value);
+      }
+      for (const auto &pid : parents) {
+        if (auto it = aggs.find(pid); it != aggs.end()) {
+          ++it->second.direct_rooms;
+          it->second.unread += rm.unread_count;
+          it->second.highlights += rm.highlight_count;
+        }
+      }
+    }
+
+    std::vector<std::string> roots;
+    for (const auto &id : order_) {
+      const auto *sp = by_id.at(id);
+      if (sp->parent && !sp->parent->value.empty() && by_id.contains(sp->parent->value) &&
+          sp->parent->value != id) {
+        aggs[sp->parent->value].children.push_back(id);
+      } else {
+        roots.push_back(id);
+      }
+    }
+
+    items_.clear();
+    std::set<std::string, std::less<>> visited;
+    auto dfs = [&](auto &self, const std::string &id, std::uint32_t depth,
+                   bool ancestor_collapsed) -> std::pair<std::uint32_t, std::uint32_t> {
+      if (visited.contains(id))
+        return {0u, 0u};
+      visited.insert(id);
+      const auto *sp = by_id.at(id);
+      const auto &a = aggs.at(id);
+      const bool exp = !collapsed_.contains(id);
+
+      const std::size_t idx = items_.size();
+      if (!ancestor_collapsed) {
+        space_tree_item it;
+        it.id = sp->id.value;
+        it.name = sp->name;
+        it.icon_label = sp->icon_label;
+        it.parent_id = sp->parent ? sp->parent->value : std::string{};
+        it.depth = depth;
+        it.has_children = !a.children.empty();
+        it.expanded = exp;
+        it.direct_room_count = a.direct_rooms;
+        it.total_unread = a.unread;
+        it.total_highlights = a.highlights;
+        items_.push_back(std::move(it));
+      }
+
+      std::uint32_t sum_u = a.unread;
+      std::uint32_t sum_h = a.highlights;
+      for (const auto &cid : a.children) {
+        const auto [cu, ch] = self(self, cid, depth + 1u, ancestor_collapsed || !exp);
+        sum_u += cu;
+        sum_h += ch;
+      }
+      if (!ancestor_collapsed) {
+        items_[idx].total_unread = sum_u;
+        items_[idx].total_highlights = sum_h;
+      }
+      return {sum_u, sum_h};
+    };
+
+    for (const auto &rid : roots)
+      (void)dfs(dfs, rid, 0u, false);
+  }
+
+  bool toggle_expand(std::string_view space_id) {
+    const std::string key(space_id);
+    if (collapsed_.contains(key)) {
+      collapsed_.erase(key);
+      return true;
+    }
+    collapsed_.insert(key);
+    return false;
+  }
+
+  bool move_space(std::size_t from_idx, std::size_t to_idx) {
+    if (from_idx >= order_.size() || to_idx >= order_.size() || from_idx == to_idx)
+      return false;
+    std::string moved = std::move(order_[from_idx]);
+    order_.erase(order_.begin() + static_cast<std::ptrdiff_t>(from_idx));
+    order_.insert(order_.begin() + static_cast<std::ptrdiff_t>(to_idx), std::move(moved));
+    return true;
+  }
+
+  [[nodiscard]] const std::vector<space_tree_item> &visible_items() const noexcept { return items_; }
+  [[nodiscard]] const std::vector<std::string> &order() const noexcept { return order_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("total_spaces",
+                          core::json::value(static_cast<std::int64_t>(order_.size())));
+    root.insert_or_assign("visible_count",
+                          core::json::value(static_cast<std::int64_t>(items_.size())));
+    core::json::array arr;
+    for (const auto &it : items_) {
+      core::json::object o;
+      o.insert_or_assign("id", core::json::value(it.id));
+      o.insert_or_assign("name", core::json::value(it.name));
+      o.insert_or_assign("icon", core::json::value(it.icon_label));
+      o.insert_or_assign("parent", core::json::value(it.parent_id));
+      o.insert_or_assign("depth", core::json::value(static_cast<std::int64_t>(it.depth)));
+      o.insert_or_assign("has_children", core::json::value(it.has_children));
+      o.insert_or_assign("expanded", core::json::value(it.expanded));
+      o.insert_or_assign("direct_rooms",
+                         core::json::value(static_cast<std::int64_t>(it.direct_room_count)));
+      o.insert_or_assign("total_unread",
+                         core::json::value(static_cast<std::int64_t>(it.total_unread)));
+      o.insert_or_assign("total_highlights",
+                         core::json::value(static_cast<std::int64_t>(it.total_highlights)));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("items", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::vector<std::string> order_;
+  std::set<std::string, std::less<>> collapsed_;
+  std::vector<space_tree_item> items_;
+};
+
+struct call_grid_participant {
+  std::string user_id;
+  std::string display_name;
+  bool muted = false;
+  bool video_on = false;
+  bool screen_sharing = false;
+  float speaking_db = -60.0f;  // > -35 dBFS when unmuted => VAD active speaker
+};
+
+struct call_grid_tile {
+  std::string user_id;
+  std::string display_name;
+  rect bounds{};
+  bool active_speaker = false;
+  bool muted = false;
+  bool video_on = false;
+  bool screen_sharing = false;
+  float speaking_db = -60.0f;
+};
+
+class call_grid_model {
+ public:
+  bool set_simulcast_layer(std::string_view layer) {
+    if (layer == "q" || layer == "Q") {
+      simulcast_layer_ = "q";
+      return true;
+    }
+    if (layer == "h" || layer == "H") {
+      simulcast_layer_ = "h";
+      return true;
+    }
+    if (layer == "f" || layer == "F") {
+      simulcast_layer_ = "f";
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] const std::string &simulcast_layer() const noexcept { return simulcast_layer_; }
+
+  [[nodiscard]] std::string simulcast_label() const {
+    if (simulcast_layer_ == "q") return "Q 180p";
+    if (simulcast_layer_ == "f") return "F 720p";
+    return "H 360p";
+  }
+
+  [[nodiscard]] std::vector<call_grid_tile> compute_layout(
+      const std::vector<call_grid_participant> &peers, rect area, float gap = 8.0f) const {
+    std::vector<call_grid_tile> tiles;
+    const std::size_t n = std::min<std::size_t>(peers.size(), 9u);
+    if (n == 0u)
+      return tiles;
+
+    std::size_t cols = 1u;
+    std::size_t rows = 1u;
+    if (n == 1u) {
+      cols = 1u;
+      rows = 1u;
+    } else if (n == 2u) {
+      cols = 2u;
+      rows = 1u;
+    } else if (n <= 4u) {
+      cols = 2u;
+      rows = 2u;
+    } else if (n <= 6u) {
+      cols = 3u;
+      rows = 2u;
+    } else {
+      cols = 3u;
+      rows = 3u;
+    }
+
+    // Identify single loudest unmuted VAD active speaker (> -35.0 dBFS).
+    std::size_t speaker_idx = n;
+    float best_db = -35.0f;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!peers[i].muted && peers[i].speaking_db > best_db) {
+        best_db = peers[i].speaking_db;
+        speaker_idx = i;
+      }
+    }
+
+    const float cell_w =
+        std::max(1.0f, (area.w - gap * static_cast<float>(cols + 1u)) / static_cast<float>(cols));
+    const float cell_h =
+        std::max(1.0f, (area.h - gap * static_cast<float>(rows + 1u)) / static_cast<float>(rows));
+
+    tiles.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::size_t c = i % cols;
+      const std::size_t r = i / cols;
+      call_grid_tile t;
+      t.user_id = peers[i].user_id;
+      t.display_name = peers[i].display_name.empty() ? peers[i].user_id : peers[i].display_name;
+      t.bounds = {area.x + gap + static_cast<float>(c) * (cell_w + gap),
+                  area.y + gap + static_cast<float>(r) * (cell_h + gap), cell_w, cell_h};
+      t.active_speaker = (i == speaker_idx);
+      t.muted = peers[i].muted;
+      t.video_on = peers[i].video_on;
+      t.screen_sharing = peers[i].screen_sharing;
+      t.speaking_db = peers[i].speaking_db;
+      tiles.push_back(std::move(t));
+    }
+    return tiles;
+  }
+
+  [[nodiscard]] std::string serialize_json(
+      const std::vector<call_grid_participant> &peers,
+      rect area = {0.0f, 0.0f, 960.0f, 540.0f}) const {
+    const auto tiles = compute_layout(peers, area);
+    std::string active_spk;
+    for (const auto &t : tiles) {
+      if (t.active_speaker) {
+        active_spk = t.user_id;
+        break;
+      }
+    }
+    core::json::object root;
+    root.insert_or_assign("simulcast_layer", core::json::value(simulcast_layer_));
+    root.insert_or_assign("simulcast_label", core::json::value(simulcast_label()));
+    root.insert_or_assign("active_speaker", core::json::value(active_spk));
+    root.insert_or_assign("tile_count",
+                          core::json::value(static_cast<std::int64_t>(tiles.size())));
+    core::json::array arr;
+    for (const auto &t : tiles) {
+      core::json::object o;
+      o.insert_or_assign("user_id", core::json::value(t.user_id));
+      o.insert_or_assign("name", core::json::value(t.display_name));
+      o.insert_or_assign("x", core::json::value(static_cast<std::int64_t>(t.bounds.x)));
+      o.insert_or_assign("y", core::json::value(static_cast<std::int64_t>(t.bounds.y)));
+      o.insert_or_assign("w", core::json::value(static_cast<std::int64_t>(t.bounds.w)));
+      o.insert_or_assign("h", core::json::value(static_cast<std::int64_t>(t.bounds.h)));
+      o.insert_or_assign("active_speaker", core::json::value(t.active_speaker));
+      o.insert_or_assign("muted", core::json::value(t.muted));
+      o.insert_or_assign("video", core::json::value(t.video_on));
+      o.insert_or_assign("screen", core::json::value(t.screen_sharing));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("tiles", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::string simulcast_layer_ = "h";
+};
+
 }  // namespace pchat::wm::rich_canvas
