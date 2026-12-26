@@ -28,6 +28,7 @@ import std;
 import pchat.core.types;
 import pchat.core.model;
 import pchat.crypto.primitives;
+import pchat.crypto.curve25519;
 import pchat.net.http;
 import pchat.net.transport;
 import pchat.proto.matrix.rtc;

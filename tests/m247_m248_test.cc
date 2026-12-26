@@ -21,6 +21,7 @@ import pchat.core.types;
 import pchat.core.json;
 import pchat.core.model;
 import pchat.crypto.primitives;
+import pchat.crypto.curve25519;
 import pchat.crypto.olm;
 import pchat.crypto.verification;
 import pchat.net.url;

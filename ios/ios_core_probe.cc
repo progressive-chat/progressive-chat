@@ -3416,7 +3416,9 @@ const char *pchat_ios_room_settings_json(const char *room_id) {
   if (!e.room_settings.is_open()) {
     const auto *rs = e.store.find_room(rid);
     e.room_settings.open_for_room(rid, rs ? rs->name : rid,
-                                  rs ? rs->topic : std::string("Pure C++26 SOTA Room"), true, false);
+                                  (rs && !rs->topic_plain.empty()) ? rs->topic_plain
+                                                                   : std::string("Pure C++26 SOTA Room"),
+                                  true, false);
   }
   e.room_settings_json_cache = e.room_settings.serialize_json();
   return e.room_settings_json_cache.c_str();
