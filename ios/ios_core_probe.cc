@@ -178,6 +178,7 @@ struct ios_engine {
   std::string memgraph_replay_json_cache;
   std::string ecosystem_v2_json_cache;
   std::string release_gate_v6_json_cache;
+  std::string pq_ratchet_json_cache;
 
   void init() {
     if (initialized)
@@ -2145,6 +2146,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_pq_e2ee_json() + "\n";
       out += std::string("PQ Hybrid Signatures (M169-M170, Ed25519+XMSS-SHAKE-128): ") +
              pchat_ios_pq_sig_json() + "\n";
+      out += std::string("PQ Double Ratchet (M181-M182, PQXDH+ML-KEM-768): ") +
+             pchat_ios_pq_ratchet_json() + "\n";
       out += std::string("StateRes v2.1 & Bridge v2 (M171-M172, 90 MSCs): ") +
              pchat_ios_bridge_stateres_json() + "\n";
       out += std::string("CRDT Zero-Knowledge Sync (M173-M174, AES-256-GCM): ") +
@@ -2780,6 +2783,22 @@ const char *pchat_ios_release_gate_v6_json(void) {
   auto &e = eng();
   e.release_gate_v6_json_cache = e.rt.serialize_release_gate_v6_json(e.store);
   return e.release_gate_v6_json_cache.c_str();
+}
+
+const char *pchat_ios_pq_ratchet_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("scheme",
+                        core::json::value(std::string("PQXDH+X25519+ML-KEM-768+AES-256-GCM")));
+  root.insert_or_assign(
+      "ready", core::json::value(e.rt.pq_dr_alice.has_value() && e.rt.pq_dr_bob.has_value()));
+  root.insert_or_assign(
+      "pq_epoch",
+      core::json::value(static_cast<std::int64_t>(e.rt.pq_dr_alice ? e.rt.pq_dr_alice->pq_epoch() : 0u)));
+  root.insert_or_assign("roundtrips",
+                        core::json::value(static_cast<std::int64_t>(e.rt.pq_dr_roundtrips)));
+  e.pq_ratchet_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.pq_ratchet_json_cache.c_str();
 }
 
 }  // extern "C"

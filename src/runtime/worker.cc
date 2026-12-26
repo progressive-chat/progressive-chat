@@ -7128,6 +7128,9 @@ struct runtime_state {
   std::string last_pq_signature_msg{};
   std::uint64_t pq_sigs_issued = 0;
   std::uint64_t pq_sigs_verified = 0;
+  std::optional<crypto::olm::pq_double_ratchet_session> pq_dr_alice{};
+  std::optional<crypto::olm::pq_double_ratchet_session> pq_dr_bob{};
+  std::uint64_t pq_dr_roundtrips = 0;
   wm::ecosystem::protocol_bridge_v2 bridge_v2{};
   std::uint64_t stateres_runs = 0;
   store::crdt::device_state_crdt crdt_state{"pchat-node-local"};
@@ -7981,6 +7984,13 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(pq_sigs_issued)));
     root.insert_or_assign("pq_sigs_verified",
                           core::json::value(static_cast<std::int64_t>(pq_sigs_verified)));
+    root.insert_or_assign("pq_double_ratchet_ready",
+                          core::json::value(pq_dr_alice.has_value() && pq_dr_bob.has_value()));
+    root.insert_or_assign("pq_double_ratchet_epoch",
+                          core::json::value(static_cast<std::int64_t>(
+                              pq_dr_alice ? pq_dr_alice->pq_epoch() : 0u)));
+    root.insert_or_assign("pq_double_ratchet_roundtrips",
+                          core::json::value(static_cast<std::int64_t>(pq_dr_roundtrips)));
     root.insert_or_assign("webrtc_datachannels",
                           core::json::value(static_cast<std::int64_t>(dc_mux.channel_count())));
     root.insert_or_assign("twcc_estimated_bps",
@@ -15930,6 +15940,63 @@ struct command_reply {
       return {true, "PQ Hybrid Signature Verify (Ed25519+XMSS-SHAKE-128): " +
                         std::string(ok ? "VERIFIED" : "REJECTED") +
                         " | leaf=" + std::to_string(rt.last_pq_signature->xmss_sig.leaf_index)};
+    }
+    if (sub == "pq-ratchet") {
+      const std::string act = args.size() >= 2 ? args[1] : "status";
+      if (act == "init" || !rt.pq_dr_alice || !rt.pq_dr_bob) {
+        std::array<std::uint8_t, 32> bob_seed{}, alice_seed{};
+        for (std::size_t i = 0; i < 32u; ++i) {
+          bob_seed[i] = static_cast<std::uint8_t>(0x41u + i);
+          alice_seed[i] = static_cast<std::uint8_t>(0x81u + i);
+        }
+        const auto bob_kp = crypto::pq_hybrid_keygen(bob_seed);
+        auto init_res = crypto::olm::pq_double_ratchet_session::create_initiator(
+            bob_kp.mlkem.ek, bob_kp.x25519.public_key, alice_seed);
+        if (!init_res)
+          return {true, "PQ Double Ratchet init FAILED"};
+        auto bob_res =
+            crypto::olm::pq_double_ratchet_session::create_responder(bob_kp, init_res->second);
+        if (!bob_res)
+          return {true, "PQ Double Ratchet responder init FAILED"};
+        rt.pq_dr_alice.emplace(std::move(init_res->first));
+        rt.pq_dr_bob.emplace(std::move(*bob_res));
+        if (act == "init") {
+          return {true, "PQ Double Ratchet initialized (PQXDH X25519+ML-KEM-768, epoch=" +
+                            std::to_string(rt.pq_dr_alice->pq_epoch()) + ")"};
+        }
+      }
+      if (act == "send" || act == "rekey") {
+        std::string msg = "pq-ratchet-ping";
+        if (args.size() >= 3) {
+          msg.clear();
+          for (std::size_t i = 2; i < args.size(); ++i) {
+            if (i > 2)
+              msg.push_back(' ');
+            msg += args[i];
+          }
+        }
+        std::optional<std::array<std::uint8_t, 32>> rekey_seed;
+        if (act == "rekey") {
+          std::array<std::uint8_t, 32> rs{};
+          rs.fill(static_cast<std::uint8_t>(0x90u + (rt.pq_dr_roundtrips & 0x3Fu)));
+          rekey_seed = rs;
+        }
+        const auto pt = std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t *>(msg.data()), msg.size());
+        const auto ct = rt.pq_dr_alice->encrypt(pt, rekey_seed);
+        const auto dec = ct ? rt.pq_dr_bob->decrypt(*ct) : std::nullopt;
+        const bool ok = dec.has_value() && dec->size() == msg.size() &&
+                        std::equal(dec->begin(), dec->end(), pt.begin());
+        if (ok)
+          ++rt.pq_dr_roundtrips;
+        return {true, "PQ Double Ratchet " + act + ": " + std::string(ok ? "VERIFIED" : "FAILED") +
+                          " | epoch=" + std::to_string(rt.pq_dr_alice->pq_epoch()) +
+                          " roundtrips=" + std::to_string(rt.pq_dr_roundtrips)};
+      }
+      return {true, "PQ Double Ratchet (X25519+ML-KEM-768+AES-256-GCM): ready=" +
+                        std::string(rt.pq_dr_alice && rt.pq_dr_bob ? "YES" : "NO") +
+                        " epoch=" + std::to_string(rt.pq_dr_alice ? rt.pq_dr_alice->pq_epoch() : 0u) +
+                        " roundtrips=" + std::to_string(rt.pq_dr_roundtrips)};
     }
     if (sub == "pq-status") {
       const std::uint32_t rem =
