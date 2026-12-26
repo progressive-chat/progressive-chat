@@ -207,6 +207,7 @@ struct ios_engine {
   std::string room_settings_json_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
+  std::string sync_driver_json_cache;
   std::string room_roster_json_cache;
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
@@ -3430,6 +3431,12 @@ const char *pchat_ios_room_settings_action(const char *action, const char *arg) 
                                      arg ? std::string_view(arg) : std::string_view{});
   e.room_settings_json_cache = e.room_settings.serialize_json();
   return e.room_settings_json_cache.c_str();
+}
+
+const char *pchat_ios_sync_driver_json(void) {
+  auto &e = eng();
+  e.sync_driver_json_cache = e.rt.sync_driver.serialize_json();
+  return e.sync_driver_json_cache.c_str();
 }
 
 }  // extern "C"

@@ -3721,6 +3721,480 @@ class multi_account_hub {
   std::string active_alias_;
 };
 
+// ============================================================================
+// M257-M258: Live Asynchronous Matrix Sync Driver, Autonomous 3-Phase E2EE
+//            Key-Share/Send Pipeline, HTTP 429 `retry_after_ms` Backoff &
+//            Resilient WAL Persistent Outbox Replayer
+// ============================================================================
+
+struct live_sync_driver_config {
+  std::string homeserver;
+  std::string access_token;
+  std::string user_id;
+  std::string device_id;
+  core::account_id account{"matrix"};
+  bool use_sliding_sync = false;
+  std::int32_t sync_timeout_ms = 5000;
+  std::int32_t max_retry_wait_ms = 2000;
+  std::uint32_t max_429_retries = 3;
+  net::proxy_config proxy{};
+};
+
+struct live_sync_tick_result {
+  bool ok = false;
+  bool sync_ok = false;
+  std::size_t outbox_flushed = 0;
+  std::size_t keys_queried = 0;
+  std::size_t events_added = 0;
+  std::size_t decrypted_events = 0;
+  std::size_t echoes_reconciled = 0;
+  std::size_t disk_events_persisted = 0;
+  std::size_t utd_requests_sent = 0;
+  std::size_t rate_limits_hit = 0;
+  std::string next_batch;
+  std::string error;
+};
+
+struct live_send_result {
+  bool ok = false;
+  bool queued_offline = false;
+  std::string txn_id;
+  std::string local_event_id;
+  std::string server_event_id;
+  std::size_t rate_limits_hit = 0;
+  std::size_t key_shares_sent = 0;
+  std::string error;
+};
+
+class live_matrix_sync_driver {
+ public:
+  void configure(live_sync_driver_config cfg) {
+    cfg_ = std::move(cfg);
+    configured_ = !cfg_.homeserver.empty() && !cfg_.access_token.empty();
+  }
+
+  [[nodiscard]] bool is_configured() const noexcept { return configured_; }
+  [[nodiscard]] const live_sync_driver_config &config() const noexcept { return cfg_; }
+  [[nodiscard]] const std::string &next_batch() const noexcept { return next_batch_; }
+  void set_next_batch(std::string tok) { next_batch_ = std::move(tok); }
+
+  [[nodiscard]] net::http_response perform_with_429_retry(const net::http_request &req,
+                                                          std::size_t &rate_limit_hits) {
+    net::http_response resp;
+    for (std::uint32_t attempt = 0; attempt <= cfg_.max_429_retries; ++attempt) {
+      resp = net::perform_http(req, cfg_.proxy, "matrix-sync-driver");
+      const auto rl = proto::matrix::parse_matrix_rate_limit(resp);
+      if (!rl.rate_limited)
+        return resp;
+      ++rate_limit_hits;
+      ++rate_limits_handled_;
+      if (attempt == cfg_.max_429_retries)
+        return resp;
+      const std::int64_t wait_ms = std::clamp<std::int64_t>(
+          rl.retry_after_ms > 0 ? rl.retry_after_ms : net::retry_backoff_ms(attempt, 0, 50, 2000),
+          0, std::max<std::int32_t>(cfg_.max_retry_wait_ms, 0));
+      if (wait_ms > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+    }
+    return resp;
+  }
+
+  // Execute one message send (encrypted or plaintext) over live HTTP, with
+  // local-echo tracking, WAL persistent outbox fallback on failure, HTTP 429
+  // backoff, and full autonomous 3-phase E2EE key query/claim/Olm/Megolm flow.
+  [[nodiscard]] live_send_result send_message_live(
+      std::string_view room_id, std::string_view body_text, bool encrypted,
+      core::chat_store &chat, proto::matrix::e2ee_auto_manager &e2ee_auto,
+      proto::matrix::megolm_keyring &megolm, proto::matrix::local_echo_reconciler &echo_rec,
+      store::wal::disk_room_index_store *disk_idx, const crypto::olm::olm_account *self_olm,
+      std::string_view explicit_txn_id = {}) {
+    live_send_result out;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string sender_u = cfg_.user_id.empty() ? std::string("@me:local") : cfg_.user_id;
+    const auto echo = echo_rec.enqueue_echo(room_id, sender_u, body_text, now_ms, chat,
+                                            std::string(explicit_txn_id));
+    out.txn_id = echo.txn_id;
+    out.local_event_id = echo.local_event_id;
+    if (disk_idx && disk_idx->is_open())
+      (void)disk_idx->outbox().enqueue(echo.txn_id, room_id, body_text, now_ms);
+
+    const auto disp = dispatch_single_message_wire(
+        room_id, echo.txn_id, body_text, encrypted, e2ee_auto, megolm, self_olm,
+        out.rate_limits_hit, out.key_shares_sent);
+    if (disp.ok) {
+      out.ok = true;
+      out.server_event_id = disp.server_event_id;
+      (void)echo_rec.set_delivery_state(echo.txn_id, core::delivery_state::local_echo, chat);
+      if (disk_idx && disk_idx->is_open())
+        (void)disk_idx->outbox().mark_sent(echo.txn_id);
+      if (encrypted)
+        ++e2ee_sends_completed_;
+      else
+        ++plain_sends_completed_;
+      return out;
+    }
+
+    out.queued_offline = true;
+    out.error = disp.error;
+    (void)echo_rec.set_delivery_state(echo.txn_id, core::delivery_state::offline_queued, chat);
+    return out;
+  }
+
+  // Drain pending entries from encrypted WAL persistent outbox over live HTTP.
+  std::size_t drain_outbox_once(core::chat_store &chat,
+                                proto::matrix::e2ee_auto_manager &e2ee_auto,
+                                proto::matrix::megolm_keyring &megolm,
+                                proto::matrix::local_echo_reconciler &echo_rec,
+                                store::wal::disk_room_index_store *disk_idx,
+                                const crypto::olm::olm_account *self_olm,
+                                std::size_t *out_rate_limits = nullptr) {
+    if (!configured_ || !disk_idx || !disk_idx->is_open() || disk_idx->outbox().pending_count() == 0u)
+      return 0u;
+    const auto snapshot = disk_idx->outbox().pending();
+    std::size_t flushed = 0u;
+    for (const auto &item : snapshot) {
+      const auto *rm = chat.find_room(item.room_id);
+      const bool enc = (rm && rm->encryption != core::encryption_state::none && self_olm != nullptr);
+      std::size_t rl_hits = 0u;
+      std::size_t ks = 0u;
+      const auto disp = dispatch_single_message_wire(item.room_id, item.txn_id, item.body, enc,
+                                                     e2ee_auto, megolm, self_olm, rl_hits, ks);
+      if (out_rate_limits)
+        *out_rate_limits += rl_hits;
+      if (!disp.ok)
+        break;  // Preserve ordering on transient network outage.
+      (void)disk_idx->outbox().mark_sent(item.txn_id);
+      (void)echo_rec.set_delivery_state(item.txn_id, core::delivery_state::local_echo, chat);
+      ++flushed;
+      ++outbox_flushed_total_;
+      if (enc)
+        ++e2ee_sends_completed_;
+      else
+        ++plain_sends_completed_;
+    }
+    return flushed;
+  }
+
+  // Execute one full autonomous Matrix driver cycle:
+  //   1. Drain offline WAL outbox
+  //   2. Flush pending E2EE `/keys/query` for dirty users
+  //   3. Perform live `/sync` (or MSC4186 Sliding Sync `pos` loop) with 429 retry
+  //   4. Ingest sync into `chat_store`, reconcile local echoes, persist disk WAL
+  //   5. Dispatch pending UTD `m.room_key_request` to-device requests
+  [[nodiscard]] live_sync_tick_result tick_once(
+      core::chat_store &chat, proto::matrix::e2ee_auto_manager &e2ee_auto,
+      proto::matrix::megolm_keyring &megolm, proto::matrix::local_echo_reconciler &echo_rec,
+      store::wal::disk_room_index_store *disk_idx, proto::matrix::sync_metrics *metrics,
+      crypto::olm::olm_account *self_olm,
+      proto::matrix::multi_list_sliding_sync_controller *sliding_ctrl = nullptr) {
+    live_sync_tick_result res;
+    if (!configured_) {
+      res.error = "sync driver not configured";
+      return res;
+    }
+
+    // 1. Drain persistent offline outbox first.
+    res.outbox_flushed = drain_outbox_once(chat, e2ee_auto, megolm, echo_rec, disk_idx, self_olm,
+                                           &res.rate_limits_hit);
+
+    // 2. Flush any dirty E2EE device lists before syncing.
+    if (const auto kq = e2ee_auto.build_pending_keys_query()) {
+      const auto kresp = perform_with_429_retry(*kq, res.rate_limits_hit);
+      if (kresp.ok())
+        res.keys_queried = e2ee_auto.ingest_keys_query(kresp.body);
+    }
+
+    // 3. Execute live `/sync` or MSC4186 Sliding Sync request.
+    net::http_request sreq =
+        (cfg_.use_sliding_sync && sliding_ctrl)
+            ? sliding_ctrl->build_request(cfg_.homeserver, cfg_.access_token, {},
+                                          cfg_.sync_timeout_ms)
+            : proto::matrix::build_sync_request(cfg_.homeserver, cfg_.access_token, next_batch_,
+                                                cfg_.sync_timeout_ms);
+    const auto sresp = perform_with_429_retry(sreq, res.rate_limits_hit);
+    if (!sresp.ok()) {
+      connected_ = false;
+      last_error_ = !sresp.error.empty() ? sresp.error : ("HTTP " + std::to_string(sresp.status));
+      res.error = last_error_;
+      return res;
+    }
+
+    // 4. Ingest sync payload into `e2ee_auto`, `chat_store`, `echo_rec`, and `disk_idx`.
+    (void)e2ee_auto.on_sync_device_lists(sresp.body);
+    if (cfg_.use_sliding_sync && sliding_ctrl) {
+      const auto sout = sliding_ctrl->ingest_multi_list(
+          chat, cfg_.account, cfg_.user_id, sresp.body, metrics, &megolm, self_olm);
+      res.sync_ok = sout.ok;
+      res.events_added = sout.events_added;
+      res.decrypted_events = sout.decrypted_events;
+      res.next_batch = sliding_ctrl->pos();
+      if (!sout.ok)
+        res.error = sout.error;
+    } else {
+      const auto sout = proto::matrix::ingest_sync_response(
+          chat, cfg_.account, cfg_.user_id, sresp.body, metrics, &megolm, self_olm);
+      res.sync_ok = sout.ok;
+      res.events_added = sout.events_added;
+      res.decrypted_events = sout.decrypted_events;
+      if (!sout.next_batch.empty()) {
+        next_batch_ = sout.next_batch;
+        res.next_batch = next_batch_;
+      }
+      if (!sout.ok)
+        res.error = sout.error;
+    }
+
+    res.echoes_reconciled = echo_rec.reconcile_sync_json(sresp.body, chat);
+    if (disk_idx && disk_idx->is_open() && res.sync_ok) {
+      if (!next_batch_.empty() || (sliding_ctrl && !sliding_ctrl->pos().empty())) {
+        disk_idx->set_sync_tokens(next_batch_,
+                                  sliding_ctrl ? sliding_ctrl->pos() : std::string{});
+      }
+      for (const auto &r : chat.rooms) {
+        const std::string pb = proto::matrix::extract_room_prev_batch(sresp.body, r.id.value);
+        if (!pb.empty())
+          disk_idx->set_room_prev_batch(r.id.value, pb, false);
+        if (const auto *tl = chat.timeline_of(r.id.value)) {
+          for (const auto &ev : *tl) {
+            if (!ev.id.empty() && !ev.id.value.starts_with("~local_")) {
+              if (disk_idx->append_room_event(ev))
+                ++res.disk_events_persisted;
+            }
+          }
+        }
+      }
+      (void)disk_idx->save_index();
+    }
+
+    // 5. Pump pending UTD key requests over live to-device HTTP.
+    const auto utd_reqs = e2ee_auto.build_utd_key_requests("drv_utd");
+    for (const auto &ur : utd_reqs) {
+      const auto uresp = perform_with_429_retry(ur, res.rate_limits_hit);
+      if (uresp.ok()) {
+        ++res.utd_requests_sent;
+        ++utd_requests_sent_total_;
+      }
+    }
+
+    connected_ = res.sync_ok;
+    if (res.sync_ok) {
+      last_error_.clear();
+      ++sync_cycles_;
+    }
+    res.ok = res.sync_ok;
+    return res;
+  }
+
+  // Launch a real background sync thread guarded by `state_mtx` (stops cleanly
+  // on `stop_background()` or after `max_ticks` cycles when > 0).
+  bool start_background(core::chat_store *chat, proto::matrix::e2ee_auto_manager *e2ee_auto,
+                        proto::matrix::megolm_keyring *megolm,
+                        proto::matrix::local_echo_reconciler *echo_rec,
+                        store::wal::disk_room_index_store *disk_idx,
+                        proto::matrix::sync_metrics *metrics, crypto::olm::olm_account *self_olm,
+                        std::mutex *state_mtx, std::size_t max_ticks = 0u,
+                        std::int32_t idle_delay_ms = 10) {
+#if defined(__EMSCRIPTEN__)
+    (void)chat;
+    (void)e2ee_auto;
+    (void)megolm;
+    (void)echo_rec;
+    (void)disk_idx;
+    (void)metrics;
+    (void)self_olm;
+    (void)state_mtx;
+    (void)max_ticks;
+    (void)idle_delay_ms;
+    return false;
+#else
+    if (!configured_ || !chat || !e2ee_auto || !megolm || !echo_rec || !state_mtx)
+      return false;
+    stop_background();
+    bg_ = std::make_shared<bg_control>();
+    bg_->running.store(true);
+    auto ctrl = bg_;
+    ctrl->worker = std::thread([this, ctrl, chat, e2ee_auto, megolm, echo_rec, disk_idx, metrics,
+                                self_olm, state_mtx, max_ticks, idle_delay_ms]() {
+      std::size_t ticks = 0u;
+      while (!ctrl->stop.load()) {
+        {
+          std::lock_guard<std::mutex> lk(*state_mtx);
+          (void)tick_once(*chat, *e2ee_auto, *megolm, *echo_rec, disk_idx, metrics, self_olm);
+        }
+        ++ticks;
+        if (max_ticks > 0u && ticks >= max_ticks)
+          break;
+        if (idle_delay_ms > 0 && !ctrl->stop.load())
+          std::this_thread::sleep_for(std::chrono::milliseconds(idle_delay_ms));
+      }
+      ctrl->running.store(false);
+    });
+    return true;
+#endif
+  }
+
+  void stop_background() {
+    if (!bg_)
+      return;
+    bg_->stop.store(true);
+    if (bg_->worker.joinable())
+      bg_->worker.join();
+    bg_->running.store(false);
+    bg_.reset();
+  }
+
+  [[nodiscard]] bool is_background_running() const noexcept {
+    return bg_ && bg_->running.load();
+  }
+  [[nodiscard]] bool is_connected() const noexcept { return connected_; }
+  [[nodiscard]] std::uint64_t sync_cycles() const noexcept { return sync_cycles_; }
+  [[nodiscard]] std::uint64_t outbox_flushed_total() const noexcept {
+    return outbox_flushed_total_;
+  }
+  [[nodiscard]] std::uint64_t rate_limits_handled() const noexcept {
+    return rate_limits_handled_;
+  }
+  [[nodiscard]] std::uint64_t e2ee_sends_completed() const noexcept {
+    return e2ee_sends_completed_;
+  }
+  [[nodiscard]] std::uint64_t plain_sends_completed() const noexcept {
+    return plain_sends_completed_;
+  }
+  [[nodiscard]] std::uint64_t utd_requests_sent_total() const noexcept {
+    return utd_requests_sent_total_;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("configured", core::json::value(configured_));
+    root.insert_or_assign("connected", core::json::value(connected_));
+    root.insert_or_assign("background_running", core::json::value(is_background_running()));
+    root.insert_or_assign("sliding_sync", core::json::value(cfg_.use_sliding_sync));
+    root.insert_or_assign("sync_cycles",
+                          core::json::value(static_cast<std::int64_t>(sync_cycles_)));
+    root.insert_or_assign("outbox_flushed",
+                          core::json::value(static_cast<std::int64_t>(outbox_flushed_total_)));
+    root.insert_or_assign("rate_limits_handled",
+                          core::json::value(static_cast<std::int64_t>(rate_limits_handled_)));
+    root.insert_or_assign("e2ee_sends_completed",
+                          core::json::value(static_cast<std::int64_t>(e2ee_sends_completed_)));
+    root.insert_or_assign("plain_sends_completed",
+                          core::json::value(static_cast<std::int64_t>(plain_sends_completed_)));
+    root.insert_or_assign("utd_requests_sent",
+                          core::json::value(static_cast<std::int64_t>(utd_requests_sent_total_)));
+    root.insert_or_assign("next_batch", core::json::value(next_batch_));
+    root.insert_or_assign("last_error", core::json::value(last_error_));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  struct dispatch_outcome {
+    bool ok = false;
+    std::string server_event_id;
+    std::string error;
+  };
+
+  struct bg_control {
+    std::atomic<bool> stop{false};
+    std::atomic<bool> running{false};
+    std::thread worker;
+    ~bg_control() {
+      stop.store(true);
+      if (worker.joinable())
+        worker.join();
+    }
+  };
+
+  dispatch_outcome dispatch_single_message_wire(std::string_view room_id, std::string_view txn_id,
+                                                std::string_view body_text, bool encrypted,
+                                                proto::matrix::e2ee_auto_manager &e2ee_auto,
+                                                proto::matrix::megolm_keyring &megolm,
+                                                const crypto::olm::olm_account *self_olm,
+                                                std::size_t &rate_limit_hits,
+                                                std::size_t &key_shares_sent) {
+    dispatch_outcome out;
+    if (!configured_) {
+      out.error = "sync driver not configured";
+      return out;
+    }
+    if (encrypted && self_olm) {
+      // Autonomous 3-phase E2EE send loop: /keys/query -> /keys/claim -> Olm /sendToDevice -> Megolm /send.
+      for (int phase = 0; phase < 4; ++phase) {
+        const auto prep =
+            e2ee_auto.prepare_encrypted_send(room_id, txn_id, body_text, *self_olm, megolm);
+        if (prep.needs_keys_query && prep.keys_query_req) {
+          const auto qr = perform_with_429_retry(*prep.keys_query_req, rate_limit_hits);
+          if (!qr.ok()) {
+            out.error = !qr.error.empty() ? qr.error : ("keys/query HTTP " + std::to_string(qr.status));
+            return out;
+          }
+          (void)e2ee_auto.ingest_keys_query(qr.body);
+          continue;
+        }
+        if (prep.needs_keys_claim && prep.keys_claim_req) {
+          const auto cr = perform_with_429_retry(*prep.keys_claim_req, rate_limit_hits);
+          if (!cr.ok()) {
+            out.error = !cr.error.empty() ? cr.error : ("keys/claim HTTP " + std::to_string(cr.status));
+            return out;
+          }
+          (void)e2ee_auto.ingest_keys_claim(cr.body);
+          continue;
+        }
+        if (prep.key_share_to_device_req) {
+          const auto kr = perform_with_429_retry(*prep.key_share_to_device_req, rate_limit_hits);
+          if (!kr.ok()) {
+            out.error = !kr.error.empty() ? kr.error
+                                          : ("sendToDevice HTTP " + std::to_string(kr.status));
+            return out;
+          }
+          key_shares_sent += prep.newly_shared_devices;
+        }
+        if (prep.send_event_req) {
+          const auto sr = perform_with_429_retry(*prep.send_event_req, rate_limit_hits);
+          if (!sr.ok()) {
+            out.error = !sr.error.empty() ? sr.error : ("send HTTP " + std::to_string(sr.status));
+            return out;
+          }
+          if (auto eid = proto::matrix::parse_send_event_id(sr))
+            out.server_event_id = *eid;
+          out.ok = true;
+          return out;
+        }
+        break;
+      }
+      out.error = "E2EE send preparation did not converge";
+      return out;
+    }
+
+    const auto req = proto::matrix::build_send_message_request(
+        cfg_.homeserver, cfg_.access_token, room_id, txn_id, body_text);
+    const auto sr = perform_with_429_retry(req, rate_limit_hits);
+    if (!sr.ok()) {
+      out.error = !sr.error.empty() ? sr.error : ("send HTTP " + std::to_string(sr.status));
+      return out;
+    }
+    if (auto eid = proto::matrix::parse_send_event_id(sr))
+      out.server_event_id = *eid;
+    out.ok = true;
+    return out;
+  }
+
+  live_sync_driver_config cfg_{};
+  bool configured_ = false;
+  bool connected_ = false;
+  std::string next_batch_;
+  std::string last_error_;
+  std::uint64_t sync_cycles_ = 0;
+  std::uint64_t outbox_flushed_total_ = 0;
+  std::uint64_t rate_limits_handled_ = 0;
+  std::uint64_t e2ee_sends_completed_ = 0;
+  std::uint64_t plain_sends_completed_ = 0;
+  std::uint64_t utd_requests_sent_total_ = 0;
+  std::shared_ptr<bg_control> bg_;
+};
+
 // State bundle mutated by slash commands and worker callbacks.
 struct runtime_state {
   net::proxy_config proxy{};
@@ -4879,6 +5353,7 @@ struct runtime_state {
   proto::matrix::local_echo_reconciler echo_reconciler{};
   store::wal::disk_room_index_store disk_index{};
   proto::matrix::media::disk_authenticated_media_cache disk_media_cache{};
+  live_matrix_sync_driver sync_driver{};
   std::uint64_t chaos_federation_runs = 0;
   proto::matrix::media::dedup_blob_store media_dedup{};
   std::uint64_t packets_dissected = 0;
@@ -7905,6 +8380,16 @@ struct runtime_state {
     root.insert_or_assign("disk_media_open", core::json::value(disk_media_cache.is_open()));
     root.insert_or_assign("disk_media_entries",
                           core::json::value(static_cast<std::int64_t>(disk_media_cache.entry_count())));
+    root.insert_or_assign("sync_driver_configured",
+                          core::json::value(sync_driver.is_configured()));
+    root.insert_or_assign("sync_driver_cycles",
+                          core::json::value(static_cast<std::int64_t>(sync_driver.sync_cycles())));
+    root.insert_or_assign("sync_driver_outbox_flushed",
+                          core::json::value(static_cast<std::int64_t>(sync_driver.outbox_flushed_total())));
+    root.insert_or_assign("sync_driver_rate_limits",
+                          core::json::value(static_cast<std::int64_t>(sync_driver.rate_limits_handled())));
+    root.insert_or_assign("sync_driver_e2ee_sends",
+                          core::json::value(static_cast<std::int64_t>(sync_driver.e2ee_sends_completed())));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -9965,6 +10450,16 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(disk_index.room_count())));
     root.insert_or_assign("disk_media_entries",
                           core::json::value(static_cast<std::int64_t>(disk_media_cache.entry_count())));
+    root.insert_or_assign("sync_driver_configured",
+                          core::json::value(sync_driver.is_configured()));
+    root.insert_or_assign("sync_driver_cycles",
+                          core::json::value(static_cast<std::int64_t>(sync_driver.sync_cycles())));
+    root.insert_or_assign("sync_driver_outbox_flushed",
+                          core::json::value(static_cast<std::int64_t>(sync_driver.outbox_flushed_total())));
+    root.insert_or_assign("sync_driver_rate_limits",
+                          core::json::value(static_cast<std::int64_t>(sync_driver.rate_limits_handled())));
+    root.insert_or_assign("sync_driver_e2ee_sends",
+                          core::json::value(static_cast<std::int64_t>(sync_driver.e2ee_sends_completed())));
     root.insert_or_assign("chaos_federation_runs",
                           core::json::value(static_cast<std::int64_t>(chaos_federation_runs)));
     root.insert_or_assign(
@@ -20335,6 +20830,28 @@ struct command_reply {
 
   if (cmd == "sota-sync-status") {
     return {true, rt.serialize_sota_pipeline_json()};
+  }
+
+  if (cmd == "sync-driver") {
+    if (!args.empty() && args[0] == "tick") {
+      if (!rt.sync_driver.is_configured())
+        return {true, "Sync driver not configured."};
+      const auto tr = rt.sync_driver.tick_once(
+          chat, rt.e2ee_auto, rt.megolm, rt.echo_reconciler,
+          rt.disk_index.is_open() ? &rt.disk_index : nullptr, &rt.sync_stats,
+          rt.e2ee_account ? &*rt.e2ee_account : nullptr, &rt.sliding_ctrl);
+      return {true, tr.ok ? ("Sync driver tick OK: " + rt.sync_driver.serialize_json())
+                          : ("Sync driver tick failed: " + tr.error)};
+    }
+    if (!args.empty() && args[0] == "drain") {
+      const std::size_t n = rt.sync_driver.drain_outbox_once(
+          chat, rt.e2ee_auto, rt.megolm, rt.echo_reconciler,
+          rt.disk_index.is_open() ? &rt.disk_index : nullptr,
+          rt.e2ee_account ? &*rt.e2ee_account : nullptr);
+      return {true, "Sync driver drained " + std::to_string(n) + " outbox message(s). " +
+                        rt.sync_driver.serialize_json()};
+    }
+    return {true, rt.sync_driver.serialize_json()};
   }
 
   if (cmd == "disk-store") {

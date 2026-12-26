@@ -10986,6 +10986,20 @@ class e2ee_auto_manager {
     return e2ee_shield_state::unverified_device;
   }
 
+  [[nodiscard]] const managed_device_entry *find_device(std::string_view user_id,
+                                                        std::string_view device_id) const noexcept {
+    auto it = devices_.find(std::string(user_id) + "|" + std::string(device_id));
+    return it == devices_.end() ? nullptr : &it->second;
+  }
+
+  bool consume_claimed_otk(std::string_view user_id, std::string_view device_id) {
+    auto it = devices_.find(std::string(user_id) + "|" + std::string(device_id));
+    if (it == devices_.end() || it->second.claimed_otk_b64.empty())
+      return false;
+    it->second.claimed_otk_b64.clear();
+    return true;
+  }
+
   [[nodiscard]] std::size_t tracked_device_count() const noexcept { return devices_.size(); }
   [[nodiscard]] std::size_t dirty_user_count() const noexcept { return dirty_users_.size(); }
   [[nodiscard]] std::size_t utd_pending_count() const noexcept { return utd_queue_.size(); }
@@ -11352,5 +11366,42 @@ class sas_to_device_orchestrator {
   std::string peer_device_;
   crypto::e2ee::sas_verification_session sas_{};
 };
+
+// ============================================================================
+// M257: Matrix HTTP 429 M_LIMIT_EXCEEDED `retry_after_ms` / `Retry-After` Parser
+// ============================================================================
+
+struct matrix_rate_limit_info {
+  bool rate_limited = false;
+  std::int64_t retry_after_ms = 0;
+  std::string errcode;
+  std::string error;
+};
+
+[[nodiscard]] inline matrix_rate_limit_info parse_matrix_rate_limit(
+    const net::http_response &resp) {
+  matrix_rate_limit_info out;
+  if (resp.status != 429)
+    return out;
+  out.rate_limited = true;
+  out.retry_after_ms = 1000;
+  if (auto doc = json::parse(resp.body); doc && doc->is_object()) {
+    out.errcode = std::string(doc->string_at("errcode", "M_LIMIT_EXCEEDED"));
+    out.error = std::string(doc->string_at("error", "Too Many Requests"));
+    const std::int64_t ms = doc->int_at("retry_after_ms", -1);
+    if (ms >= 0)
+      out.retry_after_ms = ms;
+  }
+  if (out.retry_after_ms == 1000) {
+    const std::string_view ra = resp.header("retry-after");
+    if (!ra.empty()) {
+      std::int64_t secs = 0;
+      const auto r = std::from_chars(ra.data(), ra.data() + ra.size(), secs);
+      if (r.ec == std::errc{} && secs >= 0)
+        out.retry_after_ms = secs * 1000;
+    }
+  }
+  return out;
+}
 
 }  // namespace pchat::proto::matrix
