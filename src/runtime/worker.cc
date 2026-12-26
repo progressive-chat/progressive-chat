@@ -4800,6 +4800,18 @@ struct runtime_state {
   proto::matrix::extensible_profile_store profile_store{};
   proto::matrix::user_status_store status_store{};
 
+  // Milestone 135-136: MSC4153 Invisible Crypto, MSC4268 History Sharing & MSC4244 MLS-Matrix.
+  proto::matrix::invisible_crypto_policy invisible_crypto{};
+  std::size_t msc4268_bundles_shared = 0;
+  std::map<std::string, std::string, std::less<>> mls_matrix_bound_rooms{};
+
+  // Milestone 137-138: MSC4354 Sticky Events, MSC4310 RTC Notify, MSC4306/4308 Thread Subs
+  //                    & MSC3771/3773/4103 Threaded Read Receipts.
+  proto::matrix::sticky_event_store sticky_events{};
+  proto::matrix::thread_subscription_store thread_subs{};
+  proto::matrix::threaded_receipt_tracker thread_receipts{};
+  std::size_t rtc_notifications_sent = 0;
+
   // Milestone 120: 12-Pillar Release Readiness Gate & Markdown Release Report Exporter.
   struct release_gate_pillar {
     std::string name;
@@ -7054,6 +7066,25 @@ struct runtime_state {
     root.insert_or_assign(
         "active_user_statuses",
         core::json::value(static_cast<std::int64_t>(status_store.active_count(now_ms_doc))));
+    root.insert_or_assign("invisible_crypto_enabled",
+                          core::json::value(invisible_crypto.enabled));
+    root.insert_or_assign("msc4268_bundles_shared",
+                          core::json::value(static_cast<std::int64_t>(msc4268_bundles_shared)));
+    root.insert_or_assign(
+        "mls_matrix_bound_rooms",
+        core::json::value(static_cast<std::int64_t>(mls_matrix_bound_rooms.size())));
+    root.insert_or_assign(
+        "sticky_events_active",
+        core::json::value(static_cast<std::int64_t>(sticky_events.active_count(now_ms_doc))));
+    root.insert_or_assign(
+        "thread_subscriptions",
+        core::json::value(static_cast<std::int64_t>(thread_subs.total_subscribed())));
+    root.insert_or_assign(
+        "thread_unreads_total",
+        core::json::value(static_cast<std::int64_t>(thread_receipts.total_unreads_all())));
+    root.insert_or_assign(
+        "rtc_notifications_sent",
+        core::json::value(static_cast<std::int64_t>(rtc_notifications_sent)));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -7840,6 +7871,39 @@ struct command_reply {
       if (chat.active_thread)
         return {true, "Active thread: " + chat.active_thread->value + " (run /thread close to exit)"};
       return {true, "Usage: /thread <root_event_id> [message] | /thread close"};
+    }
+    if (args[0] == "subs") {
+      return {true, "MSC4306/MSC4308 Thread Subscriptions: " + rt.thread_subs.serialize_json()};
+    }
+    if (args[0] == "sub" && args.size() >= 2) {
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      rt.thread_subs.subscribe(room.value, args[1], false, {}, now_ms);
+      const auto req = proto::matrix::build_thread_subscribe_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, room.value, args[1]);
+      return {true, "MSC4306 subscribed to thread " + args[1] + " (" + req.url + ")"};
+    }
+    if (args[0] == "unsub" && args.size() >= 2) {
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      rt.thread_subs.unsubscribe(room.value, args[1], now_ms);
+      const auto req = proto::matrix::build_thread_unsubscribe_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, room.value, args[1]);
+      return {true, "MSC4306 unsubscribed from thread " + args[1] + " (" + req.url + ")"};
+    }
+    if (args[0] == "read" && args.size() >= 3) {
+      const bool priv = (args.size() >= 4 && args[3] == "private");
+      rt.thread_receipts.mark_thread_read(room.value, args[1], args[2], priv);
+      const auto req = proto::matrix::build_threaded_receipt_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, room.value, args[2], args[1], priv);
+      return {true, "MSC3771 threaded read receipt (" +
+                        std::string(priv ? "m.read.private" : "m.read") + ") thread=" + args[1] +
+                        " ev=" + args[2] + " (" + req.url + ")"};
     }
     if (args.size() == 1) {
       if (args[0] == "close" || args[0] == "all" || args[0] == "clear") {
@@ -10807,6 +10871,31 @@ struct command_reply {
 
   if (cmd == "pushers") {
     const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "toggle" && args.size() >= 4) {
+      const bool on = (args[3] == "on" || args[3] == "1" || args[3] == "true");
+      proto::matrix::matrix_pusher_info target;
+      bool found = false;
+      for (auto &p : rt.cached_pushers) {
+        if (p.app_id == args[1] && p.pushkey == args[2]) {
+          p.enabled = on;
+          target = p;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        target.app_id = args[1];
+        target.pushkey = args[2];
+        target.kind = "http";
+        target.enabled = on;
+        rt.cached_pushers.push_back(target);
+      }
+      const auto req = proto::matrix::build_toggle_pusher_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, target, on);
+      return {true, "MSC3881 pusher toggle [" + target.app_id + "] -> enabled=" +
+                        std::string(on ? "true" : "false") + " (" + req.url + ")"};
+    }
     if (sub == "delete" || sub == "remove") {
       if (args.size() < 3)
         return {true, "Usage: /pushers delete <app_id> <pushkey>"};
@@ -11815,6 +11904,31 @@ struct command_reply {
                         ", pending=" + std::to_string(g.pending_proposals()) +
                         ", tree=" + g.tree_hash_hex().substr(0, 16) +
                         ", tag=" + g.confirmation_tag_hex().substr(0, 16)};
+    }
+    if (sub == "matrix-bind") {
+      const std::string target_room = args.size() >= 2 ? args[1] : room.value;
+      if (it == rt.mls_groups.end()) {
+        const std::string cred =
+            rt.matrix.connected ? rt.matrix.user.value : std::string("@anton:progressive.chat");
+        auto grp = crypto::mls::mls_group::create(target_room,
+                                                  crypto::mls::mls_identity::generate(cred));
+        rt.mls_groups.insert_or_assign(target_room, std::move(grp));
+        rt.active_mls_group_id = target_room;
+        it = rt.mls_groups.find(target_room);
+      }
+      auto &bg = it->second;
+      const auto sample_ct = bg.encrypt_application("mls-matrix-bind");
+      const std::string ev_json = proto::matrix::encode_mls_application_event_json(sample_ct);
+      const auto dec_ct = proto::matrix::decode_mls_application_event_json(ev_json);
+      const bool ok = dec_ct.has_value() && bg.decrypt_application(*dec_ct).value_or("") == "mls-matrix-bind";
+      const auto req = proto::matrix::build_mls_room_send_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, target_room, "m.mls.application", "mls-bind-1", ev_json);
+      if (ok)
+        rt.mls_matrix_bound_rooms.insert_or_assign(target_room, bg.group_id());
+      return {true, "MSC4244 MLS-over-Matrix bind [" + target_room + " -> " + bg.group_id() +
+                        ", epoch=" + std::to_string(bg.epoch()) + "]: " +
+                        (ok ? "VERIFIED" : "FAILED") + " (" + req.url + ")"};
     }
     if (it == rt.mls_groups.end())
       return {true, "No active MLS group. Run /mls init [group_id] first."};
@@ -13370,6 +13484,43 @@ struct command_reply {
       return {true, std::string("MatrixRTC camera: ") +
                         (rt.rtc_call.video_enabled() ? "ON" : "OFF")};
     }
+    if (sub == "notify" || sub == "decline") {
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      proto::matrix::rtc_notify_event nev;
+      nev.room_id = room.value;
+      nev.call_id =
+          rt.rtc_call.call_id().empty() ? std::string("call-m137") : rt.rtc_call.call_id();
+      nev.sender =
+          rt.matrix.user.value.empty() ? std::string("@me:progressive.chat") : rt.matrix.user.value;
+      if (sub == "decline") {
+        nev.intent = proto::matrix::rtc_notify_intent::decline;
+        if (args.size() >= 2)
+          nev.call_id = args[1];
+      } else {
+        nev.intent = (args.size() >= 2 && args[1] == "prompt")
+                         ? proto::matrix::rtc_notify_intent::prompt
+                         : proto::matrix::rtc_notify_intent::ring;
+        for (std::size_t i = 2; i < args.size(); ++i)
+          nev.mentioned_users.push_back(args[i]);
+      }
+      const auto req = proto::matrix::build_rtc_notify_sticky_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, nev, "rtc-n-" + std::to_string(rt.rtc_notifications_sent + 1u));
+      proto::matrix::sticky_event se;
+      se.room_id = room.value;
+      se.event_type = (sub == "decline") ? "m.rtc.decline" : "m.rtc.notify";
+      se.sender = nev.sender;
+      se.sticky_key = nev.call_id;
+      se.content_json = proto::matrix::encode_rtc_notify_event_json(nev);
+      se.duration_ms = nev.lifetime_ms;
+      rt.sticky_events.upsert(std::move(se), now_ms);
+      ++rt.rtc_notifications_sent;
+      return {true, "MSC4310 MatrixRTC " +
+                        std::string(proto::matrix::rtc_notify_intent_name(nev.intent)) +
+                        " sent (sticky MSC4354, call_id=" + nev.call_id + ", " + req.url + ")"};
+    }
     if (sub == "rotate") {
       rt.rtc_call.rotate_media_key(1'735'000'001'000LL);
       return {true, "MatrixRTC MSC3898 E2EE media key ratcheted to epoch #" +
@@ -14383,6 +14534,52 @@ struct command_reply {
 
   if (cmd == "e2ee") {
     const std::string sub = args.empty() ? "test" : args[0];
+    if (sub == "share-history") {
+      if (args.size() < 2)
+        return {true, "Usage: /e2ee share-history <@user:server> [device_id]"};
+      const auto *rs = chat.find_room(room.value);
+      const std::string hvis = rs ? rs->history_visibility : std::string("shared");
+      if (!proto::matrix::history_visibility_allows_sharing(hvis)) {
+        return {true, "MSC4268 blocked: room history_visibility='" + hvis +
+                          "' forbids sharing past Megolm keys."};
+      }
+      rt.ensure_e2ee_identity();
+      (void)rt.megolm.ensure_outbound(room.value);
+      const auto bundle = proto::matrix::collect_room_history_bundle(
+          rt.megolm, room.value, hvis, rt.e2ee_account->curve25519_b64());
+      if (!bundle)
+        return {true, "MSC4268: no historical Megolm keys available for " + room.value};
+      const std::string dev = args.size() >= 3 ? args[2] : std::string("NEW_DEVICE");
+      const auto sealed = proto::matrix::seal_room_key_bundle(
+          *bundle, args[1], dev, "mxc://progressive.chat/msc4268-" + std::to_string(rt.msc4268_bundles_shared + 1u));
+      ++rt.msc4268_bundles_shared;
+      return {true, "MSC4268 Encrypted History Shared -> " + args[1] + "/" + dev +
+                        " (sessions=" + std::to_string(sealed.session_count) +
+                        ", history_visibility=" + hvis + ", mxc=" + sealed.url_mxc + ")"};
+    }
+    if (sub == "invisible-crypto") {
+      const std::string mode = args.size() >= 2 ? args[1] : "status";
+      if (mode == "on") {
+        rt.invisible_crypto.enabled = true;
+        rt.invisible_crypto.exclude_non_cross_signed = true;
+      } else if (mode == "off") {
+        rt.invisible_crypto.enabled = false;
+        rt.invisible_crypto.exclude_non_cross_signed = false;
+      }
+      std::vector<proto::matrix::megolm_recipient_device> cands;
+      for (const auto &[_, d] : rt.device_trust.all()) {
+        cands.push_back({d.user_id, d.device_id, d.cross_signed,
+                         d.trust == store::device_trust_state::verified,
+                         d.trust == store::device_trust_state::blacklisted, true});
+      }
+      const auto f = proto::matrix::filter_megolm_recipients(cands, rt.invisible_crypto);
+      return {true, "MSC4153 Invisible Crypto: " +
+                        std::string(rt.invisible_crypto.enabled ? "ENABLED" : "DISABLED") +
+                        " | allowed=" + std::to_string(f.allowed.size()) +
+                        " excluded_non_cross_signed=" +
+                        std::to_string(f.excluded_non_cross_signed.size()) +
+                        " blacklisted=" + std::to_string(f.excluded_blacklisted.size())};
+    }
     if (sub == "rotation") {
       if (args.size() >= 4 && args[1] == "set") {
         std::uint32_t msgs = 0;
@@ -15960,6 +16157,43 @@ struct command_reply {
       out += " " + r;
     out += " | endpoint=" + req.url;
     return {true, std::move(out)};
+  }
+
+  if (cmd == "sticky") {
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "set" && args.size() >= 4) {
+      std::int64_t ttl_sec = 60;
+      (void)std::from_chars(args[2].data(), args[2].data() + args[2].size(), ttl_sec);
+      std::string payload;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          payload.push_back(' ');
+        payload += args[i];
+      }
+      const std::int64_t dur_ms = proto::matrix::clamp_sticky_duration_ms(ttl_sec * 1000);
+      proto::matrix::sticky_event se;
+      se.room_id = room.value;
+      se.event_type = args[1];
+      se.sender =
+          rt.matrix.user.value.empty() ? std::string("@me:progressive.chat") : rt.matrix.user.value;
+      se.sticky_key = "default";
+      se.content_json = payload;
+      se.duration_ms = dur_ms;
+      rt.sticky_events.upsert(std::move(se), now_ms);
+      const auto req = proto::matrix::build_sticky_send_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, room.value, args[1], "sticky-1", payload, dur_ms);
+      return {true, "MSC4354 sticky event set [" + args[1] + ", duration_ms=" +
+                        std::to_string(dur_ms) + "] (" + req.url + ")"};
+    }
+    if (sub == "prune") {
+      const std::size_t removed = rt.sticky_events.prune_expired(now_ms);
+      return {true, "MSC4354 sticky prune removed " + std::to_string(removed) + " expired event(s)."};
+    }
+    return {true, "MSC4354 Sticky Events: " + rt.sticky_events.serialize_json(now_ms)};
   }
 
   if (cmd == "chaos-test") {

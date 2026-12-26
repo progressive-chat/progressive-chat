@@ -245,6 +245,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/profile-field", "/profile-field [get|set|del|list] (MSC4133 extensible user profiles)"},
     {"/user-status", "/user-status [show|set <avail> <ttl_m> <text>|clear] (MSC4426 m.status)"},
     {"/mutual-rooms", "/mutual-rooms <@user:server> (Matrix v1.19 MSC2666 mutual rooms)"},
+    {"/sticky", "/sticky [set <type> <ttl_s> <val>|list|prune] (Matrix v1.20 MSC4354 sticky events)"},
 };
 
 struct emoji_entry {

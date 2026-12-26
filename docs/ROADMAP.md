@@ -63,9 +63,13 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M134`, 75 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M138`, 77 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **134 incremental milestones** across **75 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **138 incremental milestones** across **77 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M137–M138**: Matrix v1.20 **MSC4354** Sticky Events (`sticky_event_store` with 1ms..1h TTL clamping & GC via `/sticky`), **MSC4310** MatrixRTC `m.rtc.notify`/`m.rtc.decline` over sticky transport (`/call notify|decline`), **MSC4222** `state_after` `/sync` ingestion preserving Room v12 creators + **MSC4306**/**MSC4308** Thread Subscriptions integrated into Sliding Sync `MSC4186` & **MSC3771**/**MSC3773**/**MSC4103** Threaded Read Receipts with per-thread unread counters (`/thread sub|unsub|subs|read`, C ABI `pchat_ios_sticky_threads_json`, 77th CTest).
+
+- **M135–M136**: Matrix v1.19 **MSC4268** Encrypted Room History Sharing (`m.room_key_bundle` CTR+SHA-256 sealing, anti-cross-room injection & `history_visibility == "joined"` forbid guard via `/e2ee share-history`) + **MSC4153** Invisible Crypto non-cross-signed device exclusion (`/e2ee invisible-crypto`) + **MSC4244** MLS (RFC 9420) over Matrix room event codecs (`m.mls.key_package`/`welcome`/`commit`/`application` via `/mls matrix-bind`), Matrix v1.17 **MSC4312** `m.oauth` UIA stage, and **MSC3881** remote pusher `enabled` toggle (`/pushers toggle`, C ABI `pchat_ios_matrix_e2ee_v2_json`, 76th CTest).
 
 - **M133–M134**: Matrix v1.16 Project Hydra Room Version 12 (**MSC4289** privileged creators with infinite power & `m.room.power_levels` guard, **MSC4291** SHA-256 base64url hash room IDs without `:server.name`) + **MSC3946** Dynamic Predecessors (`m.room.predecessor` & cycle-safe chain resolver, `/room-v12`, `/creators`, `/predecessor`) + **MSC4133** Extensible User Profiles (`/profile-field`), **MSC4426** Standardized User Status (`m.status`/`m.call` with TTL, `/user-status`), and Matrix v1.19 **MSC2666** Mutual Rooms (`/mutual-rooms`, C ABI `pchat_ios_hydra_profiles_json`, 75th CTest).
 

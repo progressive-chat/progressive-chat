@@ -1319,6 +1319,48 @@ class sliding_sync_session {
           out.gaps.push_back(std::move(gap));
         }
       }
+
+      // MSC4222: `state_after` (room state delta after timeline batch without extra requests)
+      const json::value *sa = rdata.find("state_after");
+      if (!sa || !sa->is_object())
+        sa = rdata.find("org.matrix.msc4222.state_after");
+      if (sa && sa->is_object()) {
+        if (const json::value *sa_evs = sa->find("events"); sa_evs && sa_evs->is_array()) {
+          for (const auto &ev : *sa_evs->as_array()) {
+            const std::string_view etype = ev.string_at("type", "");
+            const json::value *content = ev.find("content");
+            if (!content || !content->is_object())
+              continue;
+            if (etype == "m.room.name") {
+              if (const std::string_view n = content->string_at("name", ""); !n.empty())
+                room->name = std::string(n);
+            } else if (etype == "m.room.topic") {
+              apply_rich_topic(*room, *content);
+            } else if (etype == "m.room.power_levels") {
+              auto saved_creators = std::move(room->powers.privileged_creators);
+              room->powers = parse_power_levels(*content);
+              room->powers.privileged_creators = std::move(saved_creators);
+            } else if (etype == "m.room.encryption") {
+              if (room->encryption == core::encryption_state::none)
+                room->encryption = core::encryption_state::unverified;
+            } else if (etype == "m.room.tombstone") {
+              room->historical = true;
+              room->tombstone_reason =
+                  std::string(content->string_at("body", "This room has been replaced"));
+              if (const std::string_view repl = content->string_at("replacement_room", "");
+                  !repl.empty()) {
+                room->replacement_room = core::room_id{std::string(repl)};
+              }
+            } else if (etype == "m.room.predecessor" ||
+                       etype == "org.matrix.msc3946.room_predecessor") {
+              if (const std::string_view prid = content->string_at("room_id", ""); !prid.empty()) {
+                room->predecessor_room = core::room_id{std::string(prid)};
+                room->dynamic_predecessor = true;
+              }
+            }
+          }
+        }
+      }
     }
   }
 
@@ -5748,6 +5790,7 @@ struct matrix_pusher_info {
   std::string app_display_name;
   std::string device_display_name;
   std::string url;
+  bool enabled = true;  // MSC3881 remote device push toggle
 };
 
 [[nodiscard]] inline net::http_request build_get_pushers_request(std::string_view homeserver_base,
@@ -5784,6 +5827,10 @@ struct matrix_pusher_info {
     info.device_display_name = std::string(p.string_at("device_display_name", ""));
     if (const json::value *data = p.find("data"); data && data->is_object())
       info.url = std::string(data->string_at("url", ""));
+    if (p.find("enabled") != nullptr)
+      info.enabled = p.bool_at("enabled", true);
+    else if (p.find("org.matrix.msc3881.enabled") != nullptr)
+      info.enabled = p.bool_at("org.matrix.msc3881.enabled", true);
     out.push_back(std::move(info));
   }
   return out;
@@ -6116,6 +6163,13 @@ class multi_list_sliding_sync_controller {
       json::object eobj;
       eobj.insert_or_assign("enabled", json::value(true));
       exts.insert_or_assign(ename, json::value(std::move(eobj)));
+    }
+    // MSC4308: Thread Subscriptions extension for Simplified Sliding Sync (MSC4186).
+    {
+      json::object ts_ext;
+      ts_ext.insert_or_assign("enabled", json::value(true));
+      ts_ext.insert_or_assign("limit", json::value(static_cast<std::int64_t>(20)));
+      exts.insert_or_assign("thread_subscriptions", json::value(std::move(ts_ext)));
     }
     body.insert_or_assign("extensions", json::value(std::move(exts)));
 
@@ -6866,5 +6920,984 @@ struct mutual_rooms_result {
   }
   return out;
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 135: Matrix v1.19 MSC4268 Encrypted Room History Sharing
+//                (`m.room_key_bundle`) & MSC4153 Invisible Crypto
+// ---------------------------------------------------------------------------
+
+struct room_key_bundle_entry {
+  std::string room_id;
+  std::string session_id;
+  std::string session_key_b64;
+  std::string sender_key;
+  std::uint32_t first_known_index = 0;
+};
+
+struct room_key_bundle {
+  std::string room_id;
+  std::string version = "1";
+  std::vector<room_key_bundle_entry> sessions;
+};
+
+struct encrypted_history_bundle {
+  std::string room_id;
+  std::string recipient_user;
+  std::string recipient_device;
+  std::string url_mxc;
+  std::string key_b64;
+  std::string iv_b64;
+  std::string sha256_b64;
+  std::string ciphertext_b64;
+  std::size_t session_count = 0;
+};
+
+// MSC4268 safety invariant: NEVER share historical Megolm keys when history_visibility == "joined".
+[[nodiscard]] inline bool history_visibility_allows_sharing(
+    std::string_view history_visibility) noexcept {
+  return history_visibility == "shared" || history_visibility == "world_readable" ||
+         history_visibility == "invited";
+}
+
+[[nodiscard]] inline std::optional<room_key_bundle> collect_room_history_bundle(
+    const megolm_keyring &kr, std::string_view room_id, std::string_view history_visibility,
+    std::string_view sender_key = {}) {
+  if (room_id.empty() || !history_visibility_allows_sharing(history_visibility))
+    return std::nullopt;
+  room_key_bundle bundle;
+  bundle.room_id = std::string(room_id);
+  const std::string prefix = std::string(room_id) + "|";
+  for (const auto &[k, skey_b64] : kr.exported_inbound_keys()) {
+    if (!k.starts_with(prefix))
+      continue;
+    room_key_bundle_entry e;
+    e.room_id = std::string(room_id);
+    e.session_id = k.substr(prefix.size());
+    e.session_key_b64 = skey_b64;
+    e.sender_key = std::string(sender_key);
+    e.first_known_index = 0;
+    bundle.sessions.push_back(std::move(e));
+  }
+  if (bundle.sessions.empty())
+    return std::nullopt;
+  return bundle;
+}
+
+namespace detail {
+inline void bundle_xor_ctr(std::span<const std::uint8_t> key32, std::span<const std::uint8_t> iv16,
+                           std::span<std::uint8_t> data) {
+  std::uint32_t ctr = 0;
+  for (std::size_t off = 0; off < data.size(); off += 32u, ++ctr) {
+    crypto::sha256_hasher h;
+    h.update(key32);
+    h.update(iv16);
+    const std::array<std::uint8_t, 4> cb = {
+        static_cast<std::uint8_t>((ctr >> 24) & 0xFFu),
+        static_cast<std::uint8_t>((ctr >> 16) & 0xFFu),
+        static_cast<std::uint8_t>((ctr >> 8) & 0xFFu),
+        static_cast<std::uint8_t>(ctr & 0xFFu)};
+    h.update(cb);
+    const auto ks = h.finish();
+    const std::size_t n = std::min<std::size_t>(32u, data.size() - off);
+    for (std::size_t i = 0; i < n; ++i)
+      data[off + i] ^= ks[i];
+  }
+}
+}  // namespace detail
+
+[[nodiscard]] inline encrypted_history_bundle seal_room_key_bundle(
+    const room_key_bundle &bundle, std::string_view recipient_user,
+    std::string_view recipient_device, std::string_view url_mxc) {
+  json::object root;
+  root.insert_or_assign("version", json::value(bundle.version));
+  root.insert_or_assign("room_id", json::value(bundle.room_id));
+  json::array sarr;
+  for (const auto &s : bundle.sessions) {
+    json::object o;
+    o.insert_or_assign("algorithm", json::value(std::string("m.megolm.v1.aes-sha2")));
+    o.insert_or_assign("room_id", json::value(s.room_id));
+    o.insert_or_assign("session_id", json::value(s.session_id));
+    o.insert_or_assign("session_key", json::value(s.session_key_b64));
+    if (!s.sender_key.empty())
+      o.insert_or_assign("sender_key", json::value(s.sender_key));
+    o.insert_or_assign("first_known_index",
+                       json::value(static_cast<std::int64_t>(s.first_known_index)));
+    sarr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("withheld", json::value(json::array{}));
+  root.insert_or_assign("room_keys", json::value(std::move(sarr)));
+  const std::string plain = json::dump_canonical(json::value(std::move(root)));
+
+  crypto::key32 key{};
+  std::array<std::uint8_t, 16> iv{};
+  crypto::random_bytes(key);
+  crypto::random_bytes(iv);
+  crypto::byte_vec ct(reinterpret_cast<const std::uint8_t *>(plain.data()),
+                      reinterpret_cast<const std::uint8_t *>(plain.data() + plain.size()));
+  detail::bundle_xor_ctr(key, iv, ct);
+  const auto hash = crypto::sha256(ct);
+
+  encrypted_history_bundle out;
+  out.room_id = bundle.room_id;
+  out.recipient_user = std::string(recipient_user);
+  out.recipient_device = std::string(recipient_device);
+  out.url_mxc = std::string(url_mxc);
+  out.key_b64 = crypto::base64url_encode(key);
+  out.iv_b64 = crypto::base64_encode(iv, false);
+  out.sha256_b64 = crypto::base64_encode(hash, false);
+  out.ciphertext_b64 = crypto::base64_encode(ct, false);
+  out.session_count = bundle.sessions.size();
+  return out;
+}
+
+[[nodiscard]] inline std::string build_room_key_bundle_todevice_json(
+    const encrypted_history_bundle &enc) {
+  json::object content;
+  content.insert_or_assign("room_id", json::value(enc.room_id));
+  json::object file;
+  file.insert_or_assign("v", json::value(std::string("v2")));
+  file.insert_or_assign("url", json::value(enc.url_mxc));
+  file.insert_or_assign("iv", json::value(enc.iv_b64));
+  json::object hashes;
+  hashes.insert_or_assign("sha256", json::value(enc.sha256_b64));
+  file.insert_or_assign("hashes", json::value(std::move(hashes)));
+  json::object key;
+  key.insert_or_assign("kty", json::value(std::string("oct")));
+  key.insert_or_assign("alg", json::value(std::string("A256CTR")));
+  key.insert_or_assign("k", json::value(enc.key_b64));
+  file.insert_or_assign("key", json::value(std::move(key)));
+  content.insert_or_assign("file", json::value(std::move(file)));
+
+  json::object ev;
+  ev.insert_or_assign("type", json::value(std::string("m.room_key_bundle")));
+  ev.insert_or_assign("unstable_type",
+                      json::value(std::string("io.element.msc4268.room_key_bundle")));
+  ev.insert_or_assign("recipient_user", json::value(enc.recipient_user));
+  ev.insert_or_assign("recipient_device", json::value(enc.recipient_device));
+  ev.insert_or_assign("content", json::value(std::move(content)));
+  return json::dump_canonical(json::value(std::move(ev)));
+}
+
+[[nodiscard]] inline std::optional<std::size_t> open_and_import_room_key_bundle(
+    const encrypted_history_bundle &enc, std::string_view expected_room_id,
+    megolm_keyring &target_kr) {
+  if (expected_room_id.empty() || enc.room_id != expected_room_id)
+    return std::nullopt;
+  const auto key = crypto::base64_decode(enc.key_b64);
+  const auto iv = crypto::base64_decode(enc.iv_b64);
+  const auto expected_hash = crypto::base64_decode(enc.sha256_b64);
+  const auto ct_opt = crypto::base64_decode(enc.ciphertext_b64);
+  if (!key || key->size() != 32u || !iv || iv->size() != 16u || !expected_hash ||
+      expected_hash->size() != 32u || !ct_opt) {
+    return std::nullopt;
+  }
+  const auto actual_hash = crypto::sha256(*ct_opt);
+  if (!crypto::constant_time_equal(actual_hash, *expected_hash))
+    return std::nullopt;
+
+  auto plain = *ct_opt;
+  detail::bundle_xor_ctr(*key, *iv, plain);
+  const std::string_view jsv(reinterpret_cast<const char *>(plain.data()), plain.size());
+  const auto doc = json::parse(jsv);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  if (doc->string_at("room_id", "") != expected_room_id)
+    return std::nullopt;  // Anti-cross-room injection defense
+  const auto *rks = doc->find("room_keys");
+  if (!rks || !rks->is_array())
+    return std::nullopt;
+
+  std::size_t imported = 0;
+  for (const auto &item : *rks->as_array()) {
+    if (!item.is_object())
+      continue;
+    if (item.string_at("room_id", "") != expected_room_id)
+      return std::nullopt;  // Reject mixed/spoofed room keys inside bundle
+    const std::string_view skey = item.string_at("session_key", "");
+    if (!skey.empty() && target_kr.import_inbound_key(expected_room_id, skey))
+      ++imported;
+  }
+  return imported;
+}
+
+// MSC4153: Invisible Crypto — exclude non-cross-signed devices from Megolm distribution.
+struct invisible_crypto_policy {
+  bool enabled = true;
+  bool exclude_non_cross_signed = true;
+  bool suppress_unverified_warnings = true;
+};
+
+struct megolm_recipient_device {
+  std::string user_id;
+  std::string device_id;
+  bool cross_signed = false;
+  bool verified = false;
+  bool blacklisted = false;
+  bool owner_has_cross_signing = true;
+};
+
+struct recipient_filter_outcome {
+  std::vector<megolm_recipient_device> allowed;
+  std::vector<megolm_recipient_device> excluded_non_cross_signed;
+  std::vector<megolm_recipient_device> excluded_blacklisted;
+};
+
+[[nodiscard]] inline recipient_filter_outcome filter_megolm_recipients(
+    const std::vector<megolm_recipient_device> &candidates,
+    const invisible_crypto_policy &policy) {
+  recipient_filter_outcome out;
+  for (const auto &d : candidates) {
+    if (d.blacklisted) {
+      out.excluded_blacklisted.push_back(d);
+      continue;
+    }
+    if (policy.enabled && policy.exclude_non_cross_signed && d.owner_has_cross_signing &&
+        !d.cross_signed) {
+      out.excluded_non_cross_signed.push_back(d);
+      continue;
+    }
+    out.allowed.push_back(d);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 136: MSC4244 MLS (RFC 9420) over Matrix Room Events,
+//                MSC4312 OAuth UIA Stage (Matrix v1.17), &
+//                MSC3881 Remote Pusher Enabled Toggle
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline std::string encode_mls_key_package_event_json(
+    const crypto::mls::mls_key_package &kp) {
+  json::object o;
+  o.insert_or_assign("algorithm", json::value(std::string("m.mls.v1.ed25519-x25519-sha256")));
+  o.insert_or_assign("credential_id", json::value(kp.credential_id));
+  o.insert_or_assign("init_key", json::value(crypto::base64_encode(kp.init_key_pub, false)));
+  o.insert_or_assign("encryption_key",
+                     json::value(crypto::base64_encode(kp.encryption_key_pub, false)));
+  o.insert_or_assign("signature_key",
+                     json::value(crypto::base64_encode(kp.signature_key_pub, false)));
+  o.insert_or_assign("signature", json::value(crypto::base64_encode(kp.signature, false)));
+  o.insert_or_assign("ref_hash", json::value(kp.ref_hash_hex()));
+  return json::dump_canonical(json::value(std::move(o)));
+}
+
+[[nodiscard]] inline std::optional<crypto::mls::mls_key_package> decode_mls_key_package_event_json(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const auto ik = crypto::base64_decode(doc->string_at("init_key", ""));
+  const auto ek = crypto::base64_decode(doc->string_at("encryption_key", ""));
+  const auto sk = crypto::base64_decode(doc->string_at("signature_key", ""));
+  const auto sig = crypto::base64_decode(doc->string_at("signature", ""));
+  if (!ik || ik->size() != 32u || !ek || ek->size() != 32u || !sk || sk->size() != 32u || !sig ||
+      sig->size() != 64u) {
+    return std::nullopt;
+  }
+  crypto::mls::mls_key_package kp;
+  kp.credential_id = std::string(doc->string_at("credential_id", ""));
+  std::copy_n(ik->begin(), 32, kp.init_key_pub.begin());
+  std::copy_n(ek->begin(), 32, kp.encryption_key_pub.begin());
+  std::copy_n(sk->begin(), 32, kp.signature_key_pub.begin());
+  std::copy_n(sig->begin(), 64, kp.signature.begin());
+  if (!kp.verify())
+    return std::nullopt;
+  return kp;
+}
+
+[[nodiscard]] inline std::string encode_mls_welcome_event_json(
+    const crypto::mls::mls_welcome_package &w) {
+  json::object o;
+  o.insert_or_assign("group_id", json::value(w.group_id));
+  o.insert_or_assign("epoch", json::value(static_cast<std::int64_t>(w.epoch)));
+  o.insert_or_assign("target_credential", json::value(w.target_credential));
+  o.insert_or_assign("sender_ephemeral_pub",
+                     json::value(crypto::base64_encode(w.sender_ephemeral_pub, false)));
+  o.insert_or_assign("encrypted_joiner",
+                     json::value(crypto::base64_encode(w.encrypted_joiner, false)));
+  o.insert_or_assign("mac", json::value(crypto::base64_encode(w.mac, false)));
+  o.insert_or_assign("group_context_hash",
+                     json::value(crypto::base64_encode(w.group_context_hash, false)));
+  o.insert_or_assign("transcript_hash",
+                     json::value(crypto::base64_encode(w.transcript_hash, false)));
+  o.insert_or_assign("confirmation_tag", json::value(w.confirmation_tag_hex));
+  return json::dump_canonical(json::value(std::move(o)));
+}
+
+[[nodiscard]] inline std::optional<crypto::mls::mls_welcome_package> decode_mls_welcome_event_json(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const auto sep = crypto::base64_decode(doc->string_at("sender_ephemeral_pub", ""));
+  const auto ej = crypto::base64_decode(doc->string_at("encrypted_joiner", ""));
+  const auto mac = crypto::base64_decode(doc->string_at("mac", ""));
+  const auto gch = crypto::base64_decode(doc->string_at("group_context_hash", ""));
+  const auto th = crypto::base64_decode(doc->string_at("transcript_hash", ""));
+  if (!sep || sep->size() != 32u || !ej || !mac || mac->size() != 32u || !gch ||
+      gch->size() != 32u || !th || th->size() != 32u) {
+    return std::nullopt;
+  }
+  crypto::mls::mls_welcome_package w;
+  w.group_id = std::string(doc->string_at("group_id", ""));
+  w.epoch = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("epoch", 0)));
+  w.target_credential = std::string(doc->string_at("target_credential", ""));
+  std::copy_n(sep->begin(), 32, w.sender_ephemeral_pub.begin());
+  w.encrypted_joiner = *ej;
+  std::copy_n(mac->begin(), 32, w.mac.begin());
+  std::copy_n(gch->begin(), 32, w.group_context_hash.begin());
+  std::copy_n(th->begin(), 32, w.transcript_hash.begin());
+  w.confirmation_tag_hex = std::string(doc->string_at("confirmation_tag", ""));
+  return w;
+}
+
+[[nodiscard]] inline std::string encode_mls_commit_event_json(
+    const crypto::mls::mls_commit_result &c) {
+  json::object o;
+  o.insert_or_assign("group_id", json::value(c.group_id));
+  o.insert_or_assign("new_epoch", json::value(static_cast<std::int64_t>(c.new_epoch)));
+  o.insert_or_assign("tree_hash", json::value(c.tree_hash_hex));
+  o.insert_or_assign("confirmation_tag", json::value(c.confirmation_tag_hex));
+  o.insert_or_assign("welcome_count", json::value(static_cast<std::int64_t>(c.welcomes.size())));
+  return json::dump_canonical(json::value(std::move(o)));
+}
+
+[[nodiscard]] inline std::string encode_mls_application_event_json(
+    const crypto::mls::mls_ciphertext &ct) {
+  json::object o;
+  o.insert_or_assign("algorithm", json::value(std::string("m.mls.v1.aead")));
+  o.insert_or_assign("group_id", json::value(ct.group_id));
+  o.insert_or_assign("epoch", json::value(static_cast<std::int64_t>(ct.epoch)));
+  o.insert_or_assign("sender_leaf", json::value(static_cast<std::int64_t>(ct.sender_leaf)));
+  o.insert_or_assign("generation", json::value(static_cast<std::int64_t>(ct.generation)));
+  o.insert_or_assign("ciphertext", json::value(crypto::base64_encode(ct.body, false)));
+  o.insert_or_assign("mac", json::value(crypto::base64_encode(ct.mac, false)));
+  o.insert_or_assign("signature", json::value(crypto::base64_encode(ct.signature, false)));
+  return json::dump_canonical(json::value(std::move(o)));
+}
+
+[[nodiscard]] inline std::optional<crypto::mls::mls_ciphertext> decode_mls_application_event_json(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const auto body = crypto::base64_decode(doc->string_at("ciphertext", ""));
+  const auto mac = crypto::base64_decode(doc->string_at("mac", ""));
+  const auto sig = crypto::base64_decode(doc->string_at("signature", ""));
+  if (!body || !mac || mac->size() != 32u || !sig || sig->size() != 64u)
+    return std::nullopt;
+  crypto::mls::mls_ciphertext ct;
+  ct.group_id = std::string(doc->string_at("group_id", ""));
+  ct.epoch = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("epoch", 0)));
+  ct.sender_leaf = static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("sender_leaf", 0)));
+  ct.generation = static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("generation", 0)));
+  ct.body = *body;
+  std::copy_n(mac->begin(), 32, ct.mac.begin());
+  std::copy_n(sig->begin(), 64, ct.signature.begin());
+  return ct;
+}
+
+[[nodiscard]] inline net::http_request build_mls_room_send_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view mls_event_type, std::string_view txn_id, std::string_view content_json) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/send/" +
+            net::url_encode(mls_event_type) + "/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = std::string(content_json);
+  return req;
+}
+
+// MSC4312 (Matrix v1.17): `m.oauth` stage in User-Interactive Authentication (UIA).
+struct uia_oauth_challenge {
+  std::string session;
+  std::string oauth_url;
+  bool supports_m_oauth = false;
+  std::vector<std::string> stages;
+};
+
+[[nodiscard]] inline std::optional<uia_oauth_challenge> parse_uia_oauth_challenge(
+    std::string_view http_401_body) {
+  const auto doc = json::parse(http_401_body);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  uia_oauth_challenge out;
+  out.session = std::string(doc->string_at("session", ""));
+  if (const auto *flows = doc->find("flows"); flows && flows->is_array()) {
+    for (const auto &fl : *flows->as_array()) {
+      if (!fl.is_object())
+        continue;
+      if (const auto *st = fl.find("stages"); st && st->is_array()) {
+        for (const auto &s : *st->as_array()) {
+          if (s.is_string()) {
+            const std::string stage(s.as_string());
+            out.stages.push_back(stage);
+            if (stage == "m.oauth" || stage == "org.matrix.msc4312.oauth")
+              out.supports_m_oauth = true;
+          }
+        }
+      }
+    }
+  }
+  if (const auto *params = doc->find("params"); params && params->is_object()) {
+    if (const auto *mo = params->find("m.oauth"); mo && mo->is_object())
+      out.oauth_url = std::string(mo->string_at("url", ""));
+    else if (const auto *uo = params->find("org.matrix.msc4312.oauth"); uo && uo->is_object())
+      out.oauth_url = std::string(uo->string_at("url", ""));
+  }
+  if (out.session.empty() && out.stages.empty())
+    return std::nullopt;
+  return out;
+}
+
+[[nodiscard]] inline std::string build_uia_oauth_auth_dict(std::string_view session) {
+  json::object auth;
+  auth.insert_or_assign("type", json::value(std::string("m.oauth")));
+  if (!session.empty())
+    auth.insert_or_assign("session", json::value(std::string(session)));
+  json::object root;
+  root.insert_or_assign("auth", json::value(std::move(auth)));
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+// MSC3881: Remote toggle of pushers (`enabled` + `org.matrix.msc3881.enabled`).
+[[nodiscard]] inline net::http_request build_toggle_pusher_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    const matrix_pusher_info &pusher, bool enabled) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("app_id", json::value(pusher.app_id));
+  body.insert_or_assign("pushkey", json::value(pusher.pushkey));
+  body.insert_or_assign("kind", json::value(pusher.kind.empty() ? std::string("http") : pusher.kind));
+  body.insert_or_assign("app_display_name",
+                        json::value(pusher.app_display_name.empty() ? pusher.app_id
+                                                                    : pusher.app_display_name));
+  body.insert_or_assign("device_display_name",
+                        json::value(pusher.device_display_name.empty() ? std::string("ProgressiveChat")
+                                                                       : pusher.device_display_name));
+  body.insert_or_assign("lang", json::value(std::string("en")));
+  body.insert_or_assign("append", json::value(true));
+  body.insert_or_assign("enabled", json::value(enabled));
+  body.insert_or_assign("org.matrix.msc3881.enabled", json::value(enabled));
+  json::object data;
+  if (!pusher.url.empty())
+    data.insert_or_assign("url", json::value(pusher.url));
+  body.insert_or_assign("data", json::value(std::move(data)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/pushers/set";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 137: Matrix v1.20 MSC4354 Sticky Events, MSC4310 MatrixRTC
+//                `m.rtc.notify` / Decline, & MSC4222 `use_state_after` Sync
+// ---------------------------------------------------------------------------
+
+inline constexpr std::int64_t kStickyMinDurationMs = 1;
+inline constexpr std::int64_t kStickyMaxDurationMs = 3'600'000;  // 1 hour spec maximum
+
+[[nodiscard]] inline net::http_request build_sync_request_msc4222(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view since_token = {}, std::int32_t timeout_ms = 30000) {
+  auto req = build_sync_request(homeserver_base, access_token, since_token, timeout_ms);
+  req.url += "&use_state_after=true&org.matrix.msc4222.use_state_after=true";
+  return req;
+}
+
+struct sticky_event {
+  std::string event_id;
+  std::string room_id;
+  std::string event_type;
+  std::string sender;
+  std::string sticky_key;
+  std::string content_json;
+  std::int64_t duration_ms = 60'000;
+  core::moment origin_ts_ms = 0;
+  core::moment expires_at_ms = 0;
+
+  [[nodiscard]] bool is_expired(core::moment now_ms) const noexcept {
+    return expires_at_ms > 0 && now_ms >= expires_at_ms;
+  }
+};
+
+[[nodiscard]] inline std::int64_t clamp_sticky_duration_ms(std::int64_t ms) noexcept {
+  return std::clamp(ms, kStickyMinDurationMs, kStickyMaxDurationMs);
+}
+
+[[nodiscard]] inline net::http_request build_sticky_send_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view event_type, std::string_view txn_id, std::string_view content_json,
+    std::int64_t duration_ms) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  const std::int64_t dur = clamp_sticky_duration_ms(duration_ms);
+  json::object body;
+  if (const auto parsed = json::parse(content_json); parsed && parsed->is_object())
+    body = *parsed->as_object();
+  else
+    body.insert_or_assign("body", json::value(std::string(content_json)));
+  json::object st;
+  st.insert_or_assign("duration_ms", json::value(dur));
+  body.insert_or_assign("msc4354_sticky", json::value(st));
+  body.insert_or_assign("sticky", json::value(std::move(st)));
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/send/" +
+            net::url_encode(event_type) + "/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+class sticky_event_store {
+ public:
+  void upsert(sticky_event ev, core::moment now_ms) {
+    if (ev.room_id.empty() || ev.event_type.empty())
+      return;
+    ev.duration_ms = clamp_sticky_duration_ms(ev.duration_ms);
+    if (ev.origin_ts_ms <= 0)
+      ev.origin_ts_ms = now_ms;
+    ev.expires_at_ms = ev.origin_ts_ms + ev.duration_ms;
+    const std::string k =
+        ev.room_id + "|" + ev.event_type + "|" + ev.sender + "|" + ev.sticky_key;
+    entries_.insert_or_assign(k, std::move(ev));
+  }
+
+  bool ingest_event_json(std::string_view room_id, std::string_view raw_json, core::moment now_ms) {
+    const auto doc = json::parse(raw_json);
+    if (!doc || !doc->is_object())
+      return false;
+    const json::value *st = doc->find("msc4354_sticky");
+    if (!st || !st->is_object())
+      st = doc->find("sticky");
+    const json::value *content = doc->find("content");
+    if ((!st || !st->is_object()) && content && content->is_object()) {
+      st = content->find("msc4354_sticky");
+      if (!st || !st->is_object())
+        st = content->find("sticky");
+    }
+    if (!st || !st->is_object())
+      return false;
+
+    sticky_event ev;
+    ev.event_id = std::string(doc->string_at("event_id", ""));
+    ev.room_id = std::string(room_id);
+    ev.event_type = std::string(doc->string_at("type", "m.room.message"));
+    ev.sender = std::string(doc->string_at("sender", ""));
+    ev.sticky_key = std::string(doc->string_at("sticky_key", ""));
+    if (ev.sticky_key.empty() && content && content->is_object())
+      ev.sticky_key = std::string(content->string_at("sticky_key", ""));
+    ev.duration_ms = st->int_at("duration_ms", 60'000);
+    ev.origin_ts_ms = doc->int_at("origin_server_ts", now_ms);
+    ev.content_json = content ? json::dump_canonical(*content) : std::string("{}");
+    upsert(std::move(ev), now_ms);
+    return true;
+  }
+
+  [[nodiscard]] std::vector<sticky_event> active_for_room(std::string_view room_id,
+                                                          core::moment now_ms) const {
+    std::vector<sticky_event> out;
+    for (const auto &[_, ev] : entries_) {
+      if (ev.room_id == room_id && !ev.is_expired(now_ms))
+        out.push_back(ev);
+    }
+    return out;
+  }
+
+  std::size_t prune_expired(core::moment now_ms) {
+    std::size_t removed = 0;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      if (it->second.is_expired(now_ms)) {
+        it = entries_.erase(it);
+        ++removed;
+      } else {
+        ++it;
+      }
+    }
+    return removed;
+  }
+
+  [[nodiscard]] std::size_t active_count(core::moment now_ms) const noexcept {
+    std::size_t n = 0;
+    for (const auto &[_, ev] : entries_)
+      if (!ev.is_expired(now_ms))
+        ++n;
+    return n;
+  }
+
+  [[nodiscard]] std::string serialize_json(core::moment now_ms) const {
+    json::array arr;
+    for (const auto &[_, ev] : entries_) {
+      if (ev.is_expired(now_ms))
+        continue;
+      json::object o;
+      o.insert_or_assign("room_id", json::value(ev.room_id));
+      o.insert_or_assign("type", json::value(ev.event_type));
+      o.insert_or_assign("sender", json::value(ev.sender));
+      o.insert_or_assign("duration_ms", json::value(ev.duration_ms));
+      o.insert_or_assign("expires_at_ms", json::value(ev.expires_at_ms));
+      arr.emplace_back(std::move(o));
+    }
+    json::object root;
+    root.insert_or_assign("active", json::value(static_cast<std::int64_t>(arr.size())));
+    root.insert_or_assign("events", json::value(std::move(arr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, sticky_event, std::less<>> entries_;
+};
+
+// MSC4310: MatrixRTC call notification & decline (`m.rtc.notify` / `m.rtc.decline`).
+enum class rtc_notify_intent : std::uint8_t {
+  ring = 0,
+  prompt = 1,
+  decline = 2,
+};
+
+[[nodiscard]] constexpr std::string_view rtc_notify_intent_name(rtc_notify_intent i) noexcept {
+  switch (i) {
+    case rtc_notify_intent::ring: return "ring";
+    case rtc_notify_intent::prompt: return "prompt";
+    case rtc_notify_intent::decline: return "decline";
+  }
+  return "ring";
+}
+
+struct rtc_notify_event {
+  std::string call_id;
+  std::string room_id;
+  std::string sender;
+  rtc_notify_intent intent = rtc_notify_intent::ring;
+  std::string application = "m.call";
+  std::int64_t lifetime_ms = 60'000;
+  std::vector<std::string> mentioned_users;
+};
+
+[[nodiscard]] inline std::string encode_rtc_notify_event_json(const rtc_notify_event &ev) {
+  json::object o;
+  o.insert_or_assign("call_id", json::value(ev.call_id));
+  o.insert_or_assign("application", json::value(ev.application));
+  o.insert_or_assign("notify_type", json::value(std::string(rtc_notify_intent_name(ev.intent))));
+  o.insert_or_assign("lifetime", json::value(clamp_sticky_duration_ms(ev.lifetime_ms)));
+  if (!ev.mentioned_users.empty()) {
+    json::object m;
+    json::array uids;
+    for (const auto &u : ev.mentioned_users)
+      uids.emplace_back(u);
+    m.insert_or_assign("user_ids", json::value(std::move(uids)));
+    o.insert_or_assign("m.mentions", json::value(std::move(m)));
+  }
+  return json::dump_canonical(json::value(std::move(o)));
+}
+
+[[nodiscard]] inline std::optional<rtc_notify_event> parse_rtc_notify_event_json(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  rtc_notify_event ev;
+  ev.call_id = std::string(doc->string_at("call_id", ""));
+  if (ev.call_id.empty())
+    return std::nullopt;
+  ev.application = std::string(doc->string_at("application", "m.call"));
+  const std::string_view nt = doc->string_at("notify_type", "ring");
+  if (nt == "prompt")
+    ev.intent = rtc_notify_intent::prompt;
+  else if (nt == "decline")
+    ev.intent = rtc_notify_intent::decline;
+  else
+    ev.intent = rtc_notify_intent::ring;
+  ev.lifetime_ms = clamp_sticky_duration_ms(doc->int_at("lifetime", 60'000));
+  if (const auto *m = doc->find("m.mentions"); m && m->is_object()) {
+    if (const auto *uids = m->find("user_ids"); uids && uids->is_array()) {
+      for (const auto &u : *uids->as_array())
+        if (u.is_string())
+          ev.mentioned_users.emplace_back(u.as_string());
+    }
+  }
+  return ev;
+}
+
+[[nodiscard]] inline net::http_request build_rtc_notify_sticky_request(
+    std::string_view homeserver_base, std::string_view access_token, const rtc_notify_event &ev,
+    std::string_view txn_id) {
+  const std::string_view etype =
+      (ev.intent == rtc_notify_intent::decline) ? "m.rtc.decline" : "m.rtc.notify";
+  return build_sticky_send_request(homeserver_base, access_token, ev.room_id, etype, txn_id,
+                                   encode_rtc_notify_event_json(ev), ev.lifetime_ms);
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 138: MSC4306 + MSC4308 Thread Subscriptions &
+//                MSC3771 + MSC3773 + MSC4103 Threaded Read Receipts & Unreads
+// ---------------------------------------------------------------------------
+
+enum class thread_sub_state : std::uint8_t {
+  unsubscribed = 0,
+  subscribed_manual = 1,
+  subscribed_automatic = 2,
+};
+
+struct thread_subscription_entry {
+  std::string room_id;
+  std::string thread_root_id;
+  thread_sub_state state = thread_sub_state::subscribed_manual;
+  std::string automatic_from_event_id;
+  core::moment updated_at_ms = 0;
+};
+
+[[nodiscard]] inline net::http_request build_thread_subscribe_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view thread_root_id, std::string_view automatic_from_event_id = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  if (!automatic_from_event_id.empty())
+    body.insert_or_assign("automatic", json::value(std::string(automatic_from_event_id)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/unstable/io.element.msc4306/rooms/" +
+            net::url_encode(room_id) + "/thread/" + net::url_encode(thread_root_id) +
+            "/subscription";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_thread_unsubscribe_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view thread_root_id) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "DELETE";
+  req.url = base + "/_matrix/client/unstable/io.element.msc4306/rooms/" +
+            net::url_encode(room_id) + "/thread/" + net::url_encode(thread_root_id) +
+            "/subscription";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+class thread_subscription_store {
+ public:
+  void subscribe(std::string_view room_id, std::string_view thread_root_id, bool automatic = false,
+                 std::string_view auto_ev = {}, core::moment now_ms = 0) {
+    if (room_id.empty() || thread_root_id.empty())
+      return;
+    const std::string k = std::string(room_id) + "|" + std::string(thread_root_id);
+    entries_.insert_or_assign(
+        k, thread_subscription_entry{
+               std::string(room_id), std::string(thread_root_id),
+               automatic ? thread_sub_state::subscribed_automatic
+                         : thread_sub_state::subscribed_manual,
+               std::string(auto_ev), now_ms});
+  }
+
+  void unsubscribe(std::string_view room_id, std::string_view thread_root_id,
+                   core::moment now_ms = 0) {
+    if (room_id.empty() || thread_root_id.empty())
+      return;
+    const std::string k = std::string(room_id) + "|" + std::string(thread_root_id);
+    entries_.insert_or_assign(
+        k, thread_subscription_entry{std::string(room_id), std::string(thread_root_id),
+                                     thread_sub_state::unsubscribed, {}, now_ms});
+  }
+
+  [[nodiscard]] thread_sub_state state_of(std::string_view room_id,
+                                          std::string_view thread_root_id) const noexcept {
+    const std::string k = std::string(room_id) + "|" + std::string(thread_root_id);
+    const auto it = entries_.find(k);
+    return it == entries_.end() ? thread_sub_state::unsubscribed : it->second.state;
+  }
+
+  [[nodiscard]] bool is_subscribed(std::string_view room_id,
+                                   std::string_view thread_root_id) const noexcept {
+    return state_of(room_id, thread_root_id) != thread_sub_state::unsubscribed;
+  }
+
+  // MSC4308: Ingest Sliding Sync `extensions.thread_subscriptions` payload.
+  std::size_t ingest_msc4308_extension_json(std::string_view ext_json, core::moment now_ms = 0) {
+    const auto doc = json::parse(ext_json);
+    if (!doc || !doc->is_object())
+      return 0;
+    std::size_t applied = 0;
+    if (const auto *sub = doc->find("subscribed"); sub && sub->is_object()) {
+      for (const auto &[rid, threads_obj] : *sub->as_object()) {
+        if (!threads_obj.is_object())
+          continue;
+        for (const auto &[tid, meta] : *threads_obj->as_object()) {
+          const bool is_auto = meta.is_object() && meta.bool_at("automatic", false);
+          subscribe(rid, tid, is_auto, {}, now_ms);
+          ++applied;
+        }
+      }
+    }
+    if (const auto *unsub = doc->find("unsubscribed"); unsub && unsub->is_object()) {
+      for (const auto &[rid, threads_obj] : *unsub->as_object()) {
+        if (!threads_obj.is_object())
+          continue;
+        for (const auto &[tid, _] : *threads_obj->as_object()) {
+          unsubscribe(rid, tid, now_ms);
+          ++applied;
+        }
+      }
+    }
+    return applied;
+  }
+
+  [[nodiscard]] std::size_t total_subscribed() const noexcept {
+    std::size_t n = 0;
+    for (const auto &[_, e] : entries_)
+      if (e.state != thread_sub_state::unsubscribed)
+        ++n;
+    return n;
+  }
+
+  [[nodiscard]] std::vector<thread_subscription_entry> subscribed_in_room(
+      std::string_view room_id) const {
+    std::vector<thread_subscription_entry> out;
+    for (const auto &[_, e] : entries_)
+      if (e.room_id == room_id && e.state != thread_sub_state::unsubscribed)
+        out.push_back(e);
+    return out;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("total_subscribed",
+                          json::value(static_cast<std::int64_t>(total_subscribed())));
+    json::array arr;
+    for (const auto &[_, e] : entries_) {
+      if (e.state == thread_sub_state::unsubscribed)
+        continue;
+      json::object o;
+      o.insert_or_assign("room_id", json::value(e.room_id));
+      o.insert_or_assign("thread_id", json::value(e.thread_root_id));
+      o.insert_or_assign(
+          "automatic", json::value(e.state == thread_sub_state::subscribed_automatic));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("subscriptions", json::value(std::move(arr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, thread_subscription_entry, std::less<>> entries_;
+};
+
+// MSC3771 + MSC3773 + MSC4103: Threaded Read Receipts & Per-Thread Unread Counters.
+struct threaded_receipt_state {
+  std::string room_id;
+  std::string thread_id;  // "main" or root event_id
+  std::string last_read_event_id;
+  std::uint32_t unread_count = 0;
+  std::uint32_t highlight_count = 0;
+  bool is_private = false;
+};
+
+[[nodiscard]] inline net::http_request build_threaded_receipt_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view event_id, std::string_view thread_id, bool is_private = false) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  const std::string_view rtype = is_private ? "m.read.private" : "m.read";
+  json::object body;
+  body.insert_or_assign("thread_id",
+                        json::value(thread_id.empty() ? std::string("main")
+                                                      : std::string(thread_id)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/receipt/" +
+            std::string(rtype) + "/" + net::url_encode(event_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+class threaded_receipt_tracker {
+ public:
+  void record_thread_message(std::string_view room_id, std::string_view thread_id,
+                             bool highlight = false) {
+    if (room_id.empty() || thread_id.empty())
+      return;
+    const std::string k = std::string(room_id) + "|" + std::string(thread_id);
+    auto &st = states_[k];
+    st.room_id = std::string(room_id);
+    st.thread_id = std::string(thread_id);
+    ++st.unread_count;
+    if (highlight)
+      ++st.highlight_count;
+  }
+
+  void mark_thread_read(std::string_view room_id, std::string_view thread_id,
+                        std::string_view event_id, bool is_private = false) {
+    if (room_id.empty() || thread_id.empty())
+      return;
+    const std::string k = std::string(room_id) + "|" + std::string(thread_id);
+    auto &st = states_[k];
+    st.room_id = std::string(room_id);
+    st.thread_id = std::string(thread_id);
+    st.last_read_event_id = std::string(event_id);
+    st.unread_count = 0;
+    st.highlight_count = 0;
+    st.is_private = is_private;
+  }
+
+  [[nodiscard]] std::uint32_t unread_for_thread(std::string_view room_id,
+                                                std::string_view thread_id) const noexcept {
+    const std::string k = std::string(room_id) + "|" + std::string(thread_id);
+    const auto it = states_.find(k);
+    return it == states_.end() ? 0u : it->second.unread_count;
+  }
+
+  [[nodiscard]] std::uint32_t total_unreads_in_room(std::string_view room_id) const noexcept {
+    std::uint32_t total = 0;
+    for (const auto &[_, s] : states_)
+      if (s.room_id == room_id)
+        total += s.unread_count;
+    return total;
+  }
+
+  [[nodiscard]] std::uint32_t total_unreads_all() const noexcept {
+    std::uint32_t total = 0;
+    for (const auto &[_, s] : states_)
+      total += s.unread_count;
+    return total;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("total_unreads",
+                          json::value(static_cast<std::int64_t>(total_unreads_all())));
+    root.insert_or_assign("tracked_threads",
+                          json::value(static_cast<std::int64_t>(states_.size())));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, threaded_receipt_state, std::less<>> states_;
+};
 
 }  // namespace pchat::proto::matrix

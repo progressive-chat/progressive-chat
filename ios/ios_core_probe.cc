@@ -152,6 +152,8 @@ struct ios_engine {
   std::string chaos_report_json_cache;
   std::string release_gate_v2_json_cache;
   std::string hydra_profiles_json_cache;
+  std::string matrix_e2ee_v2_json_cache;
+  std::string sticky_threads_json_cache;
 
   void init() {
     if (initialized)
@@ -2061,6 +2063,7 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Notifications: ") + pchat_ios_notifications_summary() + "\n";
       out += std::string("Outbox: ") + pchat_ios_outbox_summary() + "\n";
       out += std::string("Push/Quiet-Hours & WAL Outbox (M130): ") + pchat_ios_push_outbox_json() + "\n";
+      out += std::string("Sticky & Thread Subs (M137-M138): ") + pchat_ios_sticky_threads_json() + "\n";
       out += std::string("Invites: ") + pchat_ios_invites_json() + "\n";
       out += std::string("Direct Chats: ") + pchat_ios_dms_json() + "\n";
       out += std::string("Folders: ") + pchat_ios_folders_json() + "\n";
@@ -2071,6 +2074,7 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += "=== E2EE & MLS RFC 9420 (M109-M115) ===\n";
       out += std::string("E2EE Audit: ") + pchat_ios_e2ee_audit_json() + "\n";
       out += std::string("MLS RFC 9420: ") + pchat_ios_mls_status_json() + "\n";
+      out += std::string("Matrix 2.0 E2EE (M135-M136): ") + pchat_ios_matrix_e2ee_v2_json() + "\n";
       out += std::string("XMPP OMEMO 2 (XEP-0384/0420): ") + pchat_ios_omemo2_status_json() + "\n";
       out += std::string("Security Posture: ") + pchat_ios_security_posture_json() + "\n";
       out += std::string("Devices: ") + pchat_ios_devices_json() + "\n";
@@ -2365,6 +2369,51 @@ const char *pchat_ios_hydra_profiles_json(void) {
       core::json::value(static_cast<std::int64_t>(e.rt.status_store.active_count(now_ms))));
   e.hydra_profiles_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.hydra_profiles_json_cache.c_str();
+}
+
+const char *pchat_ios_matrix_e2ee_v2_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("invisible_crypto_enabled",
+                        core::json::value(e.rt.invisible_crypto.enabled));
+  root.insert_or_assign(
+      "msc4268_bundles_shared",
+      core::json::value(static_cast<std::int64_t>(e.rt.msc4268_bundles_shared)));
+  root.insert_or_assign(
+      "mls_matrix_bound_rooms",
+      core::json::value(static_cast<std::int64_t>(e.rt.mls_matrix_bound_rooms.size())));
+  std::size_t pushers_enabled = 0;
+  for (const auto &p : e.rt.cached_pushers)
+    if (p.enabled)
+      ++pushers_enabled;
+  root.insert_or_assign("pushers_total",
+                        core::json::value(static_cast<std::int64_t>(e.rt.cached_pushers.size())));
+  root.insert_or_assign("pushers_enabled",
+                        core::json::value(static_cast<std::int64_t>(pushers_enabled)));
+  e.matrix_e2ee_v2_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.matrix_e2ee_v2_json_cache.c_str();
+}
+
+const char *pchat_ios_sticky_threads_json(void) {
+  auto &e = eng();
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  core::json::object root;
+  root.insert_or_assign(
+      "sticky_events_active",
+      core::json::value(static_cast<std::int64_t>(e.rt.sticky_events.active_count(now_ms))));
+  root.insert_or_assign(
+      "thread_subscriptions",
+      core::json::value(static_cast<std::int64_t>(e.rt.thread_subs.total_subscribed())));
+  root.insert_or_assign(
+      "thread_unreads_total",
+      core::json::value(static_cast<std::int64_t>(e.rt.thread_receipts.total_unreads_all())));
+  root.insert_or_assign(
+      "rtc_notifications_sent",
+      core::json::value(static_cast<std::int64_t>(e.rt.rtc_notifications_sent)));
+  e.sticky_threads_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.sticky_threads_json_cache.c_str();
 }
 
 }  // extern "C"
