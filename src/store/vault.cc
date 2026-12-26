@@ -2510,3 +2510,426 @@ class storage_quota_manager {
 };
 
 }  // namespace pchat::store::search
+
+// ============================================================================
+// M173 + M174: Pure C++26 Offline-First CRDT Multi-Device State Sync Engine
+//              (HLC + LWW-Element-Map + Observed-Remove Set) & Zero-Knowledge
+//              NIST SP 800-38D AES-256-GCM Sealed Delta Snapshots
+// ============================================================================
+export namespace pchat::store::crdt {
+
+struct hlc_timestamp {
+  std::int64_t wall_ms = 0;
+  std::uint32_t logical = 0;
+  std::string node_id;
+
+  auto operator<=>(const hlc_timestamp &) const = default;
+};
+
+class hlc_clock {
+ public:
+  explicit hlc_clock(std::string node_id = "local") : node_id_(std::move(node_id)) {}
+
+  [[nodiscard]] hlc_timestamp tick(std::int64_t physical_ms) {
+    if (physical_ms > last_wall_ms_) {
+      last_wall_ms_ = physical_ms;
+      logical_ = 0;
+    } else {
+      ++logical_;
+    }
+    return {last_wall_ms_, logical_, node_id_};
+  }
+
+  [[nodiscard]] hlc_timestamp receive(const hlc_timestamp &remote, std::int64_t physical_ms) {
+    const std::int64_t max_w = std::max({last_wall_ms_, remote.wall_ms, physical_ms});
+    if (max_w == last_wall_ms_ && max_w == remote.wall_ms) {
+      logical_ = std::max(logical_, remote.logical) + 1u;
+    } else if (max_w == last_wall_ms_) {
+      ++logical_;
+    } else if (max_w == remote.wall_ms) {
+      logical_ = remote.logical + 1u;
+    } else {
+      logical_ = 0;
+    }
+    last_wall_ms_ = max_w;
+    return {last_wall_ms_, logical_, node_id_};
+  }
+
+  [[nodiscard]] const std::string &node_id() const noexcept { return node_id_; }
+  [[nodiscard]] std::int64_t wall_ms() const noexcept { return last_wall_ms_; }
+  [[nodiscard]] std::uint32_t logical() const noexcept { return logical_; }
+
+ private:
+  std::string node_id_;
+  std::int64_t last_wall_ms_ = 0;
+  std::uint32_t logical_ = 0;
+};
+
+struct lww_entry {
+  std::string value;
+  hlc_timestamp ts;
+  bool tombstone = false;
+  bool operator==(const lww_entry &) const = default;
+};
+
+class crdt_lww_map {
+ public:
+  void set(std::string key, std::string value, hlc_timestamp ts) {
+    apply_entry(std::move(key), {std::move(value), std::move(ts), false});
+  }
+
+  void remove(std::string key, hlc_timestamp ts) {
+    apply_entry(std::move(key), {{}, std::move(ts), true});
+  }
+
+  void apply_entry(std::string key, lww_entry entry) {
+    const auto it = entries_.find(key);
+    if (it == entries_.end() || it->second.ts < entry.ts)
+      entries_[std::move(key)] = std::move(entry);
+  }
+
+  void merge(const crdt_lww_map &other) {
+    for (const auto &[k, e] : other.entries_)
+      apply_entry(k, e);
+  }
+
+  [[nodiscard]] std::optional<std::string> get(std::string_view key) const {
+    const auto it = entries_.find(key);
+    if (it == entries_.end() || it->second.tombstone)
+      return std::nullopt;
+    return it->second.value;
+  }
+
+  [[nodiscard]] std::map<std::string, std::string, std::less<>> active_entries() const {
+    std::map<std::string, std::string, std::less<>> out;
+    for (const auto &[k, e] : entries_)
+      if (!e.tombstone)
+        out[k] = e.value;
+    return out;
+  }
+
+  [[nodiscard]] const std::map<std::string, lww_entry, std::less<>> &raw() const noexcept {
+    return entries_;
+  }
+
+  [[nodiscard]] std::size_t active_size() const noexcept {
+    std::size_t c = 0;
+    for (const auto &[_, e] : entries_)
+      if (!e.tombstone)
+        ++c;
+    return c;
+  }
+
+  bool operator==(const crdt_lww_map &) const = default;
+
+ private:
+  std::map<std::string, lww_entry, std::less<>> entries_;
+};
+
+// Observed-Remove Set (OR-Set) CRDT with Add-Wins semantics.
+class crdt_or_set {
+ public:
+  void add(std::string element, std::string unique_tag) {
+    if (element.empty() || unique_tag.empty())
+      return;
+    adds_[std::move(element)].insert(std::move(unique_tag));
+  }
+
+  void remove(std::string_view element) {
+    const auto it = adds_.find(element);
+    if (it == adds_.end())
+      return;
+    for (const auto &tag : it->second)
+      removes_.insert(tag);
+  }
+
+  void merge(const crdt_or_set &other) {
+    for (const auto &[elem, tags] : other.adds_)
+      for (const auto &t : tags)
+        adds_[elem].insert(t);
+    for (const auto &rt : other.removes_)
+      removes_.insert(rt);
+  }
+
+  [[nodiscard]] bool contains(std::string_view element) const {
+    const auto it = adds_.find(element);
+    if (it == adds_.end())
+      return false;
+    for (const auto &t : it->second)
+      if (!removes_.contains(t))
+        return true;
+    return false;
+  }
+
+  [[nodiscard]] std::vector<std::string> elements() const {
+    std::vector<std::string> out;
+    for (const auto &[elem, tags] : adds_) {
+      for (const auto &t : tags) {
+        if (!removes_.contains(t)) {
+          out.push_back(elem);
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept {
+    std::size_t c = 0;
+    for (const auto &[_, tags] : adds_) {
+      for (const auto &t : tags) {
+        if (!removes_.contains(t)) {
+          ++c;
+          break;
+        }
+      }
+    }
+    return c;
+  }
+
+  [[nodiscard]] const std::map<std::string, std::set<std::string, std::less<>>, std::less<>> &
+  raw_adds() const noexcept {
+    return adds_;
+  }
+  [[nodiscard]] const std::set<std::string, std::less<>> &raw_removes() const noexcept {
+    return removes_;
+  }
+
+  void insert_raw_remove(std::string tag) { removes_.insert(std::move(tag)); }
+
+  bool operator==(const crdt_or_set &other) const { return elements() == other.elements(); }
+
+ private:
+  std::map<std::string, std::set<std::string, std::less<>>, std::less<>> adds_;
+  std::set<std::string, std::less<>> removes_;
+};
+
+class device_state_crdt {
+ public:
+  explicit device_state_crdt(std::string node_id = "node-local") : clock_(std::move(node_id)) {}
+
+  void pin_room(std::string room_id, std::int64_t now_ms) {
+    pinned_rooms_.add(std::move(room_id), next_tag(now_ms));
+  }
+  void unpin_room(std::string_view room_id) { pinned_rooms_.remove(room_id); }
+
+  void mute_room(std::string room_id, std::int64_t now_ms) {
+    muted_rooms_.add(std::move(room_id), next_tag(now_ms));
+  }
+  void unmute_room(std::string_view room_id) { muted_rooms_.remove(room_id); }
+
+  void add_radio_favorite(std::string station, std::int64_t now_ms) {
+    radio_favorites_.add(std::move(station), next_tag(now_ms));
+  }
+  void remove_radio_favorite(std::string_view station) { radio_favorites_.remove(station); }
+
+  void add_browser_bookmark(std::string url, std::int64_t now_ms) {
+    browser_bookmarks_.add(std::move(url), next_tag(now_ms));
+  }
+  void remove_browser_bookmark(std::string_view url) { browser_bookmarks_.remove(url); }
+
+  void set_pref(std::string key, std::string value, std::int64_t now_ms) {
+    preferences_.set(std::move(key), std::move(value), clock_.tick(now_ms));
+  }
+  void delete_pref(std::string key, std::int64_t now_ms) {
+    preferences_.remove(std::move(key), clock_.tick(now_ms));
+  }
+
+  void merge(const device_state_crdt &other, std::int64_t now_ms = 0) {
+    pinned_rooms_.merge(other.pinned_rooms_);
+    muted_rooms_.merge(other.muted_rooms_);
+    radio_favorites_.merge(other.radio_favorites_);
+    browser_bookmarks_.merge(other.browser_bookmarks_);
+    preferences_.merge(other.preferences_);
+    (void)clock_.receive({other.clock_.wall_ms(), other.clock_.logical(), other.clock_.node_id()},
+                         now_ms);
+  }
+
+  [[nodiscard]] const crdt_or_set &pinned_rooms() const noexcept { return pinned_rooms_; }
+  [[nodiscard]] const crdt_or_set &muted_rooms() const noexcept { return muted_rooms_; }
+  [[nodiscard]] const crdt_or_set &radio_favorites() const noexcept { return radio_favorites_; }
+  [[nodiscard]] const crdt_or_set &browser_bookmarks() const noexcept { return browser_bookmarks_; }
+  [[nodiscard]] const crdt_lww_map &preferences() const noexcept { return preferences_; }
+  [[nodiscard]] const std::string &node_id() const noexcept { return clock_.node_id(); }
+
+  [[nodiscard]] std::string serialize_state_json() const {
+    auto dump_or_set = [](const crdt_or_set &s) {
+      core::json::object o;
+      core::json::object adds_obj;
+      for (const auto &[elem, tags] : s.raw_adds()) {
+        core::json::array tarr;
+        for (const auto &t : tags)
+          tarr.emplace_back(t);
+        adds_obj.insert_or_assign(elem, core::json::value(std::move(tarr)));
+      }
+      core::json::array rem_arr;
+      for (const auto &rt : s.raw_removes())
+        rem_arr.emplace_back(rt);
+      o.insert_or_assign("adds", core::json::value(std::move(adds_obj)));
+      o.insert_or_assign("removes", core::json::value(std::move(rem_arr)));
+      return core::json::value(std::move(o));
+    };
+
+    core::json::object prefs_obj;
+    for (const auto &[k, e] : preferences_.raw()) {
+      core::json::object eo;
+      eo.insert_or_assign("v", core::json::value(e.value));
+      eo.insert_or_assign("w", core::json::value(e.ts.wall_ms));
+      eo.insert_or_assign("l", core::json::value(static_cast<std::int64_t>(e.ts.logical)));
+      eo.insert_or_assign("n", core::json::value(e.ts.node_id));
+      eo.insert_or_assign("t", core::json::value(e.tombstone));
+      prefs_obj.insert_or_assign(k, core::json::value(std::move(eo)));
+    }
+
+    core::json::object root;
+    root.insert_or_assign("node_id", core::json::value(clock_.node_id()));
+    root.insert_or_assign("pinned_rooms", dump_or_set(pinned_rooms_));
+    root.insert_or_assign("muted_rooms", dump_or_set(muted_rooms_));
+    root.insert_or_assign("radio_favorites", dump_or_set(radio_favorites_));
+    root.insert_or_assign("browser_bookmarks", dump_or_set(browser_bookmarks_));
+    root.insert_or_assign("preferences", core::json::value(std::move(prefs_obj)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] bool merge_from_json(std::string_view raw_json, std::int64_t now_ms = 0) {
+    const auto doc = core::json::parse(raw_json);
+    if (!doc || !doc->is_object())
+      return false;
+    device_state_crdt remote(std::string(doc->string_at("node_id", "remote")));
+
+    auto load_or_set = [&](std::string_view field, crdt_or_set &dst) {
+      const auto *obj = doc->find(field);
+      if (!obj || !obj->is_object())
+        return;
+      if (const auto *adds = obj->find("adds"); adds && adds->is_object()) {
+        for (const auto &[elem, tval] : *adds->as_object()) {
+          if (!tval.is_array())
+            continue;
+          for (const auto &t : *tval.as_array())
+            if (t.is_string())
+              dst.add(elem, std::string(*t.as_string()));
+        }
+      }
+      if (const auto *rems = obj->find("removes"); rems && rems->is_array()) {
+        for (const auto &r : *rems->as_array())
+          if (r.is_string())
+            dst.insert_raw_remove(std::string(*r.as_string()));
+      }
+    };
+
+    load_or_set("pinned_rooms", remote.pinned_rooms_);
+    load_or_set("muted_rooms", remote.muted_rooms_);
+    load_or_set("radio_favorites", remote.radio_favorites_);
+    load_or_set("browser_bookmarks", remote.browser_bookmarks_);
+
+    if (const auto *prefs = doc->find("preferences"); prefs && prefs->is_object()) {
+      for (const auto &[k, ev] : *prefs->as_object()) {
+        if (!ev.is_object())
+          continue;
+        lww_entry e;
+        e.value = std::string(ev.string_at("v", ""));
+        e.ts.wall_ms = ev.int_at("w", 0);
+        e.ts.logical = static_cast<std::uint32_t>(std::max<std::int64_t>(0, ev.int_at("l", 0)));
+        e.ts.node_id = std::string(ev.string_at("n", ""));
+        e.tombstone = ev.bool_at("t", false);
+        remote.preferences_.apply_entry(k, std::move(e));
+      }
+    }
+
+    merge(remote, now_ms);
+    return true;
+  }
+
+  [[nodiscard]] bool logically_equal(const device_state_crdt &other) const {
+    return pinned_rooms_ == other.pinned_rooms_ && muted_rooms_ == other.muted_rooms_ &&
+           radio_favorites_ == other.radio_favorites_ &&
+           browser_bookmarks_ == other.browser_bookmarks_ &&
+           preferences_.active_entries() == other.preferences_.active_entries();
+  }
+
+ private:
+  [[nodiscard]] std::string next_tag(std::int64_t now_ms) {
+    const auto ts = clock_.tick(now_ms);
+    return ts.node_id + ":" + std::to_string(ts.wall_ms) + ":" + std::to_string(ts.logical) + ":" +
+           std::to_string(++tag_seq_);
+  }
+
+  hlc_clock clock_;
+  std::uint64_t tag_seq_ = 0;
+  crdt_or_set pinned_rooms_;
+  crdt_or_set muted_rooms_;
+  crdt_or_set radio_favorites_;
+  crdt_or_set browser_bookmarks_;
+  crdt_lww_map preferences_;
+};
+
+// M174: Zero-Knowledge AES-256-GCM Sealed CRDT Snapshot Envelope.
+[[nodiscard]] inline std::string seal_crdt_snapshot(const device_state_crdt &state,
+                                                    std::string_view recovery_key,
+                                                    std::span<const std::uint8_t, 16> salt,
+                                                    std::span<const std::uint8_t, 12> iv) {
+  static constexpr std::string_view kAad = "pchat-crdt-zk-v1";
+  const std::string plain = state.serialize_state_json();
+  const auto key_bytes = std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t *>(recovery_key.data()), recovery_key.size());
+  const auto info_bytes = std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t *>(kAad.data()), kAad.size());
+  const auto dk = crypto::hkdf_sha256(salt, key_bytes, info_bytes, 32u);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::copy_n(dk.begin(), 32u, aes_key.begin());
+
+  const auto plain_bytes = std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t *>(plain.data()), plain.size());
+  const auto ct_tag = crypto::aes256_gcm_encrypt(aes_key, iv, info_bytes, plain_bytes);
+  crypto::secure_zero(aes_key);
+
+  core::json::object env;
+  env.insert_or_assign("v", core::json::value(static_cast<std::int64_t>(1)));
+  env.insert_or_assign("alg", core::json::value(std::string("AES-256-GCM")));
+  env.insert_or_assign("aad", core::json::value(std::string(kAad)));
+  env.insert_or_assign("node_id", core::json::value(state.node_id()));
+  env.insert_or_assign("salt_b64", core::json::value(crypto::base64_encode(salt, false)));
+  env.insert_or_assign("iv_b64", core::json::value(crypto::base64_encode(iv, false)));
+  env.insert_or_assign("ct_b64", core::json::value(crypto::base64_encode(ct_tag, false)));
+  return core::json::dump_canonical(core::json::value(std::move(env)));
+}
+
+[[nodiscard]] inline std::optional<device_state_crdt> open_crdt_snapshot(
+    std::string_view envelope_json, std::string_view recovery_key) {
+  const auto doc = core::json::parse(envelope_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  if (doc->int_at("v", 0) != 1 || doc->string_at("alg", "") != "AES-256-GCM")
+    return std::nullopt;
+  const std::string_view aad = doc->string_at("aad", "");
+  if (aad != "pchat-crdt-zk-v1")
+    return std::nullopt;
+  const auto salt = crypto::base64_decode(doc->string_at("salt_b64", ""));
+  const auto iv = crypto::base64_decode(doc->string_at("iv_b64", ""));
+  const auto ct_tag = crypto::base64_decode(doc->string_at("ct_b64", ""));
+  if (!salt || salt->size() != 16u || !iv || iv->size() != 12u || !ct_tag || ct_tag->size() < 16u)
+    return std::nullopt;
+
+  const auto key_bytes = std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t *>(recovery_key.data()), recovery_key.size());
+  const auto info_bytes = std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t *>(aad.data()), aad.size());
+  const auto dk = crypto::hkdf_sha256(*salt, key_bytes, info_bytes, 32u);
+  std::array<std::uint8_t, 32> aes_key{};
+  std::copy_n(dk.begin(), 32u, aes_key.begin());
+  std::array<std::uint8_t, 12> iv_arr{};
+  std::copy_n(iv->begin(), 12u, iv_arr.begin());
+
+  const auto plain = crypto::aes256_gcm_decrypt(aes_key, iv_arr, info_bytes, *ct_tag);
+  crypto::secure_zero(aes_key);
+  if (!plain)
+    return std::nullopt;
+
+  const std::string_view plain_sv(reinterpret_cast<const char *>(plain->data()), plain->size());
+  device_state_crdt out(std::string(doc->string_at("node_id", "restored")));
+  if (!out.merge_from_json(plain_sv, 0))
+    return std::nullopt;
+  return out;
+}
+
+}  // namespace pchat::store::crdt

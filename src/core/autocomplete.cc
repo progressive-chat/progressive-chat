@@ -274,6 +274,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/a11y", "/a11y [json] (Voyage VoiceOver/TalkBack/AT-SPI semantic accessibility tree)"},
     {"/stateres", "/stateres [demo|json] (Matrix Room v12 Hydra State Resolution v2.1 DAG engine)"},
     {"/bridge-v2", "/bridge-v2 [link|relay|status|json] (Matrix<->IRCv3<->XMPP bridge + loop guard)"},
+    {"/crdt", "/crdt [status|pin <room>|unpin <room>|set <k> <v>|seal <key>|verify <key>|json]"},
 };
 
 struct emoji_entry {

@@ -174,6 +174,7 @@ struct ios_engine {
   std::string release_gate_v5_json_cache;
   std::string pq_sig_json_cache;
   std::string bridge_stateres_json_cache;
+  std::string crdt_sync_json_cache;
 
   void init() {
     if (initialized)
@@ -2141,6 +2142,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_pq_sig_json() + "\n";
       out += std::string("StateRes v2.1 & Bridge v2 (M171-M172, 90 MSCs): ") +
              pchat_ios_bridge_stateres_json() + "\n";
+      out += std::string("CRDT Zero-Knowledge Sync (M173-M174, AES-256-GCM): ") +
+             pchat_ios_crdt_sync_json() + "\n";
       out += std::string("Sync Scheduler (M157, 85 MSCs): ") + pchat_ios_sync_sched_json() + "\n";
       out += std::string("WebRTC SCTP & Simulcast (M161-M162): ") + pchat_ios_webrtc_data_json() + "\n";
       out += std::string("Storage & BM25 (M163-M164): ") + pchat_ios_storage_bm25_json() + "\n";
@@ -2701,6 +2704,28 @@ const char *pchat_ios_bridge_stateres_json(void) {
       core::json::value(static_cast<std::int64_t>(e.rt.bridge_v2.loops_prevented())));
   e.bridge_stateres_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.bridge_stateres_json_cache.c_str();
+}
+
+const char *pchat_ios_crdt_sync_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("node_id", core::json::value(e.rt.crdt_state.node_id()));
+  root.insert_or_assign(
+      "pinned_rooms",
+      core::json::value(static_cast<std::int64_t>(e.rt.crdt_state.pinned_rooms().size())));
+  root.insert_or_assign(
+      "radio_favorites",
+      core::json::value(static_cast<std::int64_t>(e.rt.crdt_state.radio_favorites().size())));
+  root.insert_or_assign(
+      "browser_bookmarks",
+      core::json::value(static_cast<std::int64_t>(e.rt.crdt_state.browser_bookmarks().size())));
+  root.insert_or_assign(
+      "preferences",
+      core::json::value(static_cast<std::int64_t>(e.rt.crdt_state.preferences().active_size())));
+  root.insert_or_assign("merges", core::json::value(static_cast<std::int64_t>(e.rt.crdt_merges)));
+  root.insert_or_assign("zk_alg", core::json::value(std::string("AES-256-GCM")));
+  e.crdt_sync_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.crdt_sync_json_cache.c_str();
 }
 
 }  // extern "C"
