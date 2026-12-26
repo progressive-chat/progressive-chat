@@ -373,6 +373,112 @@ struct search_query {
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
 
+// Milestone 103: Restore a room and deduplicated timeline events from M101 room backup JSON.
+struct room_restore_result {
+  bool ok = false;
+  std::string room_id;
+  std::string room_name;
+  std::size_t events_restored = 0;
+  std::size_t events_skipped = 0;
+  std::string error;
+};
+
+[[nodiscard]] inline room_restore_result import_room_backup_json(core::chat_store &store,
+                                                                 std::string_view raw_json) {
+  room_restore_result out;
+  const auto doc = core::json::parse(raw_json);
+  if (!doc || !doc->is_object()) {
+    out.error = "Invalid room backup JSON";
+    return out;
+  }
+  const std::string_view rid_sv = doc->string_at("room_id", "");
+  if (rid_sv.empty()) {
+    out.error = "Backup JSON missing room_id";
+    return out;
+  }
+  out.room_id = std::string(rid_sv);
+  const std::string_view name_sv = doc->string_at("name", rid_sv);
+  out.room_name = std::string(name_sv);
+
+  auto parse_proto = [](std::string_view p) {
+    if (p == "IRC" || p == "irc" || p == "IRCv3")
+      return core::protocol_kind::irc;
+    if (p == "XMPP" || p == "xmpp")
+      return core::protocol_kind::xmpp;
+    if (p == "Agent" || p == "agent")
+      return core::protocol_kind::agent;
+    return core::protocol_kind::matrix;
+  };
+
+  core::room_summary *rs = store.find_room(out.room_id);
+  if (!rs) {
+    core::room_summary fresh;
+    fresh.id = core::room_id{out.room_id};
+    fresh.name = out.room_name;
+    fresh.canonical_alias = std::string(doc->string_at("canonical_alias", ""));
+    fresh.protocol = parse_proto(doc->string_at("protocol", "Matrix"));
+    fresh.encryption = doc->bool_at("encrypted", false) ? core::encryption_state::verified
+                                                        : core::encryption_state::none;
+    fresh.join_rule = std::string(doc->string_at("join_rule", "invite"));
+    fresh.history_visibility = std::string(doc->string_at("history_visibility", "shared"));
+    fresh.guest_access = std::string(doc->string_at("guest_access", "forbidden"));
+    store.rooms.push_back(std::move(fresh));
+    rs = store.find_room(out.room_id);
+  }
+  if (rs) {
+    if (const auto *mems = doc->find("members"); mems && mems->is_object()) {
+      for (const auto &[uid, dname] : *mems->as_object()) {
+        if (dname.is_string() && !uid.empty())
+          rs->members.insert_or_assign(uid, std::string(dname.as_string()));
+      }
+      rs->member_count = static_cast<std::uint32_t>(rs->members.size());
+    }
+    if (const auto *pins = doc->find("pinned_events"); pins && pins->is_array()) {
+      for (const auto &p : *pins->as_array()) {
+        if (!p.is_string() || p.as_string().empty())
+          continue;
+        const core::event_id eid{std::string(p.as_string())};
+        if (std::ranges::find(rs->pinned_events, eid) == rs->pinned_events.end())
+          rs->pinned_events.push_back(eid);
+      }
+    }
+  }
+
+  std::set<std::string, std::less<>> seen_ids;
+  if (const auto *existing_tl = store.timeline_of(out.room_id)) {
+    for (const auto &ev : *existing_tl)
+      if (!ev.id.empty())
+        seen_ids.insert(ev.id.value);
+  }
+
+  if (const auto *evs = doc->find("events"); evs && evs->is_array()) {
+    for (const auto &e : *evs->as_array()) {
+      if (!e.is_object())
+        continue;
+      const std::string eid = std::string(e.string_at("event_id", ""));
+      if (!eid.empty() && seen_ids.contains(eid)) {
+        ++out.events_skipped;
+        continue;
+      }
+      core::timeline_event ev;
+      ev.id = core::event_id{eid};
+      ev.room = core::room_id{out.room_id};
+      ev.sender = core::user_id{std::string(e.string_at("sender", ""))};
+      const std::string_view sname = e.string_at("sender_name", "");
+      ev.sender_display_name = sname.empty() ? ev.sender.value : std::string(sname);
+      ev.origin_server_ts = e.int_at("ts", 0);
+      ev.encrypted = e.bool_at("encrypted", false);
+      ev.body = std::string(e.string_at("body", ""));
+      if (!eid.empty())
+        seen_ids.insert(eid);
+      store.append_event(std::move(ev));
+      ++out.events_restored;
+    }
+  }
+  out.ok = true;
+  return out;
+}
+
 [[nodiscard]] inline std::string export_room_text(const core::room_summary &room,
                                                   std::span<const core::timeline_event> events) {
   std::string out = "# " + theme::sanitize_bidi_overrides(room.name) + " (" + room.id.value + ")\n";

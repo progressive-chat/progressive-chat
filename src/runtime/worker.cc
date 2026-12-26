@@ -3967,6 +3967,7 @@ struct runtime_state {
 
   relay_registry relays{};
   std::uint64_t relay_seq = 1;
+  std::set<std::string, std::less<>> relayed_event_ids{};
 
   // Milestone 101: Live cross-protocol relay dispatch with anti-loop accounting.
   std::size_t dispatch_relay_for_event(std::string_view src_room, std::string_view sender,
@@ -4009,6 +4010,39 @@ struct runtime_state {
       ++dispatched;
     }
     return dispatched;
+  }
+
+  // Milestone 103: Automatic live relay sweep for newly ingested Matrix/IRC/XMPP events.
+  std::size_t auto_relay_new_events(core::chat_store &chat, live_worker &worker) {
+    if (relays.size() == 0)
+      return 0;
+    std::set<std::string, std::less<>> src_rooms;
+    for (const auto &r : relays.rules())
+      if (r.enabled && !r.src_room.empty())
+        src_rooms.insert(r.src_room);
+    std::size_t total = 0;
+    for (const auto &src : src_rooms) {
+      const auto *tl = chat.timeline_of(src);
+      if (!tl)
+        continue;
+      // Copy snapshot of candidate events so appending to a target room never invalidates iterators.
+      std::vector<std::tuple<std::string, std::string, std::string>> pending;
+      for (const auto &ev : *tl) {
+        if (ev.outgoing || ev.id.empty())
+          continue;
+        if (ev.id.value.starts_with("$relay-") || ev.id.value.starts_with("$sys-") ||
+            ev.id.value.starts_with("$init-")) {
+          continue;
+        }
+        if (relayed_event_ids.contains(ev.id.value))
+          continue;
+        relayed_event_ids.insert(ev.id.value);
+        pending.emplace_back(src, ev.sender.value, ev.body);
+      }
+      for (const auto &[sroom, sender, body] : pending)
+        total += dispatch_relay_for_event(sroom, sender, body, chat, worker);
+    }
+    return total;
   }
 
   // Milestone 102: Real-Time Agent Tool Execution Telemetry & Cordis Block Counters.
@@ -4481,6 +4515,70 @@ struct runtime_state {
       return simulate_tool_policy("read_file", from_human_room);
     }
     return {"slash_cmd", "read_only", "ALLOW", "Safe diagnostic or slash step", {}, from_human_room};
+  }
+
+  // Milestone 104: Unified Workspace Health Score (0-100, Grade A+..F) across 6 pillars.
+  struct workspace_health_report {
+    int score = 0;
+    std::string grade = "F";
+    std::size_t verify_passed = 0;
+    std::size_t verify_total = 0;
+    int e2ee_score = 0;
+    std::string e2ee_grade = "F";
+    std::size_t cordis_denied = 0;
+    std::size_t cordis_ask = 0;
+    std::size_t sync_consec_errors = 0;
+    std::size_t outbox_pending = 0;
+    std::size_t indexed_files = 0;
+  };
+
+  [[nodiscard]] workspace_health_report evaluate_workspace_health(const core::chat_store &chat,
+                                                                  const core::room_id &room) const {
+    workspace_health_report rep;
+    const auto vrep = run_full_self_verification(chat);
+    const auto e2ee = evaluate_e2ee_audit(chat, room);
+    const auto posture = evaluate_security_posture();
+
+    rep.verify_passed = vrep.passed;
+    rep.verify_total = vrep.total;
+    rep.e2ee_score = e2ee.score;
+    rep.e2ee_grade = e2ee.grade;
+    rep.cordis_denied = posture.denied;
+    rep.cordis_ask = posture.ask;
+    rep.sync_consec_errors = sync_stats.consecutive_errors;
+    rep.outbox_pending = outbox.size();
+    rep.indexed_files = code_index.files_scanned;
+
+    int pts = 0;
+    // 1. Self-verification (up to 30 pts)
+    pts += static_cast<int>((vrep.passed * 30u) / std::max<std::size_t>(1u, vrep.total));
+    // 2. E2EE audit (up to 25 pts)
+    pts += (std::clamp(e2ee.score, 0, 100) * 25) / 100;
+    // 3. Cordis posture (up to 15 pts)
+    pts += (posture.denied > 0u || posture.ask > 0u) ? 15 : 8;
+    // 4. Sync & Outbox health (up to 15 pts)
+    const int sync_pen = static_cast<int>(std::min<std::size_t>(10u, sync_stats.consecutive_errors * 5u));
+    const int outbox_pen = static_cast<int>(std::min<std::size_t>(5u, outbox.size()));
+    pts += std::max(0, 15 - sync_pen - outbox_pen);
+    // 5. Media privacy & read receipts (up to 10 pts)
+    pts += (strip_media_exif ? 5 : 0) + (read_receipt_mode != "public" ? 5 : 2);
+    // 6. Code intelligence (up to 5 pts)
+    pts += (code_index.files_scanned > 0u) ? 5 : 3;
+
+    rep.score = std::clamp(pts, 0, 100);
+    if (rep.score >= 95)
+      rep.grade = "A+";
+    else if (rep.score >= 85)
+      rep.grade = "A";
+    else if (rep.score >= 75)
+      rep.grade = "B";
+    else if (rep.score >= 60)
+      rep.grade = "C";
+    else if (rep.score >= 45)
+      rep.grade = "D";
+    else
+      rep.grade = "F";
+    return rep;
   }
 
   [[nodiscard]] std::string run_core_micro_benchmark() {
@@ -5296,6 +5394,22 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(tool_telemetry.total_calls())));
     root.insert_or_assign("tool_blocks_total",
                           core::json::value(static_cast<std::int64_t>(tool_telemetry.total_blocks())));
+    const auto wh = evaluate_workspace_health(chat, chat.active_room.value_or(core::room_id{}));
+    root.insert_or_assign("workspace_health_score",
+                          core::json::value(static_cast<std::int64_t>(wh.score)));
+    root.insert_or_assign("workspace_health_grade", core::json::value(wh.grade));
+    std::size_t inbox_unread = 0;
+    std::size_t inbox_mentions = 0;
+    for (const auto &r : chat.rooms) {
+      inbox_unread += r.unread_count;
+      inbox_mentions += r.highlight_count;
+    }
+    root.insert_or_assign("inbox_unread_total",
+                          core::json::value(static_cast<std::int64_t>(inbox_unread)));
+    root.insert_or_assign("inbox_mentions_total",
+                          core::json::value(static_cast<std::int64_t>(inbox_mentions)));
+    root.insert_or_assign("auto_relayed_events",
+                          core::json::value(static_cast<std::int64_t>(relayed_event_ids.size())));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -5713,7 +5827,7 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /tool-stats [reset|json] | /playbook create|list|show|dry-run|run|delete | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /tool-stats [reset|json] | /playbook create|list|show|dry-run|run|delete | /apply-patch <path> <old>|<new> | /workspace-health | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -5724,7 +5838,7 @@ struct command_reply {
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|dispatch|stats|clear | /sync-stats [reset] | /room-backup <path.json> | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|dispatch|stats|clear | /sync-stats [reset] | /room-backup <path.json> | /room-restore <path.json> | /inbox [account|unread|mentions] | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -9427,6 +9541,83 @@ struct command_reply {
                       " event(s), " + std::to_string(json.size()) + " bytes) to " + args[0]};
   }
 
+  if (cmd == "room-restore") {
+    if (args.empty())
+      return {true, "Usage: /room-restore <workspace_rel_path.json>"};
+    const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[0]);
+    if (!resolved)
+      return {true, "Room restore path escapes workspace sandbox."};
+    std::ifstream ifs(*resolved, std::ios::binary);
+    if (!ifs)
+      return {true, "Room restore file not found: " + args[0]};
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const auto res = store::import_room_backup_json(chat, oss.str());
+    if (!res.ok)
+      return {true, "Room restore failed: " + res.error};
+    return {true, "Restored room '" + res.room_name + "' (" + res.room_id + "): " +
+                      std::to_string(res.events_restored) + " event(s) imported, " +
+                      std::to_string(res.events_skipped) + " duplicate(s) skipped."};
+  }
+
+  if (cmd == "inbox") {
+    const std::string filter = args.empty() ? "unread" : args[0];
+    const bool mentions_only = (filter == "mentions");
+    const bool specific_account =
+        (filter != "unread" && filter != "mentions" && filter != "all" && filter != "*");
+    std::vector<const core::room_summary *> hits;
+    std::size_t total_unread = 0;
+    std::size_t total_mentions = 0;
+    for (const auto &r : chat.rooms) {
+      if (specific_account && r.account.value != filter)
+        continue;
+      if (mentions_only && r.highlight_count == 0)
+        continue;
+      if (!mentions_only && filter != "all" && filter != "*" &&
+          r.unread_count == 0 && r.highlight_count == 0) {
+        continue;
+      }
+      hits.push_back(&r);
+      total_unread += r.unread_count;
+      total_mentions += r.highlight_count;
+    }
+    if (hits.empty()) {
+      return {true, "Cross-Account Inbox: all caught up (0 unread across " +
+                        std::to_string(chat.rooms.size()) + " room(s))."};
+    }
+    std::ranges::sort(hits, [](const core::room_summary *a, const core::room_summary *b) {
+      if (a->highlight_count != b->highlight_count)
+        return a->highlight_count > b->highlight_count;
+      if (a->unread_count != b->unread_count)
+        return a->unread_count > b->unread_count;
+      return a->last_activity_ts > b->last_activity_ts;
+    });
+    std::string out = "Cross-Account Inbox (" + std::to_string(hits.size()) +
+                      " room(s), unread=" + std::to_string(total_unread) +
+                      ", mentions=" + std::to_string(total_mentions) + "):";
+    const std::size_t cap = std::min<std::size_t>(hits.size(), 12u);
+    for (std::size_t i = 0; i < cap; ++i) {
+      const auto *r = hits[i];
+      const std::string acct = r->account.value.empty() ? "default" : r->account.value;
+      out += " | [" + std::string(core::protocol_badge(r->protocol)) + ":" + acct + "] " +
+             r->name + " (u=" + std::to_string(r->unread_count) +
+             ", m=" + std::to_string(r->highlight_count) + ")";
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "workspace-health") {
+    const auto h = rt.evaluate_workspace_health(chat, room);
+    return {true, "Workspace Health: Grade " + h.grade + " (" + std::to_string(h.score) +
+                      "/100) | verify=" + std::to_string(h.verify_passed) + "/" +
+                      std::to_string(h.verify_total) + ", e2ee=" + h.e2ee_grade + "(" +
+                      std::to_string(h.e2ee_score) + "), cordis=D:" +
+                      std::to_string(h.cordis_denied) + "/A:" + std::to_string(h.cordis_ask) +
+                      ", sync_consec_err=" + std::to_string(h.sync_consec_errors) +
+                      ", outbox=" + std::to_string(h.outbox_pending) +
+                      ", indexed_files=" + std::to_string(h.indexed_files)};
+  }
+
   if (cmd == "tool-stats") {
     if (!args.empty() && args[0] == "reset") {
       rt.tool_telemetry.clear();
@@ -9773,6 +9964,79 @@ struct command_reply {
     if (!res.ok)
       return {true, "Dry-run patch preview failed: " + res.error};
     return {true, res.output + "\n" + res.diff_text};
+  }
+
+  if (cmd == "apply-patch") {
+    if (args.size() < 2)
+      return {true, "Usage: /apply-patch <workspace_rel_path> <old_text>|<new_text>"};
+    const std::string &rel = args[0];
+    const std::size_t p1 = parsed->args.find(rel);
+    const std::size_t sp =
+        p1 == std::string::npos ? std::string::npos : parsed->args.find(' ', p1 + rel.size());
+    const std::string rest = sp == std::string::npos ? std::string{} : parsed->args.substr(sp + 1);
+    const std::size_t bar = rest.find('|');
+    if (bar == std::string::npos || bar == 0)
+      return {true, "Usage: /apply-patch <workspace_rel_path> <old_text>|<new_text>"};
+    const std::string old_txt = rest.substr(0, bar);
+    const std::string new_txt = rest.substr(bar + 1);
+
+    const auto t_start = std::chrono::steady_clock::now();
+    auto elapsed_us = [&] {
+      return std::chrono::duration_cast<std::chrono::microseconds>(
+                 std::chrono::steady_clock::now() - t_start)
+          .count();
+    };
+
+    const auto pre_h = rt.tool_hooks.evaluate(agent::hook_event::pre_tool_use, "edit_file");
+    if (pre_h.blocked) {
+      rt.tool_telemetry.record("edit_file", false, true, elapsed_us());
+      return {true, "Patch apply blocked by Cordis hook: " + pre_h.block_reason};
+    }
+
+    agent::tool_request tr;
+    tr.call_id = "patch-" + std::to_string(rt.current_round++);
+    tr.tool_name = "edit_file";
+    tr.risk = agent::tool_risk::workspace_write;
+    core::json::object a;
+    a.insert_or_assign("path", core::json::value(rel));
+    a.insert_or_assign("old_text", core::json::value(old_txt));
+    a.insert_or_assign("new_text", core::json::value(new_txt));
+    tr.arguments_json = core::json::dump_canonical(core::json::value(std::move(a)));
+
+    const auto pv = agent::evaluate_permission(rt.agent_cfg, tr);
+    if (pv == agent::permission_verdict::deny) {
+      rt.tool_telemetry.record("edit_file", false, true, elapsed_us());
+      return {true, "Patch apply denied by Cordis policy/mode (" +
+                        std::string(agent::agent_mode_name(rt.agent_cfg.mode)) + ")."};
+    }
+    if (pv == agent::permission_verdict::require_user_confirmation) {
+      rt.tool_telemetry.record("edit_file", false, true, elapsed_us());
+      rt.pending_approval = {true, room, tr, tr.arguments_json};
+      return {true, "Patch apply requires confirmation (run /approve | /deny)."};
+    }
+
+    const auto prev = rt.executor.preview_apply_patch(rel, old_txt, new_txt);
+    if (!prev.ok) {
+      rt.tool_telemetry.record("edit_file", false, false, elapsed_us());
+      return {true, "Patch pre-check failed: " + prev.error};
+    }
+
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const auto snap =
+        rt.snapshots.create_snapshot(rt.executor.workspace(), "pre-patch:" + rel, now_ms);
+    const std::string snap_id = snap ? snap->id : std::string("none");
+
+    const auto res = rt.executor.execute(rt.agent_cfg, tr);
+    rt.tool_telemetry.record("edit_file", res.ok, false, elapsed_us());
+    if (!res.ok)
+      return {true, "Patch apply failed: " + res.error};
+    (void)rt.tool_hooks.evaluate(agent::hook_event::post_tool_use, "edit_file");
+    (void)rt.agent_log.append(rt.current_round, 0, now_ms, agent::cordis::log_entry_kind::tool_result,
+                              "patch:apply", rel + " (pre-snapshot=" + snap_id + ")");
+    return {true, "Applied atomic patch to " + rel + " (pre-snapshot " + snap_id +
+                      " for /rewind): " + res.output};
   }
 
   if (cmd == "diff") {
