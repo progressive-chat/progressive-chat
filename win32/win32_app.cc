@@ -163,7 +163,7 @@ void refresh_ui(HWND hwnd) {
   ::SetWindowTextW(g_radio_lbl, utf8_to_wide(radio_line.c_str()).c_str());
   ::SetWindowTextW(g_radio_play, pchat_ios_radio_is_playing() ? L"Stop" : L"Play");
 
-  const std::wstring tl = normalize_crlf(utf8_to_wide(pchat_ios_active_timeline_text()));
+  const std::wstring tl = normalize_crlf(utf8_to_wide(pchat_ios_rich_timeline_text()));
   ::SetWindowTextW(g_timeline, tl.c_str());
 
   ::SendMessageW(g_rooms, LB_RESETCONTENT, 0, 0);
@@ -230,6 +230,7 @@ constexpr int kInspHitlDeny = 2112;
 constexpr int kInspSnapshot = 2113;
 constexpr int kInspRefresh = 2114;
 constexpr int kInspClose = 2115;
+constexpr int kInspQuickSwitch = 2116;
 
 void refresh_inspector_body() {
   if (!g_inspector_edit)
@@ -242,12 +243,12 @@ void refresh_inspector_body() {
 LRESULT CALLBACK inspector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
-      static constexpr const wchar_t *kTabTitles[5] = {
-          L"Inbox", L"E2EE/MLS", L"Agent/HITL", L"Bridge/WAL", L"Radio/Web"};
-      for (int i = 0; i < 5; ++i) {
+      static constexpr const wchar_t *kTabTitles[6] = {
+          L"Inbox", L"E2EE/MLS", L"Agent/HITL", L"Bridge/WAL", L"Radio/Web", L"VT100"};
+      for (int i = 0; i < 6; ++i) {
         HWND tb = ::CreateWindowExW(
             0, L"BUTTON", kTabTitles[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            10 + i * 144, 10, 138, 28, hwnd,
+            10 + i * 120, 10, 114, 28, hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(kInspTabBase + i)), nullptr, nullptr);
         if (g_ui_font)
           ::SendMessageW(tb, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
@@ -266,7 +267,7 @@ LRESULT CALLBACK inspector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       };
       static constexpr btn_spec kBtns[6] = {
           {kInspHitlApprove, L"Approve HITL"}, {kInspHitlAlways, L"Always"},
-          {kInspHitlDeny, L"Deny HITL"},       {kInspSnapshot, L"Snapshot"},
+          {kInspHitlDeny, L"Deny HITL"},       {kInspQuickSwitch, L"Quick (Ctrl+K)"},
           {kInspRefresh, L"Refresh"},          {kInspClose, L"Close"}};
       for (int i = 0; i < 6; ++i) {
         HWND b = ::CreateWindowExW(
@@ -289,14 +290,14 @@ LRESULT CALLBACK inspector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                      TRUE);
       const int by = (h > 44 ? h - 38 : 50);
       static constexpr int kBtnIds[6] = {kInspHitlApprove, kInspHitlAlways, kInspHitlDeny,
-                                         kInspSnapshot,    kInspRefresh,    kInspClose};
+                                         kInspQuickSwitch, kInspRefresh,    kInspClose};
       for (int i = 0; i < 6; ++i)
         ::MoveWindow(::GetDlgItem(hwnd, kBtnIds[i]), 10 + i * 120, by, 114, 28, TRUE);
       return 0;
     }
     case WM_COMMAND: {
       const int id = LOWORD(wp);
-      if (id >= kInspTabBase && id < kInspTabBase + 5) {
+      if (id >= kInspTabBase && id < kInspTabBase + 6) {
         g_inspector_tab = id - kInspTabBase;
         refresh_inspector_body();
       } else if (id == kInspHitlApprove) {
@@ -308,6 +309,10 @@ LRESULT CALLBACK inspector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == kInspHitlDeny) {
         (void)pchat_ios_hitl_decide(0);
         refresh_inspector_body();
+      } else if (id == kInspQuickSwitch) {
+        const char *qs = pchat_ios_quick_switch_json("");
+        const std::wstring wqs = normalize_crlf(utf8_to_wide(qs ? qs : "{}"));
+        ::SetWindowTextW(g_inspector_edit, wqs.c_str());
       } else if (id == kInspSnapshot) {
         (void)pchat_ios_create_snapshot("win32-inspector");
         refresh_inspector_body();
@@ -345,7 +350,7 @@ void show_workspace_inspector(HWND owner) {
   if (!g_inspector_wnd) {
     g_inspector_wnd = ::CreateWindowExW(
         0, L"ProgressiveChatInspectorWin32",
-        L"Workspace Inspector (M115-M116 | 5 Tabs + HITL + WAL)",
+        L"Workspace Inspector (M115-M130 | 6 Tabs + VT100 + HITL + WAL)",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 760, 520, owner, nullptr,
         ::GetModuleHandleW(nullptr), nullptr);
   }

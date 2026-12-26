@@ -145,6 +145,10 @@ struct ios_engine {
   std::string dag_json_cache;
   std::string shadow_review_json_cache;
   std::string eco_broker_json_cache;
+  std::string structured_timeline_json_cache;
+  std::string rich_timeline_cache;
+  std::string vt100_screen_cache;
+  std::string push_outbox_json_cache;
 
   void init() {
     if (initialized)
@@ -2049,10 +2053,11 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
   std::string out;
   switch (tab_index) {
     case 0: {  // Inbox
-      out += "=== INBOX & MESSAGES (M115) ===\n";
+      out += "=== INBOX & MESSAGES (M115-M130) ===\n";
       out += std::string("Inbox: ") + pchat_ios_inbox_json() + "\n";
       out += std::string("Notifications: ") + pchat_ios_notifications_summary() + "\n";
       out += std::string("Outbox: ") + pchat_ios_outbox_summary() + "\n";
+      out += std::string("Push/Quiet-Hours & WAL Outbox (M130): ") + pchat_ios_push_outbox_json() + "\n";
       out += std::string("Invites: ") + pchat_ios_invites_json() + "\n";
       out += std::string("Direct Chats: ") + pchat_ios_dms_json() + "\n";
       out += std::string("Folders: ") + pchat_ios_folders_json() + "\n";
@@ -2099,8 +2104,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Doctor: ") + pchat_ios_doctor_json() + "\n";
       break;
     }
-    default: {  // 4: Radio / Browser / Local IPC
-      out += "=== RADIO, BROWSER & LOCAL IPC (M113-M115) ===\n";
+    case 4: {  // 4: Radio / Browser / Local IPC
+      out += "=== RADIO, BROWSER & LOCAL IPC (M113-M127) ===\n";
       out += std::string("Radio Station: ") + pchat_ios_radio_station_name() + "\n";
       out += std::string("Now Playing: ") + pchat_ios_radio_now_playing() + "\n";
       out += std::string("Local IPC (ABI v1): ") + pchat_ios_ipc_status_json() + "\n";
@@ -2110,6 +2115,12 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Agent-Browse: ") + pchat_ios_agent_browse_status_json() + "\n";
       out += std::string("Quick-Switcher (4 Indexes): ") + pchat_ios_quick_switch_json("") + "\n";
       out += std::string("WM Presets: ") + pchat_ios_wm_presets_json() + "\n";
+      break;
+    }
+    default: {  // 5: Live VT100 Terminal (M129)
+      out += "=== LIVE VT100 / PTY TERMINAL (M118-M129) ===\n";
+      out += std::string(pchat_ios_vt100_screen_text()) + "\n\n";
+      out += std::string("Terminal Mux JSON: ") + pchat_ios_term_mux_json() + "\n";
       break;
     }
   }
@@ -2172,6 +2183,141 @@ const char *pchat_ios_ecosystem_broker_json(void) {
   auto &e = eng();
   e.eco_broker_json_cache = e.rt.eco_broker.serialize_json();
   return e.eco_broker_json_cache.c_str();
+}
+
+const char *pchat_ios_structured_timeline_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  const std::string rid = e.store.active_room ? e.store.active_room->value : std::string{};
+  const auto *rs = rid.empty() ? nullptr : e.store.find_room(rid);
+  root.insert_or_assign("room_id", core::json::value(rid));
+  root.insert_or_assign("room_name", core::json::value(rs ? rs->name : std::string{}));
+  root.insert_or_assign(
+      "encrypted_room",
+      core::json::value(rs ? (rs->encryption != core::encryption_state::none) : false));
+  core::json::array evs;
+  if (const auto *tl = rid.empty() ? nullptr : e.store.timeline_of(rid)) {
+    for (const auto &m : *tl) {
+      if (e.rt.active_timeline_filter.active() && !e.rt.active_timeline_filter.matches(m))
+        continue;
+      core::json::object o;
+      o.insert_or_assign("id", core::json::value(m.id.value));
+      o.insert_or_assign("sender", core::json::value(m.sender_display_name));
+      o.insert_or_assign("body", core::json::value(m.body));
+      o.insert_or_assign("encrypted", core::json::value(m.encrypted));
+      o.insert_or_assign("outgoing", core::json::value(m.outgoing));
+      o.insert_or_assign("has_code", core::json::value(m.body.find("```") != std::string::npos));
+      if (m.reply_to)
+        o.insert_or_assign("reply_to", core::json::value(m.reply_to->value));
+      if (m.thread_root)
+        o.insert_or_assign("thread_root", core::json::value(m.thread_root->value));
+      core::json::array badges;
+      if (m.encrypted)
+        badges.emplace_back("E2EE");
+      if (m.thread_root)
+        badges.emplace_back("THREAD");
+      if (m.body.find("```") != std::string::npos)
+        badges.emplace_back("CODE");
+      if (m.agent_meta) {
+        badges.emplace_back("AGENT:" + m.agent_meta->harness_profile);
+        o.insert_or_assign("agent_harness", core::json::value(m.agent_meta->harness_profile));
+        o.insert_or_assign("agent_thinking", core::json::value(m.agent_meta->thinking_text));
+        o.insert_or_assign("thinking_expanded", core::json::value(m.agent_meta->thinking_expanded));
+      }
+      o.insert_or_assign("badges", core::json::value(std::move(badges)));
+      core::json::array rxs;
+      for (const auto &rx : m.reactions) {
+        core::json::object ro;
+        ro.insert_or_assign("key", core::json::value(rx.key));
+        ro.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(rx.senders.size())));
+        rxs.emplace_back(std::move(ro));
+      }
+      o.insert_or_assign("reactions", core::json::value(std::move(rxs)));
+      evs.emplace_back(std::move(o));
+    }
+  }
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(evs.size())));
+  root.insert_or_assign("events", core::json::value(std::move(evs)));
+  e.structured_timeline_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.structured_timeline_json_cache.c_str();
+}
+
+const char *pchat_ios_rich_timeline_text(void) {
+  auto &e = eng();
+  e.rich_timeline_cache.clear();
+  if (!e.store.active_room)
+    return "";
+  const auto *tl = e.store.timeline_of(e.store.active_room->value);
+  if (!tl)
+    return "";
+  for (const auto &m : *tl) {
+    if (e.rt.active_timeline_filter.active() && !e.rt.active_timeline_filter.matches(m))
+      continue;
+    e.rich_timeline_cache += (m.outgoing ? ">> " : "-- ") + m.sender_display_name;
+    if (m.encrypted)
+      e.rich_timeline_cache += " [E2EE]";
+    if (m.agent_meta)
+      e.rich_timeline_cache += " [AGENT:" + m.agent_meta->harness_profile + "]";
+    if (m.thread_root)
+      e.rich_timeline_cache += " [THREAD]";
+    if (m.body.find("```") != std::string::npos)
+      e.rich_timeline_cache += " [CODE]";
+    e.rich_timeline_cache += "\n";
+    if (m.agent_meta && !m.agent_meta->thinking_text.empty()) {
+      const std::string preview = m.agent_meta->thinking_text.size() > 96u
+                                      ? (m.agent_meta->thinking_text.substr(0, 93u) + "...")
+                                      : m.agent_meta->thinking_text;
+      e.rich_timeline_cache += "  [Thinking] " + preview + "\n";
+    }
+    e.rich_timeline_cache += "  " + m.body + "\n";
+    if (!m.reactions.empty()) {
+      e.rich_timeline_cache += "  Reactions:";
+      for (const auto &rx : m.reactions)
+        e.rich_timeline_cache += " [" + rx.key + " x" + std::to_string(rx.senders.size()) + "]";
+      e.rich_timeline_cache += "\n";
+    }
+    e.rich_timeline_cache += "\n";
+  }
+  return e.rich_timeline_cache.c_str();
+}
+
+const char *pchat_ios_vt100_screen_text(void) {
+  auto &e = eng();
+  if (!e.rt.term_mux.active_session())
+    (void)e.rt.term_mux.create_session("shell", agent::remote::term_backend::local, "local");
+  const auto *s = e.rt.term_mux.active_session();
+  if (!s) {
+    e.vt100_screen_cache = "No active VT100 session.";
+    return e.vt100_screen_cache.c_str();
+  }
+  e.vt100_screen_cache = "VT100 [" + s->name + " | " +
+                         std::string(agent::remote::pty_backend_kind()) + " | " +
+                         std::to_string(s->screen.cols()) + "x" +
+                         std::to_string(s->screen.rows()) + "]\n" +
+                         s->screen.render_plain_screen();
+  return e.vt100_screen_cache.c_str();
+}
+
+const char *pchat_ios_push_outbox_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("quiet_enabled", core::json::value(e.rt.push_engine.quiet_enabled()));
+  root.insert_or_assign("dnd", core::json::value(e.rt.push_engine.dnd()));
+  root.insert_or_assign(
+      "push_decrypted",
+      core::json::value(static_cast<std::int64_t>(e.rt.push_engine.decrypted_count())));
+  root.insert_or_assign(
+      "push_suppressed",
+      core::json::value(static_cast<std::int64_t>(e.rt.push_engine.suppressed_count())));
+  root.insert_or_assign("wal_outbox_open", core::json::value(e.rt.persistent_outbox.is_open()));
+  root.insert_or_assign(
+      "wal_outbox_pending",
+      core::json::value(static_cast<std::int64_t>(e.rt.persistent_outbox.pending_count())));
+  root.insert_or_assign(
+      "wal_outbox_acked",
+      core::json::value(static_cast<std::int64_t>(e.rt.persistent_outbox.acked_total())));
+  e.push_outbox_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.push_outbox_json_cache.c_str();
 }
 
 }  // extern "C"

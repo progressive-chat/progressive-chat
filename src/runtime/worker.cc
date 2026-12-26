@@ -4792,6 +4792,10 @@ struct runtime_state {
   // Milestone 126: Shadow Worktree Sandbox & Hunk-Level Patch Review Session.
   agent::workspace::shadow_review_session shadow_review{};
 
+  // Milestone 130: UnifiedPush/APNs Payload Decryptor + Quiet Hours & WAL-backed Persistent Outbox.
+  store::push::push_policy_engine push_engine{};
+  store::wal::wal_persistent_outbox persistent_outbox{};
+
   // Milestone 120: 12-Pillar Release Readiness Gate & Markdown Release Report Exporter.
   struct release_gate_pillar {
     std::string name;
@@ -6579,6 +6583,17 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(eco_broker.events_delivered())));
     root.insert_or_assign("eco_broker_handoffs",
                           core::json::value(static_cast<std::int64_t>(eco_broker.handoffs().size())));
+    root.insert_or_assign("push_decrypted",
+                          core::json::value(static_cast<std::int64_t>(push_engine.decrypted_count())));
+    root.insert_or_assign("push_suppressed",
+                          core::json::value(static_cast<std::int64_t>(push_engine.suppressed_count())));
+    root.insert_or_assign("quiet_hours_enabled", core::json::value(push_engine.quiet_enabled()));
+    root.insert_or_assign(
+        "wal_outbox_pending",
+        core::json::value(static_cast<std::int64_t>(persistent_outbox.pending_count())));
+    root.insert_or_assign(
+        "wal_outbox_acked",
+        core::json::value(static_cast<std::int64_t>(persistent_outbox.acked_total())));
     root.insert_or_assign("release_gate_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_passed)));
     root.insert_or_assign("release_gate_total", core::json::value(static_cast<std::int64_t>(12)));
@@ -7420,6 +7435,52 @@ struct command_reply {
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch())
                             .count();
+    if (sub == "wal-open") {
+      std::filesystem::path target_path;
+      if (args.size() >= 2) {
+        const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+        if (!resolved)
+          return {true, "WAL outbox path escapes workspace sandbox."};
+        target_path = *resolved;
+      } else {
+        target_path = std::filesystem::temp_directory_path() / "pchat_outbox.pwf1";
+      }
+      const std::string pass = args.size() >= 3 ? args[2] : std::string("pchat-outbox-wal");
+      const bool ok = rt.persistent_outbox.open(target_path, pass);
+      return {true, std::string("WAL Persistent Outbox (M130, PWF1) open ") +
+                        (ok ? "OK" : "FAILED") + ": pending=" +
+                        std::to_string(rt.persistent_outbox.pending_count())};
+    }
+    if (sub == "wal-enqueue" && args.size() >= 3) {
+      if (!rt.persistent_outbox.is_open()) {
+        (void)rt.persistent_outbox.open(
+            std::filesystem::temp_directory_path() / "pchat_outbox.pwf1", "pchat-outbox-wal");
+      }
+      std::string body;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          body.push_back(' ');
+        body += args[i];
+      }
+      const bool ok = rt.persistent_outbox.enqueue(args[1], room.value, body, now_ms);
+      return {true, ok ? ("WAL Outbox enqueued txn=" + args[1] + " (pending=" +
+                          std::to_string(rt.persistent_outbox.pending_count()) + ")")
+                       : ("WAL Outbox rejected duplicate/invalid txn=" + args[1])};
+    }
+    if (sub == "wal-ack" && args.size() >= 2) {
+      const bool ok = rt.persistent_outbox.mark_sent(args[1]);
+      return {true, ok ? ("WAL Outbox acked txn=" + args[1] + " (pending=" +
+                          std::to_string(rt.persistent_outbox.pending_count()) + ")")
+                       : ("WAL Outbox txn not pending: " + args[1])};
+    }
+    if (sub == "wal-compact") {
+      const bool ok = rt.persistent_outbox.compact();
+      return {true, std::string("WAL Outbox compact ") + (ok ? "OK" : "FAILED") +
+                        " (pending=" + std::to_string(rt.persistent_outbox.pending_count()) + ")"};
+    }
+    if (sub == "wal-status") {
+      return {true, "WAL Persistent Outbox (M130): " + rt.persistent_outbox.serialize_json()};
+    }
     if (sub == "flush") {
       const std::size_t n = rt.flush_due_outbox(chat, worker, now_ms, true);
       return {true, "Outbox flush dispatched " + std::to_string(n) + " item(s) (remaining=" +
@@ -15192,6 +15253,65 @@ struct command_reply {
       return {true, "Discarded Shadow Worktree Review session (workspace untouched)."};
     }
     return {true, "Shadow Worktree Review (M126): " + rt.shadow_review.serialize_json()};
+  }
+
+  if (cmd == "quiet-hours") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "on") {
+      std::uint8_t sh = 22;
+      std::uint8_t eh = 7;
+      if (args.size() >= 3) {
+        unsigned v1 = 22;
+        unsigned v2 = 7;
+        (void)std::from_chars(args[1].data(), args[1].data() + args[1].size(), v1);
+        (void)std::from_chars(args[2].data(), args[2].data() + args[2].size(), v2);
+        sh = static_cast<std::uint8_t>(v1 % 24u);
+        eh = static_cast<std::uint8_t>(v2 % 24u);
+      }
+      rt.push_engine.set_quiet_hours(true, sh, eh, true);
+      return {true, "Quiet hours enabled (" + std::to_string(sh) + ":00-" + std::to_string(eh) +
+                        ":00, mentions allowed)"};
+    }
+    if (sub == "off") {
+      rt.push_engine.set_quiet_hours(false, rt.push_engine.quiet_start_hour(),
+                                     rt.push_engine.quiet_end_hour(), true);
+      return {true, "Quiet hours disabled."};
+    }
+    if (sub == "dnd" && args.size() >= 2) {
+      const bool on = (args[1] == "on" || args[1] == "1" || args[1] == "true");
+      rt.push_engine.set_dnd(on);
+      return {true, std::string("Push DND: ") + (on ? "ON" : "OFF")};
+    }
+    return {true, "Quiet Hours & Push Policy (M130): " + rt.push_engine.serialize_json()};
+  }
+
+  if (cmd == "push-decrypt") {
+    rt.push_engine.ensure_keys();
+    if (args.empty() || args[0] == "test") {
+      const auto &k = rt.push_engine.keys();
+      const std::string sample =
+          R"({"event_id":"$push-m130-1","room_id":"!hq:progressive.chat","sender":"@alice:progressive.chat","preview":"Encrypted UnifiedPush/APNs payload","unread":3,"is_mention":true})";
+      const auto wire = store::push::encrypt_push_envelope(k.dh.public_key, k.auth_secret, sample);
+      if (!wire)
+        return {true, "Push encrypt self-test FAILED."};
+      const auto dec = rt.push_engine.decrypt_and_track(*wire);
+      if (!dec)
+        return {true, "Push decrypt self-test FAILED."};
+      const auto decision = rt.push_engine.evaluate(*dec, 14);
+      return {true, "Push Payload Decryptor (M130, PPW1 X25519+HMAC): VERIFIED | event=" +
+                        dec->event_id + " room=" + dec->room_id + " decision=" +
+                        std::string(store::push::push_decision_name(decision))};
+    }
+    const auto raw = crypto::base64_decode(args[0]);
+    if (!raw)
+      return {true, "Invalid base64 push payload."};
+    const auto dec = rt.push_engine.decrypt_and_track(*raw);
+    if (!dec)
+      return {true, "Push envelope authentication/decryption FAILED (tampered or wrong key)."};
+    const auto decision = rt.push_engine.evaluate(*dec, 14);
+    return {true, "Decrypted push [" + dec->event_id + "] from " + dec->sender + ": " +
+                      dec->preview + " (" +
+                      std::string(store::push::push_decision_name(decision)) + ")"};
   }
 
   if (cmd == "release-gate") {

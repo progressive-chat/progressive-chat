@@ -9,6 +9,7 @@ import pchat.core.types;
 import pchat.core.json;
 import pchat.core.model;
 import pchat.crypto.primitives;
+import pchat.crypto.curve25519;
 import pchat.theme.palette;
 
 export namespace pchat::store {
@@ -1390,6 +1391,10 @@ class timeline_wal {
     return added;
   }
 
+  [[nodiscard]] const std::vector<wal_record> &live_records() const noexcept {
+    return live_records_;
+  }
+
   [[nodiscard]] wal_stats stats() const {
     wal_stats st;
     st.open = open_;
@@ -1617,4 +1622,393 @@ class timeline_wal {
   bool verified_ok_ = true;
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 130 (Part A): WAL-Backed Persistent Offline Outbox over `PWF1`
+//                         (Crash-safe binary queue with `txn_id` deduplication,
+//                          durable ACK tombstones, and restart recovery)
+// ---------------------------------------------------------------------------
+
+struct persistent_outbox_item {
+  std::string txn_id;
+  std::string room_id;
+  std::string body;
+  core::moment queued_ts = 0;
+};
+
+class wal_persistent_outbox {
+ public:
+  bool open(const std::filesystem::path &wal_path, std::string_view passphrase) {
+    if (!wal_.open(wal_path, passphrase))
+      return false;
+    rebuild_pending();
+    return true;
+  }
+
+  bool enqueue(std::string_view txn_id, std::string_view room_id, std::string_view body,
+               core::moment now_ms = 0) {
+    if (!wal_.stats().open || txn_id.empty() || room_id.empty())
+      return false;
+    if (seen_txns_.contains(txn_id))
+      return false;  // Deduplicate by txn_id
+    core::timeline_event ev;
+    ev.id = core::event_id{std::string(txn_id)};
+    ev.room = core::room_id{std::string(room_id)};
+    ev.sender = core::user_id{"outbox"};
+    ev.body = std::string(body);
+    ev.origin_server_ts = now_ms;
+    if (!wal_.append_event(ev))
+      return false;
+    seen_txns_.insert(std::string(txn_id));
+    pending_.push_back({std::string(txn_id), std::string(room_id), std::string(body), now_ms});
+    ++enqueued_total_;
+    return true;
+  }
+
+  bool mark_sent(std::string_view txn_id) {
+    if (!wal_.stats().open || txn_id.empty())
+      return false;
+    std::string target_room;
+    bool found = false;
+    for (const auto &it : pending_) {
+      if (it.txn_id == txn_id) {
+        target_room = it.room_id;
+        found = true;
+        break;
+      }
+    }
+    if (!found)
+      return false;
+    if (!wal_.append_tombstone(target_room, txn_id))
+      return false;
+    std::erase_if(pending_, [&](const persistent_outbox_item &it) { return it.txn_id == txn_id; });
+    ++acked_total_;
+    return true;
+  }
+
+  bool compact() {
+    if (!wal_.compact())
+      return false;
+    rebuild_pending();
+    return true;
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return wal_.stats().open; }
+  [[nodiscard]] const std::vector<persistent_outbox_item> &pending() const noexcept {
+    return pending_;
+  }
+  [[nodiscard]] std::size_t pending_count() const noexcept { return pending_.size(); }
+  [[nodiscard]] std::uint64_t enqueued_total() const noexcept { return enqueued_total_; }
+  [[nodiscard]] std::uint64_t acked_total() const noexcept { return acked_total_; }
+  [[nodiscard]] wal_stats underlying_wal_stats() const noexcept { return wal_.stats(); }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("open", core::json::value(is_open()));
+    root.insert_or_assign("pending",
+                          core::json::value(static_cast<std::int64_t>(pending_.size())));
+    root.insert_or_assign("enqueued_total",
+                          core::json::value(static_cast<std::int64_t>(enqueued_total_)));
+    root.insert_or_assign("acked_total",
+                          core::json::value(static_cast<std::int64_t>(acked_total_)));
+    root.insert_or_assign("wal_frames",
+                          core::json::value(static_cast<std::int64_t>(wal_.stats().total_frames)));
+    root.insert_or_assign("wal_verified", core::json::value(wal_.stats().verified_ok));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  void rebuild_pending() {
+    pending_.clear();
+    seen_txns_.clear();
+    for (const auto &r : wal_.live_records()) {
+      if (r.type != kRecordEvent || r.event_id.empty())
+        continue;
+      if (seen_txns_.insert(r.event_id).second)
+        pending_.push_back({r.event_id, r.room_id, r.body, r.ts});
+    }
+  }
+
+  timeline_wal wal_{};
+  std::vector<persistent_outbox_item> pending_;
+  std::set<std::string, std::less<>> seen_txns_;
+  std::uint64_t enqueued_total_ = 0;
+  std::uint64_t acked_total_ = 0;
+};
+
 }  // namespace pchat::store::wal
+
+// ---------------------------------------------------------------------------
+// Milestone 130 (Part B): Pure C++26 UnifiedPush / APNs / WebPush Payload
+//                         Decryptor (X25519 + HKDF-SHA256 + CTR + 16B HMAC) +
+//                         Quiet Hours / DND & Event Deduplication Policy Engine
+// ---------------------------------------------------------------------------
+
+export namespace pchat::store::push {
+
+struct push_receiver_keys {
+  crypto::x25519_keypair dh{};
+  std::array<std::uint8_t, 16> auth_secret{};
+
+  [[nodiscard]] static push_receiver_keys generate() {
+    push_receiver_keys k;
+    k.dh = crypto::generate_x25519_keypair();
+    crypto::random_bytes(k.auth_secret);
+    return k;
+  }
+};
+
+struct decrypted_push_notification {
+  std::string event_id;
+  std::string room_id;
+  std::string sender;
+  std::string preview;
+  std::uint32_t unread_count = 0;
+  bool is_mention = false;
+};
+
+enum class push_delivery_decision : std::uint8_t {
+  deliver = 0,
+  suppressed_dnd = 1,
+  suppressed_quiet_hours = 2,
+  suppressed_duplicate = 3,
+};
+
+[[nodiscard]] constexpr std::string_view push_decision_name(push_delivery_decision d) noexcept {
+  switch (d) {
+    case push_delivery_decision::deliver: return "DELIVER";
+    case push_delivery_decision::suppressed_dnd: return "SUPPRESSED_DND";
+    case push_delivery_decision::suppressed_quiet_hours: return "SUPPRESSED_QUIET_HOURS";
+    case push_delivery_decision::suppressed_duplicate: return "SUPPRESSED_DUPLICATE";
+  }
+  return "DELIVER";
+}
+
+namespace detail {
+
+inline void push_xor_ctr(std::span<const std::uint8_t> cek, std::span<const std::uint8_t> salt,
+                         std::span<std::uint8_t> buf) {
+  std::uint32_t ctr = 0;
+  for (std::size_t off = 0; off < buf.size(); off += 32u, ++ctr) {
+    crypto::sha256_hasher h;
+    h.update(cek);
+    h.update(salt);
+    std::array<std::uint8_t, 4> cb = {
+        static_cast<std::uint8_t>((ctr >> 24) & 0xFFu),
+        static_cast<std::uint8_t>((ctr >> 16) & 0xFFu),
+        static_cast<std::uint8_t>((ctr >> 8) & 0xFFu),
+        static_cast<std::uint8_t>(ctr & 0xFFu)};
+    h.update(cb);
+    const auto ks = h.finish();
+    const std::size_t n = std::min<std::size_t>(32u, buf.size() - off);
+    for (std::size_t i = 0; i < n; ++i)
+      buf[off + i] ^= ks[i];
+  }
+}
+
+[[nodiscard]] inline crypto::byte_vec derive_push_keys(
+    const crypto::key32 &ecdh, std::span<const std::uint8_t, 16> auth_secret,
+    const crypto::key32 &eph_pub, const crypto::key32 &recv_pub,
+    std::span<const std::uint8_t, 16> salt) {
+  crypto::byte_vec ikm;
+  ikm.reserve(32u + 16u + 32u + 32u);
+  ikm.insert(ikm.end(), ecdh.begin(), ecdh.end());
+  ikm.insert(ikm.end(), auth_secret.begin(), auth_secret.end());
+  ikm.insert(ikm.end(), eph_pub.begin(), eph_pub.end());
+  ikm.insert(ikm.end(), recv_pub.begin(), recv_pub.end());
+  static constexpr std::array<std::uint8_t, 15> kInfo = {'P', 'C', 'H', 'A', 'T', '_', 'P', 'U',
+                                                         'S', 'H', '_', '8', '2', '9', '1'};
+  return crypto::hkdf_sha256(salt, ikm, kInfo, 64);
+}
+
+}  // namespace detail
+
+// Encrypt UnifiedPush / APNs NSE JSON notification into binary envelope:
+// [4B "PPW1"][16B salt][32B eph_x25519_pub][ciphertext][16B HMAC-SHA256 tag]
+[[nodiscard]] inline std::optional<crypto::byte_vec> encrypt_push_envelope(
+    const crypto::key32 &receiver_pub, std::span<const std::uint8_t, 16> auth_secret,
+    std::string_view plaintext_json) {
+  const auto eph = crypto::generate_x25519_keypair();
+  const auto shared = crypto::x25519_ecdh(eph.secret, receiver_pub);
+  if (!shared)
+    return std::nullopt;
+
+  std::array<std::uint8_t, 16> salt{};
+  crypto::random_bytes(salt);
+  const auto km = detail::derive_push_keys(*shared, auth_secret, eph.public_key, receiver_pub, salt);
+  const auto cek = std::span<const std::uint8_t>(km).subspan(0, 32);
+  const auto mac_key = std::span<const std::uint8_t>(km).subspan(32, 32);
+
+  crypto::byte_vec wire;
+  wire.reserve(4u + 16u + 32u + plaintext_json.size() + 16u);
+  wire.insert(wire.end(), {'P', 'P', 'W', '1'});
+  wire.insert(wire.end(), salt.begin(), salt.end());
+  wire.insert(wire.end(), eph.public_key.begin(), eph.public_key.end());
+  const std::size_t ct_off = wire.size();
+  wire.insert(wire.end(), reinterpret_cast<const std::uint8_t *>(plaintext_json.data()),
+              reinterpret_cast<const std::uint8_t *>(plaintext_json.data() + plaintext_json.size()));
+  detail::push_xor_ctr(cek, salt,
+                       std::span<std::uint8_t>(wire.data() + ct_off, plaintext_json.size()));
+  const auto full_mac = crypto::hmac_sha256(mac_key, wire);
+  wire.insert(wire.end(), full_mac.begin(), full_mac.begin() + 16);
+  return wire;
+}
+
+[[nodiscard]] inline std::optional<decrypted_push_notification> decrypt_push_envelope(
+    const push_receiver_keys &receiver, std::span<const std::uint8_t> wire) {
+  constexpr std::size_t kHdr = 4u + 16u + 32u;
+  constexpr std::size_t kTag = 16u;
+  if (wire.size() < kHdr + kTag)
+    return std::nullopt;
+  if (wire[0] != 'P' || wire[1] != 'P' || wire[2] != 'W' || wire[3] != '1')
+    return std::nullopt;
+
+  std::array<std::uint8_t, 16> salt{};
+  std::copy_n(wire.begin() + 4, 16, salt.begin());
+  crypto::key32 eph_pub{};
+  std::copy_n(wire.begin() + 20, 32, eph_pub.begin());
+
+  const auto shared = crypto::x25519_ecdh(receiver.dh.secret, eph_pub);
+  if (!shared)
+    return std::nullopt;
+
+  const auto km = detail::derive_push_keys(*shared, receiver.auth_secret, eph_pub,
+                                           receiver.dh.public_key, salt);
+  const auto cek = std::span<const std::uint8_t>(km).subspan(0, 32);
+  const auto mac_key = std::span<const std::uint8_t>(km).subspan(32, 32);
+
+  const std::size_t auth_len = wire.size() - kTag;
+  const auto expected_mac = crypto::hmac_sha256(mac_key, wire.subspan(0, auth_len));
+  if (!crypto::constant_time_equal(std::span<const std::uint8_t>(expected_mac).subspan(0, kTag),
+                                   wire.subspan(auth_len, kTag))) {
+    return std::nullopt;
+  }
+
+  crypto::byte_vec plain(wire.begin() + static_cast<std::ptrdiff_t>(kHdr),
+                         wire.begin() + static_cast<std::ptrdiff_t>(auth_len));
+  detail::push_xor_ctr(cek, salt, plain);
+  const std::string_view json_sv(reinterpret_cast<const char *>(plain.data()), plain.size());
+  const auto doc = core::json::parse(json_sv);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+
+  decrypted_push_notification out;
+  out.event_id = std::string(doc->string_at("event_id", ""));
+  out.room_id = std::string(doc->string_at("room_id", ""));
+  out.sender = std::string(doc->string_at("sender", ""));
+  out.preview = std::string(doc->string_at("preview", ""));
+  out.unread_count = static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("unread", 0)));
+  out.is_mention = doc->bool_at("is_mention", false);
+  return out;
+}
+
+class push_policy_engine {
+ public:
+  void ensure_keys() {
+    if (!keys_ready_) {
+      keys_ = push_receiver_keys::generate();
+      keys_ready_ = true;
+    }
+  }
+
+  void set_quiet_hours(bool enabled, std::uint8_t start_hour, std::uint8_t end_hour,
+                       bool allow_mentions = true) noexcept {
+    quiet_enabled_ = enabled;
+    quiet_start_hour_ = static_cast<std::uint8_t>(start_hour % 24u);
+    quiet_end_hour_ = static_cast<std::uint8_t>(end_hour % 24u);
+    allow_mentions_in_quiet_ = allow_mentions;
+  }
+
+  void set_dnd(bool on) noexcept { dnd_ = on; }
+
+  [[nodiscard]] bool is_quiet_hour(std::uint8_t hour_24) const noexcept {
+    if (!quiet_enabled_)
+      return false;
+    const std::uint8_t h = static_cast<std::uint8_t>(hour_24 % 24u);
+    if (quiet_start_hour_ == quiet_end_hour_)
+      return true;
+    if (quiet_start_hour_ < quiet_end_hour_)
+      return h >= quiet_start_hour_ && h < quiet_end_hour_;
+    // Overnight window (e.g., 22:00 .. 07:00)
+    return h >= quiet_start_hour_ || h < quiet_end_hour_;
+  }
+
+  push_delivery_decision evaluate(const decrypted_push_notification &n, std::uint8_t current_hour_24) {
+    if (!n.event_id.empty()) {
+      if (seen_events_.contains(n.event_id)) {
+        ++suppressed_count_;
+        return push_delivery_decision::suppressed_duplicate;
+      }
+      if (seen_order_.size() >= 256u) {
+        seen_events_.erase(seen_order_.front());
+        seen_order_.erase(seen_order_.begin());
+      }
+      seen_events_.insert(n.event_id);
+      seen_order_.push_back(n.event_id);
+    }
+    if (dnd_) {
+      ++suppressed_count_;
+      return push_delivery_decision::suppressed_dnd;
+    }
+    if (is_quiet_hour(current_hour_24) && !(allow_mentions_in_quiet_ && n.is_mention)) {
+      ++suppressed_count_;
+      return push_delivery_decision::suppressed_quiet_hours;
+    }
+    ++delivered_count_;
+    return push_delivery_decision::deliver;
+  }
+
+  [[nodiscard]] std::optional<decrypted_push_notification> decrypt_and_track(
+      std::span<const std::uint8_t> wire) {
+    ensure_keys();
+    auto res = decrypt_push_envelope(keys_, wire);
+    if (res)
+      ++decrypted_count_;
+    return res;
+  }
+
+  [[nodiscard]] const push_receiver_keys &keys() {
+    ensure_keys();
+    return keys_;
+  }
+
+  [[nodiscard]] bool quiet_enabled() const noexcept { return quiet_enabled_; }
+  [[nodiscard]] std::uint8_t quiet_start_hour() const noexcept { return quiet_start_hour_; }
+  [[nodiscard]] std::uint8_t quiet_end_hour() const noexcept { return quiet_end_hour_; }
+  [[nodiscard]] bool dnd() const noexcept { return dnd_; }
+  [[nodiscard]] std::uint64_t decrypted_count() const noexcept { return decrypted_count_; }
+  [[nodiscard]] std::uint64_t delivered_count() const noexcept { return delivered_count_; }
+  [[nodiscard]] std::uint64_t suppressed_count() const noexcept { return suppressed_count_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("quiet_enabled", core::json::value(quiet_enabled_));
+    root.insert_or_assign("quiet_start_hour",
+                          core::json::value(static_cast<std::int64_t>(quiet_start_hour_)));
+    root.insert_or_assign("quiet_end_hour",
+                          core::json::value(static_cast<std::int64_t>(quiet_end_hour_)));
+    root.insert_or_assign("dnd", core::json::value(dnd_));
+    root.insert_or_assign("decrypted", core::json::value(static_cast<std::int64_t>(decrypted_count_)));
+    root.insert_or_assign("delivered", core::json::value(static_cast<std::int64_t>(delivered_count_)));
+    root.insert_or_assign("suppressed",
+                          core::json::value(static_cast<std::int64_t>(suppressed_count_)));
+    root.insert_or_assign("dedup_cache",
+                          core::json::value(static_cast<std::int64_t>(seen_events_.size())));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  bool keys_ready_ = false;
+  push_receiver_keys keys_{};
+  bool quiet_enabled_ = false;
+  std::uint8_t quiet_start_hour_ = 22;
+  std::uint8_t quiet_end_hour_ = 7;
+  bool allow_mentions_in_quiet_ = true;
+  bool dnd_ = false;
+  std::uint64_t decrypted_count_ = 0;
+  std::uint64_t delivered_count_ = 0;
+  std::uint64_t suppressed_count_ = 0;
+  std::set<std::string, std::less<>> seen_events_;
+  std::vector<std::string> seen_order_;
+};
+
+}  // namespace pchat::store::push

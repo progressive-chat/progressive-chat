@@ -272,7 +272,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
   self.timelineView.backgroundColor = pchat_mac_color(pal.canvas);
   self.timelineView.textColor = pchat_mac_color(pal.text_primary);
-  self.timelineView.string = [NSString stringWithUTF8String:pchat_ios_active_timeline_text()];
+  self.timelineView.string = [NSString stringWithUTF8String:pchat_ios_rich_timeline_text()];
 
   NSString *station = [NSString stringWithUTF8String:pchat_ios_radio_station_name()];
   NSString *nowPlaying = [NSString stringWithUTF8String:pchat_ios_radio_now_playing()];
@@ -555,15 +555,15 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                              NSWindowStyleMaskResizable)
                     backing:NSBackingStoreBuffered
                       defer:NO];
-    self.inspectorPanel.title = @"Workspace Inspector (M115-M116 | 5 Tabs + HITL + WAL)";
+    self.inspectorPanel.title = @"Workspace Inspector (M115-M130 | 6 Tabs + VT100 + HITL + WAL)";
     self.inspectorPanel.releasedWhenClosed = NO;
 
     NSView *root = self.inspectorPanel.contentView;
     NSTabView *tabView = [[NSTabView alloc] initWithFrame:NSMakeRect(12, 52, 736, 456)];
     tabView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    self.inspectorTextViews = [NSMutableArray arrayWithCapacity:5];
+    self.inspectorTextViews = [NSMutableArray arrayWithCapacity:6];
     NSArray<NSString *> *titles =
-        @[@"Inbox", @"E2EE/MLS", @"Agent/HITL", @"Bridge/WAL", @"Radio/Web"];
+        @[@"Inbox", @"E2EE/MLS", @"Agent/HITL", @"Bridge/WAL", @"Radio/Web", @"VT100"];
     for (NSUInteger i = 0; i < titles.count; ++i) {
       NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:@(i)];
       item.label = titles[i];
