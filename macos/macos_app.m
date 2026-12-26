@@ -47,6 +47,8 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 @property(nonatomic, strong) AVPlayer *radioPlayer;
 @property(nonatomic, strong) AVPlayerItemMetadataOutput *metadataOutput;
 @property(nonatomic, copy) NSString *loadedStreamUrl;
+@property(nonatomic, strong) NSPanel *inspectorPanel;
+@property(nonatomic, strong) NSMutableArray<NSTextView *> *inspectorTextViews;
 @end
 
 @implementation PChatMacAppDelegate
@@ -495,128 +497,107 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   [self refreshUI];
 }
 
+- (void)refreshInspectorTabs {
+  if (!self.inspectorTextViews)
+    return;
+  for (NSUInteger i = 0; i < self.inspectorTextViews.count; ++i) {
+    const char *txt = pchat_ios_inspector_tab_text((int)i);
+    self.inspectorTextViews[i].string = (txt && *txt) ? [NSString stringWithUTF8String:txt] : @"";
+  }
+}
+
+- (void)onInspectorHitlApprove:(id)sender {
+  (void)sender;
+  (void)pchat_ios_hitl_decide(1);
+  [self refreshInspectorTabs];
+  [self refreshUI];
+}
+
+- (void)onInspectorHitlAlways:(id)sender {
+  (void)sender;
+  (void)pchat_ios_hitl_decide(2);
+  [self refreshInspectorTabs];
+  [self refreshUI];
+}
+
+- (void)onInspectorHitlDeny:(id)sender {
+  (void)sender;
+  (void)pchat_ios_hitl_decide(0);
+  [self refreshInspectorTabs];
+  [self refreshUI];
+}
+
+- (void)onInspectorSnapshot:(id)sender {
+  (void)sender;
+  (void)pchat_ios_create_snapshot("macos-inspector");
+  [self refreshInspectorTabs];
+  [self refreshUI];
+}
+
+- (void)onInspectorRefresh:(id)sender {
+  (void)sender;
+  [self refreshInspectorTabs];
+}
+
+- (void)onInspectorClose:(id)sender {
+  (void)sender;
+  [self.inspectorPanel close];
+}
+
+// Milestone 115: Native macOS 5-Tab NSTabView Workspace Inspector Panel.
 - (void)onWorkspaceHub:(id)sender {
   (void)sender;
-  const char *notif = pchat_ios_notifications_summary();
-  const char *outbox = pchat_ios_outbox_summary();
-  const char *pres = pchat_ios_presence_summary();
-  const char *usage = pchat_ios_usage_summary();
-  const char *budget = pchat_ios_budget_status();
-  const char *presets = pchat_ios_presets_json();
-  const char *devices = pchat_ios_devices_json();
-  const char *roomInfo = pchat_ios_room_info_json();
-  const char *dms = pchat_ios_dms_json();
-  const char *templates = pchat_ios_templates_json();
-  const char *wsPlan = pchat_ios_workspace_plan_json();
-  const char *workflows = pchat_ios_workflows_json();
-  const char *wmPresets = pchat_ios_wm_presets_json();
-  const char *subagents = pchat_ios_subagents_json();
-  const char *skillsHooks = pchat_ios_skills_hooks_json();
-  const char *media = pchat_ios_media_summary();
-  const char *snapshots = pchat_ios_snapshots_json();
-  const char *cpSnip = pchat_ios_checkpoints_snippets_json();
-  const char *lspMcp = pchat_ios_lsp_mcp_summary();
-  const char *agentMode = pchat_ios_agent_mode();
-  const char *provHealth = pchat_ios_provider_health_json();
-  const char *privMedia = pchat_ios_privacy_media_json();
-  const char *secPosture = pchat_ios_security_posture_json();
-  const char *routingCost = pchat_ios_routing_cost_json();
-  const char *tasksJson = pchat_ios_tasks_json();
-  const char *idxRet = pchat_ios_index_retention_json();
-  const char *e2eeAudit = pchat_ios_e2ee_audit_json();
-  const char *compPol = pchat_ios_compact_policy_json();
-  const char *verifyAll = pchat_ios_verify_all_json();
-  const char *toolStats = pchat_ios_tool_stats_json();
-  const char *wsHealth = pchat_ios_workspace_health_json();
-  const char *agentProfs = pchat_ios_agent_profiles_json();
-  const char *bridgeHealth = pchat_ios_bridge_health_json();
-  const char *mlsStatus = pchat_ios_mls_status_json();
-  const char *folders = pchat_ios_folders_json();
-  const char *doctor = pchat_ios_doctor_json();
-  NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nSecurity Posture: %s\nRouting/Cost: %s\nTasks: %s\nCode Index/Hygiene: %s\nE2EE Audit: %s\nCompaction Policy: %s\nVerify-All (M100): %s\nTool Telemetry (M102): %s\nWorkspace Health (M104): %s\nAgent Profiles (M106): %s\nBridge Health (M108): %s\nMLS RFC 9420 (M109): %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
-                       notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
-                       usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
-                       dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
-                       workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
-                       subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
-                       media ? media : "", snapshots ? snapshots : "{}",
-                       cpSnip ? cpSnip : "{}", lspMcp ? lspMcp : "{}",
-                       agentMode ? agentMode : "build", provHealth ? provHealth : "{}",
-                       privMedia ? privMedia : "{}", secPosture ? secPosture : "{}",
-                       routingCost ? routingCost : "{}", tasksJson ? tasksJson : "{}",
-                       idxRet ? idxRet : "{}", e2eeAudit ? e2eeAudit : "{}",
-                       compPol ? compPol : "{}", verifyAll ? verifyAll : "{}",
-                       toolStats ? toolStats : "{}", wsHealth ? wsHealth : "{}",
-                       agentProfs ? agentProfs : "[]", bridgeHealth ? bridgeHealth : "{}",
-                       mlsStatus ? mlsStatus : "{}", presets ? presets : "{}",
-                       devices ? devices : "{}", folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 2180)
-    info = [[info substringToIndex:2177] stringByAppendingString:@"..."];
-  NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M110 Doctor, MLS, AI & Ecosystem)";
-  alert.informativeText = info;
-  [alert addButtonWithTitle:@"Close"];
-  [alert addButtonWithTitle:@"Quick Switch..."];
-  [alert addButtonWithTitle:@"Worktree Diff"];
-  [alert addButtonWithTitle:@"Edit History"];
-  [alert addButtonWithTitle:@"Snapshot Now"];
-  [alert addButtonWithTitle:@"Rewind Latest"];
-  [alert addButtonWithTitle:@"Toggle DND"];
-  [alert addButtonWithTitle:@"Flush Outbox"];
-  [alert addButtonWithTitle:@"All Folders"];
-  [alert addButtonWithTitle:@"Next Unread"];
-  [alert addButtonWithTitle:@"Cycle Read Mode"];
-  NSModalResponse resp = [alert runModal];
-  if (resp == NSAlertSecondButtonReturn) {
-    [self onQuickSwitch:nil];
-  } else if (resp == NSAlertThirdButtonReturn) {
-    const char *diff = pchat_ios_worktree_diff_text();
-    NSString *dstr = (diff && *diff) ? [NSString stringWithUTF8String:diff]
-                                     : @"No active worktree or agent diff recorded yet.";
-    if (dstr.length > 1200)
-      dstr = [[dstr substringToIndex:1197] stringByAppendingString:@"..."];
-    NSAlert *dAlert = [[NSAlert alloc] init];
-    dAlert.messageText = @"Worktree / Agent Diff";
-    dAlert.informativeText = dstr;
-    [dAlert addButtonWithTitle:@"OK"];
-    [dAlert runModal];
-  } else if (resp == NSAlertThirdButtonReturn + 1) {
-    const char *eh = pchat_ios_edit_history_json();
-    NSString *estr = (eh && *eh) ? [NSString stringWithUTF8String:eh] : @"{}";
-    if (estr.length > 1200)
-      estr = [[estr substringToIndex:1197] stringByAppendingString:@"..."];
-    NSAlert *eAlert = [[NSAlert alloc] init];
-    eAlert.messageText = @"Room Edit History (/edits)";
-    eAlert.informativeText = estr;
-    [eAlert addButtonWithTitle:@"OK"];
-    [eAlert runModal];
-  } else if (resp == NSAlertThirdButtonReturn + 2) {
-    const char *res = pchat_ios_create_snapshot("macos-hub");
-    NSAlert *sAlert = [[NSAlert alloc] init];
-    sAlert.messageText = @"Workspace Snapshot";
-    sAlert.informativeText = (res && *res) ? [NSString stringWithUTF8String:res] : @"Snapshot done.";
-    [sAlert addButtonWithTitle:@"OK"];
-    [sAlert runModal];
-  } else if (resp == NSAlertThirdButtonReturn + 3) {
-    const char *res = pchat_ios_rewind_snapshot(NULL);
-    NSAlert *rAlert = [[NSAlert alloc] init];
-    rAlert.messageText = @"Workspace Rewind";
-    rAlert.informativeText = (res && *res) ? [NSString stringWithUTF8String:res] : @"Rewind done.";
-    [rAlert addButtonWithTitle:@"OK"];
-    [rAlert runModal];
-  } else if (resp == NSAlertThirdButtonReturn + 4) {
-    pchat_ios_submit_input("/notify dnd");
-  } else if (resp == NSAlertThirdButtonReturn + 5) {
-    pchat_ios_submit_input("/outbox flush");
-  } else if (resp == NSAlertThirdButtonReturn + 6) {
-    pchat_ios_select_folder("all");
-  } else if (resp == NSAlertThirdButtonReturn + 7) {
-    (void)pchat_ios_jump_next_unread();
-  } else if (resp == NSAlertThirdButtonReturn + 8) {
-    (void)pchat_ios_cycle_read_mode();
+  if (!self.inspectorPanel) {
+    NSRect frame = NSMakeRect(180, 160, 760, 520);
+    self.inspectorPanel = [[NSPanel alloc]
+        initWithContentRect:frame
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                             NSWindowStyleMaskResizable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    self.inspectorPanel.title = @"Workspace Inspector (M115-M116 | 5 Tabs + HITL + WAL)";
+    self.inspectorPanel.releasedWhenClosed = NO;
+
+    NSView *root = self.inspectorPanel.contentView;
+    NSTabView *tabView = [[NSTabView alloc] initWithFrame:NSMakeRect(12, 52, 736, 456)];
+    tabView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.inspectorTextViews = [NSMutableArray arrayWithCapacity:5];
+    NSArray<NSString *> *titles =
+        @[@"Inbox", @"E2EE/MLS", @"Agent/HITL", @"Bridge/WAL", @"Radio/Web"];
+    for (NSUInteger i = 0; i < titles.count; ++i) {
+      NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:@(i)];
+      item.label = titles[i];
+      NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 710, 410)];
+      scroll.hasVerticalScroller = YES;
+      scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      NSTextView *tv = [[NSTextView alloc] initWithFrame:scroll.bounds];
+      tv.editable = NO;
+      tv.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+      tv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      scroll.documentView = tv;
+      item.view = scroll;
+      [tabView addTabViewItem:item];
+      [self.inspectorTextViews addObject:tv];
+    }
+    [root addSubview:tabView];
+
+    NSArray<NSString *> *btnTitles =
+        @[@"Approve HITL", @"Always", @"Deny HITL", @"Quick Switch", @"Snapshot", @"Refresh",
+          @"Close"];
+    SEL btnSels[7] = {@selector(onInspectorHitlApprove:), @selector(onInspectorHitlAlways:),
+                      @selector(onInspectorHitlDeny:),    @selector(onQuickSwitch:),
+                      @selector(onInspectorSnapshot:),    @selector(onInspectorRefresh:),
+                      @selector(onInspectorClose:)};
+    CGFloat bx = 12.0;
+    for (NSUInteger i = 0; i < 7; ++i) {
+      NSButton *btn = [NSButton buttonWithTitle:btnTitles[i] target:self action:btnSels[i]];
+      btn.frame = NSMakeRect(bx, 12.0, 98.0, 28.0);
+      [root addSubview:btn];
+      bx += 104.0;
+    }
   }
-  [self refreshUI];
+  [self refreshInspectorTabs];
+  [self.inspectorPanel makeKeyAndOrderFront:nil];
 }
 
 - (void)onSSHHelp:(id)sender {
