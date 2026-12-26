@@ -182,6 +182,14 @@ struct ios_engine {
   std::string release_gate_v7_json_cache;
   std::string dissector_media_json_cache;
   std::string import_playlist_json_cache;
+  std::string eq_preset_cache;
+  std::string adblock_summary_cache;
+  std::string keymap_label_cache;
+  std::string pq_selftest_cache;
+  std::string spectrum_json_cache;
+  bool adblock_enabled = true;
+  bool voice_recording = false;
+  std::uint64_t spectrum_tick = 0;
 
   void init() {
     if (initialized)
@@ -2843,6 +2851,123 @@ const char *pchat_ios_import_playlist_json(void) {
   root.insert_or_assign("formats", core::json::value(std::string("M3U,PLS,Slack,Discord,Telegram")));
   e.import_playlist_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.import_playlist_json_cache.c_str();
+}
+
+const char *pchat_ios_eq_cycle_preset(void) {
+  auto &e = eng();
+  static constexpr std::array<const char *, 5> kOrder = {
+      "flat", "voice_clarity", "bass_boost", "radio_warm", "podcast"};
+  const std::string cur = e.rt.audio_eq.preset();
+  std::size_t idx = 0;
+  for (std::size_t i = 0; i < kOrder.size(); ++i) {
+    if (cur == kOrder[i]) {
+      idx = (i + 1u) % kOrder.size();
+      break;
+    }
+  }
+  (void)e.rt.audio_eq.apply_preset(kOrder[idx]);
+  e.eq_preset_cache = e.rt.audio_eq.preset();
+  return e.eq_preset_cache.c_str();
+}
+
+const char *pchat_ios_eq_preset_name(void) {
+  auto &e = eng();
+  e.eq_preset_cache = e.rt.audio_eq.preset();
+  return e.eq_preset_cache.c_str();
+}
+
+int pchat_ios_adblock_toggle(void) {
+  auto &e = eng();
+  e.adblock_enabled = !e.adblock_enabled;
+  if (e.adblock_enabled && e.rt.adblock.rule_count() == 0u)
+    e.rt.adblock.load_default_privacy_list();
+  return e.adblock_enabled ? 1 : 0;
+}
+
+const char *pchat_ios_adblock_summary(void) {
+  auto &e = eng();
+  if (e.adblock_enabled && e.rt.adblock.rule_count() == 0u)
+    e.rt.adblock.load_default_privacy_list();
+  e.adblock_summary_cache = std::string(e.adblock_enabled ? "AdBlock ON (" : "AdBlock OFF (") +
+                            std::to_string(e.rt.adblock.requests_blocked()) + " blk, " +
+                            std::to_string(e.rt.adblock.rule_count()) + " rules)";
+  return e.adblock_summary_cache.c_str();
+}
+
+const char *pchat_ios_keymap_cycle(void) {
+  auto &e = eng();
+  using kp = wm::rich_canvas::keymap_profile;
+  const kp next = (e.rt.keymap.profile() == kp::voyage_default) ? kp::vim_modal
+                  : (e.rt.keymap.profile() == kp::vim_modal)    ? kp::emacs_chords
+                                                                : kp::voyage_default;
+  e.rt.keymap.load_profile(next);
+  e.keymap_label_cache = (next == kp::vim_modal)      ? "VIM"
+                         : (next == kp::emacs_chords) ? "EMACS"
+                                                      : "DEFAULT";
+  return e.keymap_label_cache.c_str();
+}
+
+const char *pchat_ios_keymap_label(void) {
+  auto &e = eng();
+  using kp = wm::rich_canvas::keymap_profile;
+  const kp cur = e.rt.keymap.profile();
+  e.keymap_label_cache = (cur == kp::vim_modal)      ? "VIM"
+                         : (cur == kp::emacs_chords) ? "EMACS"
+                                                     : "DEFAULT";
+  return e.keymap_label_cache.c_str();
+}
+
+int pchat_ios_voice_record_toggle(void) {
+  auto &e = eng();
+  e.voice_recording = !e.voice_recording;
+  const core::room_id rid =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  (void)runtime::handle_slash_command(e.voice_recording ? "/voice record" : "/voice stop", rid,
+                                      e.store, e.rt, e.worker, &e.wm);
+  return e.voice_recording ? 1 : 0;
+}
+
+const char *pchat_ios_pq_run_self_test(void) {
+  auto &e = eng();
+  const core::room_id rid =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const auto r1 =
+      runtime::handle_slash_command("/e2ee pq-test", rid, e.store, e.rt, e.worker, &e.wm);
+  const auto r2 = runtime::handle_slash_command("/e2ee pq-sign native-ui-v3", rid, e.store, e.rt,
+                                                e.worker, &e.wm);
+  const auto r3 = runtime::handle_slash_command("/e2ee pq-verify native-ui-v3", rid, e.store, e.rt,
+                                                e.worker, &e.wm);
+  const auto r4 = runtime::handle_slash_command("/e2ee pq-ratchet rekey native-ui", rid, e.store,
+                                                e.rt, e.worker, &e.wm);
+  (void)r2;
+  e.pq_selftest_cache = r1.message + "\n" + r3.message + "\n" + r4.message;
+  return e.pq_selftest_cache.c_str();
+}
+
+const char *pchat_ios_autocomplete_candidates_json(const char *prefix) {
+  auto &e = eng();
+  const std::string_view pfx = prefix ? std::string_view(prefix) : std::string_view{};
+  const core::room_id *active_rid = e.store.active_room ? &(*e.store.active_room) : nullptr;
+  const auto res = core::autocomplete::complete_composer_input(
+      pfx, e.store, active_rid, e.rt.custom_emoji_shortcodes, 6u);
+  e.autocomplete_json_cache = core::autocomplete::serialize_completion_json(res);
+  return e.autocomplete_json_cache.c_str();
+}
+
+const char *pchat_ios_spectrum_16_json(void) {
+  auto &e = eng();
+  const bool playing = (e.rt.radio.state() == applets::radio::playback_state::playing);
+  const auto bars = proto::matrix::rtc::synthesize_eq_preview_spectrum_16(
+      e.rt.audio_eq, ++e.spectrum_tick, playing);
+  core::json::array arr;
+  for (float b : bars)
+    arr.emplace_back(static_cast<double>(b));
+  core::json::object root;
+  root.insert_or_assign("playing", core::json::value(playing));
+  root.insert_or_assign("eq_preset", core::json::value(e.rt.audio_eq.preset()));
+  root.insert_or_assign("bars", core::json::value(std::move(arr)));
+  e.spectrum_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.spectrum_json_cache.c_str();
 }
 
 }  // extern "C"

@@ -187,6 +187,18 @@ const char *pchat_ios_release_gate_v7_json(void);
 const char *pchat_ios_dissector_media_json(void);
 const char *pchat_ios_import_playlist_json(void);
 
+// Live UI v3 interactive controls shared across iOS/iPadOS, macOS, and Win32 shells (M191-M194).
+const char *pchat_ios_eq_cycle_preset(void);
+const char *pchat_ios_eq_preset_name(void);
+int pchat_ios_adblock_toggle(void);
+const char *pchat_ios_adblock_summary(void);
+const char *pchat_ios_keymap_cycle(void);
+const char *pchat_ios_keymap_label(void);
+int pchat_ios_voice_record_toggle(void);
+const char *pchat_ios_pq_run_self_test(void);
+const char *pchat_ios_autocomplete_candidates_json(const char *prefix);
+const char *pchat_ios_spectrum_16_json(void);
+
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
 const char *pchat_ios_radio_now_playing(void);

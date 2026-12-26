@@ -477,3 +477,30 @@ inline constexpr emoji_entry kBuiltinEmojis[] = {
 }
 
 }  // namespace pchat::core::autocomplete
+
+export namespace pchat::core {
+
+// Standalone convenience wrapper over `complete_composer_input` for callers without a chat_store.
+[[nodiscard]] inline std::vector<autocomplete::completion_item> complete_input(
+    std::string_view input, const std::vector<std::string> &users = {},
+    const std::vector<std::string> &rooms = {}, std::size_t limit = 8u) {
+  chat_store tmp;
+  for (const auto &r : rooms) {
+    room_summary rs;
+    rs.id = room_id{r};
+    rs.name = r;
+    tmp.rooms.push_back(std::move(rs));
+  }
+  if (!users.empty()) {
+    room_summary rs;
+    rs.id = room_id{"!tmp:local"};
+    for (const auto &u : users)
+      rs.members.insert_or_assign(u, u);
+    tmp.rooms.push_back(std::move(rs));
+    const room_id rid{"!tmp:local"};
+    return autocomplete::complete_composer_input(input, tmp, &rid, {}, limit).items;
+  }
+  return autocomplete::complete_composer_input(input, tmp, nullptr, {}, limit).items;
+}
+
+}  // namespace pchat::core

@@ -24,38 +24,37 @@ import pchat.runtime.worker;
 
 using namespace pchat;
 
-int main() {
-  using namespace pchat::test;
+extern "C++" int main() {
 
   // 1. EasyList/uBlock Ad & Tracker Filter Engine + Exception Precedence + Cosmetic Rules.
   {
     applets::browser::adblock_filter_engine ab;
     ab.load_default_privacy_list();
-    CHECK(ab.rule_count() >= 7u);
-    CHECK(ab.cosmetic_count() >= 2u);
+    PCHAT_EXPECT(ab.rule_count() >= 7u);
+    PCHAT_EXPECT(ab.cosmetic_count() >= 2u);
 
     // Blocked domain anchor
     const auto d1 = ab.evaluate("https://ads.doubleclick.net/pixel.js", "news.example.com", "script");
-    CHECK(d1.blocked);
+    PCHAT_EXPECT(d1.blocked);
 
     // $third-party rule blocks cross-origin but allows first-party
     const auto d_3p =
         ab.evaluate("https://connect.facebook.net/sdk.js", "blog.example.org", "script");
-    CHECK(d_3p.blocked);
+    PCHAT_EXPECT(d_3p.blocked);
     const auto d_1p =
         ab.evaluate("https://connect.facebook.net/sdk.js", "facebook.net", "script");
-    CHECK(!d_1p.blocked);
+    PCHAT_EXPECT(!d_1p.blocked);
 
     // Exception rule (@@) takes precedence!
     const auto d_ex =
         ab.evaluate("https://safe-analytics.progressive.chat/ok.js", "progressive.chat", "script");
-    CHECK(!d_ex.blocked);
-    CHECK(d_ex.matched_exception);
+    PCHAT_EXPECT(!d_ex.blocked);
+    PCHAT_EXPECT(d_ex.matched_exception);
 
     // Clean URL passes
     const auto d_ok = ab.evaluate("https://spec.matrix.org/v1.16/", "spec.matrix.org", "document");
-    CHECK(!d_ok.blocked);
-    CHECK(ab.requests_blocked() == 2u);
+    PCHAT_EXPECT(!d_ok.blocked);
+    PCHAT_EXPECT(ab.requests_blocked() == 2u);
   }
 
   // 2. Structured HTML Table & Fenced Code Reader Extractor.
@@ -68,12 +67,12 @@ int main() {
         "<pre><code>int x = 42;</code></pre>"
         "</body></html>";
     const auto blk = applets::browser::extract_reader_tables_and_code(html);
-    CHECK(blk.markdown_tables.size() == 1u);
-    CHECK(blk.markdown_tables[0].find("| Proto | Specs |") != std::string::npos);
-    CHECK(blk.markdown_tables[0].find("| --- | --- |") != std::string::npos);
-    CHECK(blk.markdown_tables[0].find("| Matrix | 90 MSCs |") != std::string::npos);
-    CHECK(blk.fenced_code_blocks.size() == 1u);
-    CHECK(blk.fenced_code_blocks[0].find("int x = 42;") != std::string::npos);
+    PCHAT_EXPECT(blk.markdown_tables.size() == 1u);
+    PCHAT_EXPECT(blk.markdown_tables[0].find("| Proto | Specs |") != std::string::npos);
+    PCHAT_EXPECT(blk.markdown_tables[0].find("| --- | --- |") != std::string::npos);
+    PCHAT_EXPECT(blk.markdown_tables[0].find("| Matrix | 90 MSCs |") != std::string::npos);
+    PCHAT_EXPECT(blk.fenced_code_blocks.size() == 1u);
+    PCHAT_EXPECT(blk.fenced_code_blocks[0].find("int x = 42;") != std::string::npos);
   }
 
   // 3. 5-Band Parametric Biquad Audio Equalizer DSP frequency-domain verification!
@@ -94,60 +93,61 @@ int main() {
     const double db_in = proto::matrix::rtc::five_band_eq::compute_rms_dbfs(low_flat);
     eq.process_pcm16_inplace(low_flat);
     const double db_flat = proto::matrix::rtc::five_band_eq::compute_rms_dbfs(low_flat);
-    CHECK(std::fabs(db_flat - db_in) < 0.3);
+    PCHAT_EXPECT(std::fabs(db_flat - db_in) < 0.3);
 
     // Bass Boost (+8 dB at 60 Hz) genuinely boosts 60 Hz RMS by > +3 dB!
-    CHECK(eq.apply_preset("bass_boost"));
+    PCHAT_EXPECT(eq.apply_preset("bass_boost"));
     auto low_boosted = make_sine(60.0);
     eq.process_pcm16_inplace(low_boosted);
     const double db_boost = proto::matrix::rtc::five_band_eq::compute_rms_dbfs(low_boosted);
-    CHECK(db_boost > db_in + 3.0);
+    PCHAT_EXPECT(db_boost > db_in + 3.0);
 
     // Voice Clarity (-6 dB @ 60 Hz, +5 dB @ 3600 Hz) cuts 60 Hz AND boosts 3600 Hz!
-    CHECK(eq.apply_preset("voice_clarity"));
+    PCHAT_EXPECT(eq.apply_preset("voice_clarity"));
     auto low_cut = make_sine(60.0);
     eq.process_pcm16_inplace(low_cut);
     const double db_low_cut = proto::matrix::rtc::five_band_eq::compute_rms_dbfs(low_cut);
-    CHECK(db_low_cut < db_in - 2.0);
+    PCHAT_EXPECT(db_low_cut < db_in - 2.0);
 
     eq.reset_state();
     auto voice_sig = make_sine(3600.0);
     const double db_voice_in = proto::matrix::rtc::five_band_eq::compute_rms_dbfs(voice_sig);
     eq.process_pcm16_inplace(voice_sig);
     const double db_voice_out = proto::matrix::rtc::five_band_eq::compute_rms_dbfs(voice_sig);
-    CHECK(db_voice_out > db_voice_in + 3.0);
+    PCHAT_EXPECT(db_voice_out > db_voice_in + 3.0);
   }
 
   // 4. Slash commands `/adblock`, `/eq`, `/` autocomplete, `/doctor`, and C ABI.
   {
-    store::vault_store vs;
+    core::chat_store vs;
     wm::workspace_manager wmgr;
     runtime::runtime_state rt;
+    runtime::live_worker worker;
     const core::room_id rid{"!eco:ex"};
 
-    const auto ab_chk = runtime::execute_slash_command(
-        "/adblock check https://ads.doubleclick.net/a.js example.com script", rid, vs, wmgr, rt);
-    CHECK(ab_chk.handled);
-    CHECK(ab_chk.message.find("BLOCKED") != std::string::npos);
+    const auto ab_chk = runtime::handle_slash_command(
+        "/adblock check https://ads.doubleclick.net/a.js example.com script", rid, vs, rt, worker, &wmgr);
+    PCHAT_EXPECT(ab_chk.handled);
+    PCHAT_EXPECT(ab_chk.message.find("BLOCKED") != std::string::npos);
 
     const auto eq_set =
-        runtime::execute_slash_command("/eq preset voice_clarity", rid, vs, wmgr, rt);
-    CHECK(eq_set.handled);
-    CHECK(eq_set.message.find("voice_clarity") != std::string::npos);
+        runtime::handle_slash_command("/eq preset voice_clarity", rid, vs, rt, worker, &wmgr);
+    PCHAT_EXPECT(eq_set.handled);
+    PCHAT_EXPECT(eq_set.message.find("voice_clarity") != std::string::npos);
 
-    CHECK(!core::complete_input("/adbl", {}, {}, 10).empty());
-    CHECK(!core::complete_input("/eq", {}, {}, 10).empty());
+    PCHAT_EXPECT(!core::complete_input("/adbl", {}, {}, 10).empty());
+    PCHAT_EXPECT(!core::complete_input("/eq", {}, {}, 10).empty());
 
-    const std::string doc = rt.serialize_doctor_json(vs);
-    CHECK(doc.find("\"adblock_blocked\":1") != std::string::npos);
-    CHECK(doc.find("\"audio_eq_preset\":\"voice_clarity\"") != std::string::npos);
+    const std::string doc = rt.run_doctor_diagnostics(vs, &wmgr);
+    PCHAT_EXPECT(doc.find("\"adblock_blocked\":1") != std::string::npos);
+    PCHAT_EXPECT(doc.find("\"audio_eq_preset\":\"voice_clarity\"") != std::string::npos);
 
-    pchat_ios_init();
+    pchat_ios_engine_init();
     const std::string abi = pchat_ios_ecosystem_v2_json();
-    CHECK(abi.find("\"audio_eq_preset\":") != std::string::npos);
+    PCHAT_EXPECT(abi.find("\"audio_eq_preset\":") != std::string::npos);
     const std::string tab4 = pchat_ios_inspector_tab_text(4);
-    CHECK(tab4.find("AdBlock & 5-Band Biquad EQ (M177-M178)") != std::string::npos);
+    PCHAT_EXPECT(tab4.find("AdBlock & 5-Band Biquad EQ (M177-M178)") != std::string::npos);
   }
 
-  return 0;
+  return pchat::test::finish("m177_m178");
 }

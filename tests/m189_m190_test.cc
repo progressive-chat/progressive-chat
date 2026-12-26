@@ -16,8 +16,7 @@ import pchat.proto.matrix.rtc;
 
 using namespace pchat;
 
-int main() {
-  using namespace pchat::test;
+extern "C++" int main() {
 
   // 1. Genuine 64-point Cooley-Tukey Radix-2 FFT separates low vs high frequencies cleanly!
   {
@@ -35,15 +34,15 @@ int main() {
     const auto low_spec = proto::matrix::rtc::compute_audio_spectrum_16(make_64(3000.0));
     const float low_energy = low_spec[0] + low_spec[1] + low_spec[2];
     const float low_high_tail = low_spec[12] + low_spec[13] + low_spec[14];
-    CHECK(low_energy > 0.5f);
-    CHECK(low_energy > low_high_tail * 4.0f);
+    PCHAT_EXPECT(low_energy > 0.5f);
+    PCHAT_EXPECT(low_energy > low_high_tail * 4.0f);
 
     // 18000 Hz -> bin k = 64 * 18000 / 48000 = 24 -> visual bar ~11..12 (high band)
     const auto hi_spec = proto::matrix::rtc::compute_audio_spectrum_16(make_64(18000.0));
     const float hi_energy = hi_spec[10] + hi_spec[11] + hi_spec[12];
     const float hi_low_tail = hi_spec[0] + hi_spec[1] + hi_spec[2];
-    CHECK(hi_energy > 0.5f);
-    CHECK(hi_energy > hi_low_tail * 4.0f);
+    PCHAT_EXPECT(hi_energy > 0.5f);
+    PCHAT_EXPECT(hi_energy > hi_low_tail * 4.0f);
   }
 
   // 2. EQ Preview Spectrum responds to playback state and EQ presets!
@@ -53,15 +52,15 @@ int main() {
     float sum_stopped = 0.0f;
     for (float x : stopped)
       sum_stopped += x;
-    CHECK(sum_stopped == 0.0f);
+    PCHAT_EXPECT(sum_stopped == 0.0f);
 
     (void)eq.apply_preset("voice_clarity");
     const auto playing = proto::matrix::rtc::synthesize_eq_preview_spectrum_16(eq, 5u, true);
     float sum_playing = 0.0f;
     for (float x : playing)
       sum_playing += x;
-    CHECK(sum_playing > 1.0f);
+    PCHAT_EXPECT(sum_playing > 1.0f);
   }
 
-  return 0;
+  return pchat::test::finish("m189_m190");
 }

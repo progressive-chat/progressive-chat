@@ -184,6 +184,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 @property(strong, nonatomic) UILabel *titleLabel;
 @property(strong, nonatomic) UILabel *statusLabel;
 @property(strong, nonatomic) UIButton *roomsBtn;
+@property(strong, nonatomic) UIButton *hubBtn;
 @property(strong, nonatomic) UIButton *e2eeBtn;
 @property(strong, nonatomic) UIButton *radioToggleBtn;
 @property(strong, nonatomic) UIButton *themeBtn;
@@ -196,10 +197,17 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 @property(strong, nonatomic) UILabel *radioStationLabel;
 @property(strong, nonatomic) UILabel *radioTrackLabel;
 @property(strong, nonatomic) UIButton *radioPlayBtn;
+@property(strong, nonatomic) UIButton *radioEqBtn;
 @property(strong, nonatomic) NSArray<UIButton *> *radioSecondaryBtns;
+@property(strong, nonatomic) NSArray<UIView *> *spectrumBarViews;
+
+@property(strong, nonatomic) UIScrollView *autocompleteScroll;
+@property(strong, nonatomic) UIStackView *autocompleteStack;
+@property(strong, nonatomic) NSLayoutConstraint *autocompleteHeightConstraint;
 
 @property(strong, nonatomic) UIView *composerBar;
 @property(strong, nonatomic) UIButton *findBtn;
+@property(strong, nonatomic) UIButton *voiceBtn;
 @property(strong, nonatomic) UITextField *composerField;
 @property(strong, nonatomic) UIButton *sendBtn;
 
@@ -246,14 +254,15 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
   self.statusLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
 
+  self.hubBtn = [self makeChip:@"Hub" action:@selector(onShowWorkspaceHub)];
   self.e2eeBtn = [self makeChip:@"E2EE" action:@selector(onShowE2EE)];
   self.radioToggleBtn = [self makeChip:@"Radio" action:@selector(onToggleRadioCard)];
   self.themeBtn = [self makeChip:@"Theme" action:@selector(onCycleTheme)];
   self.accentBtn = [self makeChip:@"Accent" action:@selector(onCycleAccent)];
 
   for (UIView *v in @[
-         self.roomsBtn, self.titleLabel, self.statusLabel, self.e2eeBtn, self.radioToggleBtn,
-         self.themeBtn, self.accentBtn
+         self.roomsBtn, self.titleLabel, self.statusLabel, self.hubBtn, self.e2eeBtn,
+         self.radioToggleBtn, self.themeBtn, self.accentBtn
        ]) {
     [self.topBar addSubview:v];
   }
@@ -291,19 +300,42 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   UIButton *prevBtn = [self makeChip:@"Prev" action:@selector(onRadioPrev)];
   self.radioPlayBtn = [self makeChip:@"Play" action:@selector(onRadioPlayToggle)];
   UIButton *nextBtn = [self makeChip:@"Next" action:@selector(onRadioNext)];
+  self.radioEqBtn = [self makeChip:@"EQ:flat" action:@selector(onRadioCycleEQ)];
   UIButton *volDownBtn = [self makeChip:@"V-" action:@selector(onRadioVolDown)];
   UIButton *volUpBtn = [self makeChip:@"V+" action:@selector(onRadioVolUp)];
-  self.radioSecondaryBtns = @[ prevBtn, nextBtn, volDownBtn, volUpBtn ];
+  self.radioSecondaryBtns = @[ prevBtn, nextBtn, self.radioEqBtn, volDownBtn, volUpBtn ];
 
-  UIStackView *radioBtns = [[UIStackView alloc]
-      initWithArrangedSubviews:@[ prevBtn, self.radioPlayBtn, nextBtn, volDownBtn, volUpBtn ]];
+  UIStackView *radioBtns = [[UIStackView alloc] initWithArrangedSubviews:@[
+    prevBtn, self.radioPlayBtn, nextBtn, self.radioEqBtn, volDownBtn, volUpBtn
+  ]];
   radioBtns.translatesAutoresizingMaskIntoConstraints = NO;
   radioBtns.axis = UILayoutConstraintAxisHorizontal;
-  radioBtns.spacing = 6.0;
+  radioBtns.spacing = 5.0;
+
+  NSMutableArray<UIView *> *bars = [NSMutableArray arrayWithCapacity:8];
+  for (NSInteger bi = 0; bi < 8; ++bi) {
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(12.0 + bi * 10.0, 56.0, 7.0, 6.0)];
+    bar.layer.cornerRadius = 2.0;
+    [self.radioCard addSubview:bar];
+    [bars addObject:bar];
+  }
+  self.spectrumBarViews = bars;
 
   [self.radioCard addSubview:self.radioStationLabel];
   [self.radioCard addSubview:self.radioTrackLabel];
   [self.radioCard addSubview:radioBtns];
+
+  // M192: Live Tappable Autocomplete Chip Strip above Composer (`/`, `@`, `#`, `:`).
+  self.autocompleteScroll = [[UIScrollView alloc] init];
+  self.autocompleteScroll.translatesAutoresizingMaskIntoConstraints = NO;
+  self.autocompleteScroll.showsHorizontalScrollIndicator = NO;
+  [self.view addSubview:self.autocompleteScroll];
+
+  self.autocompleteStack = [[UIStackView alloc] init];
+  self.autocompleteStack.translatesAutoresizingMaskIntoConstraints = NO;
+  self.autocompleteStack.axis = UILayoutConstraintAxisHorizontal;
+  self.autocompleteStack.spacing = 6.0;
+  [self.autocompleteScroll addSubview:self.autocompleteStack];
 
   // Voyage Classic Flat Composer
   self.composerBar = [[UIView alloc] init];
@@ -311,23 +343,30 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [self.view addSubview:self.composerBar];
 
   self.findBtn = [self makeChip:@"Find" action:@selector(onSearchTimeline)];
+  self.voiceBtn = [self makeChip:@"Mic" action:@selector(onVoiceRecordToggle)];
   self.composerField = [[UITextField alloc] init];
   self.composerField.translatesAutoresizingMaskIntoConstraints = NO;
-  self.composerField.placeholder = @"Message or /help, /login, /dm, /e2ee, /tool, /agent tools...";
+  self.composerField.placeholder = @"Message or /help, /login, /e2ee, /eq, /adblock, /agent...";
   self.composerField.font = [UIFont systemFontOfSize:15.0];
   self.composerField.returnKeyType = UIReturnKeySend;
   self.composerField.autocorrectionType = UITextAutocorrectionTypeNo;
   self.composerField.autocapitalizationType = UITextAutocapitalizationTypeNone;
   self.composerField.delegate = self;
+  [self.composerField addTarget:self
+                         action:@selector(onComposerChanged)
+               forControlEvents:UIControlEventEditingChanged];
 
   self.sendBtn = [self makeChip:@"Send" action:@selector(onSendTapped)];
   [self.composerBar addSubview:self.findBtn];
+  [self.composerBar addSubview:self.voiceBtn];
   [self.composerBar addSubview:self.composerField];
   [self.composerBar addSubview:self.sendBtn];
 
   UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
   self.sidebarWidthConstraint = [self.roomTable.widthAnchor constraintEqualToConstant:0.0];
-  self.radioHeightConstraint = [self.radioCard.heightAnchor constraintEqualToConstant:68.0];
+  self.radioHeightConstraint = [self.radioCard.heightAnchor constraintEqualToConstant:74.0];
+  self.autocompleteHeightConstraint =
+      [self.autocompleteScroll.heightAnchor constraintEqualToConstant:0.0];
   self.composerBottomConstraint =
       [self.composerBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor];
 
@@ -353,11 +392,13 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     [self.radioToggleBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
     [self.e2eeBtn.trailingAnchor constraintEqualToAnchor:self.radioToggleBtn.leadingAnchor constant:-6.0],
     [self.e2eeBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+    [self.hubBtn.trailingAnchor constraintEqualToAnchor:self.e2eeBtn.leadingAnchor constant:-6.0],
+    [self.hubBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
 
     // Sidebar + Main timeline
     [self.roomTable.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor],
     [self.roomTable.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-    [self.roomTable.bottomAnchor constraintEqualToAnchor:self.composerBar.topAnchor],
+    [self.roomTable.bottomAnchor constraintEqualToAnchor:self.autocompleteScroll.topAnchor],
     self.sidebarWidthConstraint,
 
     [self.timelineView.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor],
@@ -368,10 +409,19 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     // Progressive Radio dock
     [self.radioCard.leadingAnchor constraintEqualToAnchor:self.roomTable.trailingAnchor],
     [self.radioCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-    [self.radioCard.bottomAnchor constraintEqualToAnchor:self.composerBar.topAnchor],
+    [self.radioCard.bottomAnchor constraintEqualToAnchor:self.autocompleteScroll.topAnchor],
     self.radioHeightConstraint,
 
-    [self.radioStationLabel.topAnchor constraintEqualToAnchor:self.radioCard.topAnchor constant:8.0],
+    // Autocomplete strip above composer
+    [self.autocompleteScroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.autocompleteScroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.autocompleteScroll.bottomAnchor constraintEqualToAnchor:self.composerBar.topAnchor],
+    self.autocompleteHeightConstraint,
+    [self.autocompleteStack.leadingAnchor constraintEqualToAnchor:self.autocompleteScroll.leadingAnchor constant:10.0],
+    [self.autocompleteStack.trailingAnchor constraintEqualToAnchor:self.autocompleteScroll.trailingAnchor constant:-10.0],
+    [self.autocompleteStack.centerYAnchor constraintEqualToAnchor:self.autocompleteScroll.centerYAnchor],
+
+    [self.radioStationLabel.topAnchor constraintEqualToAnchor:self.radioCard.topAnchor constant:6.0],
     [self.radioStationLabel.leadingAnchor constraintEqualToAnchor:self.radioCard.leadingAnchor constant:12.0],
     [self.radioStationLabel.trailingAnchor constraintLessThanOrEqualToAnchor:radioBtns.leadingAnchor constant:-8.0],
     [self.radioTrackLabel.topAnchor constraintEqualToAnchor:self.radioStationLabel.bottomAnchor constant:2.0],
@@ -388,7 +438,9 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 
     [self.findBtn.leadingAnchor constraintEqualToAnchor:self.composerBar.leadingAnchor constant:10.0],
     [self.findBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
-    [self.composerField.leadingAnchor constraintEqualToAnchor:self.findBtn.trailingAnchor constant:8.0],
+    [self.voiceBtn.leadingAnchor constraintEqualToAnchor:self.findBtn.trailingAnchor constant:6.0],
+    [self.voiceBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
+    [self.composerField.leadingAnchor constraintEqualToAnchor:self.voiceBtn.trailingAnchor constant:8.0],
     [self.composerField.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
     [self.composerField.trailingAnchor constraintEqualToAnchor:self.sendBtn.leadingAnchor constant:-8.0],
     [self.sendBtn.trailingAnchor constraintEqualToAnchor:self.composerBar.trailingAnchor constant:-10.0],
@@ -424,7 +476,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 }
 
 - (void)onPollTick {
-  if (pchat_ios_poll_worker() != 0)
+  if (pchat_ios_poll_worker() != 0 || pchat_ios_radio_is_playing() != 0)
     [self refreshUI];
 }
 
@@ -459,7 +511,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     baseStatus = [baseStatus stringByAppendingFormat:@" | %s", outbox];
   self.statusLabel.text = baseStatus;
 
-  for (UIButton *b in @[ self.roomsBtn, self.radioToggleBtn, self.themeBtn, self.findBtn ]) {
+  for (UIButton *b in @[ self.roomsBtn, self.hubBtn, self.radioToggleBtn, self.themeBtn, self.findBtn, self.voiceBtn ]) {
     b.backgroundColor = cRaised;
     [b setTitleColor:cText forState:UIControlStateNormal];
   }
@@ -467,6 +519,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [self.e2eeBtn setTitleColor:cGreen forState:UIControlStateNormal];
   self.accentBtn.backgroundColor = cAccent;
   [self.accentBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+  self.autocompleteScroll.backgroundColor = cSidebar;
 
   self.roomTable.backgroundColor = cSidebar;
   [self.roomTable reloadData];
@@ -481,9 +534,10 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   }
 
   self.radioCard.backgroundColor = cToolbar;
-  self.radioHeightConstraint.constant = self.radioVisible ? 68.0 : 0.0;
+  self.radioHeightConstraint.constant = self.radioVisible ? 74.0 : 0.0;
   const char *stName = pchat_ios_radio_station_name();
   const char *track = pchat_ios_radio_now_playing();
+  const char *eqName = pchat_ios_eq_preset_name();
   BOOL playing = pchat_ios_radio_is_playing() != 0;
   int vol = pchat_ios_radio_volume_pct();
   self.radioStationLabel.text = [NSString
@@ -497,9 +551,24 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.radioPlayBtn.backgroundColor = playing ? cAccent : cRaised;
   [self.radioPlayBtn setTitleColor:(playing ? [UIColor blackColor] : cAccent)
                           forState:UIControlStateNormal];
+  [self.radioEqBtn setTitle:[NSString stringWithFormat:@"EQ:%s", eqName ? eqName : "flat"]
+                   forState:UIControlStateNormal];
   for (UIButton *b in self.radioSecondaryBtns) {
     b.backgroundColor = cRaised;
     [b setTitleColor:cText forState:UIControlStateNormal];
+  }
+  const char *specRaw = pchat_ios_spectrum_16_json();
+  NSData *specData = specRaw ? [NSData dataWithBytes:specRaw length:strlen(specRaw)] : nil;
+  NSDictionary *specDoc =
+      specData ? [NSJSONSerialization JSONObjectWithData:specData options:0 error:nil] : nil;
+  NSArray *specBars = [specDoc isKindOfClass:[NSDictionary class]] ? specDoc[@"bars"] : nil;
+  for (NSUInteger bi = 0; bi < self.spectrumBarViews.count; ++bi) {
+    UIView *bv = self.spectrumBarViews[bi];
+    double lvl = (bi * 2 < specBars.count) ? [specBars[bi * 2] doubleValue] : 0.1;
+    CGFloat bh = (CGFloat)MAX(3.0, MIN(22.0, lvl * 22.0));
+    bv.frame = CGRectMake(12.0 + bi * 10.0, 68.0 - bh, 7.0, bh);
+    bv.backgroundColor = (lvl > 0.55) ? cAccent : cGreen;
+    bv.hidden = !self.radioVisible;
   }
 
   self.composerBar.backgroundColor = cToolbar;
@@ -571,6 +640,33 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                             (void)action;
                                             [self onStartSAS];
                                           }]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Post-Quantum Self-Test (ML-KEM-768+XMSS+PQDR)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            const char *pq = pchat_ios_pq_run_self_test();
+                                            NSString *ptxt =
+                                                pq ? [NSString stringWithUTF8String:pq] : @"OK";
+                                            UIAlertController *pa = [UIAlertController
+                                                alertControllerWithTitle:@"Post-Quantum Hybrid E2EE"
+                                                                 message:ptxt
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+                                            [pa addAction:[UIAlertAction
+                                                              actionWithTitle:@"Close"
+                                                                        style:UIAlertActionStyleCancel
+                                                                      handler:nil]];
+                                            [self presentViewController:pa animated:YES completion:nil];
+                                            [self refreshUI];
+                                          }]];
+  [alert addAction:[UIAlertAction
+                       actionWithTitle:[NSString stringWithFormat:@"Keymap Mode (%s -> Cycle)",
+                                                                  pchat_ios_keymap_label()]
+                                 style:UIAlertActionStyleDefault
+                               handler:^(UIAlertAction *action) {
+                                 (void)action;
+                                 (void)pchat_ios_keymap_cycle();
+                                 [self refreshUI];
+                               }]];
   [alert addAction:[UIAlertAction actionWithTitle:@"Cycle Proxy (Direct/Tor/SOCKS5/I2P)"
                                             style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
@@ -817,6 +913,15 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
       [UIAlertController alertControllerWithTitle:@"Progressive Browser Reader"
                                           message:txt
                                    preferredStyle:UIAlertControllerStyleAlert];
+  [sheet addAction:[UIAlertAction
+                       actionWithTitle:[NSString stringWithFormat:@"Toggle %s",
+                                                                  pchat_ios_adblock_summary()]
+                                 style:UIAlertActionStyleDefault
+                               handler:^(UIAlertAction *action) {
+                                 (void)action;
+                                 (void)pchat_ios_adblock_toggle();
+                                 [self refreshUI];
+                               }]];
   [sheet addAction:[UIAlertAction actionWithTitle:@"Share to Active Room"
                                             style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
@@ -903,6 +1008,62 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [self refreshUI];
 }
 
+- (void)onRadioCycleEQ {
+  pchat_ios_haptic_light();
+  (void)pchat_ios_eq_cycle_preset();
+  [self refreshUI];
+}
+
+- (void)onVoiceRecordToggle {
+  pchat_ios_haptic_light();
+  int rec = pchat_ios_voice_record_toggle();
+  [self.voiceBtn setTitle:(rec ? @"REC" : @"Mic") forState:UIControlStateNormal];
+  [self refreshUI];
+}
+
+- (void)onComposerChanged {
+  NSString *txt = self.composerField.text ?: @"";
+  for (UIView *v in [self.autocompleteStack.arrangedSubviews copy]) {
+    [self.autocompleteStack removeArrangedSubview:v];
+    [v removeFromSuperview];
+  }
+  if (txt.length == 0 || !([txt hasPrefix:@"/"] || [txt hasPrefix:@"@"] ||
+                           [txt hasPrefix:@"#"] || [txt hasPrefix:@":"])) {
+    self.autocompleteHeightConstraint.constant = 0.0;
+    [self.view layoutIfNeeded];
+    return;
+  }
+  const char *raw = pchat_ios_autocomplete_candidates_json(txt.UTF8String);
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  NSArray *items = [doc isKindOfClass:[NSDictionary class]] ? doc[@"items"] : @[];
+  pchat_ios_palette pal = pchat_ios_current_palette();
+  UIColor *cRaised = PChatColorFromARGB(pal.surface_raised);
+  UIColor *cAccent = PChatColorFromARGB(pal.accent);
+  for (NSDictionary *it in items) {
+    NSString *ins = it[@"insert"];
+    if (![ins isKindOfClass:[NSString class]] || ins.length == 0)
+      continue;
+    UIButton *chip = [self makeChip:ins action:@selector(onAutocompleteChipTapped:)];
+    chip.backgroundColor = cRaised;
+    [chip setTitleColor:cAccent forState:UIControlStateNormal];
+    [self.autocompleteStack addArrangedSubview:chip];
+  }
+  self.autocompleteHeightConstraint.constant =
+      (self.autocompleteStack.arrangedSubviews.count > 0) ? 34.0 : 0.0;
+  [self.view layoutIfNeeded];
+}
+
+- (void)onAutocompleteChipTapped:(UIButton *)sender {
+  NSString *ins = [sender titleForState:UIControlStateNormal];
+  if (ins.length == 0)
+    return;
+  pchat_ios_haptic_light();
+  self.composerField.text = [ins stringByAppendingString:@" "];
+  self.autocompleteHeightConstraint.constant = 0.0;
+  [self.view layoutIfNeeded];
+}
+
 - (void)onSendTapped {
   NSString *txt = [self.composerField.text
       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -911,6 +1072,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   pchat_ios_haptic_light();
   pchat_ios_submit_input(txt.UTF8String);
   self.composerField.text = @"";
+  self.autocompleteHeightConstraint.constant = 0.0;
   [self refreshUI];
 }
 

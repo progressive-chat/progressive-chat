@@ -22,8 +22,7 @@ import pchat.runtime.worker;
 
 using namespace pchat;
 
-int main() {
-  using namespace pchat::test;
+extern "C++" int main() {
 
   // 1. Formal CRDT algebraic laws across 3 concurrent offline devices (iPad, Linux, Android).
   {
@@ -51,10 +50,10 @@ int main() {
     ab.merge(linux_dev, 1030);
     auto ba = linux_dev;
     ba.merge(ipad, 1030);
-    CHECK(ab.logically_equal(ba));
-    CHECK(ab.pinned_rooms().contains("!dev:ex"));  // OR-Set add-wins!
-    CHECK(ab.pinned_rooms().contains("!ai:ex"));
-    CHECK(ab.preferences().get("theme") == std::optional<std::string>("voyage-oled"));
+    PCHAT_EXPECT(ab.logically_equal(ba));
+    PCHAT_EXPECT(ab.pinned_rooms().contains("!dev:ex"));  // OR-Set add-wins!
+    PCHAT_EXPECT(ab.pinned_rooms().contains("!ai:ex"));
+    PCHAT_EXPECT(ab.preferences().get("theme") == std::optional<std::string>("voyage-oled"));
 
     // Associativity: ((A u B) u C) == (A u (B u C)).
     auto ab_c = ab;
@@ -63,22 +62,22 @@ int main() {
     bc.merge(android, 1040);
     auto a_bc = ipad;
     a_bc.merge(bc, 1040);
-    CHECK(ab_c.logically_equal(a_bc));
+    PCHAT_EXPECT(ab_c.logically_equal(a_bc));
 
     // Idempotency: (X u X) == X.
     auto idem = ab_c;
     idem.merge(ab_c, 1050);
-    CHECK(idem.logically_equal(ab_c));
+    PCHAT_EXPECT(idem.logically_equal(ab_c));
 
     // Lossless JSON delta replication round-trip.
     const std::string delta_json = ab_c.serialize_state_json();
     store::crdt::device_state_crdt fresh("macbook-m4");
-    CHECK(fresh.merge_from_json(delta_json, 1060));
-    CHECK(fresh.logically_equal(ab_c));
-    CHECK(fresh.radio_favorites().contains("SomaFM Groove Salad"));
-    CHECK(fresh.browser_bookmarks().contains("https://spec.matrix.org/v1.16/"));
-    CHECK(fresh.muted_rooms().contains("!noisy:ex"));
-    CHECK(fresh.preferences().get("keymap") == std::optional<std::string>("vim"));
+    PCHAT_EXPECT(fresh.merge_from_json(delta_json, 1060));
+    PCHAT_EXPECT(fresh.logically_equal(ab_c));
+    PCHAT_EXPECT(fresh.radio_favorites().contains("SomaFM Groove Salad"));
+    PCHAT_EXPECT(fresh.browser_bookmarks().contains("https://spec.matrix.org/v1.16/"));
+    PCHAT_EXPECT(fresh.muted_rooms().contains("!noisy:ex"));
+    PCHAT_EXPECT(fresh.preferences().get("keymap") == std::optional<std::string>("vim"));
   }
 
   // 2. Zero-Knowledge AES-256-GCM Sealed CRDT Snapshots + Tamper & Wrong-Key Rejection.
@@ -95,56 +94,57 @@ int main() {
       iv[i] = static_cast<std::uint8_t>(0xA0u + i);
 
     const std::string sealed = store::crdt::seal_crdt_snapshot(dev, "EsT9-Recovery-Key-99", salt, iv);
-    CHECK(sealed.find("\"alg\":\"AES-256-GCM\"") != std::string::npos);
+    PCHAT_EXPECT(sealed.find("\"alg\":\"AES-256-GCM\"") != std::string::npos);
     // Plaintext room ID must NOT leak in zero-knowledge ciphertext!
-    CHECK(sealed.find("!secret-ops:ex") == std::string::npos);
+    PCHAT_EXPECT(sealed.find("!secret-ops:ex") == std::string::npos);
 
     const auto restored = store::crdt::open_crdt_snapshot(sealed, "EsT9-Recovery-Key-99");
-    CHECK(restored.has_value());
-    CHECK(restored->logically_equal(dev));
+    PCHAT_EXPECT(restored.has_value());
+    PCHAT_EXPECT(restored->logically_equal(dev));
 
     // Wrong recovery key MUST fail GCM authentication.
-    CHECK(!store::crdt::open_crdt_snapshot(sealed, "Wrong-Key-00").has_value());
+    PCHAT_EXPECT(!store::crdt::open_crdt_snapshot(sealed, "Wrong-Key-00").has_value());
 
     // Tampering with ciphertext MUST fail GCM authentication.
     std::string tampered = sealed;
     const auto pos = tampered.find("\"ct_b64\":\"");
-    CHECK(pos != std::string::npos);
+    PCHAT_EXPECT(pos != std::string::npos);
     tampered[pos + 12u] = (tampered[pos + 12u] == 'A') ? 'B' : 'A';
-    CHECK(!store::crdt::open_crdt_snapshot(tampered, "EsT9-Recovery-Key-99").has_value());
+    PCHAT_EXPECT(!store::crdt::open_crdt_snapshot(tampered, "EsT9-Recovery-Key-99").has_value());
   }
 
   // 3. Slash command `/crdt`, `/` autocomplete, `/doctor`, and C ABI.
   {
-    store::vault_store vs;
+    core::chat_store vs;
     wm::workspace_manager wmgr;
     runtime::runtime_state rt;
+    runtime::live_worker worker;
     const core::room_id rid{"!crdt:ex"};
 
-    CHECK(runtime::execute_slash_command("/crdt pin !hq:ex", rid, vs, wmgr, rt).handled);
-    CHECK(runtime::execute_slash_command("/crdt set keymap vim", rid, vs, wmgr, rt).handled);
-    const auto seal = runtime::execute_slash_command("/crdt seal MySecretPass", rid, vs, wmgr, rt);
-    CHECK(seal.handled);
-    CHECK(seal.message.find("AES-256-GCM Snapshot sealed") != std::string::npos);
+    PCHAT_EXPECT(runtime::handle_slash_command("/crdt pin !hq:ex", rid, vs, rt, worker, &wmgr).handled);
+    PCHAT_EXPECT(runtime::handle_slash_command("/crdt set keymap vim", rid, vs, rt, worker, &wmgr).handled);
+    const auto seal = runtime::handle_slash_command("/crdt seal MySecretPass", rid, vs, rt, worker, &wmgr);
+    PCHAT_EXPECT(seal.handled);
+    PCHAT_EXPECT(seal.message.find("AES-256-GCM Snapshot sealed") != std::string::npos);
 
-    const auto v_bad = runtime::execute_slash_command("/crdt verify BadPass", rid, vs, wmgr, rt);
-    CHECK(v_bad.message.find("REJECTED") != std::string::npos);
-    const auto v_ok = runtime::execute_slash_command("/crdt verify MySecretPass", rid, vs, wmgr, rt);
-    CHECK(v_ok.message.find("VERIFIED & MERGED") != std::string::npos);
+    const auto v_bad = runtime::handle_slash_command("/crdt verify BadPass", rid, vs, rt, worker, &wmgr);
+    PCHAT_EXPECT(v_bad.message.find("REJECTED") != std::string::npos);
+    const auto v_ok = runtime::handle_slash_command("/crdt verify MySecretPass", rid, vs, rt, worker, &wmgr);
+    PCHAT_EXPECT(v_ok.message.find("VERIFIED & MERGED") != std::string::npos);
 
     const auto ac = core::complete_input("/crd", {}, {}, 10);
-    CHECK(!ac.empty());
+    PCHAT_EXPECT(!ac.empty());
 
-    const std::string doc = rt.serialize_doctor_json(vs);
-    CHECK(doc.find("\"crdt_pinned_rooms\":1") != std::string::npos);
-    CHECK(doc.find("\"crdt_zk_snapshot_ready\":true") != std::string::npos);
+    const std::string doc = rt.run_doctor_diagnostics(vs, &wmgr);
+    PCHAT_EXPECT(doc.find("\"crdt_pinned_rooms\":1") != std::string::npos);
+    PCHAT_EXPECT(doc.find("\"crdt_zk_snapshot_ready\":true") != std::string::npos);
 
-    pchat_ios_init();
+    pchat_ios_engine_init();
     const std::string abi = pchat_ios_crdt_sync_json();
-    CHECK(abi.find("\"zk_alg\":\"AES-256-GCM\"") != std::string::npos);
+    PCHAT_EXPECT(abi.find("\"zk_alg\":\"AES-256-GCM\"") != std::string::npos);
     const std::string tab3 = pchat_ios_inspector_tab_text(3);
-    CHECK(tab3.find("CRDT Zero-Knowledge Sync (M173-M174") != std::string::npos);
+    PCHAT_EXPECT(tab3.find("CRDT Zero-Knowledge Sync (M173-M174") != std::string::npos);
   }
 
-  return 0;
+  return pchat::test::finish("m173_m174");
 }
