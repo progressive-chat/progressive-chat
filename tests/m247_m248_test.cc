@@ -29,6 +29,7 @@ import pchat.net.http;
 import pchat.net.transport;
 import pchat.proto.matrix.client;
 import pchat.proto.matrix.media;
+import pchat.proto.matrix.rtc;
 import pchat.wm.layout;
 import pchat.runtime.worker;
 
@@ -331,6 +332,59 @@ void run_live_homeserver_interop(std::string_view raw_hs) {
         &drv_rt.sync_stats, &alice_olm);
     PCHAT_EXPECT(tick.ok && drv_rt.sync_driver.sync_cycles() == 1u &&
                  drv_rt.sync_driver.e2ee_sends_completed() == 1u);
+  }
+
+  // 12. M271 Wave 4 Live Interop: MSC1772 Space Creation + `m.space.child` + `m.space.parent` +
+  //     Live `GET /_matrix/client/v1/rooms/{spaceId}/hierarchy` on real Tuwunel!
+  {
+    const auto sp_http = net::perform_http(proto::matrix::build_create_space_request(
+        hs, alice_auth->first, "Tuwunel SOTA Space", "Live MSC1772 Space", true));
+    PCHAT_EXPECT(sp_http.ok());
+    const auto sp_doc = core::json::parse(sp_http.body);
+    const std::string space_id = sp_doc ? std::string(sp_doc->string_at("room_id", "")) : std::string{};
+    PCHAT_EXPECT(!space_id.empty());
+
+    PCHAT_EXPECT(net::perform_http(proto::matrix::build_add_space_child_request(
+                                       hs, alice_auth->first, space_id, rid, "interop.local", true))
+                     .ok());
+    PCHAT_EXPECT(net::perform_http(proto::matrix::build_set_space_parent_request(
+                                       hs, alice_auth->first, rid, space_id, "interop.local", true))
+                     .ok());
+
+    const auto hier_http = net::perform_http(
+        proto::matrix::build_space_hierarchy_request(hs, alice_auth->first, space_id, 20, 2));
+    PCHAT_EXPECT(hier_http.ok());
+    proto::matrix::space_hierarchy_manager sh;
+    PCHAT_EXPECT(sh.ingest_hierarchy_json(space_id, hier_http.body) >= 2u);
+    const auto *sp_node = sh.find_node(space_id);
+    PCHAT_EXPECT(sp_node != nullptr && !sp_node->child_room_ids.empty());
+  }
+
+  // 13. M271 Wave 4 Live Interop: MSC4143 MatrixRTC `m.call.member` Join / Sync / Leave on real Tuwunel!
+  {
+    proto::matrix::rtc::call_membership cm;
+    cm.user_id = alice_uid;
+    cm.device_id = alice_auth->second;
+    cm.call_id = "tuwunel_rtc_1";
+    cm.created_ts = 1735200000000;
+    cm.expires_ts = 9999999999999;
+    cm.foci_preferred.push_back({"livekit", "https://livekit.interop.local", rid});
+    const std::string skey = "_" + alice_uid + "_" + alice_auth->second;
+
+    PCHAT_EXPECT(net::perform_http(proto::matrix::rtc::build_call_member_join_request(
+                                       hs, alice_auth->first, rid, skey, cm))
+                     .ok());
+
+    const auto rtc_sync = net::perform_http(
+        proto::matrix::build_sync_request(hs, bob_auth->first, "", 2000));
+    PCHAT_EXPECT(rtc_sync.ok());
+    const auto active =
+        proto::matrix::rtc::parse_call_member_state_events(rtc_sync.body, rid, 0);
+    PCHAT_EXPECT(!active.empty() && active[0].device_id == alice_auth->second);
+
+    PCHAT_EXPECT(net::perform_http(proto::matrix::rtc::build_call_member_leave_request(
+                                       hs, alice_auth->first, rid, skey))
+                     .ok());
   }
 }
 

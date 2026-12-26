@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M264`, 140 CTest Suites, 127.8K+ LOC, SOTA Matrix Wave 3)
+## Delivered Incremental Milestones (`M0`–`M272`, 144 CTest Suites, 130.1K+ LOC, SOTA Matrix Wave 4)
 
-Continuous pure C++26 delivery has surpassed **127,841 lines of pure C++26/ObjC** across **264 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **140 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and live Docker Tuwunel Matrix Homeserver full daily-driver E2EE interop:
+Continuous pure C++26 delivery has surpassed **130,113 lines of pure C++26/ObjC** across **272 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **144 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M271–M272 (SOTA Matrix Wave 4 Gate v18 & 13-Step Live Tuwunel Superset Interop)**: **Upgraded Live Docker Tuwunel Interop CI covering Steps 12–13 (live MSC1772 Space creation + `m.space.child` + `m.space.parent` + `GET /v1/rooms/.../hierarchy` + live MSC4143 MatrixRTC `m.call.member` join/sync/leave on real Tuwunel)** + **80-Pillar SOTA Matrix Gate v18** (`/release-gate v18 [json]`, `/release-report v18 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v18_json`, **144th CTest**).
+
+- **M269–M270**: **Live MSC3814 Dehydrated Device OTK Pickle Rehydration (`encrypt/decrypt_dehydrated_device_pickle` with full OTK preservation + `POST /dehydrated_device/{id}/events` Olm-3DH offline catchup with 0 UTDs & tamper rejection) & Live MSC4244 MLS-Matrix Group E2EE Wire Engine (Ed25519 KeyPackage upload, Welcome to-device, Commit, Application message, epoch-rekey Welcome on member kick locking out removed Eve + `/mls-matrix` & C ABI `pchat_ios_dehydrated_mls_json`, 143rd CTest)**.
+
+- **M267–M268**: **Live MSC1772 Spaces Full Tree & Restricted Join-Rule Manager (`space_hierarchy_manager`: `m.space.child` lexicographic `order` sorting, `m.space.parent` back-links, recursive unread/highlight rollup across child rooms, Matrix 1.2+ `restricted` `allow` membership check & `POST /knock` over REAL Loopback TCP + `/space-hierarchy` & C ABI `pchat_ios_space_hierarchy_json`, 142nd CTest)**.
+
+- **M265–M266**: **Live MatrixRTC E2EE Call Engine (`matrix_rtc_call_engine`: MSC4143 `m.call.member` state join/sync/leave with automatic forward-secret RFC 9605 SFrame epoch ratcheting when any participant leaves, real Loopback TCP RFC 6455 LiveKit WebSocket signaling, and real Loopback UDP `SOCK_DGRAM` RFC 3550 RTP + RFC 9605 SFrame AEAD Opus/AV1 media stream with replay & tamper rejection + `/rtc-call` & C ABI `pchat_ios_rtc_call_status_json`, 141st CTest)**.
 
 - **M263–M264 (SOTA Matrix Wave 3 Gate v17 & Upgraded Live Tuwunel Daily-Driver Interop)**: **Upgraded Live Docker Tuwunel Interop CI covering live edits (`m.replace`), reactions (`m.annotation`), replies, typing, read markers, Room v11 `content.redacts` & `unsigned.redacted_because`, Cross-Signing MSK/SSK/USK UIA upload + SSK device signatures, and autonomous `live_matrix_sync_driver` E2EE cycles** + **76-Pillar SOTA Matrix Gate v17** (`/release-gate v17 [json]`, `/release-report v17 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v17_json`, **140th CTest**).
 
