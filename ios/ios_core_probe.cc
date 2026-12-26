@@ -165,6 +165,7 @@ struct ios_engine {
   std::string rich_ui_v2_json_cache;
   std::string parity_matrix_json_cache;
   std::string release_gate_v4_json_cache;
+  std::string sync_sched_json_cache;
 
   void init() {
     if (initialized)
@@ -2562,6 +2563,12 @@ const char *pchat_ios_release_gate_v4_json(void) {
   auto &e = eng();
   e.release_gate_v4_json_cache = e.rt.serialize_release_gate_v4_json(e.store);
   return e.release_gate_v4_json_cache.c_str();
+}
+
+const char *pchat_ios_sync_sched_json(void) {
+  auto &e = eng();
+  e.sync_sched_json_cache = e.rt.sync_scheduler.serialize_json(0);
+  return e.sync_sched_json_cache.c_str();
 }
 
 }  // extern "C"
