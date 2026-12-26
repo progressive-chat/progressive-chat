@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Matrix Live Homeserver Interop (Tuwunel E2EE)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  tuwunel-e2ee-interop:
+    name: Live Two-User E2EE Interop vs Real Matrix Homeserver
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/desktop-setup
+      - name: Start real Tuwunel Matrix homeserver in Docker
+        run: |
+          docker run -d --name pchat-tuwunel -p 6167:6167 \
+            -e CONDUWUIT_SERVER_NAME=interop.local \
+            -e CONDUWUIT_ADDRESS=0.0.0.0 \
+            -e CONDUWUIT_PORT=6167 \
+            -e CONDUWUIT_DATABASE_PATH=/var/lib/tuwunel \
+            -e CONDUWUIT_ALLOW_REGISTRATION=true \
+            -e CONDUWUIT_YES_I_AM_VERY_VERY_SURE_I_WANT_AN_OPEN_REGISTRATION_SERVER_PRONE_TO_ABUSE=true \
+            ghcr.io/matrix-construct/tuwunel:latest
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:6167/_matrix/client/versions >/dev/null 2>&1; then
+              echo "Tuwunel homeserver ready!"
+              curl -fsS http://127.0.0.1:6167/_matrix/client/versions
+              break
+            fi
+            sleep 1
+          done
+      - name: Configure and build pure C++26 live interop test binary
+        run: |
+          cmake -S . -B build-interop -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_C_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DPCHAT_TESTS=ON \
+            -DPCHAT_UI=OFF
+          cmake --build build-interop --target pchat-m247_m248-test --parallel 4
+      - name: Run live two-account E2EE & MSC3916 media interop against real homeserver
+        env:
+          PCHAT_MATRIX_INTEROP_URL: http://127.0.0.1:6167
+        run: ./build-interop/tests/pchat-m247_m248-test
+      - name: Stop homeserver container
+        if: always()
+        run: docker rm -f pchat-tuwunel || true

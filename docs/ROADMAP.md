@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M240`, 128 CTest Suites, 120.6K+ LOC, 100 Matrix MSCs)
+## Delivered Incremental Milestones (`M0`–`M248`, 132 CTest Suites, 123.4K+ LOC, SOTA Matrix Wave)
 
-Continuous pure C++26 delivery has surpassed **120,697 lines of pure C++26/ObjC** across **240 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **128 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **123,451 lines of pure C++26/ObjC** across **248 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **132 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M247–M248 (SOTA Matrix Gate v15 & Live Homeserver Interop CI)**: **Real Live Matrix Homeserver Interop GitHub Actions Workflow (`.github/workflows/matrix-interop.yml` spinning up real Docker Tuwunel homeserver against pure C++26 two-user E2EE + MSC3916 media runner `PCHAT_MATRIX_INTEROP_URL`)** + **68-Pillar SOTA Matrix Release Readiness Gate v15** (`/release-gate v15 [json]`, `/release-report v15 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v15_json`, **132nd CTest**).
+
+- **M245–M246**: **Real Disk-Backed LRU Authenticated Media Cache (`disk_authenticated_media_cache`: SHA-256 blob store, persistent LRU index across restarts, byte-quota disk eviction, real TCP `MSC3916` download + 404 `/v3/` fallback + constant-time SHA-256 & AES-256-CTR decrypt BEFORE disk write)** + **Live MSC3440/MSC4180 Thread Drawer Model (`thread_drawer_model`) & Room Typing/Read-Receipt/Delivery Status Chips in Voyage Skia `message_row_node` + Shared C ABI (`pchat_ios_thread_drawer_json`, `pchat_ios_open_thread`, `pchat_ios_e2ee_auto_status_json`, 131st CTest)**.
+
+- **M243–M244**: **Encrypted Disk-Backed Page-Indexed Room Store (`disk_room_index_store`: O(1) cold-start PCV1-sealed room summaries, per-room lazy `PWF1` WAL pages, crash-safe `wal_persistent_outbox`)** + **Local-Echo -> Outbox -> `/sync` `unsigned.transaction_id` Zero-Duplicate Reconciliation Engine (`local_echo_reconciler`) + Real Loopback TCP `/messages?dir=b` Back-Pagination & MSC4186 Multi-List Sliding Sync `pos` Progression (130th CTest)**.
+
+- **M241–M242**: **Invisible-Crypto E2EE Auto-Key-Manager State Machine (`e2ee_auto_manager`) exercised over REAL Loopback TCP (`127.0.0.1`)** — automatic `device_lists.changed/left` -> `/keys/query` (Ed25519 self-sig) -> `/keys/claim` (OTK Ed25519 sig with per-share OTK consumption) -> batched Olm `m.room_key` `/sendToDevice` -> Megolm `/send/m.room.encrypted`, automatic forward-secret Megolm rotation on kick/leave/blacklist (kicked device cannot decrypt post-kick messages), automatic UTD (`m.room_key_request` / `m.forwarded_room_key`) in-place `chat_store` recovery, and per-message Element-X-grade E2EE Trust Shield evaluator (**129th CTest**).
 
 - **M239–M240 (120K+ LOC & 100-MSC Centennial Gate)**: **Reproducible 8-Target Cross-Platform Release Packaging Manifest & SHA-256 Attestation (`release_manifest_builder`, `pchat.release_manifest.v1` JSON + GNU `SHA256SUMS` via `/release-manifest [sha256sums]` & `pchat_ios_release_manifest_json`)** + **64-Pillar Release Readiness Gate v14** (`/release-gate v14 [json]`, `/release-report v14 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v14_json`, **128th CTest**).
 
