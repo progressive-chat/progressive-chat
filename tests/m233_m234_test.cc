@@ -61,7 +61,7 @@ sock_t bind_loopback_listener(std::uint16_t &out_port) {
                      sizeof(one));
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   addr.sin_port = 0;
   if (::bind(ls, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(ls, 8) != 0) {
     close_sock(ls);
@@ -72,7 +72,7 @@ sock_t bind_loopback_listener(std::uint16_t &out_port) {
     close_sock(ls);
     return kBadSock;
   }
-  out_port = ::ntohs(addr.sin_port);
+  out_port = ntohs(addr.sin_port);
   return ls;
 }
 
