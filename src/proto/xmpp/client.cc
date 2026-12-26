@@ -698,6 +698,28 @@ class xmpp_session {
   [[nodiscard]] bool mam_complete() const noexcept { return mam_complete_; }
   [[nodiscard]] bool carbons_enabled() const noexcept { return carbons_enabled_; }
   void set_carbons_enabled(bool enabled) noexcept { carbons_enabled_ = enabled; }
+  [[nodiscard]] std::uint64_t sm_ack_requests_received() const noexcept {
+    return sm_ack_requests_received_;
+  }
+  [[nodiscard]] std::uint64_t moderated_count() const noexcept { return moderated_count_; }
+  [[nodiscard]] const std::map<std::string, std::string, std::less<>> &occupant_nicks()
+      const noexcept {
+    return occupant_nicks_;
+  }
+  [[nodiscard]] const std::map<std::string, std::vector<std::string>, std::less<>> &fastenings()
+      const noexcept {
+    return fastenings_;
+  }
+
+  // XEP-0198 Stream Management replay: drop acked stanzas and return remaining XML stanzas in order.
+  [[nodiscard]] std::vector<std::string> replay_unacked_stanzas(std::uint32_t server_acked_h) {
+    handle_sm_ack(server_acked_h);
+    std::vector<std::string> out;
+    out.reserve(unacked_.size());
+    for (const auto &[_, stanza] : unacked_)
+      out.push_back(stanza);
+    return out;
+  }
 
   // Parse one XML stanza (message, MAM result, carbon, SM ack) and apply to chat_store.
   bool ingest_xml(std::string_view stanza_xml, core::chat_store &store, core::moment now_ms = 0) {
@@ -711,6 +733,32 @@ class xmpp_session {
       auto [ptr, ec] = std::from_chars(hs.data(), hs.data() + hs.size(), h);
       if (ec == std::errc{})
         handle_sm_ack(h);
+      return true;
+    }
+
+    if (el->name == "enabled" && el->attr("xmlns") == "urn:xmpp:sm:3") {
+      sm_.enabled = true;
+      sm_.resume_id = std::string(el->attr("id"));
+      sm_.inbound_handled = 0;
+      sm_.outbound_sent = 0;
+      sm_.outbound_acked = 0;
+      return true;
+    }
+
+    if (el->name == "resumed" && el->attr("xmlns") == "urn:xmpp:sm:3") {
+      sm_.enabled = true;
+      if (!el->attr("previd").empty())
+        sm_.resume_id = std::string(el->attr("previd"));
+      std::uint32_t h = 0;
+      const auto hs = el->attr("h");
+      auto [ptr, ec] = std::from_chars(hs.data(), hs.data() + hs.size(), h);
+      if (ec == std::errc{})
+        handle_sm_ack(h);
+      return true;
+    }
+
+    if (el->name == "r" && el->attr("xmlns") == "urn:xmpp:sm:3") {
+      ++sm_ack_requests_received_;
       return true;
     }
 
@@ -819,6 +867,38 @@ class xmpp_session {
       store.rooms.push_back(std::move(rs));
     }
 
+    // XEP-0421 Anonymous Occupant ID tracking
+    if (parsed->occupant_id && !parsed->occupant_id->empty()) {
+      const std::string nick =
+          (from_j && !from_j->resource.empty()) ? from_j->resource : from_bare;
+      occupant_nicks_.insert_or_assign(*parsed->occupant_id, nick);
+    }
+
+    // XEP-0425 Message Moderation (takes precedence over plain retraction)
+    if (parsed->moderated_id) {
+      if (auto it = store.timelines.find(room_id); it != store.timelines.end()) {
+        for (auto &ev : it->second) {
+          if (ev.id.value == *parsed->moderated_id) {
+            ev.kind = core::message_kind::redacted;
+            ev.body = "[Moderated" +
+                      (parsed->moderated_by.empty() ? std::string{} : (" by " + parsed->moderated_by)) +
+                      (parsed->moderated_reason.empty() ? std::string{}
+                                                        : (": " + parsed->moderated_reason)) +
+                      "]";
+            ++moderated_count_;
+          }
+        }
+      }
+      return true;
+    }
+
+    // XEP-0422 Message Fastening tracking
+    if (parsed->fasten_to_id && !parsed->fasten_to_id->empty()) {
+      fastenings_[*parsed->fasten_to_id].push_back(parsed->id.empty() ? from_bare : parsed->id);
+      if (parsed->body.empty() && !parsed->omemo_encrypted)
+        return true;
+    }
+
     // XEP-0424 Retraction
     if (parsed->retract_id) {
       if (auto it = store.timelines.find(room_id); it != store.timelines.end()) {
@@ -901,6 +981,10 @@ class xmpp_session {
   bool mam_complete_ = false;
   bool carbons_enabled_ = false;
   std::uint64_t next_seq_ = 1;
+  std::uint64_t sm_ack_requests_received_ = 0;
+  std::uint64_t moderated_count_ = 0;
+  std::map<std::string, std::string, std::less<>> occupant_nicks_;
+  std::map<std::string, std::vector<std::string>, std::less<>> fastenings_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1628,5 +1712,451 @@ class omemo2_manager {
   std::map<std::string, omemo2_ratchet_session, std::less<>> sessions_;
   std::size_t sce_verified_count_ = 0;
 };
+
+// ---------------------------------------------------------------------------
+// Milestone 149: XEP-0369 MIX, XEP-0421 Occupant-ID, XEP-0422 Fastening,
+//                XEP-0425 Moderation, XEP-0461+0428 Replies/Fallback,
+//                XEP-0482 Call Invites, XEP-0392 Consistent Color Generation
+// Milestone 150: XEP-0388 SASL2 + XEP-0386 Bind2 + XEP-0484 FAST Tokens,
+//                XEP-0198 SM Enable/Replay, XEP-0363 Upload Slot Parser,
+//                XEP-0454 AES-256-GCM `aesgcm://` Encrypt/Decrypt, 28-XEP Parity
+// ---------------------------------------------------------------------------
+
+// XEP-0369 MIX (Mediated Information eXchange -- next-gen XMPP group chat).
+struct mix_channel_state {
+  std::string channel_jid;
+  std::string participant_id;
+  std::string nick;
+  std::vector<std::string> subscribed_nodes;
+  bool joined = false;
+};
+
+[[nodiscard]] inline std::string build_mix_join_iq(
+    std::string_view iq_id, std::string_view channel_jid, std::string_view nick,
+    std::span<const std::string_view> nodes = {}) {
+  std::string out = "<iq type='set' to='" + xml::escape_text(channel_jid) + "' id='" +
+                    xml::escape_text(iq_id) + "'><join xmlns='urn:xmpp:mix:core:1'>";
+  if (nodes.empty()) {
+    out += "<subscribe node='urn:xmpp:mix:nodes:messages'/>"
+           "<subscribe node='urn:xmpp:mix:nodes:participants'/>"
+           "<subscribe node='urn:xmpp:mix:nodes:info'/>"
+           "<subscribe node='urn:xmpp:mix:nodes:jidmap'/>";
+  } else {
+    for (const auto n : nodes)
+      out += "<subscribe node='" + xml::escape_text(n) + "'/>";
+  }
+  if (!nick.empty())
+    out += "<nick>" + xml::escape_text(nick) + "</nick>";
+  out += "</join></iq>";
+  return out;
+}
+
+[[nodiscard]] inline std::string build_mix_leave_iq(std::string_view iq_id,
+                                                    std::string_view channel_jid) {
+  return "<iq type='set' to='" + xml::escape_text(channel_jid) + "' id='" +
+         xml::escape_text(iq_id) + "'><leave xmlns='urn:xmpp:mix:core:1'/></iq>";
+}
+
+[[nodiscard]] inline std::string build_mix_set_nick_iq(std::string_view iq_id,
+                                                       std::string_view channel_jid,
+                                                       std::string_view new_nick) {
+  return "<iq type='set' to='" + xml::escape_text(channel_jid) + "' id='" +
+         xml::escape_text(iq_id) + "'><setnick xmlns='urn:xmpp:mix:core:1'><nick>" +
+         xml::escape_text(new_nick) + "</nick></setnick></iq>";
+}
+
+[[nodiscard]] inline std::optional<mix_channel_state> parse_mix_join_result_iq(
+    std::string_view iq_xml) {
+  const auto el = xml::parse(iq_xml);
+  if (!el || el->name != "iq" || el->attr("type") != "result")
+    return std::nullopt;
+  const auto *join = el->child("join");
+  if (!join || join->attr("xmlns") != "urn:xmpp:mix:core:1")
+    return std::nullopt;
+  mix_channel_state st;
+  st.channel_jid = std::string(el->attr("from"));
+  st.participant_id = std::string(join->attr("id"));
+  st.joined = true;
+  for (const auto &c : join->children) {
+    if (c.name == "subscribe" && !c.attr("node").empty())
+      st.subscribed_nodes.emplace_back(c.attr("node"));
+    else if (c.name == "nick")
+      st.nick = c.text;
+  }
+  return st;
+}
+
+// XEP-0422 Message Fastening stanza builder.
+[[nodiscard]] inline std::string build_fastening_stanza(std::string_view to_jid,
+                                                        std::string_view msg_id,
+                                                        std::string_view target_id,
+                                                        std::string_view inner_xml,
+                                                        bool clear_existing = false) {
+  return "<message to='" + xml::escape_text(to_jid) + "' id='" + xml::escape_text(msg_id) +
+         "' type='groupchat'><apply-to xmlns='urn:xmpp:fasten:0' id='" +
+         xml::escape_text(target_id) + "'" + (clear_existing ? " clear='true'" : "") + ">" +
+         std::string(inner_xml) + "</apply-to></message>";
+}
+
+// XEP-0425 Message Moderation IQ builder (`urn:xmpp:message-moderate:1`).
+[[nodiscard]] inline std::string build_moderation_iq(std::string_view iq_id,
+                                                     std::string_view room_jid,
+                                                     std::string_view target_stanza_id,
+                                                     std::string_view reason = {}) {
+  std::string out = "<iq type='set' to='" + xml::escape_text(room_jid) + "' id='" +
+                    xml::escape_text(iq_id) +
+                    "'><moderate xmlns='urn:xmpp:message-moderate:1' id='" +
+                    xml::escape_text(target_stanza_id) +
+                    "'><retract xmlns='urn:xmpp:message-retract:1'/>";
+  if (!reason.empty())
+    out += "<reason>" + xml::escape_text(reason) + "</reason>";
+  out += "</moderate></iq>";
+  return out;
+}
+
+// XEP-0461 Replies + XEP-0428 Fallback Indication builder & stripper.
+[[nodiscard]] inline std::string build_reply_with_fallback_stanza(
+    std::string_view to_jid, std::string_view msg_id, std::string_view reply_to_id,
+    std::string_view reply_to_jid, std::string_view quoted_preview, std::string_view body,
+    std::string_view type = "chat") {
+  const std::string fallback_prefix = "> " + std::string(quoted_preview) + "\n";
+  const std::size_t end_idx = fallback_prefix.size();
+  return "<message to='" + xml::escape_text(to_jid) + "' id='" + xml::escape_text(msg_id) +
+         "' type='" + xml::escape_text(type) + "'><reply xmlns='urn:xmpp:reply:0' to='" +
+         xml::escape_text(reply_to_jid) + "' id='" + xml::escape_text(reply_to_id) +
+         "'/><fallback xmlns='urn:xmpp:fallback:0' for='urn:xmpp:reply:0'><body start='0' end='" +
+         std::to_string(end_idx) + "'/></fallback><body>" +
+         xml::escape_text(fallback_prefix + std::string(body)) + "</body></message>";
+}
+
+[[nodiscard]] inline std::string strip_xep0428_fallback(std::string_view body, std::size_t start,
+                                                        std::size_t end) {
+  if (start >= end || end > body.size())
+    return std::string(body);
+  return std::string(body.substr(0, start)) + std::string(body.substr(end));
+}
+
+// XEP-0482 Call Invites (`urn:xmpp:call-invites:0`).
+struct xmpp_call_invite_event {
+  std::string kind;  // invite, accept, reject, retract, left
+  std::string call_id;
+  std::string jingle_sid;
+  bool audio = true;
+  bool video = false;
+  bool valid = false;
+};
+
+[[nodiscard]] inline std::string build_call_invite_stanza(std::string_view to_jid,
+                                                          std::string_view call_id,
+                                                          std::string_view jingle_sid,
+                                                          bool video = false) {
+  return "<message to='" + xml::escape_text(to_jid) +
+         "' type='chat'><invite xmlns='urn:xmpp:call-invites:0' id='" + xml::escape_text(call_id) +
+         "' audio='true' video='" + (video ? "true" : "false") + "'><jingle sid='" +
+         xml::escape_text(jingle_sid) + "'/></invite></message>";
+}
+
+[[nodiscard]] inline std::string build_call_response_stanza(std::string_view to_jid,
+                                                            std::string_view kind,
+                                                            std::string_view call_id,
+                                                            std::string_view jingle_sid = {}) {
+  std::string out = "<message to='" + xml::escape_text(to_jid) + "' type='chat'><" +
+                    std::string(kind) + " xmlns='urn:xmpp:call-invites:0' id='" +
+                    xml::escape_text(call_id) + "'";
+  if (!jingle_sid.empty() && kind == "accept")
+    out += "><jingle sid='" + xml::escape_text(jingle_sid) + "'/></" + std::string(kind) + ">";
+  else
+    out += "/>";
+  out += "</message>";
+  return out;
+}
+
+[[nodiscard]] inline xmpp_call_invite_event parse_call_invite_stanza(std::string_view xml_str) {
+  xmpp_call_invite_event ev;
+  const auto el = xml::parse(xml_str);
+  if (!el || el->name != "message")
+    return ev;
+  for (const auto &c : el->children) {
+    if (c.attr("xmlns") == "urn:xmpp:call-invites:0" &&
+        (c.name == "invite" || c.name == "accept" || c.name == "reject" || c.name == "retract" ||
+         c.name == "left")) {
+      ev.kind = c.name;
+      ev.call_id = std::string(c.attr("id"));
+      ev.audio = (c.attr("audio", "true") != "false");
+      ev.video = (c.attr("video", "false") == "true");
+      if (const auto *j = c.child("jingle"))
+        ev.jingle_sid = std::string(j->attr("sid"));
+      ev.valid = !ev.call_id.empty();
+      return ev;
+    }
+  }
+  return ev;
+}
+
+// XEP-0392 Consistent Color Generation (v0.8 deterministic SHA-1 -> YCbCr -> RGB).
+struct xep0392_rgb {
+  std::uint8_t r = 0;
+  std::uint8_t g = 0;
+  std::uint8_t b = 0;
+
+  [[nodiscard]] std::uint32_t argb() const noexcept {
+    return 0xFF000000u | (static_cast<std::uint32_t>(r) << 16) |
+           (static_cast<std::uint32_t>(g) << 8) | static_cast<std::uint32_t>(b);
+  }
+
+  [[nodiscard]] std::string hex() const {
+    const std::array<std::uint8_t, 3> bytes = {r, g, b};
+    return "#" + crypto::to_hex(bytes);
+  }
+};
+
+[[nodiscard]] inline xep0392_rgb compute_xep0392_color(std::string_view identifier) noexcept {
+  const auto digest = crypto::sha1(identifier);
+  const std::uint16_t raw =
+      static_cast<std::uint16_t>(digest[0]) | (static_cast<std::uint16_t>(digest[1]) << 8);
+  constexpr double kTwoPi = 6.28318530717958647692;
+  const double angle = (static_cast<double>(raw) / 65536.0) * kTwoPi;
+  double cr = std::sin(angle);
+  double cb = std::cos(angle);
+  const double factor = 0.5 / std::max(std::abs(cr), std::abs(cb));
+  cr *= factor;
+  cb *= factor;
+  // ITU-R BT.601 YCbCr -> RGB with Y=0.5 (balanced contrast on dark & light Voyage themes)
+  constexpr double kY = 0.5;
+  constexpr double kKr = 0.299;
+  constexpr double kKb = 0.114;
+  constexpr double kKg = 1.0 - kKr - kKb;
+  const double r = std::clamp(2.0 * (1.0 - kKr) * cr + kY, 0.0, 1.0);
+  const double b = std::clamp(2.0 * (1.0 - kKb) * cb + kY, 0.0, 1.0);
+  const double g = std::clamp((kY - kKr * r - kKb * b) / kKg, 0.0, 1.0);
+  return {static_cast<std::uint8_t>(std::lround(r * 255.0)),
+          static_cast<std::uint8_t>(std::lround(g * 255.0)),
+          static_cast<std::uint8_t>(std::lround(b * 255.0))};
+}
+
+// XEP-0198 Stream Management `<enable>` stanza builder.
+[[nodiscard]] inline std::string build_sm_enable(bool resume = true,
+                                                 std::uint32_t max_seconds = 300) {
+  return "<enable xmlns='urn:xmpp:sm:3' resume='" + std::string(resume ? "true" : "false") +
+         "' max='" + std::to_string(max_seconds) + "'/>";
+}
+
+// XEP-0388 SASL2 + XEP-0386 Bind 2 + XEP-0484 FAST Token Authentication.
+struct fast_token_record {
+  std::string token;
+  std::string mechanism = "HT-SHA-256-NONE";
+  std::string expiry_iso;
+  std::string domain;
+  bool valid = false;
+};
+
+[[nodiscard]] inline std::string compute_ht_sha256_none_b64(
+    std::string_view token, std::string_view initiator_label = "Initiator") {
+  const auto mac = crypto::hmac_sha256(
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(token.data()),
+                                    token.size()),
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(initiator_label.data()),
+                                    initiator_label.size()));
+  return crypto::base64_encode(mac, true);
+}
+
+[[nodiscard]] inline std::string build_sasl2_fast_request_auth(
+    std::string_view local_user, std::string_view password, std::string_view resource_tag,
+    std::string_view fast_mech = "HT-SHA-256-NONE") {
+  std::vector<std::uint8_t> plain;
+  plain.push_back(0x00u);
+  plain.insert(plain.end(), local_user.begin(), local_user.end());
+  plain.push_back(0x00u);
+  plain.insert(plain.end(), password.begin(), password.end());
+  const std::string b64 = crypto::base64_encode(plain, true);
+  return "<authenticate xmlns='urn:xmpp:sasl:2' mechanism='PLAIN'>"
+         "<initial-response>" +
+         b64 +
+         "</initial-response>"
+         "<user-agent id='" +
+         xml::escape_text(resource_tag) +
+         "'><software>Progressive Chat C++26</software></user-agent>"
+         "<bind xmlns='urn:xmpp:bind:0'><tag>" +
+         xml::escape_text(resource_tag) +
+         "</tag><inline><enable xmlns='urn:xmpp:sm:3' resume='true'/>"
+         "<enable xmlns='urn:xmpp:carbons:2'/></inline></bind>"
+         "<request-token xmlns='urn:xmpp:fast:0' mechanism='" +
+         xml::escape_text(fast_mech) + "'/></authenticate>";
+}
+
+[[nodiscard]] inline std::string build_sasl2_fast_token_auth(
+    const fast_token_record &rec, std::string_view resource_tag,
+    std::string_view prev_sm_id = {}, std::uint32_t sm_h = 0) {
+  const std::string init_resp = compute_ht_sha256_none_b64(rec.token);
+  std::string out = "<authenticate xmlns='urn:xmpp:sasl:2' mechanism='" +
+                    xml::escape_text(rec.mechanism) + "'><initial-response>" + init_resp +
+                    "</initial-response><fast xmlns='urn:xmpp:fast:0'/>";
+  if (!prev_sm_id.empty()) {
+    out += "<resume xmlns='urn:xmpp:sm:3' h='" + std::to_string(sm_h) + "' previd='" +
+           xml::escape_text(prev_sm_id) + "'/>";
+  } else {
+    out += "<bind xmlns='urn:xmpp:bind:0'><tag>" + xml::escape_text(resource_tag) +
+           "</tag><inline><enable xmlns='urn:xmpp:sm:3' resume='true'/></inline></bind>";
+  }
+  out += "</authenticate>";
+  return out;
+}
+
+struct sasl2_success_info {
+  std::string authorization_identifier;
+  std::string bound_jid;
+  std::string sm_resume_id;
+  fast_token_record fast_token;
+  bool ok = false;
+};
+
+[[nodiscard]] inline sasl2_success_info parse_sasl2_success_xml(std::string_view xml_str) {
+  sasl2_success_info out;
+  const auto el = xml::parse(xml_str);
+  if (!el || el->name != "success" || el->attr("xmlns") != "urn:xmpp:sasl:2")
+    return out;
+  out.ok = true;
+  if (const auto *aid = el->child("authorization-identifier"))
+    out.authorization_identifier = aid->text;
+  if (const auto *bnd = el->child("bound"); bnd && bnd->attr("xmlns") == "urn:xmpp:bind:0") {
+    out.bound_jid = std::string(bnd->attr("jid"));
+    if (const auto *en = bnd->child("enabled"); en && en->attr("xmlns") == "urn:xmpp:sm:3")
+      out.sm_resume_id = std::string(en->attr("id"));
+  }
+  if (const auto *tok = el->child("token"); tok && tok->attr("xmlns") == "urn:xmpp:fast:0") {
+    out.fast_token.token = std::string(tok->attr("token"));
+    out.fast_token.expiry_iso = std::string(tok->attr("expiry"));
+    out.fast_token.valid = !out.fast_token.token.empty();
+  }
+  return out;
+}
+
+// XEP-0363 HTTP File Upload slot IQ result parser.
+struct http_upload_slot {
+  std::string put_url;
+  std::string get_url;
+  std::map<std::string, std::string, std::less<>> put_headers;
+  bool valid = false;
+};
+
+[[nodiscard]] inline http_upload_slot parse_http_upload_slot_iq(std::string_view iq_xml) {
+  http_upload_slot slot;
+  const auto el = xml::parse(iq_xml);
+  if (!el || el->name != "iq" || el->attr("type") != "result")
+    return slot;
+  const auto *sl = el->child("slot");
+  if (!sl || sl->attr("xmlns") != "urn:xmpp:http:upload:0")
+    return slot;
+  if (const auto *put = sl->child("put")) {
+    slot.put_url = std::string(put->attr("url"));
+    for (const auto &h : put->children) {
+      if (h.name == "header" && !h.attr("name").empty())
+        slot.put_headers.insert_or_assign(std::string(h.attr("name")), h.text);
+    }
+  }
+  if (const auto *get = sl->child("get"))
+    slot.get_url = std::string(get->attr("url"));
+  slot.valid = !slot.put_url.empty() && !slot.get_url.empty();
+  return slot;
+}
+
+// XEP-0454 OMEMO Media Sharing (`aesgcm://`) real AES-256-GCM payload encrypt & decrypt.
+struct xep0454_encrypted_media {
+  std::string aesgcm_uri;
+  crypto::byte_vec ciphertext_and_tag;
+  bool ok = false;
+};
+
+[[nodiscard]] inline xep0454_encrypted_media encrypt_xep0454_media(
+    std::string_view https_url, std::span<const std::uint8_t> plaintext,
+    std::span<const std::uint8_t, 12> iv, std::span<const std::uint8_t, 32> key) {
+  xep0454_encrypted_media out;
+  out.ciphertext_and_tag = crypto::aes256_gcm_encrypt(key, iv, {}, plaintext);
+  out.aesgcm_uri = encode_aesgcm_uri(https_url, iv, key);
+  out.ok = !out.aesgcm_uri.empty() && out.ciphertext_and_tag.size() == plaintext.size() + 16u;
+  return out;
+}
+
+[[nodiscard]] inline std::optional<crypto::byte_vec> decrypt_xep0454_media(
+    std::string_view aesgcm_uri, std::span<const std::uint8_t> ciphertext_and_tag) {
+  const auto link = decode_aesgcm_uri(aesgcm_uri);
+  if (!link.valid)
+    return std::nullopt;
+  return crypto::aes256_gcm_decrypt(link.key, link.iv, {}, ciphertext_and_tag);
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 150: 28-XEP XMPP Deep Parity Registry & JSON Report
+// ---------------------------------------------------------------------------
+
+struct xmpp_xep_entry {
+  std::string_view id;
+  std::string_view category;
+  std::string_view summary;
+};
+
+inline constexpr std::array<xmpp_xep_entry, 28> kImplementedXmppXeps = {{
+    {"RFC-6120", "Core", "XMPP Core XML streams & STARTTLS"},
+    {"RFC-6121", "Core", "XMPP IM messaging, presence & bare/full JIDs"},
+    {"XEP-0045", "GroupChat", "Multi-User Chat (MUC) join/leave/nick/subject"},
+    {"XEP-0085", "Presence", "Chat State Notifications (composing/paused/active)"},
+    {"XEP-0166", "Calls", "Jingle session signaling"},
+    {"XEP-0167", "Calls", "Jingle RTP A/V sessions"},
+    {"XEP-0176", "Calls", "Jingle ICE-UDP transport candidates"},
+    {"XEP-0198", "Transport", "Stream Management enable/ack/resume/replay"},
+    {"XEP-0199", "Transport", "XMPP Ping keepalive IQ"},
+    {"XEP-0280", "Sync", "Message Carbons multi-device sync"},
+    {"XEP-0297", "Sync", "Stanza Forwarding (<forwarded>)"},
+    {"XEP-0308", "Messaging", "Last Message Correction & edit history"},
+    {"XEP-0313", "Sync", "Message Archive Management (MAM) + RSM paging"},
+    {"XEP-0320", "Calls", "Jingle DTLS-SRTP fingerprint exchange"},
+    {"XEP-0363", "Media", "HTTP File Upload slot request & parser"},
+    {"XEP-0369", "GroupChat", "MIX Mediated Information eXchange channels"},
+    {"XEP-0384", "E2EE", "OMEMO 2 Stateful Double Ratchet + X3DH + PEP"},
+    {"XEP-0386", "Auth", "Bind 2 inline resource binding"},
+    {"XEP-0388", "Auth", "Extensible SASL Profile (SASL2)"},
+    {"XEP-0392", "UI", "Consistent Color Generation (SHA-1 YCbCr->RGB)"},
+    {"XEP-0420", "E2EE", "Stanza Content Encryption (SCE) anti-spoofing"},
+    {"XEP-0421", "GroupChat", "Anonymous Unique Occupant Identifiers"},
+    {"XEP-0422", "Messaging", "Message Fastening (<apply-to>)"},
+    {"XEP-0424", "Messaging", "Message Retraction"},
+    {"XEP-0425", "Moderation", "MUC/MIX Message Moderation IQ & tombstone"},
+    {"XEP-0428", "Messaging", "Fallback Indication stripping"},
+    {"XEP-0444", "Messaging", "Message Reactions"},
+    {"XEP-0454-0461-0482-0484", "Modern", "AES-256-GCM aesgcm://, Replies, Call Invites & FAST Tokens"},
+}};
+
+[[nodiscard]] inline std::string serialize_xmpp_parity_json(const xmpp_session *sess = nullptr,
+                                                            const omemo2_manager *omemo = nullptr) {
+  json::object root;
+  root.insert_or_assign("implemented_count",
+                        json::value(static_cast<std::int64_t>(kImplementedXmppXeps.size())));
+  root.insert_or_assign("aes256_gcm_xep0454", json::value(true));
+  root.insert_or_assign("fast_sasl2_bind2", json::value(true));
+  root.insert_or_assign("mix_xep0369", json::value(true));
+  if (sess != nullptr) {
+    root.insert_or_assign("sm_pending_replay",
+                          json::value(static_cast<std::int64_t>(sess->pending_replay_count())));
+    root.insert_or_assign("carbons_enabled", json::value(sess->carbons_enabled()));
+    root.insert_or_assign("moderated_count",
+                          json::value(static_cast<std::int64_t>(sess->moderated_count())));
+    root.insert_or_assign("occupant_ids_tracked",
+                          json::value(static_cast<std::int64_t>(sess->occupant_nicks().size())));
+  }
+  if (omemo != nullptr) {
+    root.insert_or_assign("omemo2_sessions",
+                          json::value(static_cast<std::int64_t>(omemo->session_count())));
+  }
+  json::array arr;
+  for (const auto &x : kImplementedXmppXeps) {
+    json::object o;
+    o.insert_or_assign("id", json::value(std::string(x.id)));
+    o.insert_or_assign("category", json::value(std::string(x.category)));
+    o.insert_or_assign("summary", json::value(std::string(x.summary)));
+    arr.emplace_back(std::move(o));
+  }
+  root.insert_or_assign("xeps", json::value(std::move(arr)));
+  return json::dump_canonical(json::value(std::move(root)));
+}
 
 }  // namespace pchat::proto::xmpp

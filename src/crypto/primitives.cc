@@ -916,4 +916,224 @@ class aes256_cipher {
   return out;
 }
 
+// FIPS 180-4 SHA-1 (used by XEP-0392 Consistent Color Generation & legacy interop; never for E2EE).
+using sha1_digest = std::array<std::uint8_t, 20>;
+
+[[nodiscard]] inline sha1_digest sha1(std::span<const std::uint8_t> data) noexcept {
+  auto rotl32 = [](std::uint32_t x, unsigned int n) noexcept -> std::uint32_t {
+    return (x << n) | (x >> (32u - n));
+  };
+  std::uint32_t h0 = 0x67452301u;
+  std::uint32_t h1 = 0xEFCDAB89u;
+  std::uint32_t h2 = 0x98BADCFEu;
+  std::uint32_t h3 = 0x10325476u;
+  std::uint32_t h4 = 0xC3D2E1F0u;
+
+  const std::uint64_t bit_len = static_cast<std::uint64_t>(data.size()) * 8u;
+  byte_vec msg(data.begin(), data.end());
+  msg.push_back(0x80u);
+  while ((msg.size() % 64u) != 56u)
+    msg.push_back(0x00u);
+  for (int i = 7; i >= 0; --i)
+    msg.push_back(static_cast<std::uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+
+  std::array<std::uint32_t, 80> w{};
+  for (std::size_t off = 0; off < msg.size(); off += 64u) {
+    for (std::size_t i = 0; i < 16u; ++i) {
+      w[i] = (static_cast<std::uint32_t>(msg[off + i * 4]) << 24) |
+             (static_cast<std::uint32_t>(msg[off + i * 4 + 1]) << 16) |
+             (static_cast<std::uint32_t>(msg[off + i * 4 + 2]) << 8) |
+             static_cast<std::uint32_t>(msg[off + i * 4 + 3]);
+    }
+    for (std::size_t i = 16u; i < 80u; ++i)
+      w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+
+    std::uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (std::size_t i = 0; i < 80u; ++i) {
+      std::uint32_t f = 0, k = 0;
+      if (i < 20u) {
+        f = (b & c) | ((~b) & d);
+        k = 0x5A827999u;
+      } else if (i < 40u) {
+        f = b ^ c ^ d;
+        k = 0x6ED9EBA1u;
+      } else if (i < 60u) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8F1BBCDCu;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xCA62C1D6u;
+      }
+      const std::uint32_t tmp = rotl32(a, 5) + f + e + k + w[i];
+      e = d;
+      d = c;
+      c = rotl32(b, 30);
+      b = a;
+      a = tmp;
+    }
+    h0 += a;
+    h1 += b;
+    h2 += c;
+    h3 += d;
+    h4 += e;
+  }
+
+  sha1_digest out{};
+  const std::array<std::uint32_t, 5> hs = {h0, h1, h2, h3, h4};
+  for (std::size_t i = 0; i < 5u; ++i) {
+    out[i * 4] = static_cast<std::uint8_t>((hs[i] >> 24) & 0xFFu);
+    out[i * 4 + 1] = static_cast<std::uint8_t>((hs[i] >> 16) & 0xFFu);
+    out[i * 4 + 2] = static_cast<std::uint8_t>((hs[i] >> 8) & 0xFFu);
+    out[i * 4 + 3] = static_cast<std::uint8_t>(hs[i] & 0xFFu);
+  }
+  return out;
+}
+
+[[nodiscard]] inline sha1_digest sha1(std::string_view text) noexcept {
+  return sha1(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(text.data()),
+                                            text.size()));
+}
+
+// NIST SP 800-38D AES-256-GCM AEAD (pure C++26, used by XEP-0454 `aesgcm://` encrypted media).
+namespace detail {
+
+[[nodiscard]] inline std::array<std::uint8_t, 16> gf128_mul(
+    const std::array<std::uint8_t, 16> &x, const std::array<std::uint8_t, 16> &y) noexcept {
+  std::array<std::uint8_t, 16> z{};
+  std::array<std::uint8_t, 16> v = x;
+  for (std::size_t i = 0; i < 128u; ++i) {
+    const std::uint8_t ybit = static_cast<std::uint8_t>((y[i / 8u] >> (7u - (i % 8u))) & 1u);
+    if (ybit != 0u) {
+      for (std::size_t j = 0; j < 16u; ++j)
+        z[j] ^= v[j];
+    }
+    const std::uint8_t lsb = v[15] & 1u;
+    for (std::size_t j = 15; j > 0; --j)
+      v[j] = static_cast<std::uint8_t>((v[j] >> 1) | ((v[j - 1] & 1u) << 7));
+    v[0] >>= 1;
+    if (lsb != 0u)
+      v[0] ^= 0xE1u;
+  }
+  return z;
+}
+
+[[nodiscard]] inline std::array<std::uint8_t, 16> ghash(const std::array<std::uint8_t, 16> &h,
+                                                        std::span<const std::uint8_t> aad,
+                                                        std::span<const std::uint8_t> ct) noexcept {
+  std::array<std::uint8_t, 16> y{};
+  auto feed = [&](std::span<const std::uint8_t> s) noexcept {
+    for (std::size_t off = 0; off < s.size(); off += 16u) {
+      const std::size_t take = std::min<std::size_t>(16u, s.size() - off);
+      for (std::size_t j = 0; j < take; ++j)
+        y[j] ^= s[off + j];
+      y = gf128_mul(y, h);
+    }
+  };
+  feed(aad);
+  feed(ct);
+  const std::uint64_t aad_bits = static_cast<std::uint64_t>(aad.size()) * 8u;
+  const std::uint64_t ct_bits = static_cast<std::uint64_t>(ct.size()) * 8u;
+  for (int i = 0; i < 8; ++i) {
+    y[static_cast<std::size_t>(i)] ^= static_cast<std::uint8_t>((aad_bits >> (56 - i * 8)) & 0xFFu);
+    y[static_cast<std::size_t>(8 + i)] ^=
+        static_cast<std::uint8_t>((ct_bits >> (56 - i * 8)) & 0xFFu);
+  }
+  return gf128_mul(y, h);
+}
+
+inline void gcm_inc32(std::array<std::uint8_t, 16> &ctr) noexcept {
+  for (int i = 15; i >= 12; --i) {
+    if (++ctr[static_cast<std::size_t>(i)] != 0)
+      break;
+  }
+}
+
+}  // namespace detail
+
+// Encrypts plaintext under AES-256-GCM (96-bit IV) and appends the 16-byte authentication tag.
+[[nodiscard]] inline byte_vec aes256_gcm_encrypt(std::span<const std::uint8_t, 32> key,
+                                                 std::span<const std::uint8_t, 12> iv,
+                                                 std::span<const std::uint8_t> aad,
+                                                 std::span<const std::uint8_t> plaintext) {
+  aes256_cipher cipher(key);
+  std::array<std::uint8_t, 16> zero{};
+  std::array<std::uint8_t, 16> h{};
+  cipher.encrypt_block(zero, h);
+
+  std::array<std::uint8_t, 16> j0{};
+  std::copy(iv.begin(), iv.end(), j0.begin());
+  j0[15] = 1u;
+
+  std::array<std::uint8_t, 16> ctr = j0;
+  byte_vec out(plaintext.size() + 16u);
+  std::array<std::uint8_t, 16> ks{};
+  for (std::size_t off = 0; off < plaintext.size(); off += 16u) {
+    detail::gcm_inc32(ctr);
+    cipher.encrypt_block(ctr, ks);
+    const std::size_t take = std::min<std::size_t>(16u, plaintext.size() - off);
+    for (std::size_t j = 0; j < take; ++j)
+      out[off + j] = static_cast<std::uint8_t>(plaintext[off + j] ^ ks[j]);
+  }
+
+  const auto s =
+      detail::ghash(h, aad, std::span<const std::uint8_t>(out.data(), plaintext.size()));
+  std::array<std::uint8_t, 16> e_j0{};
+  cipher.encrypt_block(j0, e_j0);
+  for (std::size_t i = 0; i < 16u; ++i)
+    out[plaintext.size() + i] = static_cast<std::uint8_t>(e_j0[i] ^ s[i]);
+
+  secure_zero(ks);
+  secure_zero(e_j0);
+  secure_zero(h);
+  return out;
+}
+
+// Authenticates & decrypts AES-256-GCM ciphertext||tag16; returns nullopt on tag mismatch.
+[[nodiscard]] inline std::optional<byte_vec> aes256_gcm_decrypt(
+    std::span<const std::uint8_t, 32> key, std::span<const std::uint8_t, 12> iv,
+    std::span<const std::uint8_t> aad, std::span<const std::uint8_t> ciphertext_and_tag) {
+  if (ciphertext_and_tag.size() < 16u)
+    return std::nullopt;
+  const std::size_t ct_len = ciphertext_and_tag.size() - 16u;
+  const auto ct = ciphertext_and_tag.subspan(0, ct_len);
+  const auto tag = ciphertext_and_tag.subspan(ct_len, 16u);
+
+  aes256_cipher cipher(key);
+  std::array<std::uint8_t, 16> zero{};
+  std::array<std::uint8_t, 16> h{};
+  cipher.encrypt_block(zero, h);
+
+  std::array<std::uint8_t, 16> j0{};
+  std::copy(iv.begin(), iv.end(), j0.begin());
+  j0[15] = 1u;
+
+  const auto s = detail::ghash(h, aad, ct);
+  std::array<std::uint8_t, 16> e_j0{};
+  cipher.encrypt_block(j0, e_j0);
+  std::array<std::uint8_t, 16> expected_tag{};
+  for (std::size_t i = 0; i < 16u; ++i)
+    expected_tag[i] = static_cast<std::uint8_t>(e_j0[i] ^ s[i]);
+
+  if (!constant_time_equal(expected_tag, tag)) {
+    secure_zero(e_j0);
+    secure_zero(h);
+    return std::nullopt;
+  }
+
+  std::array<std::uint8_t, 16> ctr = j0;
+  byte_vec plain(ct_len);
+  std::array<std::uint8_t, 16> ks{};
+  for (std::size_t off = 0; off < ct_len; off += 16u) {
+    detail::gcm_inc32(ctr);
+    cipher.encrypt_block(ctr, ks);
+    const std::size_t take = std::min<std::size_t>(16u, ct_len - off);
+    for (std::size_t j = 0; j < take; ++j)
+      plain[off + j] = static_cast<std::uint8_t>(ct[off + j] ^ ks[j]);
+  }
+  secure_zero(ks);
+  secure_zero(e_j0);
+  secure_zero(h);
+  return plain;
+}
+
 }  // namespace pchat::crypto

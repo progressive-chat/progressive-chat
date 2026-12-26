@@ -7291,6 +7291,15 @@ struct runtime_state {
     root.insert_or_assign(
         "irc_monitored_online",
         core::json::value(static_cast<std::int64_t>(irc_sess.monitored_online().size())));
+    root.insert_or_assign(
+        "xmpp_xeps_implemented",
+        core::json::value(static_cast<std::int64_t>(proto::xmpp::kImplementedXmppXeps.size())));
+    root.insert_or_assign(
+        "xmpp_sm_unacked",
+        core::json::value(static_cast<std::int64_t>(xmpp_sess.pending_replay_count())));
+    root.insert_or_assign(
+        "xmpp_moderated_count",
+        core::json::value(static_cast<std::int64_t>(xmpp_sess.moderated_count())));
     root.insert_or_assign("release_gate_v3_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_v3_passed)));
     root.insert_or_assign("release_gate_v3_total", core::json::value(static_cast<std::int64_t>(20)));
@@ -13763,6 +13772,131 @@ struct command_reply {
         worker.enqueue(cmd_xmpp_raw_send{room, *stanza});
       return {true, "Encrypted OMEMO 2 stanza for " + std::to_string(recs.size()) +
                         " device(s) of " + args[1] + "."};
+    }
+    if (sub == "mix" && args.size() >= 3) {
+      const std::string op = args[1];
+      const std::string chan = args[2];
+      std::string iq;
+      if (op == "join") {
+        const std::string nick = args.size() >= 4 ? args[3] : "anton";
+        iq = proto::xmpp::build_mix_join_iq("mix-j-1", chan, nick);
+      } else if (op == "leave") {
+        iq = proto::xmpp::build_mix_leave_iq("mix-l-1", chan);
+      } else if (op == "nick" && args.size() >= 4) {
+        iq = proto::xmpp::build_mix_set_nick_iq("mix-n-1", chan, args[3]);
+      } else {
+        return {true, "Usage: /xmpp mix join|leave|nick <channel_jid> [nick]"};
+      }
+      if (worker.xmpp_live_connected())
+        worker.enqueue(cmd_xmpp_raw_send{room, iq});
+      return {true, "XEP-0369 MIX [" + op + "] " + chan + ": " + iq};
+    }
+    if (sub == "sm") {
+      const std::string op = args.size() >= 2 ? args[1] : "status";
+      if (op == "enable") {
+        const std::string st = proto::xmpp::build_sm_enable(true, 300);
+        if (worker.xmpp_live_connected())
+          worker.enqueue(cmd_xmpp_raw_send{room, st});
+        return {true, "XEP-0198 SM enable: " + st};
+      }
+      if (op == "replay") {
+        std::uint32_t h = 0;
+        if (args.size() >= 3)
+          (void)std::from_chars(args[2].data(), args[2].data() + args[2].size(), h);
+        const auto replayed = rt.xmpp_sess.replay_unacked_stanzas(h);
+        return {true, "XEP-0198 SM replay (h=" + std::to_string(h) +
+                          "): " + std::to_string(replayed.size()) + " unacked stanza(s)"};
+      }
+      return {true, "XEP-0198 SM status: enabled=" +
+                        std::string(rt.xmpp_sess.sm().enabled ? "yes" : "no") +
+                        " unacked=" + std::to_string(rt.xmpp_sess.pending_replay_count()) +
+                        " in=" + std::to_string(rt.xmpp_sess.sm().inbound_handled)};
+    }
+    if (sub == "fast") {
+      const std::string op = args.size() >= 2 ? args[1] : "request";
+      const std::string user = args.size() >= 3 ? args[2] : "anton";
+      const std::string pass = args.size() >= 4 ? args[3] : "progressive-fast-26";
+      if (op == "auth") {
+        proto::xmpp::fast_token_record rec;
+        rec.token = pass;
+        rec.mechanism = "HT-SHA-256-NONE";
+        rec.valid = true;
+        const std::string xml = proto::xmpp::build_sasl2_fast_token_auth(rec, "pchat-cpp26");
+        return {true, "XEP-0388+0484 FAST token auth: " + xml};
+      }
+      const std::string xml =
+          proto::xmpp::build_sasl2_fast_request_auth(user, pass, "pchat-cpp26");
+      return {true, "XEP-0388+0386+0484 SASL2+Bind2+FAST request: " + xml};
+    }
+    if (sub == "upload" && args.size() >= 4) {
+      std::size_t sz = 0;
+      (void)std::from_chars(args[3].data(), args[3].data() + args[3].size(), sz);
+      const std::string mime = args.size() >= 5 ? args[4] : "application/octet-stream";
+      const std::string iq =
+          proto::xmpp::build_http_upload_request("up-1", args[1], args[2], sz, mime);
+      if (worker.xmpp_live_connected())
+        worker.enqueue(cmd_xmpp_raw_send{room, iq});
+      return {true, "XEP-0363 HTTP Upload slot request: " + iq};
+    }
+    if (sub == "aesgcm" && args.size() >= 3) {
+      std::string text;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          text.push_back(' ');
+        text += args[i];
+      }
+      std::array<std::uint8_t, 12> iv = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+      std::array<std::uint8_t, 32> key{};
+      for (std::size_t i = 0; i < 32; ++i)
+        key[i] = static_cast<std::uint8_t>(0xA0u + i);
+      const auto enc = proto::xmpp::encrypt_xep0454_media(
+          args[1],
+          std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(text.data()),
+                                        text.size()),
+          iv, key);
+      const auto dec = proto::xmpp::decrypt_xep0454_media(enc.aesgcm_uri, enc.ciphertext_and_tag);
+      const bool ok = dec.has_value() && dec->size() == text.size() &&
+                      std::equal(dec->begin(), dec->end(),
+                                 reinterpret_cast<const std::uint8_t *>(text.data()));
+      return {true, "XEP-0454 AES-256-GCM (" + std::string(ok ? "VERIFIED" : "FAILED") +
+                        "): " + enc.aesgcm_uri};
+    }
+    if (sub == "moderate" && args.size() >= 3) {
+      std::string reason;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          reason.push_back(' ');
+        reason += args[i];
+      }
+      const std::string iq = proto::xmpp::build_moderation_iq("mod-1", args[1], args[2], reason);
+      if (worker.xmpp_live_connected())
+        worker.enqueue(cmd_xmpp_raw_send{room, iq});
+      return {true, "XEP-0425 Moderation IQ: " + iq};
+    }
+    if (sub == "call" && args.size() >= 4) {
+      const std::string op = args[1];
+      const std::string target = args[2];
+      const std::string cid = args[3];
+      const bool video = (args.size() >= 5 && args[4] == "video");
+      const std::string st =
+          (op == "invite") ? proto::xmpp::build_call_invite_stanza(target, cid, "jsid-1", video)
+                           : proto::xmpp::build_call_response_stanza(target, op, cid, "jsid-1");
+      if (worker.xmpp_live_connected())
+        worker.enqueue(cmd_xmpp_raw_send{room, st});
+      return {true, "XEP-0482 Call [" + op + "]: " + st};
+    }
+    if (sub == "color" && args.size() >= 2) {
+      const auto rgb = proto::xmpp::compute_xep0392_color(args[1]);
+      return {true, "XEP-0392 Consistent Color for '" + args[1] + "': " + rgb.hex() +
+                        " (rgb=" + std::to_string(rgb.r) + "," + std::to_string(rgb.g) + "," +
+                        std::to_string(rgb.b) + ")"};
+    }
+    if (sub == "parity") {
+      if (args.size() >= 2 && args[1] == "json")
+        return {true, proto::xmpp::serialize_xmpp_parity_json(&rt.xmpp_sess, &rt.omemo2)};
+      return {true, "XMPP Deep Parity (M149+M150): " +
+                        std::to_string(proto::xmpp::kImplementedXmppXeps.size()) +
+                        " XEPs implemented (incl. MIX, FAST/SASL2, SM replay, AES-256-GCM aesgcm://, Moderation, XEP-0392)"};
     }
     if (sub == "connect" && args.size() >= 3) {
       proto::xmpp::xmpp_config cfg;
