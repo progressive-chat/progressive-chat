@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M138`, 77 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M140`, 78 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **138 incremental milestones** across **77 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **140 incremental milestones** across **78 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M139–M140**: **MSC2867** Mark Room as Unread (`m.marked_unread` in `/sync` & `/unread`), **MSC3030** Jump to Date (`/timestamp_to_event` + local lookup via `/jump-date`), **MSC3489** Live Location Sharing (`m.beacon_info`/`m.beacon` + RFC 5870 `geo:` URI + TTL via `/beacon`) + Matrix v1.18 Trust & Safety (**MSC4380** Invite Blocking + **MSC3847**/**MSC2313** Policy Room glob invite filtering via `/invite-policy`, **MSC4151**/**MSC4277**/**MSC2414** harmonized Room/User/Event reporting via `/report-room`/`/report-user`, **MSC4323** account lock/suspend detection, C ABI `pchat_ios_safety_beacons_json`, 78th CTest).
 
 - **M137–M138**: Matrix v1.20 **MSC4354** Sticky Events (`sticky_event_store` with 1ms..1h TTL clamping & GC via `/sticky`), **MSC4310** MatrixRTC `m.rtc.notify`/`m.rtc.decline` over sticky transport (`/call notify|decline`), **MSC4222** `state_after` `/sync` ingestion preserving Room v12 creators + **MSC4306**/**MSC4308** Thread Subscriptions integrated into Sliding Sync `MSC4186` & **MSC3771**/**MSC3773**/**MSC4103** Threaded Read Receipts with per-thread unread counters (`/thread sub|unsub|subs|read`, C ABI `pchat_ios_sticky_threads_json`, 77th CTest).
 

@@ -246,6 +246,12 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/user-status", "/user-status [show|set <avail> <ttl_m> <text>|clear] (MSC4426 m.status)"},
     {"/mutual-rooms", "/mutual-rooms <@user:server> (Matrix v1.19 MSC2666 mutual rooms)"},
     {"/sticky", "/sticky [set <type> <ttl_s> <val>|list|prune] (Matrix v1.20 MSC4354 sticky events)"},
+    {"/unread", "/unread [on|off|toggle|status] (MSC2867 m.marked_unread)"},
+    {"/jump-date", "/jump-date <ts_ms> [f|b] (MSC3030 timestamp_to_event)"},
+    {"/beacon", "/beacon start|ping|stop|list (MSC3489 live location sharing)"},
+    {"/invite-policy", "/invite-policy [allow-all|block-all|block-unknown|trust|check] (MSC4380+MSC3847)"},
+    {"/report-room", "/report-room [reason...] (Matrix v1.18 MSC4151 room reporting)"},
+    {"/report-user", "/report-user <@user:server> [reason...] (Matrix v1.18 MSC4277 user reporting)"},
 };
 
 struct emoji_entry {

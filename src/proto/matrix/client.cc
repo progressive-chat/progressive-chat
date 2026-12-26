@@ -1012,6 +1012,10 @@ class sliding_sync_session {
                 room->fully_read_event_id = core::event_id{std::string(feid)};
               continue;
             }
+            if (ad_type == "m.marked_unread" || ad_type == "com.famedly.marked_unread") {
+              room->marked_unread = content->bool_at("unread", false);
+              continue;
+            }
             if (ad_type != "m.tag")
               continue;
             const json::value *tags_obj = content->find("tags");
@@ -7745,7 +7749,7 @@ class thread_subscription_store {
       for (const auto &[rid, threads_obj] : *sub->as_object()) {
         if (!threads_obj.is_object())
           continue;
-        for (const auto &[tid, meta] : *threads_obj->as_object()) {
+        for (const auto &[tid, meta] : *threads_obj.as_object()) {
           const bool is_auto = meta.is_object() && meta.bool_at("automatic", false);
           subscribe(rid, tid, is_auto, {}, now_ms);
           ++applied;
@@ -7756,7 +7760,7 @@ class thread_subscription_store {
       for (const auto &[rid, threads_obj] : *unsub->as_object()) {
         if (!threads_obj.is_object())
           continue;
-        for (const auto &[tid, _] : *threads_obj->as_object()) {
+        for (const auto &[tid, _] : *threads_obj.as_object()) {
           unsubscribe(rid, tid, now_ms);
           ++applied;
         }
@@ -7899,5 +7903,456 @@ class threaded_receipt_tracker {
  private:
   std::map<std::string, threaded_receipt_state, std::less<>> states_;
 };
+
+// ---------------------------------------------------------------------------
+// Milestone 139: MSC2867 Mark Room as Unread (`m.marked_unread`),
+//                MSC3030 Jump to Date (`/timestamp_to_event`), &
+//                MSC3489 Live Location Sharing (`m.beacon_info` / `m.beacon`)
+// ---------------------------------------------------------------------------
+
+// MSC2867: Mark Room as Unread (`m.marked_unread` room account data).
+[[nodiscard]] inline net::http_request build_marked_unread_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view room_id, bool unread) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("unread", json::value(unread));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/rooms/" +
+            net::url_encode(room_id) + "/account_data/m.marked_unread";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC3030: Jump to Date (`GET /_matrix/client/v1/rooms/{roomId}/timestamp_to_event`).
+struct timestamp_to_event_result {
+  std::string event_id;
+  core::moment origin_server_ts = 0;
+  bool ok = false;
+};
+
+[[nodiscard]] inline net::http_request build_timestamp_to_event_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    core::moment ts_ms, std::string_view dir = "f") {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  const std::string_view d = (dir == "b") ? "b" : "f";
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v1/rooms/" + net::url_encode(room_id) +
+            "/timestamp_to_event?ts=" + std::to_string(ts_ms) + "&dir=" + std::string(d);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline timestamp_to_event_result parse_timestamp_to_event_response(
+    std::string_view raw_json) {
+  timestamp_to_event_result out;
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  out.event_id = std::string(doc->string_at("event_id", ""));
+  out.origin_server_ts = doc->int_at("origin_server_ts", 0);
+  out.ok = !out.event_id.empty();
+  return out;
+}
+
+[[nodiscard]] inline std::optional<timestamp_to_event_result> find_local_event_near_timestamp(
+    const core::chat_store &store, std::string_view room_id, core::moment target_ts_ms,
+    bool forward = true) {
+  const auto *tl = store.timeline_of(room_id);
+  if (!tl || tl->empty())
+    return std::nullopt;
+  const core::timeline_event *best = nullptr;
+  for (const auto &ev : *tl) {
+    if (forward) {
+      if (ev.origin_server_ts >= target_ts_ms &&
+          (!best || ev.origin_server_ts < best->origin_server_ts)) {
+        best = &ev;
+      }
+    } else {
+      if (ev.origin_server_ts <= target_ts_ms &&
+          (!best || ev.origin_server_ts > best->origin_server_ts)) {
+        best = &ev;
+      }
+    }
+  }
+  if (!best)
+    return std::nullopt;
+  return timestamp_to_event_result{best->id.value, best->origin_server_ts, true};
+}
+
+// MSC3489: Live Location Sharing (`m.beacon_info` state + `m.beacon` pings with geo: URI & TTL).
+struct live_beacon_ping {
+  double lat = 0.0;
+  double lon = 0.0;
+  double uncertainty_m = 0.0;
+  core::moment ts_ms = 0;
+};
+
+struct live_beacon_session {
+  std::string beacon_id;
+  std::string room_id;
+  std::string sender;
+  std::string description;
+  std::string asset_type = "m.self";
+  std::int64_t timeout_ms = 900'000;
+  core::moment started_at_ms = 0;
+  bool live = true;
+  std::vector<live_beacon_ping> track;
+
+  [[nodiscard]] bool is_active(core::moment now_ms) const noexcept {
+    if (!live)
+      return false;
+    return timeout_ms <= 0 || now_ms < (started_at_ms + timeout_ms);
+  }
+};
+
+[[nodiscard]] inline std::string format_geo_uri(double lat, double lon,
+                                                double uncertainty_m = 0.0) {
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(6) << "geo:" << lat << "," << lon;
+  if (uncertainty_m > 0.0)
+    oss << ";u=" << std::setprecision(1) << uncertainty_m;
+  return oss.str();
+}
+
+[[nodiscard]] inline std::optional<std::pair<double, double>> parse_geo_uri(std::string_view uri) {
+  if (!uri.starts_with("geo:"))
+    return std::nullopt;
+  std::string_view rest = uri.substr(4);
+  if (const std::size_t semi = rest.find(';'); semi != std::string_view::npos)
+    rest = rest.substr(0, semi);
+  const std::size_t comma = rest.find(',');
+  if (comma == std::string_view::npos)
+    return std::nullopt;
+  std::string s_lat(rest.substr(0, comma));
+  std::string s_lon(rest.substr(comma + 1));
+  try {
+    const double lat = std::stod(s_lat);
+    const double lon = std::stod(s_lon);
+    if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0)
+      return std::nullopt;
+    return std::make_pair(lat, lon);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+[[nodiscard]] inline std::string encode_beacon_info_json(const live_beacon_session &s) {
+  json::object root;
+  root.insert_or_assign("description", json::value(s.description));
+  root.insert_or_assign("timeout", json::value(s.timeout_ms));
+  root.insert_or_assign("live", json::value(s.live));
+  json::object asset;
+  asset.insert_or_assign("type", json::value(s.asset_type));
+  root.insert_or_assign("m.asset", json::value(std::move(asset)));
+  root.insert_or_assign("m.ts", json::value(s.started_at_ms));
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+[[nodiscard]] inline std::string encode_beacon_ping_json(std::string_view beacon_info_event_id,
+                                                         const live_beacon_ping &p) {
+  json::object root;
+  json::object rel;
+  rel.insert_or_assign("rel_type", json::value(std::string("m.reference")));
+  rel.insert_or_assign("event_id", json::value(std::string(beacon_info_event_id)));
+  root.insert_or_assign("m.relates_to", json::value(std::move(rel)));
+  json::object loc;
+  loc.insert_or_assign("uri", json::value(format_geo_uri(p.lat, p.lon, p.uncertainty_m)));
+  root.insert_or_assign("m.location", json::value(std::move(loc)));
+  root.insert_or_assign("m.ts", json::value(p.ts_ms));
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+class live_beacon_tracker {
+ public:
+  std::string start_beacon(std::string_view room_id, std::string_view sender,
+                           std::string_view description, std::int64_t timeout_ms,
+                           core::moment now_ms) {
+    const std::string bid = "$beacon-" + std::to_string(++seq_);
+    live_beacon_session s;
+    s.beacon_id = bid;
+    s.room_id = std::string(room_id);
+    s.sender = std::string(sender);
+    s.description = std::string(description);
+    s.timeout_ms = std::max<std::int64_t>(1000, timeout_ms);
+    s.started_at_ms = now_ms;
+    s.live = true;
+    sessions_.insert_or_assign(bid, std::move(s));
+    return bid;
+  }
+
+  bool record_ping(std::string_view beacon_id, double lat, double lon, double uncertainty_m,
+                   core::moment now_ms) {
+    auto it = sessions_.find(beacon_id);
+    if (it == sessions_.end() || !it->second.is_active(now_ms))
+      return false;
+    if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0)
+      return false;
+    it->second.track.push_back({lat, lon, std::max(0.0, uncertainty_m), now_ms});
+    return true;
+  }
+
+  bool stop_beacon(std::string_view beacon_id) {
+    auto it = sessions_.find(beacon_id);
+    if (it == sessions_.end())
+      return false;
+    it->second.live = false;
+    return true;
+  }
+
+  [[nodiscard]] const live_beacon_session *find(std::string_view beacon_id) const noexcept {
+    const auto it = sessions_.find(beacon_id);
+    return it == sessions_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] std::size_t active_count(core::moment now_ms) const noexcept {
+    std::size_t n = 0;
+    for (const auto &[_, s] : sessions_)
+      if (s.is_active(now_ms))
+        ++n;
+    return n;
+  }
+
+  [[nodiscard]] std::string serialize_json(core::moment now_ms) const {
+    json::object root;
+    root.insert_or_assign("active", json::value(static_cast<std::int64_t>(active_count(now_ms))));
+    root.insert_or_assign("total", json::value(static_cast<std::int64_t>(sessions_.size())));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::uint64_t seq_ = 0;
+  std::map<std::string, live_beacon_session, std::less<>> sessions_;
+};
+
+// ---------------------------------------------------------------------------
+// Milestone 140: Matrix v1.18 Trust, Safety & Moderation
+//   * MSC4380 Invite Blocking (`m.invite_permission_config`)
+//   * MSC3847 + MSC2313 Policy Room Auto-Filter of Spam Invites
+//   * MSC4151 + MSC4277 + MSC2414 Harmonized Room/User/Event Reporting API
+//   * MSC4323 Account Suspension & Locking Status Detection
+// ---------------------------------------------------------------------------
+
+enum class invite_permission_level : std::uint8_t {
+  allow_all = 0,
+  block_all = 1,
+  block_unknown_senders = 2,
+};
+
+[[nodiscard]] constexpr std::string_view invite_permission_name(
+    invite_permission_level lv) noexcept {
+  switch (lv) {
+    case invite_permission_level::allow_all: return "allow_all";
+    case invite_permission_level::block_all: return "block_all";
+    case invite_permission_level::block_unknown_senders: return "block_unknown_senders";
+  }
+  return "allow_all";
+}
+
+struct invite_permission_config {
+  invite_permission_level default_action = invite_permission_level::allow_all;
+  std::set<std::string, std::less<>> trusted_users;
+  std::set<std::string, std::less<>> trusted_servers;
+};
+
+[[nodiscard]] inline net::http_request build_invite_permission_config_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    const invite_permission_config &cfg) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign(
+      "default_action",
+      json::value(std::string(cfg.default_action == invite_permission_level::allow_all
+                                  ? "allow"
+                                  : "block")));
+  body.insert_or_assign("mode", json::value(std::string(invite_permission_name(cfg.default_action))));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) +
+            "/account_data/m.invite_permission_config";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+namespace detail {
+[[nodiscard]] inline bool policy_glob_match(std::string_view pattern, std::string_view text) noexcept {
+  std::size_t p = 0;
+  std::size_t t = 0;
+  std::size_t star_p = std::string_view::npos;
+  std::size_t star_t = 0;
+  while (t < text.size()) {
+    if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t])) {
+      ++p;
+      ++t;
+    } else if (p < pattern.size() && pattern[p] == '*') {
+      star_p = p++;
+      star_t = t;
+    } else if (star_p != std::string_view::npos) {
+      p = star_p + 1;
+      t = ++star_t;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.size() && pattern[p] == '*')
+    ++p;
+  return p == pattern.size();
+}
+}  // namespace detail
+
+// Combines MSC4380 invite blocking + MSC3847/MSC2313 Policy Room glob filtering.
+[[nodiscard]] inline bool should_block_invite(
+    const invite_permission_config &cfg, const std::vector<core::policy_rule_entry> &policy_rules,
+    std::string_view inviter_user_id, std::string_view room_id, std::string *reason_out = nullptr) {
+  const std::size_t colon = inviter_user_id.find(':');
+  const std::string_view inviter_server =
+      (colon != std::string_view::npos) ? inviter_user_id.substr(colon + 1) : std::string_view{};
+
+  // 1. MSC3847 + MSC2313: Check Policy Room ban rules first (user / server / room)
+  for (const auto &pr : policy_rules) {
+    if (pr.entity_glob.empty())
+      continue;
+    if (pr.kind == "user" && detail::policy_glob_match(pr.entity_glob, inviter_user_id)) {
+      if (reason_out)
+        *reason_out = "MSC3847/MSC2313 user policy rule: " + pr.entity_glob;
+      return true;
+    }
+    if (pr.kind == "server" && !inviter_server.empty() &&
+        detail::policy_glob_match(pr.entity_glob, inviter_server)) {
+      if (reason_out)
+        *reason_out = "MSC3847/MSC2313 server policy rule: " + pr.entity_glob;
+      return true;
+    }
+    if (pr.kind == "room" && !room_id.empty() &&
+        detail::policy_glob_match(pr.entity_glob, room_id)) {
+      if (reason_out)
+        *reason_out = "MSC3847/MSC2313 room policy rule: " + pr.entity_glob;
+      return true;
+    }
+  }
+
+  // 2. MSC4380 global invite permission config
+  if (cfg.default_action == invite_permission_level::block_all) {
+    if (reason_out)
+      *reason_out = "MSC4380 block_all";
+    return true;
+  }
+  if (cfg.default_action == invite_permission_level::block_unknown_senders) {
+    const bool known = cfg.trusted_users.contains(inviter_user_id) ||
+                       (!inviter_server.empty() && cfg.trusted_servers.contains(inviter_server));
+    if (!known) {
+      if (reason_out)
+        *reason_out = "MSC4380 unknown inviter blocked";
+      return true;
+    }
+  }
+  return false;
+}
+
+// MSC4151: Room Reporting (`POST /_matrix/client/v3/rooms/{roomId}/report`)
+[[nodiscard]] inline net::http_request build_report_room_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view reason = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  if (!reason.empty())
+    body.insert_or_assign("reason", json::value(std::string(reason)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/report";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC4277: User Reporting (`POST /_matrix/client/v3/users/{userId}/report`)
+[[nodiscard]] inline net::http_request build_report_user_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view reason = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  if (!reason.empty())
+    body.insert_or_assign("reason", json::value(std::string(reason)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/users/" + net::url_encode(user_id) + "/report";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC2414: Event Reporting with optional reason & optional score.
+[[nodiscard]] inline net::http_request build_report_event_v118_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view event_id, std::string_view reason = {},
+    std::optional<int> score = std::nullopt) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  if (!reason.empty())
+    body.insert_or_assign("reason", json::value(std::string(reason)));
+  if (score.has_value())
+    body.insert_or_assign("score", json::value(static_cast<std::int64_t>(std::clamp(*score, -100, 0))));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/report/" +
+            net::url_encode(event_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC4323 (Matrix v1.18): Account Suspension & Locking Detection.
+enum class account_moderation_state : std::uint8_t {
+  active = 0,
+  suspended = 1,
+  locked = 2,
+};
+
+[[nodiscard]] constexpr std::string_view account_moderation_name(
+    account_moderation_state s) noexcept {
+  switch (s) {
+    case account_moderation_state::active: return "active";
+    case account_moderation_state::suspended: return "suspended";
+    case account_moderation_state::locked: return "locked";
+  }
+  return "active";
+}
+
+[[nodiscard]] inline account_moderation_state detect_msc4323_account_state(
+    int http_status, std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return account_moderation_state::active;
+  const std::string_view ec = doc->string_at("errcode", "");
+  if (ec == "M_USER_LOCKED" || doc->bool_at("locked", false))
+    return account_moderation_state::locked;
+  if (ec == "M_USER_SUSPENDED" || doc->bool_at("suspended", false) ||
+      (http_status == 403 && ec == "M_FORBIDDEN" &&
+       doc->string_at("error", "").find("suspended") != std::string_view::npos)) {
+    return account_moderation_state::suspended;
+  }
+  return account_moderation_state::active;
+}
 
 }  // namespace pchat::proto::matrix

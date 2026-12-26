@@ -4812,6 +4812,13 @@ struct runtime_state {
   proto::matrix::threaded_receipt_tracker thread_receipts{};
   std::size_t rtc_notifications_sent = 0;
 
+  // Milestone 139-140: MSC3489 Live Beacons, MSC4380 Invite Policy & Matrix v1.18 Safety.
+  proto::matrix::live_beacon_tracker beacons{};
+  proto::matrix::invite_permission_config invite_policy{};
+  proto::matrix::account_moderation_state account_mod_state =
+      proto::matrix::account_moderation_state::active;
+  std::size_t safety_reports_filed = 0;
+
   // Milestone 120: 12-Pillar Release Readiness Gate & Markdown Release Report Exporter.
   struct release_gate_pillar {
     std::string name;
@@ -7085,6 +7092,23 @@ struct runtime_state {
     root.insert_or_assign(
         "rtc_notifications_sent",
         core::json::value(static_cast<std::int64_t>(rtc_notifications_sent)));
+    std::size_t marked_unread_n = 0;
+    for (const auto &r : chat.rooms)
+      if (r.marked_unread)
+        ++marked_unread_n;
+    root.insert_or_assign("marked_unread_rooms",
+                          core::json::value(static_cast<std::int64_t>(marked_unread_n)));
+    root.insert_or_assign(
+        "active_beacons",
+        core::json::value(static_cast<std::int64_t>(beacons.active_count(now_ms_doc))));
+    root.insert_or_assign(
+        "invite_policy_mode",
+        core::json::value(std::string(proto::matrix::invite_permission_name(invite_policy.default_action))));
+    root.insert_or_assign("safety_reports_filed",
+                          core::json::value(static_cast<std::int64_t>(safety_reports_filed)));
+    root.insert_or_assign(
+        "account_mod_state",
+        core::json::value(std::string(proto::matrix::account_moderation_name(account_mod_state))));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -16157,6 +16181,145 @@ struct command_reply {
       out += " " + r;
     out += " | endpoint=" + req.url;
     return {true, std::move(out)};
+  }
+
+  if (cmd == "unread") {
+    auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "No active room."};
+    const std::string sub = args.empty() ? "toggle" : args[0];
+    if (sub == "on" || sub == "true")
+      rs->marked_unread = true;
+    else if (sub == "off" || sub == "false")
+      rs->marked_unread = false;
+    else if (sub == "toggle")
+      rs->marked_unread = !rs->marked_unread;
+    const auto req = proto::matrix::build_marked_unread_request(
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+        rt.matrix.access_token,
+        rt.matrix.user.value.empty() ? "@me:progressive.chat" : rt.matrix.user.value, room.value,
+        rs->marked_unread);
+    return {true, "MSC2867 m.marked_unread [" + room.value + "] -> " +
+                      std::string(rs->marked_unread ? "UNREAD" : "READ") + " (" + req.url + ")"};
+  }
+
+  if (cmd == "jump-date") {
+    if (args.empty())
+      return {true, "Usage: /jump-date <timestamp_ms> [f|b]"};
+    core::moment ts = 0;
+    (void)std::from_chars(args[0].data(), args[0].data() + args[0].size(), ts);
+    const bool fwd = !(args.size() >= 2 && args[1] == "b");
+    const auto local = proto::matrix::find_local_event_near_timestamp(chat, room.value, ts, fwd);
+    const auto req = proto::matrix::build_timestamp_to_event_request(
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+        rt.matrix.access_token, room.value, ts, fwd ? "f" : "b");
+    if (local) {
+      return {true, "MSC3030 Jump to Date -> local match ev=" + local->event_id + " ts=" +
+                        std::to_string(local->origin_server_ts) + " (" + req.url + ")"};
+    }
+    return {true, "MSC3030 Jump to Date -> no local match, query=" + req.url};
+  }
+
+  if (cmd == "beacon") {
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "start" && args.size() >= 3) {
+      std::int64_t mins = 15;
+      (void)std::from_chars(args[1].data(), args[1].data() + args[1].size(), mins);
+      std::string desc;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          desc.push_back(' ');
+        desc += args[i];
+      }
+      const std::string bid = rt.beacons.start_beacon(
+          room.value,
+          rt.matrix.user.value.empty() ? "@me:progressive.chat" : rt.matrix.user.value, desc,
+          std::max<std::int64_t>(1, mins) * 60'000, now_ms);
+      return {true, "MSC3489 live location beacon started: id=" + bid + " ttl=" +
+                        std::to_string(mins) + "m desc='" + desc + "'"};
+    }
+    if (sub == "ping" && args.size() >= 4) {
+      double lat = 0.0;
+      double lon = 0.0;
+      try {
+        lat = std::stod(args[2]);
+        lon = std::stod(args[3]);
+      } catch (...) {
+        return {true, "Invalid coordinates for /beacon ping."};
+      }
+      const bool ok = rt.beacons.record_ping(args[1], lat, lon, 10.0, now_ms);
+      return {true, ok ? ("MSC3489 beacon ping recorded: " + args[1] + " -> " +
+                          proto::matrix::format_geo_uri(lat, lon, 10.0))
+                       : ("MSC3489 beacon inactive or invalid: " + args[1])};
+    }
+    if (sub == "stop" && args.size() >= 2) {
+      const bool ok = rt.beacons.stop_beacon(args[1]);
+      return {true, std::string("MSC3489 beacon stop ") + args[1] + ": " + (ok ? "OK" : "NOT_FOUND")};
+    }
+    return {true, "MSC3489 Live Beacons: " + rt.beacons.serialize_json(now_ms)};
+  }
+
+  if (cmd == "invite-policy") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "allow-all") {
+      rt.invite_policy.default_action = proto::matrix::invite_permission_level::allow_all;
+    } else if (sub == "block-all") {
+      rt.invite_policy.default_action = proto::matrix::invite_permission_level::block_all;
+    } else if (sub == "block-unknown") {
+      rt.invite_policy.default_action = proto::matrix::invite_permission_level::block_unknown_senders;
+    } else if (sub == "trust" && args.size() >= 2) {
+      rt.invite_policy.trusted_users.insert(args[1]);
+      return {true, "MSC4380 trusted inviter added: " + args[1]};
+    } else if (sub == "check" && args.size() >= 2) {
+      const std::string check_room = args.size() >= 3 ? args[2] : room.value;
+      std::string reason;
+      const bool blocked = proto::matrix::should_block_invite(
+          rt.invite_policy, chat.policy_rules, args[1], check_room, &reason);
+      return {true, "MSC4380/MSC3847 invite check (" + args[1] + "): " +
+                        (blocked ? ("BLOCKED [" + reason + "]") : "ALLOWED")};
+    }
+    const auto req = proto::matrix::build_invite_permission_config_request(
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+        rt.matrix.access_token,
+        rt.matrix.user.value.empty() ? "@me:progressive.chat" : rt.matrix.user.value,
+        rt.invite_policy);
+    return {true, "MSC4380 Invite Policy: mode=" +
+                      std::string(proto::matrix::invite_permission_name(rt.invite_policy.default_action)) +
+                      " trusted=" + std::to_string(rt.invite_policy.trusted_users.size()) +
+                      " (" + req.url + ")"};
+  }
+
+  if (cmd == "report-room") {
+    std::string reason;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      if (i > 0)
+        reason.push_back(' ');
+      reason += args[i];
+    }
+    const auto req = proto::matrix::build_report_room_request(
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+        rt.matrix.access_token, room.value, reason);
+    ++rt.safety_reports_filed;
+    return {true, "MSC4151 room report prepared [" + room.value + "] (" + req.url + ")"};
+  }
+
+  if (cmd == "report-user") {
+    if (args.empty())
+      return {true, "Usage: /report-user <@user:server> [reason...]"};
+    std::string reason;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      if (i > 1)
+        reason.push_back(' ');
+      reason += args[i];
+    }
+    const auto req = proto::matrix::build_report_user_request(
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+        rt.matrix.access_token, args[0], reason);
+    ++rt.safety_reports_filed;
+    return {true, "MSC4277 user report prepared [" + args[0] + "] (" + req.url + ")"};
   }
 
   if (cmd == "sticky") {
