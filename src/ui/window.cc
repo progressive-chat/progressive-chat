@@ -1858,125 +1858,6 @@ struct divider_bar : nodes::Box<> {
   }
 };
 
-// Milestone 154: Dedicated Interactive SAS 7-Emoji Verification Modal Overlay
-// rendered over Voyage Skia via wm::rich_canvas::build_sas_modal_view.
-struct sas_modal_overlay : scene::Node {
-  nodes::Box<> card{0u};
-  nodes::Box<> accent_bar{0u};
-  nodes::Text heading{"Verify Device (SAS v1)", 14.0f, 0u, true};
-  nodes::Text subtitle{"", 11.5f, 0u, false};
-  nodes::Text status_line{"", 11.0f, 0u, false};
-  std::array<nodes::Box<>, 7> tile_bgs = {
-      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
-      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
-  };
-  std::array<nodes::Text, 7> tile_labels = {
-      nodes::Text{"", 11.5f, 0u, true}, nodes::Text{"", 11.5f, 0u, true},
-      nodes::Text{"", 11.5f, 0u, true}, nodes::Text{"", 11.5f, 0u, true},
-      nodes::Text{"", 11.5f, 0u, true}, nodes::Text{"", 11.5f, 0u, true},
-      nodes::Text{"", 11.5f, 0u, true},
-  };
-  label_button btn_match{};
-  label_button btn_mismatch{};
-  label_button btn_close{};
-
-  sas_modal_overlay() {
-    card.apply({.fill = true, .cornerRadius = 12.0f});
-    accent_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
-    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
-    subtitle.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 38.0f});
-    status_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 56.0f});
-  }
-
-  void sync(const theme::palette &pal, const e2ee_panel_view &info, float win_w, float win_h,
-            app::request_queue *q) {
-    const auto tokens = wm::rich_canvas::split_sas_emoji_tokens(info.sas_preview);
-    const auto vm = wm::rich_canvas::build_sas_modal_view(
-        {0.0f, 0.0f, win_w, win_h}, info.sas_active && !tokens.empty(), "@peer:matrix",
-        info.sas_status.empty() ? "PEER" : info.sas_status, tokens, info.sas_status);
-    if (!vm.visible) {
-      this->setVisible(false);
-      return;
-    }
-    this->apply({.anchor = scene::anchor::kTopLeft,
-                 .x = vm.panel_bounds.x,
-                 .y = vm.panel_bounds.y,
-                 .width = vm.panel_bounds.w,
-                 .height = vm.panel_bounds.h,
-                 .relativeSize = scene::axes::kNone,
-                 .visible = true});
-    card.setColour(pal.surface_raised);
-    accent_bar.setColour(pal.accent);
-    heading.setText(vm.title);
-    heading.setColour(pal.text_primary);
-    subtitle.setText(vm.peer_subtitle);
-    subtitle.setColour(pal.text_secondary);
-    status_line.setText(vm.status_text);
-    status_line.setColour(pal.accent);
-
-    for (std::size_t i = 0; i < tile_bgs.size(); ++i) {
-      if (i < vm.tiles.size()) {
-        const auto &t = vm.tiles[i];
-        tile_bgs[i].apply({.anchor = scene::anchor::kTopLeft,
-                           .x = t.bounds.x - vm.panel_bounds.x,
-                           .y = t.bounds.y - vm.panel_bounds.y,
-                           .width = t.bounds.w,
-                           .height = t.bounds.h,
-                           .relativeSize = scene::axes::kNone,
-                           .cornerRadius = 8.0f,
-                           .background = pal.toolbar,
-                           .visible = true});
-        tile_labels[i].apply({.anchor = scene::anchor::kTopLeft,
-                              .x = t.bounds.x - vm.panel_bounds.x + 8.0f,
-                              .y = t.bounds.y - vm.panel_bounds.y + 14.0f,
-                              .visible = true});
-        tile_labels[i].setText(t.label);
-        tile_labels[i].setColour(pal.text_primary);
-      } else {
-        tile_bgs[i].setVisible(false);
-        tile_labels[i].setVisible(false);
-      }
-    }
-
-    btn_match.sync(q, app::e2ee_confirm_sas{true},
-                   {.anchor = scene::anchor::kTopLeft,
-                    .x = vm.match_btn.x - vm.panel_bounds.x,
-                    .y = vm.match_btn.y - vm.panel_bounds.y,
-                    .width = vm.match_btn.w,
-                    .height = vm.match_btn.h},
-                   "They Match!", pal.thought_green, 0xFF000000u);
-    btn_mismatch.sync(q, app::e2ee_confirm_sas{false},
-                      {.anchor = scene::anchor::kTopLeft,
-                       .x = vm.mismatch_btn.x - vm.panel_bounds.x,
-                       .y = vm.mismatch_btn.y - vm.panel_bounds.y,
-                       .width = vm.mismatch_btn.w,
-                       .height = vm.mismatch_btn.h},
-                      "Mismatch", pal.highlight_bg, 0xFFFFFFFFu);
-    btn_close.sync(q, app::toggle_e2ee_panel{},
-                   {.anchor = scene::anchor::kTopLeft,
-                    .x = vm.cancel_btn.x - vm.panel_bounds.x,
-                    .y = vm.cancel_btn.y - vm.panel_bounds.y,
-                    .width = vm.cancel_btn.w,
-                    .height = vm.cancel_btn.h},
-                   "Close", pal.toolbar, pal.text_secondary);
-  }
-
-  void forEachChild(auto &&f) {
-    f(card);
-    f(accent_bar);
-    f(heading);
-    f(subtitle);
-    f(status_line);
-    for (auto &b : tile_bgs)
-      f(b);
-    for (auto &l : tile_labels)
-      f(l);
-    f(btn_match);
-    f(btn_mismatch);
-    f(btn_close);
-  }
-};
-
 // Snapshot passed from controller to render the Voyage E2EE & Transport Inspector overlay.
 struct e2ee_panel_view {
   bool visible = false;
@@ -2166,6 +2047,125 @@ struct e2ee_inspector_overlay : scene::Node {
     f(btn_xsign);
     f(btn_ssss);
     f(btn_test);
+    f(btn_close);
+  }
+};
+
+// Milestone 154: Dedicated Interactive SAS 7-Emoji Verification Modal Overlay
+// rendered over Voyage Skia via wm::rich_canvas::build_sas_modal_view.
+struct sas_modal_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> accent_bar{0u};
+  nodes::Text heading{"Verify Device (SAS v1)", 14.0f, 0u, true};
+  nodes::Text subtitle{"", 11.5f, 0u, false};
+  nodes::Text status_line{"", 11.0f, 0u, false};
+  std::array<nodes::Box<>, 7> tile_bgs = {
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+  };
+  std::array<nodes::Text, 7> tile_labels = {
+      nodes::Text{"", 11.5f, 0u, true}, nodes::Text{"", 11.5f, 0u, true},
+      nodes::Text{"", 11.5f, 0u, true}, nodes::Text{"", 11.5f, 0u, true},
+      nodes::Text{"", 11.5f, 0u, true}, nodes::Text{"", 11.5f, 0u, true},
+      nodes::Text{"", 11.5f, 0u, true},
+  };
+  label_button btn_match{};
+  label_button btn_mismatch{};
+  label_button btn_close{};
+
+  sas_modal_overlay() {
+    card.apply({.fill = true, .cornerRadius = 12.0f});
+    accent_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    subtitle.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 38.0f});
+    status_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 56.0f});
+  }
+
+  void sync(const theme::palette &pal, const e2ee_panel_view &info, float win_w, float win_h,
+            app::request_queue *q) {
+    const auto tokens = wm::rich_canvas::split_sas_emoji_tokens(info.sas_preview);
+    const auto vm = wm::rich_canvas::build_sas_modal_view(
+        {0.0f, 0.0f, win_w, win_h}, info.sas_active && !tokens.empty(), "@peer:matrix",
+        info.sas_status.empty() ? "PEER" : info.sas_status, tokens, info.sas_status);
+    if (!vm.visible) {
+      this->setVisible(false);
+      return;
+    }
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = vm.panel_bounds.x,
+                 .y = vm.panel_bounds.y,
+                 .width = vm.panel_bounds.w,
+                 .height = vm.panel_bounds.h,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    accent_bar.setColour(pal.accent);
+    heading.setText(vm.title);
+    heading.setColour(pal.text_primary);
+    subtitle.setText(vm.peer_subtitle);
+    subtitle.setColour(pal.text_secondary);
+    status_line.setText(vm.status_text);
+    status_line.setColour(pal.accent);
+
+    for (std::size_t i = 0; i < tile_bgs.size(); ++i) {
+      if (i < vm.tiles.size()) {
+        const auto &t = vm.tiles[i];
+        tile_bgs[i].apply({.anchor = scene::anchor::kTopLeft,
+                           .x = t.bounds.x - vm.panel_bounds.x,
+                           .y = t.bounds.y - vm.panel_bounds.y,
+                           .width = t.bounds.w,
+                           .height = t.bounds.h,
+                           .relativeSize = scene::axes::kNone,
+                           .cornerRadius = 8.0f,
+                           .background = pal.toolbar,
+                           .visible = true});
+        tile_labels[i].apply({.anchor = scene::anchor::kTopLeft,
+                              .x = t.bounds.x - vm.panel_bounds.x + 8.0f,
+                              .y = t.bounds.y - vm.panel_bounds.y + 14.0f,
+                              .visible = true});
+        tile_labels[i].setText(t.label);
+        tile_labels[i].setColour(pal.text_primary);
+      } else {
+        tile_bgs[i].setVisible(false);
+        tile_labels[i].setVisible(false);
+      }
+    }
+
+    btn_match.sync(q, app::e2ee_confirm_sas{true},
+                   {.anchor = scene::anchor::kTopLeft,
+                    .x = vm.match_btn.x - vm.panel_bounds.x,
+                    .y = vm.match_btn.y - vm.panel_bounds.y,
+                    .width = vm.match_btn.w,
+                    .height = vm.match_btn.h},
+                   "They Match!", pal.thought_green, 0xFF000000u);
+    btn_mismatch.sync(q, app::e2ee_confirm_sas{false},
+                      {.anchor = scene::anchor::kTopLeft,
+                       .x = vm.mismatch_btn.x - vm.panel_bounds.x,
+                       .y = vm.mismatch_btn.y - vm.panel_bounds.y,
+                       .width = vm.mismatch_btn.w,
+                       .height = vm.mismatch_btn.h},
+                      "Mismatch", pal.highlight_bg, 0xFFFFFFFFu);
+    btn_close.sync(q, app::toggle_e2ee_panel{},
+                   {.anchor = scene::anchor::kTopLeft,
+                    .x = vm.cancel_btn.x - vm.panel_bounds.x,
+                    .y = vm.cancel_btn.y - vm.panel_bounds.y,
+                    .width = vm.cancel_btn.w,
+                    .height = vm.cancel_btn.h},
+                   "Close", pal.toolbar, pal.text_secondary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(accent_bar);
+    f(heading);
+    f(subtitle);
+    f(status_line);
+    for (auto &b : tile_bgs)
+      f(b);
+    for (auto &l : tile_labels)
+      f(l);
+    f(btn_match);
+    f(btn_mismatch);
     f(btn_close);
   }
 };
