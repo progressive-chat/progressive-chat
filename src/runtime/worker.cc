@@ -7540,7 +7540,7 @@ struct runtime_state {
       const auto d = agent::wire::parse_sse_data_line(
           R"(data: {"choices":[{"delta":{"reasoning_content":"ok","content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}})");
       core::chat_store tmp;
-      proto::irc::ircv3_session isess;
+      proto::irc::ircv3_session isess(proto::irc::irc_config{});
       (void)isess.on_line("@time=2026-12-26T20:00:00Z :bob!b@h PRIVMSG #cpp26 :ping\r\n", tmp);
       const auto *tl = tmp.timeline_of("irc:irc.libera.chat/#cpp26");
       const bool ok = lreq.method == "POST" && d.has_value() && d->thinking_delta == "ok" &&
@@ -7553,7 +7553,8 @@ struct runtime_state {
     // 62. M235-M236: Centennial 100 Matrix MSCs (153 Total Protocol Specs)
     {
       auto out_m = crypto::olm::megolm_outbound_session::create();
-      const auto in_m = crypto::olm::megolm_inbound_session::import_key(out_m.session_key_b64());
+      const auto in_m =
+          crypto::olm::megolm_inbound_session::import_session_key(out_m.session_key_b64());
       const auto ereq = proto::matrix::build_msc3414_encrypted_state_request(
           "https://hs.local", "tok", "!r:local", "m.room.name", "", R"({"name":"Secret"})",
           "curve", "DEV", out_m);

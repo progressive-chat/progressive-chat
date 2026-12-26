@@ -33,7 +33,7 @@ extern "C++" int main() {
 
     // Unsafe `javascript:` URL must be rejected even with valid token.
     const std::string xss = hub.dispatch_jsonrpc(
-        R"({"jsonrpc":"2.0","id":2,"method":"browser.tab.open","params":{"url":"javascript:alert(1)"}})",
+        R"json({"jsonrpc":"2.0","id":2,"method":"browser.tab.open","params":{"url":"javascript:alert(1)"}})json",
         browser_tok);
     PCHAT_EXPECT(xss.find("unsafe URL") != std::string::npos);
 

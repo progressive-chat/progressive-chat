@@ -288,7 +288,7 @@ extern "C++" int main() {
   irc_srv.join();
 
   PCHAT_EXPECT(irc_rx_from_client.find("CAP LS 302") != std::string::npos);
-  proto::irc::ircv3_session irc_sess;
+  proto::irc::ircv3_session irc_sess(proto::irc::irc_config{});
   (void)irc_sess.on_line(irc_line, store);
   const auto *irc_tl = store.timeline_of("irc:irc.libera.chat/#cpp26");
   PCHAT_EXPECT(irc_tl != nullptr && !irc_tl->empty() &&
