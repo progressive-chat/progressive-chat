@@ -587,6 +587,9 @@ struct workspace_snapshot {
   std::string compaction_policy_json;
   std::string relay_rules_json;
   std::string playbooks_json;
+  std::string room_templates_json;
+  std::string megolm_rotation_json;
+  std::string agent_profiles_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -659,6 +662,9 @@ struct workspace_snapshot {
   root.insert_or_assign("compaction_policy_json", core::json::value(s.compaction_policy_json));
   root.insert_or_assign("relay_rules_json", core::json::value(s.relay_rules_json));
   root.insert_or_assign("playbooks_json", core::json::value(s.playbooks_json));
+  root.insert_or_assign("room_templates_json", core::json::value(s.room_templates_json));
+  root.insert_or_assign("megolm_rotation_json", core::json::value(s.megolm_rotation_json));
+  root.insert_or_assign("agent_profiles_json", core::json::value(s.agent_profiles_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -737,6 +743,9 @@ struct workspace_snapshot {
   s.compaction_policy_json = std::string(doc->string_at("compaction_policy_json", ""));
   s.relay_rules_json = std::string(doc->string_at("relay_rules_json", ""));
   s.playbooks_json = std::string(doc->string_at("playbooks_json", ""));
+  s.room_templates_json = std::string(doc->string_at("room_templates_json", ""));
+  s.megolm_rotation_json = std::string(doc->string_at("megolm_rotation_json", ""));
+  s.agent_profiles_json = std::string(doc->string_at("agent_profiles_json", ""));
   return s;
 }
 
