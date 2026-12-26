@@ -104,7 +104,7 @@ extern "C++" int main() {
 
     // Quasi-WM divider hover cursor + pane drag drop-zone quadrants
     wm::workspace_manager wmm;
-    wmm.apply_tri_pane_preset("!hq:progressive.chat");
+    wmm.apply_chat_agent_radio_preset("!hq:progressive.chat");
     const auto layout = wmm.compute({0.0f, 0.0f, 1200.0f, 800.0f});
     PCHAT_EXPECT(!layout.dividers.empty() && !layout.panes.empty());
 

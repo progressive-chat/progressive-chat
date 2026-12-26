@@ -5838,7 +5838,7 @@ struct runtime_state {
       const auto sas =
           wm::rich_canvas::build_sas_modal_view({0, 0, 1200, 800}, true, "@p:ex", "D1", syms);
       wm::workspace_manager wmm;
-      wmm.apply_tri_pane_preset("!r:ex");
+      wmm.apply_chat_agent_radio_preset("!r:ex");
       const auto lay = wmm.compute({0, 0, 1200, 800});
       const auto drag = wm::rich_canvas::compute_wm_drag_visual(lay, 40.0f, 300.0f, true, 0.0f);
 
@@ -17312,7 +17312,7 @@ struct command_reply {
     const auto sas = wm::rich_canvas::build_sas_modal_view(
         {0.0f, 0.0f, 1280.0f, 800.0f}, true, "@peer:progressive.chat", "DEV2", emojis, "Compare");
     wm::workspace_manager tmp_wm;
-    tmp_wm.apply_tri_pane_preset(room.value);
+    tmp_wm.apply_chat_agent_radio_preset(room.value);
     const auto lay = tmp_wm.compute({0.0f, 0.0f, 1280.0f, 800.0f});
     const auto drag =
         wm::rich_canvas::compute_wm_drag_visual(lay, 60.0f, 400.0f, true);

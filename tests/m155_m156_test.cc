@@ -298,7 +298,7 @@ extern "C++" int main() {
                      sas_vm, sas_vm.match_btn.x + 8.0f, sas_vm.match_btn.y + 8.0f) == "match");
 
     wm::workspace_manager wmm;
-    wmm.apply_tri_pane_preset(v12_id);
+    wmm.apply_chat_agent_radio_preset(v12_id);
     const auto lay = wmm.compute({0.0f, 0.0f, 1440.0f, 900.0f});
     PCHAT_EXPECT(!lay.dividers.empty() && lay.panes.size() >= 3u);
     const auto dz = wm::rich_canvas::compute_wm_drag_visual(
