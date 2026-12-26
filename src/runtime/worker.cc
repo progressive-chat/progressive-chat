@@ -7,6 +7,7 @@ export module pchat.runtime.worker;
 import std;
 import pchat.core.types;
 import pchat.core.json;
+import pchat.core.xml;
 import pchat.core.model;
 import pchat.core.markdown;
 import pchat.core.media;
@@ -4704,11 +4705,11 @@ struct runtime_state {
     {
       std::size_t n = 0;
       for (const auto &c : curated) {
-        (void)proto::xmpp::xml::parse(c);
+        (void)core::xml::parse(c);
         ++n;
       }
       for (std::size_t i = 0; i < prng_rounds; ++i) {
-        (void)proto::xmpp::xml::parse(gen_blob(128));
+        (void)core::xml::parse(gen_blob(128));
         ++n;
       }
       rec("XMPP", true, n);
