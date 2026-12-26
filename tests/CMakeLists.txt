@@ -531,5 +531,7 @@ pchat_add_test(m233_m234 pchat_core pchat_crypto pchat_net pchat_proto pchat_age
 if(WIN32)
   target_link_libraries(pchat-m233_m234-test PRIVATE ws2_32)
 endif()
+pchat_add_test(m235_m236 pchat_core pchat_crypto pchat_proto)
+target_link_libraries(pchat-m235_m236-test PRIVATE pchat_ios_probe_lib)
 pchat_add_test(wm pchat_wm)
 pchat_add_test(theme pchat_theme)

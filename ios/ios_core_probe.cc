@@ -189,6 +189,7 @@ struct ios_engine {
   std::string sbs_diff_json_cache;
   std::string connect_wizard_json_cache;
   std::string agent_stepper_json_cache;
+  std::string msc100_json_cache;
   wm::rich_canvas::connect_wizard_model connect_wizard{};
   wm::rich_canvas::agent_run_stepper_model agent_stepper{};
   std::string room_roster_json_cache;
@@ -3292,6 +3293,27 @@ const char *pchat_ios_agent_stepper_step(const char *phase, const char *detail) 
   }
   e.agent_stepper_json_cache = e.agent_stepper.serialize_json();
   return e.agent_stepper_json_cache.c_str();
+}
+
+const char *pchat_ios_msc100_summary_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign(
+      "matrix_mscs",
+      core::json::value(static_cast<std::int64_t>(proto::matrix::total_implemented_msc_count_v4())));
+  root.insert_or_assign(
+      "ircv3_specs",
+      core::json::value(static_cast<std::int64_t>(proto::irc::kImplementedIrcV3Specs.size())));
+  root.insert_or_assign(
+      "xmpp_xeps",
+      core::json::value(static_cast<std::int64_t>(proto::xmpp::kImplementedXmppXeps.size())));
+  root.insert_or_assign(
+      "total_protocol_specs",
+      core::json::value(static_cast<std::int64_t>(proto::matrix::total_implemented_msc_count_v4() +
+                                                  proto::irc::kImplementedIrcV3Specs.size() +
+                                                  proto::xmpp::kImplementedXmppXeps.size())));
+  e.msc100_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.msc100_json_cache.c_str();
 }
 
 }  // extern "C"
