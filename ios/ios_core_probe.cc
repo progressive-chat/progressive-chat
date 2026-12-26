@@ -204,9 +204,16 @@ struct ios_engine {
   wm::rich_canvas::agent_run_stepper_model agent_stepper{};
   wm::rich_canvas::thread_drawer_model thread_drawer{};
   wm::rich_canvas::room_settings_drawer_model room_settings{};
+  wm::rich_canvas::sas_verification_modal_model sas_modal{};
+  wm::rich_canvas::rtc_call_bar_model rtc_bar{};
+  wm::rich_canvas::matrix_login_modal_model login_modal{};
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
+  std::string sas_modal_json_cache;
+  std::string rtc_bar_json_cache;
+  std::string login_modal_json_cache;
+  std::string timeline_grouped_json_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -2295,10 +2302,29 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("WM Presets: ") + pchat_ios_wm_presets_json() + "\n";
       break;
     }
-    default: {  // 5: Live VT100 Terminal (M129)
+    case 5: {  // 5: Live VT100 Terminal (M129)
       out += "=== LIVE VT100 / PTY TERMINAL (M118-M129) ===\n";
       out += std::string(pchat_ios_vt100_screen_text()) + "\n\n";
       out += std::string("Terminal Mux JSON: ") + pchat_ios_term_mux_json() + "\n";
+      break;
+    }
+    default: {  // 6: Matrix SOTA & Live Native GUI (M241-M280)
+      out += "=== MATRIX SOTA & LIVE NATIVE GUI (M241-M280) ===\n";
+      out += std::string("Live Sync Driver (M257-M258): ") + pchat_ios_sync_driver_json() + "\n";
+      out += std::string("E2EE Auto-Manager (M241-M242): ") + pchat_ios_e2ee_auto_status_json() + "\n";
+      out += std::string("SOTA Pipeline & FTS5/LRU (M255): ") + pchat_ios_sota_pipeline_json() + "\n";
+      out += std::string("Push Rules & MSC2313 Moderation (M259-M260): ") +
+             pchat_ios_push_rules_json() + "\n";
+      out += std::string("Cross-Signing & Secret Gossip (M261-M262): ") +
+             pchat_ios_cross_signing_status_json() + "\n";
+      out += std::string("MatrixRTC Call Bar & SFrame (M265-M273): ") + pchat_ios_rtc_bar_json() + "\n";
+      out += std::string("MatrixRTC Engine (M265-M266): ") + pchat_ios_rtc_call_status_json() + "\n";
+      out += std::string("Space Hierarchy (M267-M268): ") + pchat_ios_space_hierarchy_json() + "\n";
+      out += std::string("Dehydrated & MLS-Matrix (M269-M270): ") +
+             pchat_ios_dehydrated_mls_json() + "\n";
+      out += std::string("Room Settings & Shield (M254): ") + pchat_ios_room_settings_json("") + "\n";
+      out += std::string("SAS / 4S Recovery Modal (M273): ") + pchat_ios_sas_modal_json() + "\n";
+      out += std::string("Matrix Login Modal (M274): ") + pchat_ios_login_modal_json() + "\n";
       break;
     }
   }
@@ -3490,6 +3516,133 @@ const char *pchat_ios_dehydrated_mls_json(void) {
   auto &e = eng();
   e.dehydrated_mls_json_cache = e.rt.mls_matrix.serialize_json();
   return e.dehydrated_mls_json_cache.c_str();
+}
+
+const char *pchat_ios_sas_modal_json(void) {
+  auto &e = eng();
+  e.sas_modal_json_cache = e.sas_modal.serialize_json();
+  return e.sas_modal_json_cache.c_str();
+}
+
+const char *pchat_ios_sas_modal_action(const char *action, const char *arg) {
+  auto &e = eng();
+  const std::string_view act = action ? std::string_view(action) : std::string_view{};
+  const std::string_view val = arg ? std::string_view(arg) : std::string_view{};
+  if (act == "open_sas") {
+    const std::string peer = val.empty() ? std::string("@peer:matrix.org") : std::string(val);
+    const char *prev = pchat_ios_run_sas_step(-1);
+    auto toks = wm::rich_canvas::split_sas_emoji_tokens(prev ? std::string_view(prev)
+                                                             : std::string_view{});
+    if (toks.size() < 7u) {
+      toks = {"Dog", "Horse", "Rooster", "Octopus", "Rocket", "Lock", "Key"};
+    }
+    e.sas_modal.open_sas(peer, "PEERDEV01", std::move(toks), {1415u, 9265u, 3589u});
+  } else if (act == "open_recovery") {
+    e.rt.ensure_e2ee_identity();
+    const std::string hint = e.rt.ssss_recovery_key.size() > 14u
+                                 ? (e.rt.ssss_recovery_key.substr(0, 14u) + "...")
+                                 : e.rt.ssss_recovery_key;
+    e.sas_modal.open_recovery_key(hint);
+  } else if (act == "tab_sas") {
+    e.sas_modal.switch_tab(wm::rich_canvas::sas_modal_tab::sas_emoji);
+  } else if (act == "tab_recovery") {
+    e.sas_modal.switch_tab(wm::rich_canvas::sas_modal_tab::recovery_key);
+  } else if (act == "confirm_match") {
+    (void)pchat_ios_run_sas_step(1);
+    (void)e.sas_modal.confirm_match();
+  } else if (act == "cancel_mismatch") {
+    (void)pchat_ios_run_sas_step(0);
+    (void)e.sas_modal.cancel_mismatch();
+  } else if (act == "apply_recovery_key") {
+    const auto decoded = crypto::e2ee::decode_matrix_recovery_key(val);
+    const auto parsed = crypto::parse_matrix_recovery_key(val);
+    if (decoded.has_value() || parsed.has_value()) {
+      e.rt.ssss_recovery_key = std::string(val);
+      (void)e.sas_modal.set_recovery_key_result(
+          true, "4S Base58 recovery key verified (32-byte key + parity OK)");
+    } else {
+      (void)e.sas_modal.set_recovery_key_result(
+          false, "Invalid Matrix 4S recovery key (checksum/prefix mismatch)");
+    }
+  } else if (act == "close") {
+    e.sas_modal.close();
+  }
+  e.sas_modal_json_cache = e.sas_modal.serialize_json();
+  return e.sas_modal_json_cache.c_str();
+}
+
+const char *pchat_ios_rtc_bar_json(void) {
+  auto &e = eng();
+  e.rtc_bar_json_cache = e.rtc_bar.serialize_json();
+  return e.rtc_bar_json_cache.c_str();
+}
+
+const char *pchat_ios_rtc_bar_action(const char *action, const char *arg) {
+  auto &e = eng();
+  const std::string_view act = action ? std::string_view(action) : std::string_view{};
+  const std::string_view val = arg ? std::string_view(arg) : std::string_view{};
+  const std::string rid =
+      !val.empty()
+          ? std::string(val)
+          : (e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix"));
+  if (act == "join") {
+    e.rtc_bar.join_call(rid);
+    std::array<std::uint8_t, 32> base_key{};
+    for (std::size_t i = 0; i < 32u; ++i)
+      base_key[i] = static_cast<std::uint8_t>((i * 19u + 7u) & 0xFFu);
+    e.rt.rtc_engine.join_call(rid,
+                              e.rt.matrix.user.value.empty() ? std::string("@self:progressive.chat")
+                                                             : e.rt.matrix.user.value,
+                              e.rt.matrix.device_id.empty() ? std::string("PCHATSELF")
+                                                            : e.rt.matrix.device_id,
+                              "call-main", base_key);
+  } else if (act == "leave") {
+    e.rtc_bar.leave_call();
+    e.rt.rtc_engine.leave_call();
+  } else if (act == "ratchet") {
+    (void)e.rtc_bar.ratchet_sframe_epoch();
+    if (e.rt.rtc_engine.in_call())
+      e.rt.rtc_engine.ratchet_tx_and_peer();
+  } else {
+    (void)e.rtc_bar.apply_action(act, val);
+  }
+  e.rtc_bar_json_cache = e.rtc_bar.serialize_json();
+  return e.rtc_bar_json_cache.c_str();
+}
+
+const char *pchat_ios_login_modal_json(void) {
+  auto &e = eng();
+  e.login_modal_json_cache = e.login_modal.serialize_json();
+  return e.login_modal_json_cache.c_str();
+}
+
+const char *pchat_ios_login_modal_action(const char *action, const char *arg) {
+  auto &e = eng();
+  const std::string_view act = action ? std::string_view(action) : std::string_view{};
+  const std::string_view val = arg ? std::string_view(arg) : std::string_view{};
+  (void)e.login_modal.apply_action(act, val);
+  e.login_modal_json_cache = e.login_modal.serialize_json();
+  return e.login_modal_json_cache.c_str();
+}
+
+const char *pchat_ios_timeline_grouped_json(void) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  const auto *tl = e.store.timeline_of(rid);
+  std::set<std::string, std::less<>> verified;
+  if (!e.rt.matrix.user.value.empty())
+    verified.insert(e.rt.matrix.user.value);
+  verified.insert("@anton:progressive.chat");
+  if (e.sas_modal.phase() == wm::rich_canvas::sas_modal_phase::verified)
+    verified.insert(e.sas_modal.peer_user());
+  std::set<std::string, std::less<>> mismatched;
+  if (e.sas_modal.phase() == wm::rich_canvas::sas_modal_phase::mismatched)
+    mismatched.insert(e.sas_modal.peer_user());
+  const auto rows = tl ? wm::rich_canvas::build_grouped_timeline(*tl, verified, mismatched)
+                       : std::vector<wm::rich_canvas::grouped_timeline_row>{};
+  e.timeline_grouped_json_cache = wm::rich_canvas::serialize_grouped_timeline_json(rows);
+  return e.timeline_grouped_json_cache.c_str();
 }
 
 }  // extern "C"

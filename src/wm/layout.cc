@@ -3968,4 +3968,619 @@ class room_settings_drawer_model {
   std::vector<room_settings_device> devices_;
 };
 
+// ============================================================================
+// M273: Interactive 7-Emoji SAS Verification & 4S Recovery Key Modal Model
+// ============================================================================
+
+enum class sas_modal_tab : std::uint8_t {
+  sas_emoji = 0,
+  recovery_key = 1,
+};
+
+enum class sas_modal_phase : std::uint8_t {
+  closed = 0,
+  comparing = 1,
+  verified = 2,
+  mismatched = 3,
+  recovery_applied = 4,
+  recovery_error = 5,
+};
+
+[[nodiscard]] constexpr std::string_view sas_modal_phase_name(sas_modal_phase p) noexcept {
+  switch (p) {
+    case sas_modal_phase::closed:
+      return "closed";
+    case sas_modal_phase::comparing:
+      return "comparing";
+    case sas_modal_phase::verified:
+      return "verified";
+    case sas_modal_phase::mismatched:
+      return "mismatched";
+    case sas_modal_phase::recovery_applied:
+      return "recovery_applied";
+    case sas_modal_phase::recovery_error:
+      return "recovery_error";
+  }
+  return "closed";
+}
+
+class sas_verification_modal_model {
+ public:
+  void open_sas(std::string peer_user, std::string peer_device,
+                std::vector<std::string> emojis, std::array<std::uint16_t, 3> decimals) {
+    open_ = true;
+    tab_ = sas_modal_tab::sas_emoji;
+    phase_ = sas_modal_phase::comparing;
+    peer_user_ = std::move(peer_user);
+    peer_device_ = std::move(peer_device);
+    emojis_ = std::move(emojis);
+    decimals_ = decimals;
+    status_text_ = "Compare 7 emojis and 3 decimals with " + peer_user_ + " (" + peer_device_ + ")";
+  }
+
+  void open_recovery_key(std::string key_hint = {}) {
+    open_ = true;
+    tab_ = sas_modal_tab::recovery_key;
+    if (phase_ == sas_modal_phase::closed)
+      phase_ = sas_modal_phase::comparing;
+    recovery_key_hint_ = std::move(key_hint);
+    status_text_ = "Enter Matrix 4S Base58 Recovery Key (Es...) to restore SSSS & Key Backup";
+  }
+
+  void switch_tab(sas_modal_tab t) {
+    tab_ = t;
+    if (!open_) {
+      open_ = true;
+      phase_ = sas_modal_phase::comparing;
+    }
+  }
+
+  bool confirm_match() {
+    if (!open_)
+      return false;
+    phase_ = sas_modal_phase::verified;
+    status_text_ = "SAS verified & cross-signed: " + peer_user_ + " (" + peer_device_ + ")";
+    return true;
+  }
+
+  bool cancel_mismatch() {
+    if (!open_)
+      return false;
+    phase_ = sas_modal_phase::mismatched;
+    status_text_ = "SAS mismatch -- device blacklisted: " + peer_device_;
+    return true;
+  }
+
+  bool set_recovery_key_result(bool valid, std::string detail) {
+    open_ = true;
+    tab_ = sas_modal_tab::recovery_key;
+    phase_ = valid ? sas_modal_phase::recovery_applied : sas_modal_phase::recovery_error;
+    status_text_ = std::move(detail);
+    return valid;
+  }
+
+  void close() {
+    open_ = false;
+    phase_ = sas_modal_phase::closed;
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return open_; }
+  [[nodiscard]] sas_modal_tab tab() const noexcept { return tab_; }
+  [[nodiscard]] sas_modal_phase phase() const noexcept { return phase_; }
+  [[nodiscard]] const std::string &peer_user() const noexcept { return peer_user_; }
+  [[nodiscard]] const std::string &peer_device() const noexcept { return peer_device_; }
+  [[nodiscard]] const std::vector<std::string> &emojis() const noexcept { return emojis_; }
+  [[nodiscard]] const std::array<std::uint16_t, 3> &decimals() const noexcept { return decimals_; }
+  [[nodiscard]] const std::string &recovery_key_hint() const noexcept { return recovery_key_hint_; }
+  [[nodiscard]] const std::string &status_text() const noexcept { return status_text_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("open", core::json::value(open_));
+    root.insert_or_assign(
+        "tab", core::json::value(tab_ == sas_modal_tab::sas_emoji ? "sas_emoji" : "recovery_key"));
+    root.insert_or_assign("phase", core::json::value(std::string(sas_modal_phase_name(phase_))));
+    root.insert_or_assign("peer_user", core::json::value(peer_user_));
+    root.insert_or_assign("peer_device", core::json::value(peer_device_));
+    core::json::array ej;
+    for (const auto &e : emojis_)
+      ej.push_back(core::json::value(e));
+    root.insert_or_assign("emojis", core::json::value(std::move(ej)));
+    core::json::array dj;
+    for (const auto d : decimals_)
+      dj.push_back(core::json::value(static_cast<std::int64_t>(d)));
+    root.insert_or_assign("decimals", core::json::value(std::move(dj)));
+    root.insert_or_assign("recovery_key_hint", core::json::value(recovery_key_hint_));
+    root.insert_or_assign("status", core::json::value(status_text_));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  bool open_ = false;
+  sas_modal_tab tab_ = sas_modal_tab::sas_emoji;
+  sas_modal_phase phase_ = sas_modal_phase::closed;
+  std::string peer_user_{"@peer:matrix.org"};
+  std::string peer_device_{"PEERDEV01"};
+  std::vector<std::string> emojis_{"Dog", "Horse", "Rooster", "Octopus", "Rocket", "Lock", "Key"};
+  std::array<std::uint16_t, 3> decimals_{1415u, 9265u, 3589u};
+  std::string recovery_key_hint_;
+  std::string status_text_{"Idle"};
+};
+
+// ============================================================================
+// M273: Live Top-of-Room MatrixRTC Call Bar Model (RFC 9605 SFrame E2EE)
+// ============================================================================
+
+struct rtc_bar_participant {
+  std::string user_id;
+  std::string device_id;
+  bool muted = false;
+  bool speaking = false;
+};
+
+class rtc_call_bar_model {
+ public:
+  void join_call(std::string room_id, std::string call_id = "call-main",
+                 std::uint32_t initial_epoch = 1u) {
+    active_ = true;
+    room_id_ = std::move(room_id);
+    call_id_ = std::move(call_id);
+    sframe_epoch_ = initial_epoch == 0u ? 1u : initial_epoch;
+    muted_ = false;
+    camera_on_ = false;
+    screen_sharing_ = false;
+    if (participants_.empty()) {
+      participants_.push_back({"@self:progressive.chat", "PCHATSELF", false, true});
+    }
+  }
+
+  void add_participant(rtc_bar_participant p) {
+    for (auto &cur : participants_) {
+      if (cur.user_id == p.user_id && cur.device_id == p.device_id) {
+        cur = std::move(p);
+        return;
+      }
+    }
+    participants_.push_back(std::move(p));
+  }
+
+  bool remove_participant(std::string_view user_id) {
+    const std::size_t before = participants_.size();
+    std::erase_if(participants_, [&](const rtc_bar_participant &p) { return p.user_id == user_id; });
+    if (participants_.size() < before) {
+      if (active_)
+        ++sframe_epoch_;
+      return true;
+    }
+    return false;
+  }
+
+  void toggle_mute() noexcept { muted_ = !muted_; }
+  void toggle_camera() noexcept { camera_on_ = !camera_on_; }
+  void toggle_screen_share() noexcept { screen_sharing_ = !screen_sharing_; }
+
+  std::uint32_t ratchet_sframe_epoch() noexcept {
+    if (active_)
+      ++sframe_epoch_;
+    return sframe_epoch_;
+  }
+
+  void leave_call() {
+    active_ = false;
+    muted_ = false;
+    camera_on_ = false;
+    screen_sharing_ = false;
+    participants_.clear();
+  }
+
+  bool apply_action(std::string_view action, std::string_view arg = {}) {
+    if (action == "join") {
+      join_call(arg.empty() ? std::string("!prog:matrix") : std::string(arg));
+      return true;
+    }
+    if (action == "leave") {
+      leave_call();
+      return true;
+    }
+    if (action == "toggle_mute") {
+      toggle_mute();
+      return true;
+    }
+    if (action == "toggle_camera") {
+      toggle_camera();
+      return true;
+    }
+    if (action == "toggle_screen") {
+      toggle_screen_share();
+      return true;
+    }
+    if (action == "ratchet") {
+      (void)ratchet_sframe_epoch();
+      return active_;
+    }
+    if (action == "add_peer" && !arg.empty()) {
+      add_participant({std::string(arg), "PEERDEV", false, false});
+      return true;
+    }
+    if (action == "remove_peer" && !arg.empty()) {
+      return remove_participant(arg);
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool active() const noexcept { return active_; }
+  [[nodiscard]] const std::string &room_id() const noexcept { return room_id_; }
+  [[nodiscard]] const std::string &call_id() const noexcept { return call_id_; }
+  [[nodiscard]] bool muted() const noexcept { return muted_; }
+  [[nodiscard]] bool camera_on() const noexcept { return camera_on_; }
+  [[nodiscard]] bool screen_sharing() const noexcept { return screen_sharing_; }
+  [[nodiscard]] std::uint32_t sframe_epoch() const noexcept { return sframe_epoch_; }
+  [[nodiscard]] const std::vector<rtc_bar_participant> &participants() const noexcept {
+    return participants_;
+  }
+
+  [[nodiscard]] std::string compact_banner() const {
+    if (!active_)
+      return "No active MatrixRTC call";
+    return "[E2EE SFrame #" + std::to_string(sframe_epoch_) + "] " + room_id_ + " | " +
+           std::to_string(participants_.size()) + " peer(s) | " +
+           (muted_ ? "Mic MUTED" : "Mic ON") + " | " + (camera_on_ ? "Cam ON" : "Cam OFF") +
+           (screen_sharing_ ? " | Screen ON" : "");
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("active", core::json::value(active_));
+    root.insert_or_assign("room_id", core::json::value(room_id_));
+    root.insert_or_assign("call_id", core::json::value(call_id_));
+    root.insert_or_assign("muted", core::json::value(muted_));
+    root.insert_or_assign("camera_on", core::json::value(camera_on_));
+    root.insert_or_assign("screen_sharing", core::json::value(screen_sharing_));
+    root.insert_or_assign("sframe_epoch",
+                          core::json::value(static_cast<std::int64_t>(sframe_epoch_)));
+    root.insert_or_assign("participant_count",
+                          core::json::value(static_cast<std::int64_t>(participants_.size())));
+    root.insert_or_assign("banner", core::json::value(compact_banner()));
+    core::json::array parr;
+    for (const auto &p : participants_) {
+      core::json::object po;
+      po.insert_or_assign("user_id", core::json::value(p.user_id));
+      po.insert_or_assign("device_id", core::json::value(p.device_id));
+      po.insert_or_assign("muted", core::json::value(p.muted));
+      po.insert_or_assign("speaking", core::json::value(p.speaking));
+      parr.push_back(core::json::value(std::move(po)));
+    }
+    root.insert_or_assign("participants", core::json::value(std::move(parr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  bool active_ = false;
+  std::string room_id_;
+  std::string call_id_;
+  bool muted_ = false;
+  bool camera_on_ = false;
+  bool screen_sharing_ = false;
+  std::uint32_t sframe_epoch_ = 0u;
+  std::vector<rtc_bar_participant> participants_;
+};
+
+// ============================================================================
+// M274: Live Matrix Login Modal Model (Password + MSC3861 OIDC PKCE)
+// ============================================================================
+
+enum class login_auth_mode : std::uint8_t {
+  password = 0,
+  oidc_pkce = 1,
+};
+
+enum class login_phase : std::uint8_t {
+  closed = 0,
+  editing = 1,
+  connecting = 2,
+  connected = 3,
+  error = 4,
+};
+
+[[nodiscard]] constexpr std::string_view login_phase_name(login_phase p) noexcept {
+  switch (p) {
+    case login_phase::closed:
+      return "closed";
+    case login_phase::editing:
+      return "editing";
+    case login_phase::connecting:
+      return "connecting";
+    case login_phase::connected:
+      return "connected";
+    case login_phase::error:
+      return "error";
+  }
+  return "closed";
+}
+
+class matrix_login_modal_model {
+ public:
+  void open(std::string default_homeserver = "https://matrix.org") {
+    open_ = true;
+    phase_ = login_phase::editing;
+    if (homeserver_url_.empty())
+      homeserver_url_ = std::move(default_homeserver);
+    status_text_ = "Enter Matrix homeserver and credentials or launch OIDC PKCE";
+  }
+
+  void close() {
+    open_ = false;
+    if (phase_ != login_phase::connected)
+      phase_ = login_phase::closed;
+  }
+
+  void set_mode(login_auth_mode m) {
+    mode_ = m;
+    status_text_ = (m == login_auth_mode::oidc_pkce)
+                       ? "MSC3861 OIDC PKCE RFC 8252 loopback ready"
+                       : "Matrix v3 m.login.password mode";
+  }
+
+  void set_homeserver(std::string url) { homeserver_url_ = std::move(url); }
+
+  void set_credentials(std::string user, std::string pass) {
+    username_ = std::move(user);
+    password_ = std::move(pass);
+  }
+
+  void set_oidc_redirect(std::string redirect_uri, std::string state_token) {
+    oidc_redirect_uri_ = std::move(redirect_uri);
+    oidc_state_ = std::move(state_token);
+  }
+
+  void mark_connecting(std::string status = "Authenticating with homeserver...") {
+    phase_ = login_phase::connecting;
+    status_text_ = std::move(status);
+  }
+
+  void mark_connected(std::string user_id, std::string device_id, bool sync_running) {
+    phase_ = login_phase::connected;
+    resolved_user_id_ = std::move(user_id);
+    resolved_device_id_ = std::move(device_id);
+    sync_driver_running_ = sync_running;
+    password_.clear();  // Drop plaintext password from modal memory immediately after login.
+    status_text_ = "Connected as " + resolved_user_id_ + " (" + resolved_device_id_ + ")";
+  }
+
+  void mark_error(std::string err) {
+    phase_ = login_phase::error;
+    status_text_ = std::move(err);
+  }
+
+  bool apply_action(std::string_view action, std::string_view arg = {}) {
+    if (action == "open") {
+      open(arg.empty() ? std::string("https://matrix.org") : std::string(arg));
+      return true;
+    }
+    if (action == "close") {
+      close();
+      return true;
+    }
+    if (action == "mode_password") {
+      set_mode(login_auth_mode::password);
+      return true;
+    }
+    if (action == "mode_oidc") {
+      set_mode(login_auth_mode::oidc_pkce);
+      return true;
+    }
+    if (action == "set_homeserver") {
+      set_homeserver(std::string(arg));
+      return true;
+    }
+    if (action == "set_username") {
+      username_ = std::string(arg);
+      return true;
+    }
+    if (action == "set_password") {
+      password_ = std::string(arg);
+      return true;
+    }
+    if (action == "reset") {
+      password_.clear();
+      resolved_user_id_.clear();
+      resolved_device_id_.clear();
+      sync_driver_running_ = false;
+      phase_ = open_ ? login_phase::editing : login_phase::closed;
+      status_text_ = "Reset";
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return open_; }
+  [[nodiscard]] login_auth_mode mode() const noexcept { return mode_; }
+  [[nodiscard]] login_phase phase() const noexcept { return phase_; }
+  [[nodiscard]] const std::string &homeserver_url() const noexcept { return homeserver_url_; }
+  [[nodiscard]] const std::string &username() const noexcept { return username_; }
+  [[nodiscard]] const std::string &password() const noexcept { return password_; }
+  [[nodiscard]] const std::string &oidc_redirect_uri() const noexcept { return oidc_redirect_uri_; }
+  [[nodiscard]] const std::string &oidc_state() const noexcept { return oidc_state_; }
+  [[nodiscard]] const std::string &resolved_user_id() const noexcept { return resolved_user_id_; }
+  [[nodiscard]] const std::string &resolved_device_id() const noexcept {
+    return resolved_device_id_;
+  }
+  [[nodiscard]] bool sync_driver_running() const noexcept { return sync_driver_running_; }
+  [[nodiscard]] const std::string &status_text() const noexcept { return status_text_; }
+
+  // Security invariant: NEVER serialize raw password_ in JSON!
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("open", core::json::value(open_));
+    root.insert_or_assign(
+        "mode", core::json::value(mode_ == login_auth_mode::oidc_pkce ? "oidc_pkce" : "password"));
+    root.insert_or_assign("phase", core::json::value(std::string(login_phase_name(phase_))));
+    root.insert_or_assign("homeserver_url", core::json::value(homeserver_url_));
+    root.insert_or_assign("username", core::json::value(username_));
+    root.insert_or_assign("has_password", core::json::value(!password_.empty()));
+    root.insert_or_assign("oidc_redirect_uri", core::json::value(oidc_redirect_uri_));
+    root.insert_or_assign("resolved_user_id", core::json::value(resolved_user_id_));
+    root.insert_or_assign("resolved_device_id", core::json::value(resolved_device_id_));
+    root.insert_or_assign("sync_driver_running", core::json::value(sync_driver_running_));
+    root.insert_or_assign("status", core::json::value(status_text_));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  bool open_ = false;
+  login_auth_mode mode_ = login_auth_mode::password;
+  login_phase phase_ = login_phase::closed;
+  std::string homeserver_url_{"https://matrix.org"};
+  std::string username_;
+  std::string password_;
+  std::string oidc_redirect_uri_;
+  std::string oidc_state_;
+  std::string resolved_user_id_;
+  std::string resolved_device_id_;
+  bool sync_driver_running_ = false;
+  std::string status_text_{"Disconnected"};
+};
+
+// ============================================================================
+// M274: Voyage Timeline Bubble Grouper & Per-Message E2EE Trust Shield Badges
+// ============================================================================
+
+enum class message_trust_shield : std::uint8_t {
+  verified = 0,
+  unverified = 1,
+  key_mismatch = 2,
+  unencrypted = 3,
+  recovering = 4,
+};
+
+[[nodiscard]] constexpr std::string_view trust_shield_badge(message_trust_shield s) noexcept {
+  switch (s) {
+    case message_trust_shield::verified:
+      return "[Verified]";
+    case message_trust_shield::unverified:
+      return "[Unverified]";
+    case message_trust_shield::key_mismatch:
+      return "[!KeyMismatch]";
+    case message_trust_shield::unencrypted:
+      return "[!Unencrypted]";
+    case message_trust_shield::recovering:
+      return "[Recovering]";
+  }
+  return "[Unverified]";
+}
+
+struct grouped_timeline_row {
+  std::string event_id;
+  std::string sender;
+  std::string sender_display_name;
+  std::string body;
+  bool compact_continuation = false;
+  bool edited = false;
+  bool encrypted = false;
+  bool outgoing = false;
+  message_trust_shield shield = message_trust_shield::unencrypted;
+  std::string shield_badge;
+  std::string delivery_badge;
+  std::vector<std::string> reaction_pills;
+};
+
+[[nodiscard]] inline message_trust_shield classify_event_trust_shield(
+    const core::timeline_event &ev, const std::set<std::string, std::less<>> &verified_senders,
+    const std::set<std::string, std::less<>> &mismatched_senders) {
+  if (ev.body.find("Unable to decrypt") != std::string::npos ||
+      ev.body.find("[UTD]") != std::string::npos) {
+    return message_trust_shield::recovering;
+  }
+  if (!ev.encrypted)
+    return message_trust_shield::unencrypted;
+  if (mismatched_senders.contains(ev.sender.value))
+    return message_trust_shield::key_mismatch;
+  if (ev.outgoing || verified_senders.contains(ev.sender.value))
+    return message_trust_shield::verified;
+  return message_trust_shield::unverified;
+}
+
+[[nodiscard]] inline std::vector<grouped_timeline_row> build_grouped_timeline(
+    const std::vector<core::timeline_event> &events,
+    const std::set<std::string, std::less<>> &verified_senders = {},
+    const std::set<std::string, std::less<>> &mismatched_senders = {},
+    core::moment cluster_window_ms = 300'000) {
+  std::vector<grouped_timeline_row> out;
+  out.reserve(events.size());
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    const auto &ev = events[i];
+    grouped_timeline_row row;
+    row.event_id = ev.id.value;
+    row.sender = ev.sender.value;
+    row.sender_display_name = ev.sender_display_name;
+    row.body = ev.body;
+    row.edited = !ev.edit_history.empty();
+    row.encrypted = ev.encrypted;
+    row.outgoing = ev.outgoing;
+    row.shield = classify_event_trust_shield(ev, verified_senders, mismatched_senders);
+    row.shield_badge = std::string(trust_shield_badge(row.shield));
+    row.delivery_badge = std::string(format_delivery_badge(ev.delivery, ev.outgoing));
+    for (const auto &rx : ev.reactions) {
+      row.reaction_pills.push_back(rx.key + " x" + std::to_string(rx.senders.size()));
+    }
+    if (i > 0u) {
+      const auto &prev = events[i - 1u];
+      const bool same_sender = (prev.sender.value == ev.sender.value) && (prev.outgoing == ev.outgoing);
+      const bool normal_kinds = (ev.kind != core::message_kind::redacted &&
+                                 ev.kind != core::message_kind::state &&
+                                 prev.kind != core::message_kind::redacted &&
+                                 prev.kind != core::message_kind::state);
+      const core::moment dt =
+          (ev.origin_server_ts >= prev.origin_server_ts)
+              ? (ev.origin_server_ts - prev.origin_server_ts)
+              : (cluster_window_ms + 1);
+      if (same_sender && normal_kinds && dt <= cluster_window_ms)
+        row.compact_continuation = true;
+    }
+    out.push_back(std::move(row));
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string serialize_grouped_timeline_json(
+    const std::vector<grouped_timeline_row> &rows) {
+  std::size_t compact_count = 0;
+  std::size_t verified_count = 0;
+  std::size_t mismatch_count = 0;
+  core::json::array arr;
+  for (const auto &r : rows) {
+    if (r.compact_continuation)
+      ++compact_count;
+    if (r.shield == message_trust_shield::verified)
+      ++verified_count;
+    if (r.shield == message_trust_shield::key_mismatch)
+      ++mismatch_count;
+    core::json::object o;
+    o.insert_or_assign("event_id", core::json::value(r.event_id));
+    o.insert_or_assign("sender", core::json::value(r.sender));
+    o.insert_or_assign("sender_display_name", core::json::value(r.sender_display_name));
+    o.insert_or_assign("body", core::json::value(r.body));
+    o.insert_or_assign("compact", core::json::value(r.compact_continuation));
+    o.insert_or_assign("edited", core::json::value(r.edited));
+    o.insert_or_assign("encrypted", core::json::value(r.encrypted));
+    o.insert_or_assign("shield_badge", core::json::value(r.shield_badge));
+    o.insert_or_assign("delivery_badge", core::json::value(r.delivery_badge));
+    core::json::array pills;
+    for (const auto &p : r.reaction_pills)
+      pills.push_back(core::json::value(p));
+    o.insert_or_assign("reaction_pills", core::json::value(std::move(pills)));
+    arr.push_back(core::json::value(std::move(o)));
+  }
+  core::json::object root;
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(rows.size())));
+  root.insert_or_assign("compact_continuations",
+                        core::json::value(static_cast<std::int64_t>(compact_count)));
+  root.insert_or_assign("verified_count",
+                        core::json::value(static_cast<std::int64_t>(verified_count)));
+  root.insert_or_assign("mismatch_count",
+                        core::json::value(static_cast<std::int64_t>(mismatch_count)));
+  root.insert_or_assign("rows", core::json::value(std::move(arr)));
+  return core::json::dump_canonical(core::json::value(std::move(root)));
+}
+
 }  // namespace pchat::wm::rich_canvas

@@ -249,6 +249,13 @@ const char *pchat_ios_cross_signing_status_json(void);
 const char *pchat_ios_rtc_call_status_json(void);
 const char *pchat_ios_space_hierarchy_json(void);
 const char *pchat_ios_dehydrated_mls_json(void);
+const char *pchat_ios_sas_modal_json(void);
+const char *pchat_ios_sas_modal_action(const char *action, const char *arg);
+const char *pchat_ios_rtc_bar_json(void);
+const char *pchat_ios_rtc_bar_action(const char *action, const char *arg);
+const char *pchat_ios_login_modal_json(void);
+const char *pchat_ios_login_modal_action(const char *action, const char *arg);
+const char *pchat_ios_timeline_grouped_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
