@@ -4934,15 +4934,17 @@ struct runtime_state {
       wm::ecosystem::ecosystem_broker b;
       b.set_self_app("chaos-broker");
       b.set_shared_secret("sec-m131");
-      const std::string n = b.issue_challenge("p1");
-      const std::string good_mac =
-          wm::ecosystem::ecosystem_broker::compute_auth_response("sec-m131", "p1", n);
+      const std::string n1 = b.issue_challenge("p1");
       const std::string bad_mac =
-          wm::ecosystem::ecosystem_broker::compute_auth_response("wrong-sec", "p1", n);
+          wm::ecosystem::ecosystem_broker::compute_auth_response("wrong-sec", "p1", n1);
+      const bool rejected_bad = !b.verify_challenge_response("p1", n1, bad_mac);
+      // Issue a fresh challenge after the failed attempt consumed n1
+      const std::string n2 = b.issue_challenge("p1");
+      const std::string good_mac =
+          wm::ecosystem::ecosystem_broker::compute_auth_response("sec-m131", "p1", n2);
       const std::array<std::uint8_t, 4> huge_hdr = {0xFFu, 0xFFu, 0xFFu, 0xFFu};
-      const bool ok = !b.verify_challenge_response("p1", n, bad_mac) &&
-                      b.verify_challenge_response("p1", n, good_mac) &&
-                      !b.verify_challenge_response("p1", n, good_mac) &&  // replay blocked
+      const bool ok = rejected_bad && b.verify_challenge_response("p1", n2, good_mac) &&
+                      !b.verify_challenge_response("p1", n2, good_mac) &&  // replay blocked
                       (wm::ecosystem::decode_ipc_frame_length(huge_hdr) >
                        wm::ecosystem::kMaxIpcFrameBytes);
       rec("IPC-Auth-Replay", ok, ok ? "BadSecret+NonceReplay+OversizeFrame OK" : "IPC chaos fail");
