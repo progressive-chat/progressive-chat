@@ -63,9 +63,9 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M108`, 62 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M110`, 63 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **108 incremental milestones** across **62 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **110 incremental milestones** across **63 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
 
 - **M0–M29**: Core model, pure C++26 Olm/Megolm E2EE, Cross-Signing, SAS v1, SSSS, Server Key Backup, Native OpenSSL 3 TLS + Tor/I2P/SOCKS5 proxies, Matrix `/sync` & Sliding Sync (MSC4186), OIDC PKCE + Refresh, MatrixRTC, IRCv3, XMPP/OMEMO 2, 8 agent harnesses, Cordis anti-CVE-2026-82533 governance, MCP/LSP/SSH/code-server bridges, Quasi-WM split tree, Voyage UI, and PCV1 Vault.
 - **M30–M49**: Live tool loop & HITL approval UI, Issue #51 non-invasive `AGENTS.md` workspace + git worktrees, multi-account isolation, FTS timeline search & room export, MSC3381 polls, MSC3440 threads, MSC1772 spaces, invites & knocks, MSC4095 link previews, MSC3245/3246 E2EE voice notes, offline outbox, message pinning, room upgrades, `m.tag` folders, and composer autocomplete.

@@ -590,6 +590,7 @@ struct workspace_snapshot {
   std::string room_templates_json;
   std::string megolm_rotation_json;
   std::string agent_profiles_json;
+  std::string mls_groups_json;
 };
 
 [[nodiscard]] inline std::string serialize_workspace_snapshot(const workspace_snapshot &s) {
@@ -665,6 +666,7 @@ struct workspace_snapshot {
   root.insert_or_assign("room_templates_json", core::json::value(s.room_templates_json));
   root.insert_or_assign("megolm_rotation_json", core::json::value(s.megolm_rotation_json));
   root.insert_or_assign("agent_profiles_json", core::json::value(s.agent_profiles_json));
+  root.insert_or_assign("mls_groups_json", core::json::value(s.mls_groups_json));
 
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
@@ -746,6 +748,7 @@ struct workspace_snapshot {
   s.room_templates_json = std::string(doc->string_at("room_templates_json", ""));
   s.megolm_rotation_json = std::string(doc->string_at("megolm_rotation_json", ""));
   s.agent_profiles_json = std::string(doc->string_at("agent_profiles_json", ""));
+  s.mls_groups_json = std::string(doc->string_at("mls_groups_json", ""));
   return s;
 }
 

@@ -52,9 +52,9 @@
 
 ---
 
-## Current Progress (Milestone 108 -- Thread Export, Batch Mark-Read, Bridge Health & Context Planner)
+## Current Progress (Milestone 110 -- Pure C++26 MLS RFC 9420 & 8-Parser Security Fuzz Corpus)
 
-- **62 Headless C++26 CTest Suites** passing continuously across Linux (`x86_64`), Windows (`x86_64` `llvm-mingw`), and macOS (`arm64`) with **0% Rust** and **zero JVM UI**.
+- **63 Headless C++26 CTest Suites** passing continuously across Linux (`x86_64`), Windows (`x86_64` `llvm-mingw`), and macOS (`arm64`) with **0% Rust** and **zero JVM UI**.
 - **8 Continuously Built Platform Targets** in GitHub Actions:
   - **Linux Desktop** (`x86_64` & `arm64`, SDL3 + Skia Voyage UI)
   - **Windows** (`x86_64`, native Win32 GUI shell + C++26 core)

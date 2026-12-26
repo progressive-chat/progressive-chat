@@ -126,6 +126,8 @@ struct ios_engine {
   std::string room_templates_json_cache;
   std::string bridge_health_json_cache;
   std::string patch_history_json_cache;
+  std::string mls_status_json_cache;
+  std::string security_fuzz_json_cache;
 
   void init() {
     if (initialized)
@@ -1949,6 +1951,24 @@ const char *pchat_ios_patch_history_json(void) {
   }
   e.patch_history_json_cache = core::json::dump_canonical(core::json::value(std::move(arr)));
   return e.patch_history_json_cache.c_str();
+}
+
+const char *pchat_ios_mls_status_json(void) {
+  auto &e = eng();
+  e.mls_status_json_cache = e.rt.serialize_mls_summary_json();
+  return e.mls_status_json_cache.c_str();
+}
+
+const char *pchat_ios_security_fuzz_json(void) {
+  auto &e = eng();
+  const auto rep = e.rt.run_security_fuzz_corpus(16);
+  core::json::object root;
+  root.insert_or_assign("passed", core::json::value(static_cast<std::int64_t>(rep.passed)));
+  root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(rep.total)));
+  root.insert_or_assign("cases", core::json::value(static_cast<std::int64_t>(rep.total_cases)));
+  root.insert_or_assign("clean", core::json::value(rep.passed == rep.total));
+  e.security_fuzz_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.security_fuzz_json_cache.c_str();
 }
 
 }  // extern "C"

@@ -530,10 +530,11 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   const char *wsHealth = pchat_ios_workspace_health_json();
   const char *agentProfs = pchat_ios_agent_profiles_json();
   const char *bridgeHealth = pchat_ios_bridge_health_json();
+  const char *mlsStatus = pchat_ios_mls_status_json();
   const char *folders = pchat_ios_folders_json();
   const char *doctor = pchat_ios_doctor_json();
   NSString *info = [NSString
-      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nSecurity Posture: %s\nRouting/Cost: %s\nTasks: %s\nCode Index/Hygiene: %s\nE2EE Audit: %s\nCompaction Policy: %s\nVerify-All (M100): %s\nTool Telemetry (M102): %s\nWorkspace Health (M104): %s\nAgent Profiles (M106): %s\nBridge Health (M108): %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
+      stringWithFormat:@"%s | %s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nSecurity Posture: %s\nRouting/Cost: %s\nTasks: %s\nCode Index/Hygiene: %s\nE2EE Audit: %s\nCompaction Policy: %s\nVerify-All (M100): %s\nTool Telemetry (M102): %s\nWorkspace Health (M104): %s\nAgent Profiles (M106): %s\nBridge Health (M108): %s\nMLS RFC 9420 (M109): %s\nPresets: %s\nDevices: %s\nFolders: %s\n\nDoctor: %s",
                        notif ? notif : "", outbox ? outbox : "", pres ? pres : "",
                        usage ? usage : "", budget ? budget : "", roomInfo ? roomInfo : "{}",
                        dms ? dms : "{}", templates ? templates : "{}", wsPlan ? wsPlan : "{}",
@@ -548,12 +549,12 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                        compPol ? compPol : "{}", verifyAll ? verifyAll : "{}",
                        toolStats ? toolStats : "{}", wsHealth ? wsHealth : "{}",
                        agentProfs ? agentProfs : "[]", bridgeHealth ? bridgeHealth : "{}",
-                       presets ? presets : "{}", devices ? devices : "{}",
-                       folders ? folders : "{}", doctor ? doctor : "{}"];
-  if (info.length > 2120)
-    info = [[info substringToIndex:2117] stringByAppendingString:@"..."];
+                       mlsStatus ? mlsStatus : "{}", presets ? presets : "{}",
+                       devices ? devices : "{}", folders ? folders : "{}", doctor ? doctor : "{}"];
+  if (info.length > 2180)
+    info = [[info substringToIndex:2177] stringByAppendingString:@"..."];
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Workspace Hub (M40-M108 Doctor, AI, E2EE & Ecosystem)";
+  alert.messageText = @"Workspace Hub (M40-M110 Doctor, MLS, AI & Ecosystem)";
   alert.informativeText = info;
   [alert addButtonWithTitle:@"Close"];
   [alert addButtonWithTitle:@"Quick Switch..."];
