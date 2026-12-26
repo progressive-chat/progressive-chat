@@ -12540,7 +12540,8 @@ struct command_reply {
         return {true, "OMEMO 2 trust [" + args[2] + "#" + std::to_string(dev_id) + "] -> " +
                           std::string(proto::xmpp::omemo2_trust_name(lvl))};
       }
-      return {true, "OMEMO 2 (M123): " + rt.omemo2.serialize_json()};
+      if (op == "status")
+        return {true, "OMEMO 2 (M123): " + rt.omemo2.serialize_json()};
     }
     if (sub == "disconnect") {
       worker.enqueue(cmd_xmpp_disconnect{room});
