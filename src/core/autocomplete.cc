@@ -238,6 +238,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/review", "/review start|stage|diff|accept|reject|commit|discard|status (Shadow Hunk Review)"},
     {"/quiet-hours", "/quiet-hours [on <start_h> <end_h>|off|dnd on|off|status] (Push quiet hours)"},
     {"/push-decrypt", "/push-decrypt [test|<b64_envelope>] (UnifiedPush/APNs PPW1 payload decryptor)"},
+    {"/chaos-test", "/chaos-test [json] (Deterministic chaos & WAL crash-recovery harness)"},
 };
 
 struct emoji_entry {

@@ -1170,6 +1170,14 @@ struct wal_stats {
   bool verified_ok = true;
 };
 
+struct wal_recovery_report {
+  bool recovered = false;
+  bool verified_ok = false;
+  std::uint64_t valid_frames = 0;
+  std::uint64_t live_records = 0;
+  std::uint64_t truncated_bytes = 0;
+};
+
 class trigram_fts_index {
  public:
   void clear() { postings_.clear(); }
@@ -1312,6 +1320,100 @@ class timeline_wal {
     if (!open_)
       return false;
     return scan_file(false);
+  }
+
+  // Milestone 131: Crash-safe recovery of truncated/corrupted trailing PWF1 WAL frames.
+  // Preserves all prefix frames passing magic + CRC32 + HMAC-SHA256 + JSON verification,
+  // truncates incomplete/corrupted trailing bytes atomically, and reloads in-memory state.
+  wal_recovery_report recover_truncated_tail() {
+    wal_recovery_report rep;
+    if (!open_)
+      return rep;
+    std::ifstream ifs(path_, std::ios::binary);
+    if (!ifs)
+      return rep;
+    crypto::byte_vec bytes((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    ifs.close();
+
+    std::size_t off = 0;
+    std::size_t valid_off = 0;
+    while (off < bytes.size()) {
+      if (bytes.size() - off < kFrameHeaderBytes + kFrameMacBytes)
+        break;
+      if (bytes[off] != 'P' || bytes[off + 1] != 'W' || bytes[off + 2] != 'F' ||
+          bytes[off + 3] != '1') {
+        break;
+      }
+      std::uint32_t plen = 0;
+      for (int i = 0; i < 4; ++i)
+        plen = (plen << 8) | bytes[off + 13u + static_cast<std::size_t>(i)];
+      std::uint32_t stored_crc = 0;
+      for (int i = 0; i < 4; ++i)
+        stored_crc = (stored_crc << 8) | bytes[off + 17u + static_cast<std::size_t>(i)];
+      if (plen > kMaxWalPayloadBytes ||
+          bytes.size() - off < kFrameHeaderBytes + plen + kFrameMacBytes) {
+        break;
+      }
+      const std::span<const std::uint8_t> payload_span(bytes.data() + off + kFrameHeaderBytes,
+                                                       plen);
+      if (crc32_ieee(payload_span) != stored_crc)
+        break;
+      const std::span<const std::uint8_t> signed_span(bytes.data() + off,
+                                                      kFrameHeaderBytes + plen);
+      const std::span<const std::uint8_t> stored_mac(
+          bytes.data() + off + kFrameHeaderBytes + plen, kFrameMacBytes);
+      const auto expected_mac = crypto::hmac_sha256(mac_key_, signed_span);
+      if (!crypto::constant_time_equal(expected_mac, stored_mac))
+        break;
+      const std::string_view pstr(reinterpret_cast<const char *>(payload_span.data()), plen);
+      auto doc = core::json::parse(pstr);
+      if (!doc || !doc->is_object())
+        break;
+      off += kFrameHeaderBytes + plen + kFrameMacBytes;
+      valid_off = off;
+    }
+
+    rep.truncated_bytes = static_cast<std::uint64_t>(bytes.size() - valid_off);
+    if (valid_off < bytes.size()) {
+      std::filesystem::path tmp = path_;
+      tmp += ".recover.tmp";
+      {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs)
+          return rep;
+        if (valid_off > 0) {
+          ofs.write(reinterpret_cast<const char *>(bytes.data()),
+                    static_cast<std::streamsize>(valid_off));
+        }
+        ofs.flush();
+        if (!ofs.good())
+          return rep;
+      }
+      std::error_code ec;
+      std::filesystem::rename(tmp, path_, ec);
+      if (ec) {
+        std::filesystem::remove(path_, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, path_, ec);
+      }
+      if (ec)
+        return rep;
+    }
+
+    live_records_.clear();
+    live_index_.clear();
+    fts_.clear();
+    total_frames_ = 0;
+    tombstones_ = 0;
+    last_seq_ = 0;
+    corrupted_frames_ = 0;
+    const bool ok = scan_file(true);
+    rep.recovered = ok;
+    rep.verified_ok = ok;
+    rep.valid_frames = total_frames_;
+    rep.live_records = live_records_.size();
+    return rep;
   }
 
   bool compact() {
@@ -1690,6 +1792,12 @@ class wal_persistent_outbox {
       return false;
     rebuild_pending();
     return true;
+  }
+
+  wal_recovery_report recover_truncated_tail() {
+    const auto rep = wal_.recover_truncated_tail();
+    rebuild_pending();
+    return rep;
   }
 
   [[nodiscard]] bool is_open() const noexcept { return wal_.stats().open; }

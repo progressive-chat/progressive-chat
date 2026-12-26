@@ -153,6 +153,8 @@ const char *pchat_ios_structured_timeline_json(void);
 const char *pchat_ios_rich_timeline_text(void);
 const char *pchat_ios_vt100_screen_text(void);
 const char *pchat_ios_push_outbox_json(void);
+const char *pchat_ios_chaos_report_json(void);
+const char *pchat_ios_release_gate_v2_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

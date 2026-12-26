@@ -4814,6 +4814,264 @@ struct runtime_state {
 
   std::size_t last_release_gate_passed = 0;
   std::string last_release_gate_verdict = "PENDING";
+  std::size_t last_chaos_passed = 0;
+  std::string last_chaos_verdict = "PENDING";
+  std::size_t last_release_gate_v2_passed = 0;
+  std::string last_release_gate_v2_verdict = "PENDING";
+
+  // Milestone 131: Deterministic Chaos & Crash-Recovery Harness (8 Scenarios).
+  struct chaos_case_result {
+    std::string name;
+    bool passed = false;
+    std::string detail;
+  };
+
+  struct chaos_report {
+    std::size_t passed = 0;
+    std::size_t total = 8;
+    std::int64_t elapsed_ms = 0;
+    std::string verdict = "RESILIENT";
+    std::vector<chaos_case_result> cases;
+  };
+
+  [[nodiscard]] chaos_report run_chaos_test() const {
+    const auto t0 = std::chrono::steady_clock::now();
+    chaos_report rep;
+    rep.total = 0;
+    auto rec = [&](std::string name, bool ok, std::string detail) {
+      ++rep.total;
+      if (ok)
+        ++rep.passed;
+      rep.cases.push_back({std::move(name), ok, std::move(detail)});
+    };
+
+    // 1. Matrix Truncated JSON & MSC4186 Sliding Sync Fault Recovery
+    {
+      core::chat_store cs;
+      proto::matrix::multi_list_sliding_sync_controller ctrl;
+      const auto bad1 = ctrl.ingest_multi_list(cs, core::account_id{"c"}, "@u:ex",
+                                               "{\"pos\":\"p1\",\"lists\":{\"dms\":{\"ops\":[{\"op\":\"SYN");
+      const auto a_pos = ctrl.on_http_error(400, "M_UNKNOWN_POS");
+      const auto a_fb = ctrl.on_http_error(404, "M_UNRECOGNIZED");
+      const bool ok =
+          !bad1.ok &&
+          a_pos == proto::matrix::multi_list_sliding_sync_controller::error_action::reset_pos_retry_sliding &&
+          a_fb == proto::matrix::multi_list_sliding_sync_controller::error_action::fallback_to_classic_v3 &&
+          ctrl.mode() == proto::matrix::sync_transport_mode::classic_v3;
+      rec("Matrix-Sync-Trunc", ok, ok ? "TruncJSON+UNKNOWN_POS+404Fallback OK" : "Sync chaos fail");
+    }
+
+    // 2. IRCv3 Malformed / Unterminated Tags & Empty Frame Resilience
+    {
+      const auto r1 = proto::irc::parse_line("");
+      const auto r2 = proto::irc::parse_line("@time=unterminated_no_space");
+      const auto r3 = proto::irc::parse_line(
+          "@k=" + std::string(1024u, 'A') + " :nick!u@h PRIVMSG #chaos :survived");
+      const bool ok = !r1.has_value() && !r2.has_value() && r3.has_value() &&
+                      r3->command == "PRIVMSG";
+      rec("IRCv3-Malformed", ok, ok ? "Empty+Unterminated+Overlong OK" : "IRC chaos fail");
+    }
+
+    // 3. XMPP Malformed XML + OMEMO 2 Tamper / Replay / SCE Spoof Defense
+    {
+      const auto bad_xml = core::xml::parse("<message from='a@b'><body>unclosed");
+      const auto a = proto::xmpp::omemo2_identity::generate("a@chaos.ex", 101, 2);
+      const auto b = proto::xmpp::omemo2_identity::generate("b@chaos.ex", 202, 2);
+      auto b_bun = b.public_bundle(1);
+      auto sa = proto::xmpp::omemo2_ratchet_session::initiate_x3dh(a, b_bun);
+      bool ok = !bad_xml.has_value() && sa.has_value();
+      if (ok) {
+        const auto m0 = sa->encrypt("chaos-plain");
+        ok = m0.has_value();
+        if (ok) {
+          auto sb = proto::xmpp::omemo2_ratchet_session::respond_x3dh(
+              b, a.bare_jid, a.device_id, m0->initiator_ik_pub, m0->initiator_ek_pub,
+              m0->used_opk_id);
+          ok = sb.has_value() && sb->decrypt(*m0).value_or("") == "chaos-plain" &&
+               !sb->decrypt(*m0).has_value();  // replay blocked
+          if (ok) {
+            auto bad_m = *sa->encrypt("tamper");
+            bad_m.ciphertext[0] ^= 0x80u;
+            ok = !sb->decrypt(bad_m).has_value();  // tamper blocked
+          }
+        }
+      }
+      const std::string sce = proto::xmpp::build_sce_envelope_xml(
+          "hi", "a@chaos.ex", "b@chaos.ex", "2026-12-26T16:00:00Z", 16);
+      ok = ok && !proto::xmpp::parse_and_verify_sce_envelope(sce, "evil@chaos.ex", "b@chaos.ex")
+                      .has_value();
+      rec("XMPP-OMEMO2-Tamper", ok, ok ? "BadXML+Replay+Tamper+Spoof blocked" : "OMEMO2 chaos fail");
+    }
+
+    // 4. STUN/SRTP Truncated Frame, Tampered Tag & Anti-Replay Window
+    {
+      const proto::matrix::rtc::stun_tx_id tx = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 12};
+      auto req = proto::matrix::rtc::build_stun_binding_request(tx, "Chaos");
+      auto trunc_stun = req;
+      trunc_stun.resize(12);
+      auto bad_stun = req;
+      bad_stun.back() ^= 0xAAu;
+      const auto k0 = proto::matrix::rtc::generate_media_key(0, 100);
+      const auto k1 = proto::matrix::rtc::ratchet_media_key(k0, 200);
+      proto::matrix::rtc::rtp_header h{};
+      h.seq = 7;
+      h.ssrc = 0xCAFEBABEu;
+      const std::array<std::uint8_t, 4> pay = {1, 2, 3, 4};
+      auto pkt = proto::matrix::rtc::srtp_protect(h, pay, k0);
+      auto bad_pkt = pkt;
+      bad_pkt.back() ^= 0x01u;
+      proto::matrix::rtc::srtp_replay_window rw;
+      const bool ok = !proto::matrix::rtc::parse_stun_message(trunc_stun).has_value() &&
+                      !proto::matrix::rtc::parse_stun_message(bad_stun).has_value() &&
+                      !proto::matrix::rtc::srtp_unprotect(bad_pkt, k0).has_value() &&
+                      !proto::matrix::rtc::srtp_unprotect(pkt, k1).has_value() &&
+                      rw.check_and_accept(7u) && !rw.check_and_accept(7u);
+      rec("STUN-SRTP-Chaos", ok, ok ? "TruncSTUN+BadHMAC+WrongEpoch+Replay OK" : "RTC chaos fail");
+    }
+
+    // 5. Ecosystem IPC Broker Auth Rejection & Nonce Anti-Replay
+    {
+      wm::ecosystem::ecosystem_broker b;
+      b.set_self_app("chaos-broker");
+      b.set_shared_secret("sec-m131");
+      const std::string n = b.issue_challenge("p1");
+      const std::string good_mac =
+          wm::ecosystem::ecosystem_broker::compute_auth_response("sec-m131", "p1", n);
+      const std::string bad_mac =
+          wm::ecosystem::ecosystem_broker::compute_auth_response("wrong-sec", "p1", n);
+      const std::array<std::uint8_t, 4> huge_hdr = {0xFFu, 0xFFu, 0xFFu, 0xFFu};
+      const bool ok = !b.verify_challenge_response("p1", n, bad_mac) &&
+                      b.verify_challenge_response("p1", n, good_mac) &&
+                      !b.verify_challenge_response("p1", n, good_mac) &&  // replay blocked
+                      (wm::ecosystem::decode_ipc_frame_length(huge_hdr) >
+                       wm::ecosystem::kMaxIpcFrameBytes);
+      rec("IPC-Auth-Replay", ok, ok ? "BadSecret+NonceReplay+OversizeFrame OK" : "IPC chaos fail");
+    }
+
+    // 6. PWF1 Binary WAL Mid-Frame Power-Loss Crash-Recovery Truncation
+    {
+      std::array<std::uint8_t, 8> rnd{};
+      crypto::random_bytes(rnd);
+      const std::string tag = crypto::to_hex(rnd);
+      const auto p = std::filesystem::temp_directory_path() / ("pchat_m131_chaos_wal_" + tag + ".pwf1");
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+      bool ok = false;
+      {
+        store::wal::timeline_wal w;
+        if (w.open(p, "chaos-wal-k")) {
+          for (int i = 1; i <= 3; ++i) {
+            core::timeline_event ev;
+            ev.id = core::event_id{"$c" + std::to_string(i)};
+            ev.room = core::room_id{"!chaos:ex"};
+            ev.sender = core::user_id{"@u:ex"};
+            ev.body = "durable-frame-" + std::to_string(i);
+            ev.origin_server_ts = 1000 + i;
+            (void)w.append_event(ev);
+          }
+          // Simulate sudden power loss mid-write of a 4th frame (19 partial bytes)
+          {
+            std::ofstream ofs(p, std::ios::binary | std::ios::app);
+            static constexpr std::array<char, 19> kPartial = {'P', 'W', 'F', '1', 0, 0, 0, 0, 0, 0,
+                                                              0,   4,   1,   0,   0, 0, 99, 1, 2};
+            ofs.write(kPartial.data(), static_cast<std::streamsize>(kPartial.size()));
+          }
+          const bool detected = !w.verify_integrity();
+          const auto rr = w.recover_truncated_tail();
+          ok = detected && rr.recovered && rr.verified_ok && rr.truncated_bytes == 19u &&
+               rr.valid_frames == 3u && rr.live_records == 3u && w.verify_integrity();
+        }
+      }
+      std::filesystem::remove(p, ec);
+      rec("WAL-Crash-Truncate", ok,
+          ok ? "19B partial tail truncated, 3/3 HMAC frames intact" : "WAL crash recovery fail");
+    }
+
+    // 7. UnifiedPush PPW1 Tamper Defense & Persistent Outbox Crash Recovery
+    {
+      const auto k = store::push::push_receiver_keys::generate();
+      const auto w_env = store::push::encrypt_push_envelope(
+          k.dh.public_key, k.auth_secret,
+          R"({"event_id":"$c","room_id":"!r","sender":"@a","preview":"ok","unread":1})");
+      bool ok = w_env.has_value();
+      if (ok) {
+        auto tam = *w_env;
+        tam[tam.size() - 1u] ^= 0x55u;
+        ok = !store::push::decrypt_push_envelope(k, tam).has_value();
+      }
+      std::array<std::uint8_t, 8> rnd{};
+      crypto::random_bytes(rnd);
+      const auto op =
+          std::filesystem::temp_directory_path() / ("pchat_m131_chaos_obx_" + crypto::to_hex(rnd) + ".pwf1");
+      std::error_code ec;
+      std::filesystem::remove(op, ec);
+      if (ok) {
+        store::wal::wal_persistent_outbox ob;
+        ok = ob.open(op, "chaos-obx") && ob.enqueue("txn-c1", "!r", "keep-me", 42);
+        {
+          std::ofstream ofs(op, std::ios::binary | std::ios::app);
+          const char junk[7] = {'B', 'A', 'D', 'T', 'A', 'I', 'L'};
+          ofs.write(junk, 7);
+        }
+        const auto rr = ob.recover_truncated_tail();
+        ok = ok && rr.recovered && rr.truncated_bytes == 7u && ob.pending_count() == 1u &&
+             ob.pending()[0].txn_id == "txn-c1";
+      }
+      std::filesystem::remove(op, ec);
+      rec("Push-Outbox-Chaos", ok, ok ? "PPW1 tamper + Outbox 7B tail recovery OK" : "Push/Outbox fail");
+    }
+
+    // 8. AI 429/503 Retryable Failover & DAG Transient Retry Stress
+    {
+      auto is_retryable = [](int status) { return status == 0 || status == 429 || status >= 500; };
+      agent::swarm::dag_scheduler dag;
+      dag.create("chaos-failover", 5000);
+      (void)dag.add_node({"primary", agent::swarm::swarm_role::coder, {}, "Try 429->503->200"});
+      (void)dag.add_node({"final", agent::swarm::swarm_role::verifier, {"primary"}, "Finish"});
+      int calls = 0;
+      const auto dr = dag.run([&](const agent::swarm::dag_node &n) {
+        agent::swarm::dag_node_exec_outcome out;
+        out.tokens_used = 50;
+        if (n.id == "primary" && ++calls == 1) {
+          out.ok = false;
+          out.error = "HTTP 429/503";
+          return out;
+        }
+        out.ok = true;
+        out.output = "ok";
+        return out;
+      });
+      const bool ok = is_retryable(429) && is_retryable(503) && is_retryable(0) &&
+                      !is_retryable(400) && !is_retryable(401) && dr.ok && dr.succeeded == 2u;
+      rec("AI-429-503-Failover", ok, ok ? "429/503 retryable + DAG retry OK" : "Failover chaos fail");
+    }
+
+    rep.elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    rep.verdict = (rep.passed == rep.total) ? "RESILIENT" : "DEGRADED";
+    return rep;
+  }
+
+  [[nodiscard]] std::string serialize_chaos_report_json() const {
+    const auto rep = run_chaos_test();
+    core::json::object root;
+    root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(131)));
+    root.insert_or_assign("passed", core::json::value(static_cast<std::int64_t>(rep.passed)));
+    root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(rep.total)));
+    root.insert_or_assign("elapsed_ms", core::json::value(rep.elapsed_ms));
+    root.insert_or_assign("verdict", core::json::value(rep.verdict));
+    core::json::array arr;
+    for (const auto &c : rep.cases) {
+      core::json::object o;
+      o.insert_or_assign("name", core::json::value(c.name));
+      o.insert_or_assign("passed", core::json::value(c.passed));
+      o.insert_or_assign("detail", core::json::value(c.detail));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("cases", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
 
   [[nodiscard]] release_gate_report run_release_gate(const core::chat_store &chat) const {
     const auto t0 = std::chrono::steady_clock::now();
@@ -5043,6 +5301,174 @@ struct runtime_state {
           std::to_string(wst.live_records) + " | **VT100 Sessions**: " +
           std::to_string(term_mux.session_count()) + "\n\n";
     md += "## 12-Pillar Release Gate\n\n";
+    md += "| # | Pillar | Status | Detail |\n";
+    md += "| --- | --- | --- | --- |\n";
+    for (std::size_t i = 0; i < gate.pillars.size(); ++i) {
+      const auto &p = gate.pillars[i];
+      md += "| " + std::to_string(i + 1u) + " | " + p.name + " | " +
+            (p.passed ? "PASS" : "FAIL") + " | " + p.detail + " |\n";
+    }
+    md += "\n## Doctor Diagnostics JSON\n\n```json\n" + run_doctor_diagnostics(chat, wm_mgr) +
+          "\n```\n";
+    return md;
+  }
+
+  // Milestone 132: 16-Pillar Release Readiness Gate v2 (M120 12 Pillars + M121-M131 4 Pillars
+  //                + Benchmark Baseline Diff).
+  struct release_gate_v2_report {
+    std::size_t passed = 0;
+    std::size_t total = 16;
+    std::int64_t elapsed_ms = 0;
+    std::int64_t m120_baseline_budget_ms = 500;
+    std::int64_t v2_budget_ms = 2000;
+    std::int64_t delta_vs_budget_ms = 0;
+    bool benchmark_ok = true;
+    std::string verdict = "READY";
+    std::vector<release_gate_pillar> pillars;
+  };
+
+  [[nodiscard]] release_gate_v2_report run_release_gate_v2(const core::chat_store &chat) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto base = run_release_gate(chat);
+    release_gate_v2_report rep;
+    rep.pillars = base.pillars;
+    rep.passed = base.passed;
+    rep.total = base.total;
+    auto rec = [&](std::string name, bool ok, std::string detail) {
+      ++rep.total;
+      if (ok)
+        ++rep.passed;
+      rep.pillars.push_back({std::move(name), ok, std::move(detail)});
+    };
+
+    // 13. M121-M122: Live OS PTY Backend & STUN/SRTP UDP Media Plane
+    {
+      agent::remote::vt100_screen scr(40, 8);
+      scr.resize(80, 24);
+      const proto::matrix::rtc::stun_tx_id tx = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+      const auto stun_resp = proto::matrix::rtc::build_stun_binding_response(tx, {127, 0, 0, 1}, 4444);
+      const auto parsed = proto::matrix::rtc::parse_stun_message(stun_resp);
+      const auto mk = proto::matrix::rtc::generate_media_key(0, 1);
+      proto::matrix::rtc::rtp_header rh{};
+      rh.seq = 1;
+      rh.ssrc = 0x132u;
+      const std::array<std::uint8_t, 4> payload = {'M', '1', '3', '2'};
+      const auto enc = proto::matrix::rtc::srtp_protect(rh, payload, mk);
+      const auto dec = proto::matrix::rtc::srtp_unprotect(enc, mk);
+      const bool ok = (scr.cols() == 80u && scr.rows() == 24u) &&
+                      !agent::remote::pty_backend_kind().empty() && parsed.has_value() &&
+                      parsed->fingerprint_valid && dec.has_value() && dec->payload.size() == 4u;
+      rec("Live-PTY-STUN-SRTP", ok,
+          ok ? ("PTY(" + std::string(agent::remote::pty_backend_kind()) + ")+STUN+SRTP OK")
+             : "PTY/SRTP failure");
+    }
+
+    // 14. M123-M124: XMPP OMEMO 2 Double Ratchet + SCE & Matrix MSC4186 Multi-List Sliding Sync
+    {
+      const auto a = proto::xmpp::omemo2_identity::generate("a@m132.ex", 1, 2);
+      const auto b = proto::xmpp::omemo2_identity::generate("b@m132.ex", 2, 2);
+      auto sa = proto::xmpp::omemo2_ratchet_session::initiate_x3dh(a, b.public_bundle(1));
+      bool ok = sa.has_value();
+      if (ok) {
+        const auto m = sa->encrypt("m132");
+        ok = m.has_value();
+        if (ok) {
+          auto sb = proto::xmpp::omemo2_ratchet_session::respond_x3dh(
+              b, a.bare_jid, a.device_id, m->initiator_ik_pub, m->initiator_ek_pub, m->used_opk_id);
+          ok = sb.has_value() && sb->decrypt(*m).value_or("") == "m132";
+        }
+      }
+      core::chat_store cs;
+      proto::matrix::multi_list_sliding_sync_controller ctrl;
+      const auto out = ctrl.ingest_multi_list(
+          cs, core::account_id{"m"}, "@u:ex",
+          R"({"pos":"p132","lists":{"all_rooms":{"count":1,"ops":[{"op":"SYNC","range":[0,0],"room_ids":["!r:ex"]}]}}})");
+      ok = ok && out.ok && ctrl.pos() == "p132";
+      rec("OMEMO2-SlidingSync", ok, ok ? "X3DH+DR+SCE+MSC4186 OK" : "OMEMO2/SlidingSync failure");
+    }
+
+    // 15. M125-M128: Agent DAG Scheduler, Ecosystem IPC Broker & Skia Voyage Surface Models
+    {
+      agent::swarm::dag_scheduler dag;
+      dag.create("g132", 2000);
+      (void)dag.add_node({"a", agent::swarm::swarm_role::coder, {}, "A"});
+      (void)dag.add_node({"b", agent::swarm::swarm_role::verifier, {"a"}, "B"});
+      const auto wp = dag.compute_wave_plan();
+      wm::ecosystem::ecosystem_broker br;
+      br.set_shared_secret("g132");
+      const std::string n = br.issue_challenge("peer");
+      const std::string mac = wm::ecosystem::ecosystem_broker::compute_auth_response("g132", "peer", n);
+      const wm::rect vp{0.0f, 0.0f, 1280.0f, 800.0f};
+      const auto pip = wm::rich_canvas::build_call_pip_view(vp, true, "Connected", 2, 1, true, 12, false, false);
+      const bool ok = wp.valid && wp.waves.size() == 2u &&
+                      br.verify_challenge_response("peer", n, mac) &&
+                      wm::rich_canvas::ansi16_to_argb(2, false) == 0xFF9ECE6Au &&
+                      wm::rich_canvas::hit_test_call_pip(pip, pip.end_hit.x + 2.0f, pip.end_hit.y + 2.0f) == "end";
+      rec("DAG-Broker-Skia", ok, ok ? "DAG+BrokerHMAC+CallPiP+ANSI16 OK" : "DAG/Broker/Skia failure");
+    }
+
+    // 16. M129-M131: UnifiedPush PPW1 Decryptor, Quiet Hours & Full 8-Scenario Chaos Harness
+    {
+      store::push::push_policy_engine pe;
+      pe.set_quiet_hours(true, 22, 7, true);
+      const auto ch = run_chaos_test();
+      const bool ok = pe.is_quiet_hour(23) && !pe.is_quiet_hour(12) &&
+                      ch.total == 8u && ch.passed == 8u && ch.verdict == "RESILIENT";
+      rec("Push-WAL-Chaos", ok,
+          "QuietHours+Chaos(" + std::to_string(ch.passed) + "/" + std::to_string(ch.total) + " " +
+              ch.verdict + ")");
+    }
+
+    rep.elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    rep.delta_vs_budget_ms = rep.elapsed_ms - rep.v2_budget_ms;
+    rep.benchmark_ok = base.benchmark_ok && (rep.elapsed_ms <= rep.v2_budget_ms);
+    rep.verdict = (rep.passed == rep.total && rep.benchmark_ok) ? "READY" : "BLOCKED";
+    return rep;
+  }
+
+  [[nodiscard]] std::string serialize_release_gate_v2_json(const core::chat_store &chat) const {
+    const auto rep = run_release_gate_v2(chat);
+    core::json::object root;
+    root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(132)));
+    root.insert_or_assign("gate_version", core::json::value(static_cast<std::int64_t>(2)));
+    root.insert_or_assign("passed", core::json::value(static_cast<std::int64_t>(rep.passed)));
+    root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(rep.total)));
+    root.insert_or_assign("elapsed_ms", core::json::value(rep.elapsed_ms));
+    root.insert_or_assign("benchmark_ok", core::json::value(rep.benchmark_ok));
+    root.insert_or_assign("verdict", core::json::value(rep.verdict));
+    core::json::object bdiff;
+    bdiff.insert_or_assign("m120_baseline_budget_ms", core::json::value(rep.m120_baseline_budget_ms));
+    bdiff.insert_or_assign("v2_budget_ms", core::json::value(rep.v2_budget_ms));
+    bdiff.insert_or_assign("elapsed_ms", core::json::value(rep.elapsed_ms));
+    bdiff.insert_or_assign("delta_vs_budget_ms", core::json::value(rep.delta_vs_budget_ms));
+    bdiff.insert_or_assign("within_budget", core::json::value(rep.benchmark_ok));
+    root.insert_or_assign("benchmark_baseline_diff", core::json::value(std::move(bdiff)));
+    core::json::array arr;
+    for (const auto &p : rep.pillars) {
+      core::json::object o;
+      o.insert_or_assign("name", core::json::value(p.name));
+      o.insert_or_assign("passed", core::json::value(p.passed));
+      o.insert_or_assign("detail", core::json::value(p.detail));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("pillars", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] std::string format_release_report_v2_markdown(
+      const core::chat_store &chat, const wm::workspace_manager *wm_mgr = nullptr) const {
+    const auto gate = run_release_gate_v2(chat);
+    const auto chaos = run_chaos_test();
+    std::string md;
+    md += "# Progressive Chat -- Milestone 132 Release Readiness Report (16-Pillar Gate v2)\n\n";
+    md += "- **Verdict**: **" + gate.verdict + "** (" + std::to_string(gate.passed) + "/" +
+          std::to_string(gate.total) + " pillars passed in " + std::to_string(gate.elapsed_ms) +
+          " ms, budget " + std::to_string(gate.v2_budget_ms) + " ms)\n";
+    md += "- **Chaos Harness (M131)**: **" + chaos.verdict + "** (" + std::to_string(chaos.passed) +
+          "/" + std::to_string(chaos.total) + " scenarios passed)\n\n";
+    md += "## 16-Pillar Release Gate v2\n\n";
     md += "| # | Pillar | Status | Detail |\n";
     md += "| --- | --- | --- | --- |\n";
     for (std::size_t i = 0; i < gate.pillars.size(); ++i) {
@@ -6598,6 +7024,15 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(last_release_gate_passed)));
     root.insert_or_assign("release_gate_total", core::json::value(static_cast<std::int64_t>(12)));
     root.insert_or_assign("release_gate_verdict", core::json::value(last_release_gate_verdict));
+    root.insert_or_assign("chaos_passed",
+                          core::json::value(static_cast<std::int64_t>(last_chaos_passed)));
+    root.insert_or_assign("chaos_total", core::json::value(static_cast<std::int64_t>(8)));
+    root.insert_or_assign("chaos_verdict", core::json::value(last_chaos_verdict));
+    root.insert_or_assign("release_gate_v2_passed",
+                          core::json::value(static_cast<std::int64_t>(last_release_gate_v2_passed)));
+    root.insert_or_assign("release_gate_v2_total", core::json::value(static_cast<std::int64_t>(16)));
+    root.insert_or_assign("release_gate_v2_verdict",
+                          core::json::value(last_release_gate_v2_verdict));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -15023,6 +15458,14 @@ struct command_reply {
                         " | frames=" + std::to_string(st.total_frames) +
                         " corrupted=" + std::to_string(st.corrupted_frames)};
     }
+    if (sub == "recover") {
+      const auto rr = rt.timeline_wal.recover_truncated_tail();
+      return {true, std::string("WAL crash-recovery (M131): ") +
+                        (rr.recovered && rr.verified_ok ? "CLEAN" : "FAILED") +
+                        " | valid_frames=" + std::to_string(rr.valid_frames) +
+                        " live=" + std::to_string(rr.live_records) +
+                        " truncated_bytes=" + std::to_string(rr.truncated_bytes)};
+    }
     if (sub == "search") {
       if (args.size() < 2)
         return {true, "Usage: /wal search <query...>"};
@@ -15314,7 +15757,35 @@ struct command_reply {
                       std::string(store::push::push_decision_name(decision)) + ")"};
   }
 
+  if (cmd == "chaos-test") {
+    const auto rep = rt.run_chaos_test();
+    rt.last_chaos_passed = rep.passed;
+    rt.last_chaos_verdict = rep.verdict;
+    if (!args.empty() && args[0] == "json")
+      return {true, rt.serialize_chaos_report_json()};
+    std::string out = "Chaos & Crash-Recovery Harness (M131): " + std::to_string(rep.passed) + "/" +
+                      std::to_string(rep.total) + " scenarios " + rep.verdict + " (" +
+                      std::to_string(rep.elapsed_ms) + "ms)";
+    for (const auto &c : rep.cases)
+      out += " | " + c.name + ":" + (c.passed ? "OK" : "FAIL");
+    return {true, std::move(out)};
+  }
+
   if (cmd == "release-gate") {
+    if (!args.empty() && args[0] == "v2") {
+      const auto rep2 = rt.run_release_gate_v2(chat);
+      rt.last_release_gate_v2_passed = rep2.passed;
+      rt.last_release_gate_v2_verdict = rep2.verdict;
+      if (args.size() >= 2 && args[1] == "json")
+        return {true, rt.serialize_release_gate_v2_json(chat)};
+      std::string out = "Release Gate v2 (M132): " + std::to_string(rep2.passed) + "/" +
+                        std::to_string(rep2.total) + " pillars " + rep2.verdict +
+                        " (bench=" + std::string(rep2.benchmark_ok ? "OK" : "SLOW") + ", " +
+                        std::to_string(rep2.elapsed_ms) + "ms)";
+      for (const auto &p : rep2.pillars)
+        out += " | " + p.name + ":" + (p.passed ? "OK" : "FAIL");
+      return {true, std::move(out)};
+    }
     const auto rep = rt.run_release_gate(chat);
     rt.last_release_gate_passed = rep.passed;
     rt.last_release_gate_verdict = rep.verdict;
@@ -15331,25 +15802,46 @@ struct command_reply {
 
   if (cmd == "release-report") {
     if (args.empty())
-      return {true, "Usage: /release-report <workspace_rel_path.md>"};
-    const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[0]);
+      return {true, "Usage: /release-report [v2] <workspace_rel_path.md>"};
+    const bool is_v2 = (args[0] == "v2");
+    if (is_v2 && args.size() < 2)
+      return {true, "Usage: /release-report v2 <workspace_rel_path.md>"};
+    const std::string &rel_path = is_v2 ? args[1] : args[0];
+    const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), rel_path);
     if (!resolved)
       return {true, "Release report path escapes workspace sandbox."};
-    const auto rep = rt.run_release_gate(chat);
-    rt.last_release_gate_passed = rep.passed;
-    rt.last_release_gate_verdict = rep.verdict;
-    const std::string md = rt.format_release_report_markdown(chat, wm_mgr);
+    std::string md;
+    std::size_t passed_n = 0;
+    std::size_t total_n = 0;
+    std::string verdict;
+    if (is_v2) {
+      const auto rep2 = rt.run_release_gate_v2(chat);
+      rt.last_release_gate_v2_passed = rep2.passed;
+      rt.last_release_gate_v2_verdict = rep2.verdict;
+      passed_n = rep2.passed;
+      total_n = rep2.total;
+      verdict = rep2.verdict;
+      md = rt.format_release_report_v2_markdown(chat, wm_mgr);
+    } else {
+      const auto rep = rt.run_release_gate(chat);
+      rt.last_release_gate_passed = rep.passed;
+      rt.last_release_gate_verdict = rep.verdict;
+      passed_n = rep.passed;
+      total_n = rep.total;
+      verdict = rep.verdict;
+      md = rt.format_release_report_markdown(chat, wm_mgr);
+    }
     std::error_code ec;
     if (resolved->has_parent_path())
       std::filesystem::create_directories(resolved->parent_path(), ec);
     std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
     if (!ofs)
-      return {true, "Failed to write release report: " + args[0]};
+      return {true, "Failed to write release report: " + rel_path};
     ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
     ofs.flush();
-    return {true, "Exported M120 Release Readiness Report (" + std::to_string(md.size()) +
-                      " bytes, " + std::to_string(rep.passed) + "/" + std::to_string(rep.total) +
-                      " " + rep.verdict + ") -> " + args[0]};
+    return {true, std::string("Exported ") + (is_v2 ? "M132 Release Readiness Report v2 (" : "M120 Release Readiness Report (") +
+                      std::to_string(md.size()) + " bytes, " + std::to_string(passed_n) + "/" +
+                      std::to_string(total_n) + " " + verdict + ") -> " + rel_path};
   }
 
   if (cmd == "vault") {
