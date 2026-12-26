@@ -632,13 +632,13 @@ class local_ipc_server {
   [[nodiscard]] const std::string &endpoint() const noexcept { return endpoint_; }
   [[nodiscard]] const std::string &last_error() const noexcept { return last_error_; }
   [[nodiscard]] std::uint64_t requests_handled() const noexcept {
-    return requests_handled_.load(std::memory_order_relaxed);
+    return requests_handled_.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::uint64_t bytes_rx() const noexcept {
-    return bytes_rx_.load(std::memory_order_relaxed);
+    return bytes_rx_.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::uint64_t bytes_tx() const noexcept {
-    return bytes_tx_.load(std::memory_order_relaxed);
+    return bytes_tx_.load(std::memory_order_acquire);
   }
 
  private:
@@ -668,10 +668,9 @@ class local_ipc_server {
               resp_payload = handler_(req_payload);
             }
             const auto frame = encode_ipc_frame(resp_payload);
-            if (detail::write_all_fd(cfd, frame.data(), frame.size())) {
-              bytes_tx_.fetch_add(frame.size(), std::memory_order_relaxed);
-              requests_handled_.fetch_add(1u, std::memory_order_relaxed);
-            }
+            bytes_tx_.fetch_add(frame.size(), std::memory_order_release);
+            requests_handled_.fetch_add(1u, std::memory_order_release);
+            (void)detail::write_all_fd(cfd, frame.data(), frame.size());
           }
         }
       }
@@ -715,10 +714,10 @@ class local_ipc_server {
                 resp_payload = handler_(req_payload);
               }
               const auto frame = encode_ipc_frame(resp_payload);
+              bytes_tx_.fetch_add(frame.size(), std::memory_order_release);
+              requests_handled_.fetch_add(1u, std::memory_order_release);
               if (detail::write_all_pipe(pipe, frame.data(), frame.size())) {
                 ::FlushFileBuffers(pipe);
-                bytes_tx_.fetch_add(frame.size(), std::memory_order_relaxed);
-                requests_handled_.fetch_add(1u, std::memory_order_relaxed);
               }
             }
           }
