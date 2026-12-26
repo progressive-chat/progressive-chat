@@ -674,4 +674,132 @@ struct context_compaction_policy {
   }
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 166: Solve-Verify-Loop (SVL) Multi-Pass Critic & Consensus Harness
+//                (Weighted Rubric Scoring, Monotonic Regression Guard &
+//                 Deterministic Convergence Control)
+// ---------------------------------------------------------------------------
+
+enum class svl_phase : std::uint8_t {
+  idle = 0,
+  plan = 1,
+  solve = 2,
+  critique = 3,
+  verify = 4,
+  converged = 5,
+  aborted = 6,
+};
+
+[[nodiscard]] constexpr std::string_view svl_phase_name(svl_phase p) noexcept {
+  switch (p) {
+    case svl_phase::idle:
+      return "idle";
+    case svl_phase::plan:
+      return "plan";
+    case svl_phase::solve:
+      return "solve";
+    case svl_phase::critique:
+      return "critique";
+    case svl_phase::verify:
+      return "verify";
+    case svl_phase::converged:
+      return "converged";
+    case svl_phase::aborted:
+      return "aborted";
+  }
+  return "idle";
+}
+
+struct svl_rubric_criterion {
+  std::string name;
+  int weight = 1;
+  bool passed = false;
+  std::string note;
+};
+
+struct svl_iteration_record {
+  std::uint32_t round = 0;
+  std::string proposal_summary;
+  int rubric_score_pct = 0;
+  bool tests_passed = false;
+  bool regression_detected = false;
+  std::vector<svl_rubric_criterion> criteria;
+};
+
+class svl_consensus_engine {
+ public:
+  void start_task(std::string goal, int target_score_pct = 90, std::uint32_t max_rounds = 4) {
+    goal_ = std::move(goal);
+    target_score_pct_ = std::clamp(target_score_pct, 50, 100);
+    max_rounds_ = std::max<std::uint32_t>(1u, max_rounds);
+    best_score_pct_ = 0;
+    history_.clear();
+    phase_ = svl_phase::solve;
+  }
+
+  svl_iteration_record submit_iteration(std::string proposal_summary,
+                                        std::vector<svl_rubric_criterion> criteria,
+                                        bool tests_passed) {
+    svl_iteration_record rec;
+    rec.round = static_cast<std::uint32_t>(history_.size() + 1u);
+    rec.proposal_summary = std::move(proposal_summary);
+    rec.tests_passed = tests_passed;
+
+    int total_w = 0;
+    int pass_w = 0;
+    for (const auto &c : criteria) {
+      const int w = std::max(1, c.weight);
+      total_w += w;
+      if (c.passed)
+        pass_w += w;
+    }
+    rec.rubric_score_pct = total_w > 0 ? ((pass_w * 100) / total_w) : 0;
+    rec.regression_detected = (!history_.empty() && rec.rubric_score_pct < best_score_pct_);
+    if (rec.rubric_score_pct > best_score_pct_)
+      best_score_pct_ = rec.rubric_score_pct;
+    rec.criteria = std::move(criteria);
+
+    if (rec.tests_passed && rec.rubric_score_pct >= target_score_pct_) {
+      phase_ = svl_phase::converged;
+    } else if (rec.round >= max_rounds_) {
+      phase_ = svl_phase::aborted;
+    } else {
+      phase_ = svl_phase::critique;
+    }
+    history_.push_back(rec);
+    return rec;
+  }
+
+  [[nodiscard]] svl_phase phase() const noexcept { return phase_; }
+  [[nodiscard]] const std::string &goal() const noexcept { return goal_; }
+  [[nodiscard]] int best_score_pct() const noexcept { return best_score_pct_; }
+  [[nodiscard]] std::size_t rounds_run() const noexcept { return history_.size(); }
+  [[nodiscard]] const std::vector<svl_iteration_record> &history() const noexcept {
+    return history_;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("goal", core::json::value(goal_));
+    root.insert_or_assign("phase", core::json::value(std::string(svl_phase_name(phase_))));
+    root.insert_or_assign("target_score_pct",
+                          core::json::value(static_cast<std::int64_t>(target_score_pct_)));
+    root.insert_or_assign("best_score_pct",
+                          core::json::value(static_cast<std::int64_t>(best_score_pct_)));
+    root.insert_or_assign("rounds_run",
+                          core::json::value(static_cast<std::int64_t>(history_.size())));
+    root.insert_or_assign("max_rounds",
+                          core::json::value(static_cast<std::int64_t>(max_rounds_)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::string goal_;
+  int target_score_pct_ = 90;
+  std::uint32_t max_rounds_ = 4;
+  int best_score_pct_ = 0;
+  svl_phase phase_ = svl_phase::idle;
+  std::vector<svl_iteration_record> history_;
+};
+
 }  // namespace pchat::agent

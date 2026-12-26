@@ -169,6 +169,7 @@ struct ios_engine {
   std::string pq_e2ee_json_cache;
   std::string webrtc_data_json_cache;
   std::string storage_bm25_json_cache;
+  std::string svl_codegraph_json_cache;
 
   void init() {
     if (initialized)
@@ -2607,6 +2608,19 @@ const char *pchat_ios_storage_bm25_json(void) {
   auto &e = eng();
   e.storage_bm25_json_cache = e.rt.storage_quota.serialize_json(e.store);
   return e.storage_bm25_json_cache.c_str();
+}
+
+const char *pchat_ios_svl_codegraph_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("codegraph_symbols",
+                        core::json::value(static_cast<std::int64_t>(e.rt.code_graph.symbol_count())));
+  root.insert_or_assign("svl_phase",
+                        core::json::value(std::string(agent::svl_phase_name(e.rt.svl_engine.phase()))));
+  root.insert_or_assign("svl_best_score",
+                        core::json::value(static_cast<std::int64_t>(e.rt.svl_engine.best_score_pct())));
+  e.svl_codegraph_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.svl_codegraph_json_cache.c_str();
 }
 
 }  // extern "C"
