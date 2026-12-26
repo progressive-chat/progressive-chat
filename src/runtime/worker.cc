@@ -4858,6 +4858,8 @@ struct runtime_state {
   std::size_t last_release_gate_v7_passed = 0;
   std::string last_release_gate_v7_verdict = "PENDING";
   std::uint64_t chaos_federation_runs = 0;
+  proto::matrix::media::dedup_blob_store media_dedup{};
+  std::uint64_t packets_dissected = 0;
 
   // Milestone 131: Deterministic Chaos & Crash-Recovery Harness (8 Scenarios).
   struct chaos_case_result {
@@ -8400,6 +8402,14 @@ struct runtime_state {
                           core::json::value(last_release_gate_v7_verdict));
     root.insert_or_assign("chaos_federation_runs",
                           core::json::value(static_cast<std::int64_t>(chaos_federation_runs)));
+    root.insert_or_assign(
+        "media_dedup_unique_blobs",
+        core::json::value(static_cast<std::int64_t>(media_dedup.unique_blobs())));
+    root.insert_or_assign(
+        "media_dedup_bytes_saved",
+        core::json::value(static_cast<std::int64_t>(media_dedup.bytes_saved())));
+    root.insert_or_assign("packets_dissected",
+                          core::json::value(static_cast<std::int64_t>(packets_dissected)));
     root.insert_or_assign(
         "parity_v2_total_protocol_specs",
         core::json::value(static_cast<std::int64_t>(
@@ -18644,6 +18654,59 @@ struct command_reply {
       return {true, wm::rich_canvas::serialize_a11y_tree_json(nodes)};
     return {true, "Voyage Accessibility Tree (M167): " + std::to_string(nodes.size()) +
                       " semantic node(s) ready (VoiceOver/TalkBack/AT-SPI)"};
+  }
+
+  if (cmd == "media-stream") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "demo") {
+      crypto::byte_vec payload(256u, 0x42u);
+      const auto m = proto::matrix::media::chunked_media_transfer::plan("demo-1", payload, 64u);
+      proto::matrix::media::chunked_media_transfer rx;
+      rx.begin_receive(m);
+      for (const auto &c : m.chunks)
+        (void)rx.commit_chunk(c.index, std::span<const std::uint8_t>(payload).subspan(c.offset, c.length));
+      const auto full = rx.reassemble_verified();
+      if (full) {
+        (void)rt.media_dedup.put(*full);
+        (void)rt.media_dedup.put(*full);  // second put demonstrates dedup savings!
+      }
+      return {true, "Chunked Media Stream: chunks=" + std::to_string(m.chunks.size()) +
+                        " verified=" + std::string(full.has_value() ? "YES" : "NO") +
+                        " dedup_saved=" + std::to_string(rt.media_dedup.bytes_saved()) + "B"};
+    }
+    if (sub == "json")
+      return {true, rt.media_dedup.serialize_json()};
+    return {true, "Chunked Media & Dedup Store: unique=" +
+                      std::to_string(rt.media_dedup.unique_blobs()) +
+                      " physical=" + std::to_string(rt.media_dedup.physical_bytes()) +
+                      "B saved=" + std::to_string(rt.media_dedup.bytes_saved()) + "B"};
+  }
+
+  if (cmd == "dissect") {
+    if (args.empty())
+      return {true, "Usage: /dissect <stun|rtp|text> [payload...]"};
+    net::dissect::dissected_frame df;
+    if (args[0] == "stun") {
+      std::array<std::uint8_t, 20> pkt{0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42, 1, 2,
+                                       3,    4,    5,    6,    7,    8,    9,    10,   11, 12};
+      df = net::dissect::dissect_binary_packet(pkt);
+    } else if (args[0] == "rtp") {
+      std::array<std::uint8_t, 16> pkt{0x80, 0x60, 0x00, 0x2A, 0x00, 0x00, 0x03, 0xE8,
+                                       0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD};
+      df = net::dissect::dissect_binary_packet(pkt);
+    } else {
+      std::string raw;
+      const std::size_t start_i = (args[0] == "text") ? 1u : 0u;
+      for (std::size_t i = start_i; i < args.size(); ++i) {
+        if (i > start_i)
+          raw.push_back(' ');
+        raw += args[i];
+      }
+      df = net::dissect::dissect_text_frame(raw);
+    }
+    ++rt.packets_dissected;
+    return {true, "Dissect [" + df.protocol + " valid=" + std::string(df.valid ? "true" : "false") +
+                      "]: " + df.summary};
   }
 
   if (cmd == "chaos-federation") {

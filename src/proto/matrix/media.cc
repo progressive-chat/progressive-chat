@@ -573,4 +573,173 @@ class media_cache {
   return req;
 }
 
+// ============================================================================
+// M185: Resumable Chunked E2EE Media Transfer Engine & Content-Addressed
+//       SHA-256 Deduplicating Blob Store
+// ============================================================================
+
+struct media_chunk_entry {
+  std::uint32_t index = 0;
+  std::size_t offset = 0;
+  std::size_t length = 0;
+  std::string sha256_hex;
+  bool committed = false;
+};
+
+struct chunked_media_manifest {
+  std::string transfer_id;
+  std::size_t total_bytes = 0;
+  std::size_t chunk_size = 65536;
+  std::string full_sha256_hex;
+  std::vector<media_chunk_entry> chunks;
+};
+
+class chunked_media_transfer {
+ public:
+  [[nodiscard]] static chunked_media_manifest plan(std::string transfer_id,
+                                                   std::span<const std::uint8_t> payload,
+                                                   std::size_t chunk_size = 65536u) {
+    const std::size_t csz = std::max<std::size_t>(16u, chunk_size);
+    chunked_media_manifest m;
+    m.transfer_id = std::move(transfer_id);
+    m.total_bytes = payload.size();
+    m.chunk_size = csz;
+    m.full_sha256_hex = crypto::to_hex(crypto::sha256(payload));
+    std::uint32_t idx = 0;
+    for (std::size_t off = 0; off < payload.size(); off += csz) {
+      const std::size_t take = std::min(csz, payload.size() - off);
+      media_chunk_entry e;
+      e.index = idx++;
+      e.offset = off;
+      e.length = take;
+      e.sha256_hex = crypto::to_hex(crypto::sha256(payload.subspan(off, take)));
+      e.committed = false;
+      m.chunks.push_back(std::move(e));
+    }
+    return m;
+  }
+
+  void begin_receive(chunked_media_manifest manifest) {
+    manifest_ = std::move(manifest);
+    buffer_.assign(manifest_.total_bytes, 0u);
+    committed_count_ = 0;
+    corrupted_rejected_ = 0;
+    for (auto &c : manifest_.chunks)
+      c.committed = false;
+  }
+
+  [[nodiscard]] bool commit_chunk(std::uint32_t index, std::span<const std::uint8_t> data) {
+    if (index >= manifest_.chunks.size())
+      return false;
+    auto &c = manifest_.chunks[index];
+    if (data.size() != c.length || c.offset + c.length > buffer_.size()) {
+      ++corrupted_rejected_;
+      return false;
+    }
+    const std::string got = crypto::to_hex(crypto::sha256(data));
+    if (got != c.sha256_hex) {
+      ++corrupted_rejected_;
+      return false;
+    }
+    std::copy(data.begin(), data.end(), buffer_.begin() + static_cast<std::ptrdiff_t>(c.offset));
+    if (!c.committed) {
+      c.committed = true;
+      ++committed_count_;
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::vector<std::uint32_t> missing_chunk_indices() const {
+    std::vector<std::uint32_t> out;
+    for (const auto &c : manifest_.chunks)
+      if (!c.committed)
+        out.push_back(c.index);
+    return out;
+  }
+
+  [[nodiscard]] bool is_complete() const noexcept {
+    return !manifest_.chunks.empty() && committed_count_ == manifest_.chunks.size();
+  }
+
+  [[nodiscard]] int progress_pct() const noexcept {
+    if (manifest_.chunks.empty())
+      return 100;
+    return static_cast<int>((committed_count_ * 100u) / manifest_.chunks.size());
+  }
+
+  [[nodiscard]] std::optional<crypto::byte_vec> reassemble_verified() const {
+    if (!is_complete())
+      return std::nullopt;
+    const std::string full = crypto::to_hex(crypto::sha256(buffer_));
+    if (full != manifest_.full_sha256_hex)
+      return std::nullopt;
+    return buffer_;
+  }
+
+  [[nodiscard]] std::uint64_t corrupted_chunks_rejected() const noexcept {
+    return corrupted_rejected_;
+  }
+  [[nodiscard]] const chunked_media_manifest &manifest() const noexcept { return manifest_; }
+
+ private:
+  chunked_media_manifest manifest_{};
+  crypto::byte_vec buffer_;
+  std::size_t committed_count_ = 0;
+  std::uint64_t corrupted_rejected_ = 0;
+};
+
+class dedup_blob_store {
+ public:
+  struct put_result {
+    std::string sha256_hex;
+    bool deduplicated = false;
+  };
+
+  put_result put(std::span<const std::uint8_t> data) {
+    const std::string key = crypto::to_hex(crypto::sha256(data));
+    logical_bytes_ += data.size();
+    if (blobs_.contains(key)) {
+      ++dedup_hits_;
+      return {key, true};
+    }
+    blobs_.emplace(key, crypto::byte_vec(data.begin(), data.end()));
+    physical_bytes_ += data.size();
+    return {key, false};
+  }
+
+  [[nodiscard]] std::optional<crypto::byte_vec> get(std::string_view sha256_hex) const {
+    const auto it = blobs_.find(sha256_hex);
+    if (it == blobs_.end())
+      return std::nullopt;
+    return it->second;
+  }
+
+  [[nodiscard]] std::size_t unique_blobs() const noexcept { return blobs_.size(); }
+  [[nodiscard]] std::uint64_t logical_bytes() const noexcept { return logical_bytes_; }
+  [[nodiscard]] std::uint64_t physical_bytes() const noexcept { return physical_bytes_; }
+  [[nodiscard]] std::uint64_t bytes_saved() const noexcept {
+    return logical_bytes_ >= physical_bytes_ ? (logical_bytes_ - physical_bytes_) : 0u;
+  }
+  [[nodiscard]] std::uint64_t dedup_hits() const noexcept { return dedup_hits_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("unique_blobs",
+                          json::value(static_cast<std::int64_t>(blobs_.size())));
+    root.insert_or_assign("logical_bytes",
+                          json::value(static_cast<std::int64_t>(logical_bytes_)));
+    root.insert_or_assign("physical_bytes",
+                          json::value(static_cast<std::int64_t>(physical_bytes_)));
+    root.insert_or_assign("bytes_saved", json::value(static_cast<std::int64_t>(bytes_saved())));
+    root.insert_or_assign("dedup_hits", json::value(static_cast<std::int64_t>(dedup_hits_)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, crypto::byte_vec, std::less<>> blobs_;
+  std::uint64_t logical_bytes_ = 0;
+  std::uint64_t physical_bytes_ = 0;
+  std::uint64_t dedup_hits_ = 0;
+};
+
 }  // namespace pchat::proto::matrix::media

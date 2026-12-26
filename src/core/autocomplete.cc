@@ -280,6 +280,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/adblock", "/adblock [status|defaults|add <rule>|check <url> [host] [type]|json] (Privacy filter)"},
     {"/eq", "/eq [status|preset <flat|voice_clarity|bass_boost|radio_warm|podcast>|band <i> <db>|json]"},
     {"/chaos-federation", "/chaos-federation [json] (3-HS StateRes + PQDR + CRDT ZK + Bridge Storm)"},
+    {"/media-stream", "/media-stream [demo|status|json] (Resumable chunked E2EE media + SHA-256 dedup)"},
+    {"/dissect", "/dissect <stun|rtp|text> [frame...] (Multi-protocol wire-format packet dissector)"},
 };
 
 struct emoji_entry {

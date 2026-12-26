@@ -309,4 +309,287 @@ class sse_parser {
   return std::min<std::int64_t>(base_ms << shift, max_ms);
 }
 
+// ============================================================================
+// M186: Pure C++26 Multi-Protocol Wire-Format Packet & Frame Dissector
+//       (RFC 5389 STUN, RFC 3550 RTP v2, RFC 4960 SCTP, IRCv3, XMPP, Matrix)
+// ============================================================================
+namespace dissect {
+
+struct dissected_frame {
+  std::string protocol = "unknown";
+  bool valid = false;
+  std::string summary;
+  std::vector<std::pair<std::string, std::string>> fields;
+};
+
+namespace detail {
+
+[[nodiscard]] inline std::uint16_t rd_be16(std::span<const std::uint8_t> b, std::size_t o) noexcept {
+  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(b[o]) << 8) | b[o + 1u]);
+}
+
+[[nodiscard]] inline std::uint32_t rd_be32(std::span<const std::uint8_t> b, std::size_t o) noexcept {
+  return (static_cast<std::uint32_t>(b[o]) << 24) | (static_cast<std::uint32_t>(b[o + 1u]) << 16) |
+         (static_cast<std::uint32_t>(b[o + 2u]) << 8) | static_cast<std::uint32_t>(b[o + 3u]);
+}
+
+[[nodiscard]] inline std::string hex_slice(std::span<const std::uint8_t> b) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(b.size() * 2u);
+  for (std::uint8_t x : b) {
+    out.push_back(kHex[(x >> 4) & 0xFu]);
+    out.push_back(kHex[x & 0xFu]);
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string extract_xml_attr(std::string_view xml, std::string_view attr) {
+  const std::string pat1 = std::string(attr) + "='";
+  const std::string pat2 = std::string(attr) + "=\"";
+  for (const auto &pat : {pat1, pat2}) {
+    if (const auto pos = xml.find(pat); pos != std::string_view::npos) {
+      const char q = pat.back();
+      const auto start = pos + pat.size();
+      const auto end = xml.find(q, start);
+      if (end != std::string_view::npos)
+        return std::string(xml.substr(start, end - start));
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] inline std::string extract_json_str(std::string_view js, std::string_view key) {
+  const std::string pat = "\"" + std::string(key) + "\"";
+  const auto p = js.find(pat);
+  if (p == std::string_view::npos)
+    return {};
+  const auto colon = js.find(':', p + pat.size());
+  if (colon == std::string_view::npos)
+    return {};
+  const auto q1 = js.find('"', colon + 1u);
+  if (q1 == std::string_view::npos)
+    return {};
+  const auto q2 = js.find('"', q1 + 1u);
+  if (q2 == std::string_view::npos)
+    return {};
+  return std::string(js.substr(q1 + 1u, q2 - q1 - 1u));
+}
+
+[[nodiscard]] inline std::string esc_json(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size() + 4u);
+  for (char c : sv) {
+    if (c == '"' || c == '\\') {
+      out.push_back('\\');
+      out.push_back(c);
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+}  // namespace detail
+
+[[nodiscard]] inline dissected_frame dissect_binary_packet(std::span<const std::uint8_t> bytes) {
+  dissected_frame f;
+  if (bytes.size() >= 20u && detail::rd_be32(bytes, 4u) == 0x2112A442u &&
+      (bytes[0] & 0xC0u) == 0x00u) {
+    f.protocol = "STUN-RFC5389";
+    const std::uint16_t mtype = detail::rd_be16(bytes, 0u);
+    const std::uint16_t mlen = detail::rd_be16(bytes, 2u);
+    const std::string txid = detail::hex_slice(bytes.subspan(8u, 12u));
+    std::string kind = "Unknown";
+    if (mtype == 0x0001u)
+      kind = "BindingRequest";
+    else if (mtype == 0x0101u)
+      kind = "BindingSuccessResponse";
+    else if (mtype == 0x0111u)
+      kind = "BindingErrorResponse";
+    f.valid = (20u + mlen <= bytes.size());
+    f.fields.emplace_back("msg_type", kind);
+    f.fields.emplace_back("length", std::to_string(mlen));
+    f.fields.emplace_back("magic_cookie", "0x2112A442");
+    f.fields.emplace_back("txid", txid);
+    f.summary = "STUN " + kind + " len=" + std::to_string(mlen) + " txid=" + txid.substr(0, 8);
+    return f;
+  }
+
+  if (bytes.size() >= 12u && ((bytes[0] >> 6) & 0x03u) == 2u) {
+    f.protocol = "RTP-RFC3550";
+    const std::uint8_t cc = bytes[0] & 0x0Fu;
+    const bool marker = (bytes[1] & 0x80u) != 0u;
+    const std::uint8_t pt = bytes[1] & 0x7Fu;
+    const std::uint16_t seq = detail::rd_be16(bytes, 2u);
+    const std::uint32_t ts = detail::rd_be32(bytes, 4u);
+    const std::uint32_t ssrc = detail::rd_be32(bytes, 8u);
+    const std::size_t hdr_len = 12u + static_cast<std::size_t>(cc) * 4u;
+    f.valid = (hdr_len <= bytes.size());
+    f.fields.emplace_back("version", "2");
+    f.fields.emplace_back("payload_type", std::to_string(pt));
+    f.fields.emplace_back("marker", marker ? "true" : "false");
+    f.fields.emplace_back("seq", std::to_string(seq));
+    f.fields.emplace_back("timestamp", std::to_string(ts));
+    f.fields.emplace_back("ssrc", std::to_string(ssrc));
+    f.fields.emplace_back("payload_bytes",
+                          std::to_string(f.valid ? (bytes.size() - hdr_len) : 0u));
+    f.summary = "RTPv2 pt=" + std::to_string(pt) + " seq=" + std::to_string(seq) +
+                " ssrc=" + std::to_string(ssrc);
+    return f;
+  }
+
+  if (bytes.size() >= 16u) {
+    f.protocol = "SCTP-RFC4960";
+    const std::uint16_t sport = detail::rd_be16(bytes, 0u);
+    const std::uint16_t dport = detail::rd_be16(bytes, 2u);
+    const std::uint32_t vtag = detail::rd_be32(bytes, 4u);
+    const std::uint8_t ctype = bytes[12];
+    const std::uint16_t clen = detail::rd_be16(bytes, 14u);
+    std::string cname = "CHUNK_" + std::to_string(ctype);
+    if (ctype == 0u)
+      cname = "DATA";
+    else if (ctype == 1u)
+      cname = "INIT";
+    else if (ctype == 3u)
+      cname = "SACK";
+    else if (ctype == 4u)
+      cname = "HEARTBEAT";
+    f.valid = (clen >= 4u && 12u + clen <= bytes.size());
+    f.fields.emplace_back("src_port", std::to_string(sport));
+    f.fields.emplace_back("dst_port", std::to_string(dport));
+    f.fields.emplace_back("vtag", std::to_string(vtag));
+    f.fields.emplace_back("chunk_type", cname);
+    f.fields.emplace_back("chunk_len", std::to_string(clen));
+    f.summary = "SCTP " + std::to_string(sport) + "->" + std::to_string(dport) + " " + cname;
+    return f;
+  }
+
+  f.summary = "Unrecognized binary frame (" + std::to_string(bytes.size()) + " bytes)";
+  return f;
+}
+
+[[nodiscard]] inline dissected_frame dissect_text_frame(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' ||
+                           text.front() == '\n')) {
+    text.remove_prefix(1u);
+  }
+  while (!text.empty() && (text.back() == '\r' || text.back() == '\n'))
+    text.remove_suffix(1u);
+
+  dissected_frame f;
+  if (text.empty())
+    return f;
+
+  // 1. Matrix JSON event / PDU
+  if (text.front() == '{' && text.back() == '}') {
+    f.protocol = "Matrix-JSON";
+    const std::string ev_type = detail::extract_json_str(text, "type");
+    const std::string room_id = detail::extract_json_str(text, "room_id");
+    const std::string sender = detail::extract_json_str(text, "sender");
+    const std::string alg = detail::extract_json_str(text, "algorithm");
+    f.valid = !ev_type.empty() || !alg.empty();
+    if (!ev_type.empty())
+      f.fields.emplace_back("type", ev_type);
+    if (!room_id.empty())
+      f.fields.emplace_back("room_id", room_id);
+    if (!sender.empty())
+      f.fields.emplace_back("sender", sender);
+    if (!alg.empty())
+      f.fields.emplace_back("algorithm", alg);
+    f.summary = "Matrix " + (ev_type.empty() ? std::string("object") : ev_type) +
+                (sender.empty() ? "" : (" from=" + sender));
+    return f;
+  }
+
+  // 2. XMPP XML stanza
+  if (text.front() == '<') {
+    f.protocol = "XMPP-XML";
+    std::size_t end_tag = 1u;
+    while (end_tag < text.size() && text[end_tag] != ' ' && text[end_tag] != '>' &&
+           text[end_tag] != '/') {
+      ++end_tag;
+    }
+    const std::string tag(text.substr(1u, end_tag - 1u));
+    const std::string id = detail::extract_xml_attr(text, "id");
+    const std::string from = detail::extract_xml_attr(text, "from");
+    const std::string to = detail::extract_xml_attr(text, "to");
+    const std::string stype = detail::extract_xml_attr(text, "type");
+    const std::string xmlns = detail::extract_xml_attr(text, "xmlns");
+    f.valid = !tag.empty() && text.find('>') != std::string_view::npos;
+    f.fields.emplace_back("stanza", tag);
+    if (!id.empty())
+      f.fields.emplace_back("id", id);
+    if (!from.empty())
+      f.fields.emplace_back("from", from);
+    if (!to.empty())
+      f.fields.emplace_back("to", to);
+    if (!stype.empty())
+      f.fields.emplace_back("type", stype);
+    if (!xmlns.empty())
+      f.fields.emplace_back("xmlns", xmlns);
+    f.summary = "XMPP <" + tag + ">" + (stype.empty() ? "" : (" type=" + stype));
+    return f;
+  }
+
+  // 3. IRCv3 message line (@tags :prefix CMD params :trailing)
+  f.protocol = "IRCv3";
+  std::string_view cur = text;
+  std::size_t tag_count = 0;
+  if (cur.starts_with("@")) {
+    const auto sp = cur.find(' ');
+    if (sp != std::string_view::npos) {
+      const std::string_view tags = cur.substr(1u, sp - 1u);
+      if (!tags.empty()) {
+        tag_count = 1u;
+        for (char c : tags)
+          if (c == ';')
+            ++tag_count;
+      }
+      cur.remove_prefix(sp + 1u);
+      while (!cur.empty() && cur.front() == ' ')
+        cur.remove_prefix(1u);
+    }
+  }
+  std::string prefix;
+  if (cur.starts_with(":")) {
+    const auto sp = cur.find(' ');
+    if (sp != std::string_view::npos) {
+      prefix = std::string(cur.substr(1u, sp - 1u));
+      cur.remove_prefix(sp + 1u);
+      while (!cur.empty() && cur.front() == ' ')
+        cur.remove_prefix(1u);
+    }
+  }
+  const auto cmd_end = cur.find(' ');
+  const std::string verb(cmd_end == std::string_view::npos ? cur : cur.substr(0u, cmd_end));
+  f.valid = !verb.empty();
+  f.fields.emplace_back("tags", std::to_string(tag_count));
+  if (!prefix.empty())
+    f.fields.emplace_back("prefix", prefix);
+  f.fields.emplace_back("command", verb);
+  f.summary = "IRCv3 " + verb + " (tags=" + std::to_string(tag_count) +
+              (prefix.empty() ? "" : (", from=" + prefix)) + ")";
+  return f;
+}
+
+[[nodiscard]] inline std::string format_dissected_json(const dissected_frame &f) {
+  std::string out = "{\"fields\":{";
+  for (std::size_t i = 0; i < f.fields.size(); ++i) {
+    if (i > 0u)
+      out.push_back(',');
+    out += "\"" + detail::esc_json(f.fields[i].first) + "\":\"" +
+           detail::esc_json(f.fields[i].second) + "\"";
+  }
+  out += "},\"protocol\":\"" + detail::esc_json(f.protocol) + "\",\"summary\":\"" +
+         detail::esc_json(f.summary) + "\",\"valid\":" + (f.valid ? "true" : "false") + "}";
+  return out;
+}
+
+}  // namespace dissect
+
 }  // namespace pchat::net
