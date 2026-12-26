@@ -1836,7 +1836,7 @@ class program {
         std::string(theme::voyage_accents[static_cast<std::size_t>(accent_preset_) %
                                           theme::voyage_accents.size()]
                         .name);
-    ts_view.syntax_palette = cnv_view.syntax_palette;
+    ts_view.syntax_palette = std::string(rt_.rich_canvas.palette_name());
     ts_view.keymap_label = cnv_view.keymap_label;
 
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
