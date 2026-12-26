@@ -245,6 +245,8 @@ struct canvas_overlay_view {
   bool pending_hitl = false;
   std::string pending_tool;
   std::string pending_risk;
+  std::string keymap_label = "DEFAULT";
+  bool voice_recording = false;
 };
 
 struct quick_switcher_hit_view {
@@ -919,6 +921,9 @@ struct radio_view {
   bool playing = false;
   bool favorite = false;
   bool muted = false;
+  std::string eq_preset = "flat";
+  std::array<double, 5> eq_gains_db{0.0, 0.0, 0.0, 0.0, 0.0};
+  std::array<float, 16> spectrum_16{};
 };
 
 // Snapshot passed from controller to render the compiled-in Progressive Browser slot.
@@ -931,6 +936,11 @@ struct browser_view {
   bool is_https = false;
   bool loading = false;
   bool bookmarked = false;
+  bool adblock_enabled = true;
+  std::uint64_t adblock_blocked = 0;
+  std::size_t adblock_rules = 0;
+  bool reader_mode = false;
+  std::vector<std::string> reader_lines;
 };
 
 // Snapshot for active MatrixRTC / Element Call bar & floating PiP overlay (M128).
@@ -960,6 +970,9 @@ struct diff_view {
   std::string path;
   std::string worktree_name;
   std::vector<std::string> lines;
+  bool has_shadow_hunks = false;
+  std::uint32_t first_pending_hunk_id = 0;
+  std::size_t pending_hunk_count = 0;
 };
 
 struct directory_room_item {
@@ -1036,6 +1049,9 @@ struct wm_pane_node : scene::Node {
   label_button term_clear_btn{};
   label_button diff_apply_btn{};
   label_button diff_discard_btn{};
+  label_button diff_hunk_accept_btn{};
+  label_button diff_hunk_reject_btn{};
+  label_button diff_hunk_commit_btn{};
   label_button radio_prev_btn{};
   label_button radio_play_btn{};
   label_button radio_next_btn{};
@@ -1043,11 +1059,21 @@ struct wm_pane_node : scene::Node {
   label_button radio_vol_up_btn{};
   label_button radio_fav_btn{};
   label_button radio_mute_btn{};
+  nodes::Text radio_eq_label{"", 11.0f, 0u, true};
+  std::array<label_button, 5> radio_eq_btns{};
+  std::array<nodes::Box<>, 16> spectrum_bars = {
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+  };
   label_button browser_back_btn{};
   label_button browser_fwd_btn{};
   label_button browser_reload_btn{};
   label_button browser_bkmk_btn{};
   label_button browser_home_btn{};
+  label_button browser_shield_btn{};
+  label_button browser_reader_btn{};
   std::array<message_row_node, kMaxMessages> messages{};
 
   wm_pane_node() {
@@ -1072,14 +1098,19 @@ struct wm_pane_node : scene::Node {
     ctx_banner_bg.setVisible(false);
     ctx_banner_text.setVisible(false);
     ctx_banner_btn.setVisible(false);
-    for (auto &cl : code_lines)
-      cl.setVisible(false);
+    for (std::size_t i = 0; i < kMaxCodeLines; ++i) {
+      code_lines[i].apply(
+          {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 72.0f + static_cast<float>(i) * 18.0f, .visible = false});
+    }
     term_demo_btn.setVisible(false);
     term_env_btn.setVisible(false);
     term_kill_btn.setVisible(false);
     term_clear_btn.setVisible(false);
     diff_apply_btn.setVisible(false);
     diff_discard_btn.setVisible(false);
+    diff_hunk_accept_btn.setVisible(false);
+    diff_hunk_reject_btn.setVisible(false);
+    diff_hunk_commit_btn.setVisible(false);
     radio_prev_btn.setVisible(false);
     radio_play_btn.setVisible(false);
     radio_next_btn.setVisible(false);
@@ -1087,11 +1118,18 @@ struct wm_pane_node : scene::Node {
     radio_vol_up_btn.setVisible(false);
     radio_fav_btn.setVisible(false);
     radio_mute_btn.setVisible(false);
+    radio_eq_label.setVisible(false);
+    for (auto &eb : radio_eq_btns)
+      eb.setVisible(false);
+    for (auto &sb : spectrum_bars)
+      sb.setVisible(false);
     browser_back_btn.setVisible(false);
     browser_fwd_btn.setVisible(false);
     browser_reload_btn.setVisible(false);
     browser_bkmk_btn.setVisible(false);
     browser_home_btn.setVisible(false);
+    browser_shield_btn.setVisible(false);
+    browser_reader_btn.setVisible(false);
   }
 
   void sync(const theme::palette &pal, const wm::computed_pane_rect &pane,
@@ -1399,11 +1437,61 @@ struct wm_pane_node : scene::Node {
                               radio.muted ? "Unmt" : "Mute", pal.toolbar, pal.text_secondary);
         }
       }
+      // M189: Interactive 5-Band Biquad EQ Preset Selector + 16-Bar Live FFT Spectrum Visualizer.
+      if (pane.bounds.h >= 216.0f) {
+        radio_eq_label.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 154.0f, .visible = true});
+        radio_eq_label.setText("5-Band Biquad EQ [" + radio.eq_preset + "]  60Hz:" +
+                               std::to_string(static_cast<int>(radio.eq_gains_db[0])) + "dB  3.6kHz:" +
+                               std::to_string(static_cast<int>(radio.eq_gains_db[3])) + "dB");
+        radio_eq_label.setColour(pal.accent);
+        static constexpr std::array<std::pair<const char *, const char *>, 5> kEqPresets = {{
+            {"flat", "Flat"},
+            {"voice_clarity", "Voice"},
+            {"bass_boost", "Bass"},
+            {"radio_warm", "Warm"},
+            {"podcast", "Pod"},
+        }};
+        for (std::size_t i = 0; i < 5u; ++i) {
+          const float bx = 16.0f + static_cast<float>(i) * 58.0f;
+          if (bx + 52.0f <= pane.bounds.w - 10.0f) {
+            const bool active_p = (radio.eq_preset == kEqPresets[i].first);
+            radio_eq_btns[i].sync(
+                q, app::radio_set_eq_preset{kEqPresets[i].first},
+                {.anchor = scene::anchor::kTopLeft, .x = bx, .y = 174.0f, .width = 52.0f, .height = 24.0f},
+                kEqPresets[i].second, active_p ? pal.accent_fill : pal.surface_raised,
+                active_p ? pal.on_accent : pal.text_secondary);
+          }
+        }
+      }
+      if (pane.bounds.h >= 272.0f) {
+        const float spec_base_y = 258.0f;
+        const float max_bar_h = 48.0f;
+        const float avail_w = std::max(128.0f, std::min(360.0f, pane.bounds.w - 32.0f));
+        const float bar_step = avail_w / 16.0f;
+        const float bar_w = std::max(4.0f, bar_step - 3.0f);
+        for (std::size_t i = 0; i < 16u; ++i) {
+          const float level = std::clamp(radio.spectrum_16[i], 0.06f, 1.0f);
+          const float bh = std::max(4.0f, level * max_bar_h);
+          const std::uint32_t col = (level > 0.72f) ? pal.highlight_bg
+                                    : (level > 0.42f ? pal.accent : pal.thought_green);
+          spectrum_bars[i].apply({.anchor = scene::anchor::kTopLeft,
+                                  .x = 16.0f + static_cast<float>(i) * bar_step,
+                                  .y = spec_base_y - bh,
+                                  .width = bar_w,
+                                  .height = bh,
+                                  .relativeSize = scene::axes::kNone,
+                                  .cornerRadius = 2.0f,
+                                  .background = col,
+                                  .visible = true});
+        }
+      }
     } else if (kind == wm::applet_kind::progressive_browser) {
       const std::string badge = browser.loading ? "[LOADING] "
                                                 : (browser.is_https ? "[HTTPS] " : "[READER] ");
       applet_subtitle.setText(badge + browser.title);
-      applet_detail.setText(browser.url + "  |  " + browser.meta_line);
+      applet_detail.setText(browser.url + "  |  " + browser.meta_line + " | AdBlock:" +
+                            (browser.adblock_enabled ? "ON(" : "OFF(") +
+                            std::to_string(browser.adblock_blocked) + " blk)");
       radio_meta_line.setVisible(true);
       radio_meta_line.setText(browser.line1);
       radio_meta_line.setColour(pal.text_primary);
@@ -1431,6 +1519,33 @@ struct wm_pane_node : scene::Node {
           browser_home_btn.sync(q, app::browser_open_url{"https://progressive.chat"},
                                 {.anchor = scene::anchor::kTopLeft, .x = 240.0f, .y = by, .width = 112.0f, .height = 26.0f},
                                 "progressive.chat", pal.accent_fill, pal.on_accent);
+        }
+        if (pane.bounds.h >= 210.0f) {
+          browser_shield_btn.sync(
+              q, app::browser_toggle_adblock{},
+              {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 172.0f, .width = 126.0f, .height = 24.0f},
+              browser.adblock_enabled
+                  ? ("Shield ON (" + std::to_string(browser.adblock_blocked) + ")")
+                  : "Shield OFF",
+              browser.adblock_enabled ? pal.thought_green : pal.toolbar,
+              browser.adblock_enabled ? 0xFF000000u : pal.text_secondary);
+          browser_reader_btn.sync(
+              q, app::browser_toggle_reader{},
+              {.anchor = scene::anchor::kTopLeft, .x = 148.0f, .y = 172.0f, .width = 96.0f, .height = 24.0f},
+              browser.reader_mode ? "Reader: ON" : "Reader: OFF",
+              browser.reader_mode ? pal.accent_fill : pal.surface_raised,
+              browser.reader_mode ? pal.on_accent : pal.text_primary);
+        }
+        if (browser.reader_mode && pane.bounds.h >= 270.0f) {
+          for (std::size_t i = 0; i < kMaxCodeLines && i < browser.reader_lines.size(); ++i) {
+            std::string ln = browser.reader_lines[i];
+            if (ln.size() > 80u)
+              ln = ln.substr(0, 77u) + "...";
+            code_lines[i].apply(
+                {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 204.0f + static_cast<float>(i) * 17.0f, .visible = true});
+            code_lines[i].setText(ln);
+            code_lines[i].setColour(ln.starts_with("|") ? pal.accent : pal.text_primary);
+          }
         }
       }
     } else if (kind == wm::applet_kind::terminal_pty) {
@@ -1486,7 +1601,21 @@ struct wm_pane_node : scene::Node {
           code_lines[i].setVisible(true);
         }
       }
-      if (!diff.worktree_name.empty() && pane.bounds.h >= 210.0f) {
+      if (diff.has_shadow_hunks && pane.bounds.h >= 210.0f) {
+        diff_hunk_accept_btn.sync(
+            q, app::shadow_hunk_decision{diff.first_pending_hunk_id, true},
+            {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 184.0f, .width = 96.0f, .height = 24.0f},
+            "Accept #" + std::to_string(diff.first_pending_hunk_id), pal.thought_green, 0xFF000000u);
+        diff_hunk_reject_btn.sync(
+            q, app::shadow_hunk_decision{diff.first_pending_hunk_id, false},
+            {.anchor = scene::anchor::kTopLeft, .x = 118.0f, .y = 184.0f, .width = 88.0f, .height = 24.0f},
+            "Reject #" + std::to_string(diff.first_pending_hunk_id), pal.highlight_bg, 0xFFFFFFFFu);
+        diff_hunk_commit_btn.sync(
+            q, app::shadow_hunk_commit{},
+            {.anchor = scene::anchor::kTopLeft, .x = 212.0f, .y = 184.0f, .width = 104.0f, .height = 24.0f},
+            "Commit (" + std::to_string(diff.pending_hunk_count) + ")", pal.accent_fill,
+            pal.on_accent);
+      } else if (!diff.worktree_name.empty() && pane.bounds.h >= 210.0f) {
         diff_apply_btn.sync(q, app::worktree_apply{diff.worktree_name},
                             {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 184.0f, .width = 112.0f, .height = 24.0f},
                             "Apply to repo/", pal.thought_green, 0xFF000000u);
@@ -1531,6 +1660,9 @@ struct wm_pane_node : scene::Node {
     f(term_clear_btn);
     f(diff_apply_btn);
     f(diff_discard_btn);
+    f(diff_hunk_accept_btn);
+    f(diff_hunk_reject_btn);
+    f(diff_hunk_commit_btn);
     f(radio_prev_btn);
     f(radio_play_btn);
     f(radio_next_btn);
@@ -1538,11 +1670,18 @@ struct wm_pane_node : scene::Node {
     f(radio_vol_up_btn);
     f(radio_fav_btn);
     f(radio_mute_btn);
+    f(radio_eq_label);
+    for (auto &eb : radio_eq_btns)
+      f(eb);
+    for (auto &sb : spectrum_bars)
+      f(sb);
     f(browser_back_btn);
     f(browser_fwd_btn);
     f(browser_reload_btn);
     f(browser_bkmk_btn);
     f(browser_home_btn);
+    f(browser_shield_btn);
+    f(browser_reader_btn);
     for (auto &m : messages)
       f(m);
   }
@@ -1871,17 +2010,19 @@ struct e2ee_panel_view {
   std::string proxy_label;
   std::string tls_label;
   std::string test_status;
+  std::string pq_summary;
 };
 
 struct e2ee_inspector_overlay : scene::Node {
   nodes::Box<> card{0u};
   nodes::Box<> border_top{0u};
-  nodes::Text heading{"E2EE & Transport Security (0% Rust)", 14.0f, 0u, true};
+  nodes::Text heading{"E2EE & Post-Quantum Security (0% Rust)", 14.0f, 0u, true};
   nodes::Text line_keys{"", 12.0f, 0u, false};
   nodes::Text line_xsign{"", 12.0f, 0u, false};
   nodes::Text line_ssss{"", 12.0f, 0u, false};
   nodes::Text line_sas{"", 12.0f, 0u, false};
   nodes::Text line_net{"", 12.0f, 0u, false};
+  nodes::Text line_pq{"", 11.5f, 0u, true};
   nodes::Text line_test{"", 12.0f, 0u, true};
   label_button btn_rotate{};
   label_button btn_proxy{};
@@ -1890,6 +2031,8 @@ struct e2ee_inspector_overlay : scene::Node {
   label_button btn_backup{};
   label_button btn_xsign{};
   label_button btn_ssss{};
+  label_button btn_pq_test{};
+  label_button btn_pq_rekey{};
   label_button btn_test{};
   label_button btn_close{};
 
@@ -1897,12 +2040,13 @@ struct e2ee_inspector_overlay : scene::Node {
     card.apply({.fill = true, .cornerRadius = 10.0f});
     border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
     heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
-    line_keys.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 42.0f});
-    line_xsign.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 64.0f});
-    line_ssss.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 86.0f});
-    line_sas.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 108.0f});
-    line_net.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 130.0f});
-    line_test.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 154.0f});
+    line_keys.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 40.0f});
+    line_xsign.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 60.0f});
+    line_ssss.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 80.0f});
+    line_sas.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 100.0f});
+    line_net.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 120.0f});
+    line_pq.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 142.0f});
+    line_test.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 164.0f});
   }
 
   void sync(const theme::palette &pal, const e2ee_panel_view &info, float win_w,
@@ -1911,8 +2055,8 @@ struct e2ee_inspector_overlay : scene::Node {
       this->setVisible(false);
       return;
     }
-    const float panel_w = std::min(500.0f, std::max(320.0f, win_w - 32.0f));
-    const float panel_h = 256.0f;
+    const float panel_w = std::min(520.0f, std::max(340.0f, win_w - 32.0f));
+    const float panel_h = 304.0f;
     this->apply({.anchor = scene::anchor::kTopRight,
                  .origin = scene::anchor::kTopRight,
                  .x = -16.0f,
@@ -1937,8 +2081,29 @@ struct e2ee_inspector_overlay : scene::Node {
     line_sas.setColour(pal.accent);
     line_net.setText("Transport: " + info.proxy_label + "  |  TLS: " + info.tls_label);
     line_net.setColour(pal.text_secondary);
+    line_pq.setText(info.pq_summary.empty()
+                        ? "PQ Stack: ML-KEM-768 + XMSS-SHAKE-128 + PQ Double Ratchet"
+                        : info.pq_summary);
+    line_pq.setColour(pal.accent);
     line_test.setText("Self-Test: " + info.test_status);
     line_test.setColour(pal.thought_green);
+
+    btn_pq_test.sync(q, app::e2ee_run_pq_test{},
+                     {.anchor = scene::anchor::kBottomLeft,
+                      .origin = scene::anchor::kBottomLeft,
+                      .x = 16.0f,
+                      .y = -84.0f,
+                      .width = 132.0f,
+                      .height = 26.0f},
+                     "PQ KEM+Sig Test", pal.toolbar, pal.accent);
+    btn_pq_rekey.sync(q, app::e2ee_pq_ratchet_rekey{},
+                      {.anchor = scene::anchor::kBottomLeft,
+                       .origin = scene::anchor::kBottomLeft,
+                       .x = 156.0f,
+                       .y = -84.0f,
+                       .width = 138.0f,
+                       .height = 26.0f},
+                      "PQ Ratchet Rekey", pal.toolbar, pal.thought_green);
 
     btn_rotate.sync(q, app::e2ee_rotate_keys{},
                     {.anchor = scene::anchor::kBottomLeft,
@@ -2038,6 +2203,7 @@ struct e2ee_inspector_overlay : scene::Node {
     f(line_ssss);
     f(line_sas);
     f(line_net);
+    f(line_pq);
     f(line_test);
     f(btn_rotate);
     f(btn_proxy);
@@ -2046,6 +2212,8 @@ struct e2ee_inspector_overlay : scene::Node {
     f(btn_backup);
     f(btn_xsign);
     f(btn_ssss);
+    f(btn_pq_test);
+    f(btn_pq_rekey);
     f(btn_test);
     f(btn_close);
   }
@@ -2933,6 +3101,8 @@ struct voyage_window : scene::Node {
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
   nodes::Text status_pill{"", 11.5f, 0u, false};
   label_button qs_btn{};
+  label_button keymap_btn{};
+  label_button voice_btn{};
   label_button search_btn{};
   label_button accounts_btn{};
   label_button rooms_btn{};
@@ -3035,6 +3205,30 @@ struct voyage_window : scene::Node {
                   qs_info.visible ? pal.on_accent : pal.accent);
     } else {
       qs_btn.setVisible(false);
+    }
+
+    if (w >= 1120.0f) {
+      keymap_btn.sync(q, app::cycle_keymap_profile{},
+                      {.anchor = scene::anchor::kTopRight,
+                       .origin = scene::anchor::kTopRight,
+                       .x = -780.0f,
+                       .y = 8.0f,
+                       .width = 64.0f,
+                       .height = 28.0f},
+                      canvas_info.keymap_label, pal.surface_raised, pal.thought_green);
+      voice_btn.sync(q, app::voice_toggle_record{},
+                     {.anchor = scene::anchor::kTopRight,
+                      .origin = scene::anchor::kTopRight,
+                      .x = -850.0f,
+                      .y = 8.0f,
+                      .width = 48.0f,
+                      .height = 28.0f},
+                     canvas_info.voice_recording ? "REC" : "Mic",
+                     canvas_info.voice_recording ? pal.highlight_bg : pal.surface_raised,
+                     canvas_info.voice_recording ? 0xFFFFFFFFu : pal.text_primary);
+    } else {
+      keymap_btn.setVisible(false);
+      voice_btn.setVisible(false);
     }
 
     if (w >= 880.0f) {
@@ -3335,6 +3529,8 @@ struct voyage_window : scene::Node {
     f(brand_title);
     f(status_pill);
     f(qs_btn);
+    f(keymap_btn);
+    f(voice_btn);
     f(search_btn);
     f(accounts_btn);
     f(rooms_btn);

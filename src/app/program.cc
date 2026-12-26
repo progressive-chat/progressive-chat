@@ -153,6 +153,10 @@ class program {
   bool accounts_panel_open_ = false;
   bool search_panel_open_ = false;
   bool quick_switcher_open_ = false;
+  bool browser_adblock_enabled_ = true;
+  bool browser_reader_mode_ = false;
+  bool voice_recording_ = false;
+  std::uint64_t ui_frame_tick_ = 0;
   std::string quick_switch_query_{};
   std::string search_query_{};
   std::string last_export_status_{};
@@ -1416,6 +1420,82 @@ class program {
                 }
               },
               [&](const wm_select_tab &r) { (void)wm_.select_tab(r.pane_id, r.tab_index); },
+              [&](const radio_set_eq_preset &r) {
+                (void)rt_.audio_eq.apply_preset(r.preset);
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                append_system_notice(target, "5-Band Biquad EQ -> " + rt_.audio_eq.preset());
+              },
+              [&](const browser_toggle_adblock &) {
+                browser_adblock_enabled_ = !browser_adblock_enabled_;
+                if (browser_adblock_enabled_ && rt_.adblock.rule_count() == 0u)
+                  rt_.adblock.load_default_privacy_list();
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                append_system_notice(
+                    target, std::string("Browser AdBlock Shield -> ") +
+                                (browser_adblock_enabled_ ? "ENABLED" : "DISABLED"));
+              },
+              [&](const browser_toggle_reader &) {
+                browser_reader_mode_ = !browser_reader_mode_;
+              },
+              [&](const e2ee_run_pq_test &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto r1 = runtime::handle_slash_command("/e2ee pq-test", target, store_, rt_,
+                                                              worker_, &wm_);
+                const auto r2 = runtime::handle_slash_command(
+                    "/e2ee pq-sign voyage-ui-v3", target, store_, rt_, worker_, &wm_);
+                const auto r3 = runtime::handle_slash_command(
+                    "/e2ee pq-verify voyage-ui-v3", target, store_, rt_, worker_, &wm_);
+                if (!r1.message.empty())
+                  append_system_notice(target, r1.message + " | " + r3.message);
+                (void)r2;
+              },
+              [&](const e2ee_pq_ratchet_rekey &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto r = runtime::handle_slash_command(
+                    "/e2ee pq-ratchet rekey voyage-ui-rekey", target, store_, rt_, worker_, &wm_);
+                if (!r.message.empty())
+                  append_system_notice(target, r.message);
+              },
+              [&](const cycle_keymap_profile &) {
+                using kp = wm::rich_canvas::keymap_profile;
+                const kp next = (rt_.keymap.profile() == kp::voyage_default) ? kp::vim_modal
+                                : (rt_.keymap.profile() == kp::vim_modal)    ? kp::emacs_chords
+                                                                             : kp::voyage_default;
+                rt_.keymap.load_profile(next);
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                append_system_notice(
+                    target, "Keymap profile -> " +
+                                std::string(wm::rich_canvas::keymap_profile_name(next)));
+              },
+              [&](const shadow_hunk_decision &r) {
+                (void)rt_.shadow_review.set_hunk_decision(
+                    r.hunk_id,
+                    r.accept ? agent::workspace::hunk_decision::accepted
+                             : agent::workspace::hunk_decision::rejected);
+              },
+              [&](const shadow_hunk_commit &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto rep = runtime::handle_slash_command(
+                    "/review commit", target, store_, rt_, worker_, &wm_);
+                if (!rep.message.empty())
+                  append_system_notice(target, rep.message);
+              },
+              [&](const voice_toggle_record &) {
+                voice_recording_ = !voice_recording_;
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const auto rep = runtime::handle_slash_command(
+                    voice_recording_ ? "/voice record" : "/voice stop", target, store_, rt_,
+                    worker_, &wm_);
+                if (!rep.message.empty())
+                  append_system_notice(target, rep.message);
+              },
           },
           req);
     }
@@ -1446,6 +1526,9 @@ class program {
     }
     info.tls_label = net::tls_supported() ? "Native TLS 1.2/1.3" : "Off";
     info.test_status = rt_.last_e2ee_self_test;
+    info.pq_summary = "PQ: ML-KEM-768(" + std::to_string(rt_.pq_handshakes_verified) +
+                      ") + XMSS(" + std::to_string(rt_.pq_sigs_verified) + ") + PQDR Ep#" +
+                      std::to_string(rt_.pq_dr_alice ? rt_.pq_dr_alice->pq_epoch() : 0u);
 
     ui::radio_view rview;
     if (const auto *st = rt_.radio.current_station()) {
@@ -1463,8 +1546,18 @@ class program {
     rview.volume_pct = rt_.radio.volume_pct();
     rview.playing = (rt_.radio.state() == applets::radio::playback_state::playing);
     rview.muted = rt_.radio.muted();
+    rview.eq_preset = rt_.audio_eq.preset();
+    rview.eq_gains_db = rt_.audio_eq.gains_db();
+    rview.spectrum_16 = proto::matrix::rtc::synthesize_eq_preview_spectrum_16(
+        rt_.audio_eq, ++ui_frame_tick_, rview.playing);
 
     ui::browser_view bview;
+    if (rt_.adblock.rule_count() == 0u)
+      rt_.adblock.load_default_privacy_list();
+    bview.adblock_enabled = browser_adblock_enabled_;
+    bview.adblock_blocked = rt_.adblock.requests_blocked();
+    bview.adblock_rules = rt_.adblock.rule_count();
+    bview.reader_mode = browser_reader_mode_;
     if (const auto *bt = rt_.browser.active_tab()) {
       bview.url = bt->url;
       bview.title = bt->title;
@@ -1480,6 +1573,11 @@ class program {
           bview.line1 = bt->page.paragraphs[0].substr(0, 96);
         if (bt->page.paragraphs.size() > 1)
           bview.line2 = bt->page.paragraphs[1].substr(0, 96);
+      }
+      if (bview.reader_mode) {
+        for (const auto &p : bt->page.paragraphs)
+          if (bview.reader_lines.size() < ui::kMaxCodeLines)
+            bview.reader_lines.push_back(p);
       }
     }
 
@@ -1531,6 +1629,17 @@ class program {
     dview.path = has_shadow_rev ? "shadow-review"
                                 : (has_wt_diff ? ("worktree/" + rt_.active_diff_worktree)
                                                : rt_.executor.last_diff_path());
+    if (has_shadow_rev) {
+      for (const auto &hk : rt_.shadow_review.hunks()) {
+        if (hk.decision == agent::workspace::hunk_decision::pending) {
+          if (!dview.has_shadow_hunks) {
+            dview.has_shadow_hunks = true;
+            dview.first_pending_hunk_id = hk.id;
+          }
+          ++dview.pending_hunk_count;
+        }
+      }
+    }
     {
       const std::string raw_diff =
           has_shadow_rev ? rt_.shadow_review.format_unified_diff()
@@ -1683,6 +1792,13 @@ class program {
     cnv_view.pending_hitl = aview.visible;
     cnv_view.pending_tool = aview.tool_name;
     cnv_view.pending_risk = aview.risk_label;
+    {
+      using kp = wm::rich_canvas::keymap_profile;
+      cnv_view.keymap_label = (rt_.keymap.profile() == kp::vim_modal)      ? "VIM"
+                              : (rt_.keymap.profile() == kp::emacs_chords) ? "EMACS"
+                                                                           : "KEYS";
+      cnv_view.voice_recording = voice_recording_;
+    }
 
     ui::quick_switcher_view qs_view;
     qs_view.visible = quick_switcher_open_;

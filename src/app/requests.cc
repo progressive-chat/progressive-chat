@@ -209,6 +209,20 @@ struct wm_select_tab {
   std::uint32_t pane_id = 0;
   std::size_t tab_index = 0;
 };
+struct radio_set_eq_preset {
+  std::string preset;
+};
+struct browser_toggle_adblock {};
+struct browser_toggle_reader {};
+struct e2ee_run_pq_test {};
+struct e2ee_pq_ratchet_rekey {};
+struct cycle_keymap_profile {};
+struct shadow_hunk_decision {
+  std::uint32_t hunk_id = 0;
+  bool accept = true;
+};
+struct shadow_hunk_commit {};
+struct voice_toggle_record {};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -236,7 +250,10 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              select_folder_req, jump_to_room_req, toggle_spoiler_reveal,
                              toggle_trace_collapse, cycle_syntax_palette, copy_code_block,
                              toggle_quick_switcher, quick_switch_query, quick_switch_select,
-                             wm_select_tab>;
+                             wm_select_tab, radio_set_eq_preset, browser_toggle_adblock,
+                             browser_toggle_reader, e2ee_run_pq_test, e2ee_pq_ratchet_rekey,
+                             cycle_keymap_profile, shadow_hunk_decision, shadow_hunk_commit,
+                             voice_toggle_record>;
 
 class request_queue {
  public:

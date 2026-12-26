@@ -2994,4 +2994,98 @@ class five_band_eq {
   std::uint64_t samples_processed_ = 0;
 };
 
+// ============================================================================
+// M189: Pure C++26 Real-Time 64-Point Cooley-Tukey Radix-2 FFT Spectrum Analyzer
+//       for Voyage Skia 16-Bar Live Audio Visualizer (Progressive Radio & Calls)
+// ============================================================================
+[[nodiscard]] inline std::array<float, 16> compute_audio_spectrum_16(
+    std::span<const std::int16_t> pcm) noexcept {
+  static constexpr std::size_t kN = 64u;
+  static constexpr double kPi = 3.14159265358979323846;
+  std::array<float, 16> bars{};
+  if (pcm.empty())
+    return bars;
+
+  std::array<double, kN> re{};
+  std::array<double, kN> im{};
+  const std::size_t take = std::min(kN, pcm.size());
+  for (std::size_t i = 0; i < take; ++i) {
+    // Hann window to minimize spectral leakage
+    const double win = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) /
+                                             static_cast<double>(kN - 1u)));
+    re[i] = (static_cast<double>(pcm[i]) / 32768.0) * win;
+  }
+
+  // Bit-reversal permutation for N = 64 (6 bits).
+  for (std::size_t i = 1, j = 0; i < kN; ++i) {
+    std::size_t bit = kN >> 1u;
+    for (; (j & bit) != 0u; bit >>= 1u)
+      j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      std::swap(re[i], re[j]);
+      std::swap(im[i], im[j]);
+    }
+  }
+
+  // Iterative Cooley-Tukey radix-2 DIT butterflies.
+  for (std::size_t len = 2u; len <= kN; len <<= 1u) {
+    const double ang = -2.0 * kPi / static_cast<double>(len);
+    const double wlen_r = std::cos(ang);
+    const double wlen_i = std::sin(ang);
+    for (std::size_t i = 0; i < kN; i += len) {
+      double wr = 1.0;
+      double wi = 0.0;
+      const std::size_t half = len >> 1u;
+      for (std::size_t j = 0; j < half; ++j) {
+        const double ur = re[i + j];
+        const double ui = im[i + j];
+        const double vr = re[i + j + half] * wr - im[i + j + half] * wi;
+        const double vi = re[i + j + half] * wi + im[i + j + half] * wr;
+        re[i + j] = ur + vr;
+        im[i + j] = ui + vi;
+        re[i + j + half] = ur - vr;
+        im[i + j + half] = ui - vi;
+        const double next_wr = wr * wlen_r - wi * wlen_i;
+        wi = wr * wlen_i + wi * wlen_r;
+        wr = next_wr;
+      }
+    }
+  }
+
+  // Group positive-frequency bins [1..32] into 16 visual bars (2 bins per bar).
+  for (std::size_t b = 0; b < 16u; ++b) {
+    const std::size_t k1 = 1u + 2u * b;
+    const std::size_t k2 = std::min<std::size_t>(32u, k1 + 1u);
+    const double m1 = std::sqrt(re[k1] * re[k1] + im[k1] * im[k1]) / 16.0;
+    const double m2 = std::sqrt(re[k2] * re[k2] + im[k2] * im[k2]) / 16.0;
+    const double mag = 0.5 * (m1 + m2);
+    const double scaled = std::log1p(mag * 12.0) / std::log1p(12.0);
+    bars[b] = static_cast<float>(std::clamp(scaled, 0.0, 1.0));
+  }
+  return bars;
+}
+
+[[nodiscard]] inline std::array<float, 16> synthesize_eq_preview_spectrum_16(
+    const five_band_eq &eq, std::uint64_t frame_tick, bool playing) {
+  std::array<float, 16> idle{};
+  if (!playing)
+    return idle;
+  static constexpr double kPi = 3.14159265358979323846;
+  const double phase = static_cast<double>(frame_tick % 1024u) * 0.14;
+  std::array<std::int16_t, 64> pcm{};
+  for (std::size_t i = 0; i < 64u; ++i) {
+    const double t = static_cast<double>(i) / 48000.0;
+    const double sig = 0.24 * std::sin(2.0 * kPi * 1500.0 * t + phase) +
+                       0.20 * std::sin(2.0 * kPi * 3600.0 * t + phase * 1.3) +
+                       0.16 * std::sin(2.0 * kPi * 7500.0 * t + phase * 0.7) +
+                       0.14 * std::sin(2.0 * kPi * 14000.0 * t + phase * 1.7);
+    pcm[i] = static_cast<std::int16_t>(std::clamp(std::llround(sig * 32767.0), -32768LL, 32767LL));
+  }
+  five_band_eq copy = eq;
+  copy.reset_state();
+  copy.process_pcm16_inplace(pcm);
+  return compute_audio_spectrum_16(pcm);
+}
+
 }  // namespace pchat::proto::matrix::rtc
