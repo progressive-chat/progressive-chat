@@ -6,6 +6,26 @@
 //   * LiveKit SFU JWT exchange request builder & parser (`/sfu/get`)
 //   * MSC3898 MatrixRTC E2EE media frame key generation & epoch ratcheting
 //   * Deterministic `rtc_call_session` call lifecycle state machine
+//   * M117: SDP/ICE/DTLS-SRTP & XMPP Jingle (XEP-0166/0167/0176/0320) signaling
+//   * M122: Pure C++26 STUN (RFC 5389) + RTP/SRTP AEAD + Replay Window + Jitter Buffer + Loopback UDP Pump
+module;
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 export module pchat.proto.matrix.rtc;
 
 import std;
@@ -868,6 +888,707 @@ struct jingle_summary {
   return s;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 122: Pure C++26 STUN (RFC 5389) + RTP/SRTP AEAD + Replay Filter +
+//                Adaptive Jitter Buffer + Live Loopback UDP Media Pump
+// ---------------------------------------------------------------------------
+
+inline constexpr std::uint32_t kStunMagicCookie = 0x2112A442u;
+inline constexpr std::uint32_t kStunFingerprintXor = 0x5354554Eu;
+inline constexpr std::uint16_t kStunBindingRequest = 0x0001u;
+inline constexpr std::uint16_t kStunBindingSuccess = 0x0101u;
+inline constexpr std::uint16_t kStunBindingError = 0x0111u;
+inline constexpr std::uint16_t kStunAttrXorMappedAddress = 0x0020u;
+inline constexpr std::uint16_t kStunAttrSoftware = 0x8022u;
+inline constexpr std::uint16_t kStunAttrFingerprint = 0x8028u;
+
+using stun_tx_id = std::array<std::uint8_t, 12>;
+
+namespace detail {
+
+[[nodiscard]] inline std::uint32_t stun_crc32_ieee(std::span<const std::uint8_t> data) noexcept {
+  std::uint32_t crc = 0xFFFFFFFFu;
+  for (std::uint8_t b : data) {
+    crc ^= static_cast<std::uint32_t>(b);
+    for (int bit = 0; bit < 8; ++bit) {
+      const std::uint32_t mask = (crc & 1u) ? 0xEDB88320u : 0u;
+      crc = (crc >> 1) ^ mask;
+    }
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+
+inline void put_be16(crypto::byte_vec &out, std::uint16_t v) {
+  out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+}
+
+inline void put_be32(crypto::byte_vec &out, std::uint32_t v) {
+  out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+}
+
+[[nodiscard]] inline std::uint16_t get_be16(std::span<const std::uint8_t> b,
+                                            std::size_t off) noexcept {
+  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(b[off]) << 8) |
+                                    static_cast<std::uint16_t>(b[off + 1u]));
+}
+
+[[nodiscard]] inline std::uint32_t get_be32(std::span<const std::uint8_t> b,
+                                            std::size_t off) noexcept {
+  return (static_cast<std::uint32_t>(b[off]) << 24) |
+         (static_cast<std::uint32_t>(b[off + 1u]) << 16) |
+         (static_cast<std::uint32_t>(b[off + 2u]) << 8) | static_cast<std::uint32_t>(b[off + 3u]);
+}
+
+inline void append_stun_attr(crypto::byte_vec &body, std::uint16_t type,
+                             std::span<const std::uint8_t> val) {
+  put_be16(body, type);
+  put_be16(body, static_cast<std::uint16_t>(val.size()));
+  body.insert(body.end(), val.begin(), val.end());
+  while (body.size() % 4u != 0u)
+    body.push_back(0u);
+}
+
+inline void append_stun_fingerprint(crypto::byte_vec &pkt) {
+  // Set header length to include the 8-byte FINGERPRINT attribute per RFC 5389 Section 15.5.
+  const std::uint16_t final_body_len = static_cast<std::uint16_t>((pkt.size() - 20u) + 8u);
+  pkt[2] = static_cast<std::uint8_t>((final_body_len >> 8) & 0xFFu);
+  pkt[3] = static_cast<std::uint8_t>(final_body_len & 0xFFu);
+  const std::uint32_t fp = stun_crc32_ieee(pkt) ^ kStunFingerprintXor;
+  put_be16(pkt, kStunAttrFingerprint);
+  put_be16(pkt, 4u);
+  put_be32(pkt, fp);
+}
+
+#if defined(_WIN32)
+inline void ensure_rtc_winsock() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    WSADATA wsa{};
+    (void)::WSAStartup(MAKEWORD(2, 2), &wsa);
+  });
+}
+#endif
+
+}  // namespace detail
+
+struct stun_message {
+  std::uint16_t msg_type = 0;
+  stun_tx_id tx_id{};
+  std::string software;
+  std::string xor_mapped_ip;
+  std::uint16_t xor_mapped_port = 0;
+  bool has_xor_mapped = false;
+  bool has_fingerprint = false;
+  bool fingerprint_valid = false;
+};
+
+[[nodiscard]] inline crypto::byte_vec build_stun_binding_request(
+    const stun_tx_id &tx_id, std::string_view software = "ProgressiveChat/0.1") {
+  crypto::byte_vec pkt;
+  pkt.reserve(64);
+  detail::put_be16(pkt, kStunBindingRequest);
+  detail::put_be16(pkt, 0u);
+  detail::put_be32(pkt, kStunMagicCookie);
+  pkt.insert(pkt.end(), tx_id.begin(), tx_id.end());
+  if (!software.empty()) {
+    const std::span<const std::uint8_t> sw(
+        reinterpret_cast<const std::uint8_t *>(software.data()), software.size());
+    detail::append_stun_attr(pkt, kStunAttrSoftware, sw);
+  }
+  detail::append_stun_fingerprint(pkt);
+  return pkt;
+}
+
+[[nodiscard]] inline crypto::byte_vec build_stun_binding_response(
+    const stun_tx_id &tx_id, std::array<std::uint8_t, 4> ipv4_octets, std::uint16_t port,
+    std::string_view software = "ProgressiveChat-STUN/0.1") {
+  crypto::byte_vec pkt;
+  pkt.reserve(72);
+  detail::put_be16(pkt, kStunBindingSuccess);
+  detail::put_be16(pkt, 0u);
+  detail::put_be32(pkt, kStunMagicCookie);
+  pkt.insert(pkt.end(), tx_id.begin(), tx_id.end());
+
+  // XOR-MAPPED-ADDRESS (RFC 5389 Section 15.2): 0x00, family=0x01 (IPv4), x-port, x-addr
+  const std::uint16_t xport = static_cast<std::uint16_t>(port ^ (kStunMagicCookie >> 16));
+  const std::uint32_t addr = (static_cast<std::uint32_t>(ipv4_octets[0]) << 24) |
+                             (static_cast<std::uint32_t>(ipv4_octets[1]) << 16) |
+                             (static_cast<std::uint32_t>(ipv4_octets[2]) << 8) |
+                             static_cast<std::uint32_t>(ipv4_octets[3]);
+  const std::uint32_t xaddr = addr ^ kStunMagicCookie;
+  std::array<std::uint8_t, 8> attr{};
+  attr[0] = 0x00u;
+  attr[1] = 0x01u;
+  attr[2] = static_cast<std::uint8_t>((xport >> 8) & 0xFFu);
+  attr[3] = static_cast<std::uint8_t>(xport & 0xFFu);
+  attr[4] = static_cast<std::uint8_t>((xaddr >> 24) & 0xFFu);
+  attr[5] = static_cast<std::uint8_t>((xaddr >> 16) & 0xFFu);
+  attr[6] = static_cast<std::uint8_t>((xaddr >> 8) & 0xFFu);
+  attr[7] = static_cast<std::uint8_t>(xaddr & 0xFFu);
+  detail::append_stun_attr(pkt, kStunAttrXorMappedAddress, attr);
+
+  if (!software.empty()) {
+    const std::span<const std::uint8_t> sw(
+        reinterpret_cast<const std::uint8_t *>(software.data()), software.size());
+    detail::append_stun_attr(pkt, kStunAttrSoftware, sw);
+  }
+  detail::append_stun_fingerprint(pkt);
+  return pkt;
+}
+
+[[nodiscard]] inline std::optional<stun_message> parse_stun_message(
+    std::span<const std::uint8_t> pkt) {
+  if (pkt.size() < 20u)
+    return std::nullopt;
+  if ((pkt[0] & 0xC0u) != 0u)
+    return std::nullopt;
+  const std::uint16_t msg_type = detail::get_be16(pkt, 0);
+  const std::uint16_t body_len = detail::get_be16(pkt, 2);
+  if ((body_len & 0x03u) != 0u || 20u + static_cast<std::size_t>(body_len) > pkt.size())
+    return std::nullopt;
+  if (detail::get_be32(pkt, 4) != kStunMagicCookie)
+    return std::nullopt;
+
+  stun_message msg;
+  msg.msg_type = msg_type;
+  for (std::size_t i = 0; i < 12u; ++i)
+    msg.tx_id[i] = pkt[8u + i];
+
+  const std::size_t end_off = 20u + static_cast<std::size_t>(body_len);
+  std::size_t off = 20u;
+  while (off + 4u <= end_off) {
+    const std::uint16_t atype = detail::get_be16(pkt, off);
+    const std::uint16_t alen = detail::get_be16(pkt, off + 2u);
+    const std::size_t vstart = off + 4u;
+    if (vstart + static_cast<std::size_t>(alen) > end_off)
+      return std::nullopt;
+
+    if (atype == kStunAttrSoftware) {
+      msg.software.assign(reinterpret_cast<const char *>(pkt.data() + vstart), alen);
+    } else if (atype == kStunAttrXorMappedAddress && alen >= 8u && pkt[vstart + 1u] == 0x01u) {
+      const std::uint16_t xport = detail::get_be16(pkt, vstart + 2u);
+      const std::uint32_t xaddr = detail::get_be32(pkt, vstart + 4u);
+      msg.xor_mapped_port = static_cast<std::uint16_t>(xport ^ (kStunMagicCookie >> 16));
+      const std::uint32_t ip = xaddr ^ kStunMagicCookie;
+      msg.xor_mapped_ip = std::to_string((ip >> 24) & 0xFFu) + "." +
+                          std::to_string((ip >> 16) & 0xFFu) + "." +
+                          std::to_string((ip >> 8) & 0xFFu) + "." + std::to_string(ip & 0xFFu);
+      msg.has_xor_mapped = true;
+    } else if (atype == kStunAttrFingerprint && alen == 4u) {
+      msg.has_fingerprint = true;
+      const std::uint32_t wire_fp = detail::get_be32(pkt, vstart);
+      const std::uint32_t calc_fp = detail::stun_crc32_ieee(pkt.subspan(0, off)) ^ kStunFingerprintXor;
+      msg.fingerprint_valid = (wire_fp == calc_fp);
+      if (!msg.fingerprint_valid)
+        return std::nullopt;
+    }
+
+    const std::size_t padded = (static_cast<std::size_t>(alen) + 3u) & ~std::size_t{3u};
+    off = vstart + padded;
+  }
+  return msg;
+}
+
+// RTP v2 + SRTP (RFC 3711-style 80-bit HMAC-SHA256 authenticated encryption bound to MatrixRTC key).
+struct rtp_header {
+  std::uint8_t version = 2;
+  bool marker = false;
+  std::uint8_t payload_type = 111;  // Opus
+  std::uint16_t seq = 0;
+  std::uint32_t timestamp = 0;
+  std::uint32_t ssrc = 0x50434831u;
+};
+
+struct rtp_packet {
+  rtp_header header{};
+  crypto::byte_vec payload;
+  std::uint8_t key_index = 0;
+};
+
+inline constexpr std::size_t kRtpHeaderBytes = 12u;
+inline constexpr std::size_t kSrtpAuthTagBytes = 10u;  // 80-bit SRTP tag per RFC 3711
+
+namespace detail {
+
+[[nodiscard]] inline crypto::byte_vec derive_srtp_material(const media_encryption_key &key) {
+  std::array<std::uint8_t, 16> salt = {'P', 'C', 'H', 'A', 'T', '_', 'S', 'R',
+                                       'T', 'P', '_', 'V', 0,   0,   0,   0};
+  salt[12] = static_cast<std::uint8_t>((key.index >> 24) & 0xFFu);
+  salt[13] = static_cast<std::uint8_t>((key.index >> 16) & 0xFFu);
+  salt[14] = static_cast<std::uint8_t>((key.index >> 8) & 0xFFu);
+  salt[15] = static_cast<std::uint8_t>(key.index & 0xFFu);
+  static constexpr std::array<std::uint8_t, 8> kInfo = {'e', 'n', 'c', '+', 'a', 'u', 't', 'h'};
+  return crypto::hkdf_sha256(salt, key.key, kInfo, 64);
+}
+
+inline void xor_srtp_keystream(std::span<const std::uint8_t> enc_key, const rtp_header &hdr,
+                               std::uint8_t key_idx, std::span<std::uint8_t> buf) {
+  std::uint32_t counter = 0;
+  for (std::size_t off = 0; off < buf.size(); off += 32u, ++counter) {
+    crypto::sha256_hasher h;
+    h.update(enc_key);
+    std::array<std::uint8_t, 15> iv{};
+    iv[0] = static_cast<std::uint8_t>((hdr.ssrc >> 24) & 0xFFu);
+    iv[1] = static_cast<std::uint8_t>((hdr.ssrc >> 16) & 0xFFu);
+    iv[2] = static_cast<std::uint8_t>((hdr.ssrc >> 8) & 0xFFu);
+    iv[3] = static_cast<std::uint8_t>(hdr.ssrc & 0xFFu);
+    iv[4] = static_cast<std::uint8_t>((hdr.seq >> 8) & 0xFFu);
+    iv[5] = static_cast<std::uint8_t>(hdr.seq & 0xFFu);
+    iv[6] = static_cast<std::uint8_t>((hdr.timestamp >> 24) & 0xFFu);
+    iv[7] = static_cast<std::uint8_t>((hdr.timestamp >> 16) & 0xFFu);
+    iv[8] = static_cast<std::uint8_t>((hdr.timestamp >> 8) & 0xFFu);
+    iv[9] = static_cast<std::uint8_t>(hdr.timestamp & 0xFFu);
+    iv[10] = key_idx;
+    iv[11] = static_cast<std::uint8_t>((counter >> 24) & 0xFFu);
+    iv[12] = static_cast<std::uint8_t>((counter >> 16) & 0xFFu);
+    iv[13] = static_cast<std::uint8_t>((counter >> 8) & 0xFFu);
+    iv[14] = static_cast<std::uint8_t>(counter & 0xFFu);
+    h.update(iv);
+    const auto ks = h.finish();
+    const std::size_t n = std::min<std::size_t>(32u, buf.size() - off);
+    for (std::size_t i = 0; i < n; ++i)
+      buf[off + i] ^= ks[i];
+  }
+}
+
+}  // namespace detail
+
+[[nodiscard]] inline crypto::byte_vec srtp_protect(const rtp_header &hdr,
+                                                   std::span<const std::uint8_t> plaintext,
+                                                   const media_encryption_key &key) {
+  const auto mat = detail::derive_srtp_material(key);
+  const auto enc_key = std::span<const std::uint8_t>(mat).subspan(0, 32);
+  const auto auth_key = std::span<const std::uint8_t>(mat).subspan(32, 32);
+  const std::uint8_t key_idx = static_cast<std::uint8_t>(key.index & 0xFFu);
+
+  crypto::byte_vec out;
+  out.reserve(kRtpHeaderBytes + plaintext.size() + 1u + kSrtpAuthTagBytes);
+  out.push_back(static_cast<std::uint8_t>((hdr.version & 0x03u) << 6));
+  out.push_back(static_cast<std::uint8_t>((hdr.marker ? 0x80u : 0x00u) | (hdr.payload_type & 0x7Fu)));
+  detail::put_be16(out, hdr.seq);
+  detail::put_be32(out, hdr.timestamp);
+  detail::put_be32(out, hdr.ssrc);
+
+  const std::size_t pay_off = out.size();
+  out.insert(out.end(), plaintext.begin(), plaintext.end());
+  detail::xor_srtp_keystream(
+      enc_key, hdr, key_idx, std::span<std::uint8_t>(out.data() + pay_off, plaintext.size()));
+  out.push_back(key_idx);
+
+  const auto mac = crypto::hmac_sha256(auth_key, out);
+  out.insert(out.end(), mac.begin(), mac.begin() + static_cast<std::ptrdiff_t>(kSrtpAuthTagBytes));
+  return out;
+}
+
+[[nodiscard]] inline std::optional<rtp_packet> srtp_unprotect(std::span<const std::uint8_t> wire,
+                                                              const media_encryption_key &key) {
+  if (wire.size() < kRtpHeaderBytes + 1u + kSrtpAuthTagBytes)
+    return std::nullopt;
+  const std::uint8_t ver = static_cast<std::uint8_t>((wire[0] >> 6) & 0x03u);
+  if (ver != 2u)
+    return std::nullopt;
+
+  const std::size_t auth_body_len = wire.size() - kSrtpAuthTagBytes;
+  const std::uint8_t wire_key_idx = wire[auth_body_len - 1u];
+  if (wire_key_idx != static_cast<std::uint8_t>(key.index & 0xFFu))
+    return std::nullopt;
+
+  const auto mat = detail::derive_srtp_material(key);
+  const auto enc_key = std::span<const std::uint8_t>(mat).subspan(0, 32);
+  const auto auth_key = std::span<const std::uint8_t>(mat).subspan(32, 32);
+
+  const auto calc_mac = crypto::hmac_sha256(auth_key, wire.subspan(0, auth_body_len));
+  const auto wire_tag = wire.subspan(auth_body_len, kSrtpAuthTagBytes);
+  if (!crypto::constant_time_equal(std::span<const std::uint8_t>(calc_mac).subspan(0, kSrtpAuthTagBytes),
+                                   wire_tag)) {
+    return std::nullopt;
+  }
+
+  rtp_packet pkt;
+  pkt.header.version = ver;
+  pkt.header.marker = (wire[1] & 0x80u) != 0u;
+  pkt.header.payload_type = static_cast<std::uint8_t>(wire[1] & 0x7Fu);
+  pkt.header.seq = detail::get_be16(wire, 2);
+  pkt.header.timestamp = detail::get_be32(wire, 4);
+  pkt.header.ssrc = detail::get_be32(wire, 8);
+  pkt.key_index = wire_key_idx;
+
+  const std::size_t pay_len = auth_body_len - 1u - kRtpHeaderBytes;
+  pkt.payload.assign(wire.begin() + static_cast<std::ptrdiff_t>(kRtpHeaderBytes),
+                     wire.begin() + static_cast<std::ptrdiff_t>(kRtpHeaderBytes + pay_len));
+  detail::xor_srtp_keystream(enc_key, pkt.header, wire_key_idx, pkt.payload);
+  return pkt;
+}
+
+// 64-packet sliding-window SRTP anti-replay protection with 16-bit sequence wrap-around.
+class srtp_replay_window {
+ public:
+  bool check_and_accept(std::uint16_t seq) noexcept {
+    if (!initialized_) {
+      initialized_ = true;
+      highest_seq_ = seq;
+      bitmap_ = 1ULL;
+      ++accepted_;
+      return true;
+    }
+    const auto delta = static_cast<std::int16_t>(seq - highest_seq_);
+    if (delta > 0) {
+      const auto shift = static_cast<std::uint16_t>(delta);
+      if (shift >= 64u)
+        bitmap_ = 1ULL;
+      else
+        bitmap_ = (bitmap_ << shift) | 1ULL;
+      highest_seq_ = seq;
+      ++accepted_;
+      return true;
+    }
+    const auto back = static_cast<std::uint16_t>(-delta);
+    if (back >= 64u) {
+      ++too_old_;
+      return false;
+    }
+    const std::uint64_t bit = 1ULL << back;
+    if ((bitmap_ & bit) != 0ULL) {
+      ++replayed_;
+      return false;
+    }
+    bitmap_ |= bit;
+    ++accepted_;
+    return true;
+  }
+
+  [[nodiscard]] std::uint64_t accepted() const noexcept { return accepted_; }
+  [[nodiscard]] std::uint64_t replayed() const noexcept { return replayed_; }
+  [[nodiscard]] std::uint64_t too_old() const noexcept { return too_old_; }
+
+ private:
+  bool initialized_ = false;
+  std::uint16_t highest_seq_ = 0;
+  std::uint64_t bitmap_ = 0;
+  std::uint64_t accepted_ = 0;
+  std::uint64_t replayed_ = 0;
+  std::uint64_t too_old_ = 0;
+};
+
+// Adaptive RTP Jitter Buffer: reorders out-of-sequence packets and tracks losses & reordering.
+class rtp_jitter_buffer {
+ public:
+  void push(rtp_packet pkt) {
+    if (has_last_arrived_) {
+      const auto d = static_cast<std::int16_t>(pkt.header.seq - last_arrived_seq_);
+      if (d < 0)
+        ++reordered_;
+    }
+    has_last_arrived_ = true;
+    last_arrived_seq_ = pkt.header.seq;
+    if (slots_.contains(pkt.header.seq)) {
+      ++duplicates_;
+      return;
+    }
+    slots_.insert_or_assign(pkt.header.seq, std::move(pkt));
+  }
+
+  [[nodiscard]] std::vector<rtp_packet> drain_ordered() {
+    std::vector<rtp_packet> out;
+    out.reserve(slots_.size());
+    bool has_prev = false;
+    std::uint16_t prev_seq = 0;
+    for (auto &[seq, pkt] : slots_) {
+      if (has_prev) {
+        const auto gap = static_cast<std::uint16_t>(seq - prev_seq);
+        if (gap > 1u)
+          lost_ += static_cast<std::uint64_t>(gap - 1u);
+      }
+      prev_seq = seq;
+      has_prev = true;
+      out.push_back(std::move(pkt));
+    }
+    slots_.clear();
+    return out;
+  }
+
+  [[nodiscard]] std::uint64_t reordered_count() const noexcept { return reordered_; }
+  [[nodiscard]] std::uint64_t duplicate_count() const noexcept { return duplicates_; }
+  [[nodiscard]] std::uint64_t lost_count() const noexcept { return lost_; }
+
+ private:
+  std::map<std::uint16_t, rtp_packet> slots_;
+  bool has_last_arrived_ = false;
+  std::uint16_t last_arrived_seq_ = 0;
+  std::uint64_t reordered_ = 0;
+  std::uint64_t duplicates_ = 0;
+  std::uint64_t lost_ = 0;
+};
+
+struct media_loopback_report {
+  bool ok = false;
+  std::string transport = "udp-loopback";
+  bool stun_ok = false;
+  std::string mapped_address;
+  std::uint16_t mapped_port = 0;
+  std::size_t frames_sent = 0;
+  std::size_t frames_verified = 0;
+  std::size_t tampered_rejected = 0;
+  std::size_t replays_rejected = 0;
+  std::size_t reordered_recovered = 0;
+  std::uint32_t key_index = 0;
+  std::int64_t rtt_us = 0;
+  std::string error;
+
+  [[nodiscard]] std::string to_json() const {
+    json::object root;
+    root.insert_or_assign("ok", json::value(ok));
+    root.insert_or_assign("transport", json::value(transport));
+    root.insert_or_assign("stun_ok", json::value(stun_ok));
+    root.insert_or_assign("mapped_address", json::value(mapped_address));
+    root.insert_or_assign("mapped_port", json::value(static_cast<std::int64_t>(mapped_port)));
+    root.insert_or_assign("frames_sent", json::value(static_cast<std::int64_t>(frames_sent)));
+    root.insert_or_assign("frames_verified", json::value(static_cast<std::int64_t>(frames_verified)));
+    root.insert_or_assign("tampered_rejected",
+                          json::value(static_cast<std::int64_t>(tampered_rejected)));
+    root.insert_or_assign("replays_rejected",
+                          json::value(static_cast<std::int64_t>(replays_rejected)));
+    root.insert_or_assign("reordered_recovered",
+                          json::value(static_cast<std::int64_t>(reordered_recovered)));
+    root.insert_or_assign("key_index", json::value(static_cast<std::int64_t>(key_index)));
+    root.insert_or_assign("rtt_us", json::value(rtt_us));
+    if (!error.empty())
+      root.insert_or_assign("error", json::value(error));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+};
+
+// Runs a full STUN Binding + SRTP AEAD + Replay + Tamper + Jitter Reorder test over live loopback UDP
+// (POSIX & Win32 sockets) with an automatic in-memory fallback on Emscripten WASM.
+[[nodiscard]] inline media_loopback_report run_loopback_media_test(
+    const media_encryption_key &key, std::size_t frame_count = 8) {
+  frame_count = std::clamp<std::size_t>(frame_count, 4u, 32u);
+  media_loopback_report rep;
+  rep.key_index = key.index;
+  rep.frames_sent = frame_count;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const stun_tx_id tx_id = {0x50, 0x43, 0x48, 0x41, 0x54, 0x31, 0x32, 0x32, 0xAA, 0xBB, 0xCC, 0xDD};
+  const auto stun_req = build_stun_binding_request(tx_id);
+
+  // Prepare SRTP packets: swap frames #1 and #2 (out-of-order), duplicate frame #0 (replay),
+  // and inject 1 bit-flipped packet (tamper rejection).
+  std::vector<crypto::byte_vec> wire_packets;
+  wire_packets.reserve(frame_count + 2u);
+  for (std::size_t i = 0; i < frame_count; ++i) {
+    rtp_header hdr{};
+    hdr.seq = static_cast<std::uint16_t>(100u + i);
+    hdr.timestamp = static_cast<std::uint32_t>(48000u + i * 960u);
+    hdr.marker = (i == 0u);
+    const std::string body = "OPUS-FRAME-" + std::to_string(i);
+    const std::span<const std::uint8_t> sp(reinterpret_cast<const std::uint8_t *>(body.data()),
+                                           body.size());
+    wire_packets.push_back(srtp_protect(hdr, sp, key));
+  }
+  std::swap(wire_packets[1], wire_packets[2]);  // deliberate reorder
+  wire_packets.push_back(wire_packets[0]);      // deliberate replay
+  auto tampered = wire_packets[0];
+  tampered[kRtpHeaderBytes] ^= 0x40u;
+  wire_packets.push_back(std::move(tampered));  // deliberate tamper
+
+  srtp_replay_window replay;
+  rtp_jitter_buffer jitter;
+
+  auto process_inbound_srtp = [&](std::span<const std::uint8_t> datagram) {
+    auto dec = srtp_unprotect(datagram, key);
+    if (!dec) {
+      ++rep.tampered_rejected;
+      return;
+    }
+    if (!replay.check_and_accept(dec->header.seq)) {
+      ++rep.replays_rejected;
+      return;
+    }
+    jitter.push(std::move(*dec));
+  };
+
+#if defined(__EMSCRIPTEN__)
+  rep.transport = "mem-loopback";
+  if (const auto parsed_req = parse_stun_message(stun_req);
+      parsed_req && parsed_req->msg_type == kStunBindingRequest) {
+    const auto stun_resp =
+        build_stun_binding_response(parsed_req->tx_id, {127, 0, 0, 1}, 50004u);
+    if (const auto parsed_resp = parse_stun_message(stun_resp);
+        parsed_resp && parsed_resp->msg_type == kStunBindingSuccess &&
+        parsed_resp->tx_id == tx_id && parsed_resp->has_xor_mapped &&
+        parsed_resp->fingerprint_valid) {
+      rep.stun_ok = true;
+      rep.mapped_address = parsed_resp->xor_mapped_ip;
+      rep.mapped_port = parsed_resp->xor_mapped_port;
+    }
+  }
+  for (const auto &pkt : wire_packets)
+    process_inbound_srtp(pkt);
+#else
+  rep.transport = "udp-loopback";
+#if defined(_WIN32)
+  detail::ensure_rtc_winsock();
+  using sock_t = SOCKET;
+  constexpr sock_t kBadSock = INVALID_SOCKET;
+  auto close_sock = [](sock_t s) {
+    if (s != INVALID_SOCKET)
+      ::closesocket(s);
+  };
+#else
+  using sock_t = int;
+  constexpr sock_t kBadSock = -1;
+  auto close_sock = [](sock_t s) {
+    if (s >= 0)
+      ::close(s);
+  };
+#endif
+
+  sock_t sock_a = ::socket(AF_INET, SOCK_DGRAM, 0);
+  sock_t sock_b = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (sock_a == kBadSock || sock_b == kBadSock) {
+    close_sock(sock_a);
+    close_sock(sock_b);
+    rep.error = "UDP socket creation failed";
+    return rep;
+  }
+
+  sockaddr_in addr_a{};
+  addr_a.sin_family = AF_INET;
+  addr_a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr_a.sin_port = 0;
+
+  sockaddr_in addr_b{};
+  addr_b.sin_family = AF_INET;
+  addr_b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr_b.sin_port = 0;
+
+  if (::bind(sock_a, reinterpret_cast<sockaddr *>(&addr_a), sizeof(addr_a)) != 0 ||
+      ::bind(sock_b, reinterpret_cast<sockaddr *>(&addr_b), sizeof(addr_b)) != 0) {
+    close_sock(sock_a);
+    close_sock(sock_b);
+    rep.error = "UDP bind(127.0.0.1:0) failed";
+    return rep;
+  }
+
+#if defined(_WIN32)
+  int len_a = static_cast<int>(sizeof(addr_a));
+  int len_b = static_cast<int>(sizeof(addr_b));
+#else
+  socklen_t len_a = sizeof(addr_a);
+  socklen_t len_b = sizeof(addr_b);
+#endif
+  (void)::getsockname(sock_a, reinterpret_cast<sockaddr *>(&addr_a), &len_a);
+  (void)::getsockname(sock_b, reinterpret_cast<sockaddr *>(&addr_b), &len_b);
+  const std::uint16_t port_a = ntohs(addr_a.sin_port);
+
+  auto wait_readable = [](sock_t s, int ms) -> bool {
+#if defined(_WIN32)
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(s, &rfds);
+    timeval tv{};
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    return ::select(0, &rfds, nullptr, nullptr, &tv) > 0;
+#else
+    pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = POLLIN;
+    return ::poll(&pfd, 1, ms) > 0 && ((pfd.revents & POLLIN) != 0);
+#endif
+  };
+
+  // Step 1: Live UDP STUN Binding Request -> XOR-MAPPED-ADDRESS Success Response
+  (void)::sendto(sock_a, reinterpret_cast<const char *>(stun_req.data()),
+                 static_cast<int>(stun_req.size()), 0,
+                 reinterpret_cast<const sockaddr *>(&addr_b), sizeof(addr_b));
+
+  std::array<std::uint8_t, 1500> rx_buf{};
+  if (wait_readable(sock_b, 400)) {
+    sockaddr_in peer{};
+#if defined(_WIN32)
+    int peer_len = static_cast<int>(sizeof(peer));
+#else
+    socklen_t peer_len = sizeof(peer);
+#endif
+    const auto n = ::recvfrom(sock_b, reinterpret_cast<char *>(rx_buf.data()),
+                              static_cast<int>(rx_buf.size()), 0,
+                              reinterpret_cast<sockaddr *>(&peer), &peer_len);
+    if (n > 0) {
+      if (const auto preq = parse_stun_message(
+              std::span<const std::uint8_t>(rx_buf.data(), static_cast<std::size_t>(n)));
+          preq && preq->msg_type == kStunBindingRequest) {
+        const std::uint32_t ip_host = ntohl(peer.sin_addr.s_addr);
+        const std::array<std::uint8_t, 4> octets = {
+            static_cast<std::uint8_t>((ip_host >> 24) & 0xFFu),
+            static_cast<std::uint8_t>((ip_host >> 16) & 0xFFu),
+            static_cast<std::uint8_t>((ip_host >> 8) & 0xFFu),
+            static_cast<std::uint8_t>(ip_host & 0xFFu)};
+        const auto sresp = build_stun_binding_response(preq->tx_id, octets, ntohs(peer.sin_port));
+        (void)::sendto(sock_b, reinterpret_cast<const char *>(sresp.data()),
+                       static_cast<int>(sresp.size()), 0,
+                       reinterpret_cast<const sockaddr *>(&peer), peer_len);
+      }
+    }
+  }
+
+  if (wait_readable(sock_a, 400)) {
+    const auto n = ::recvfrom(sock_a, reinterpret_cast<char *>(rx_buf.data()),
+                              static_cast<int>(rx_buf.size()), 0, nullptr, nullptr);
+    if (n > 0) {
+      if (const auto presp = parse_stun_message(
+              std::span<const std::uint8_t>(rx_buf.data(), static_cast<std::size_t>(n)));
+          presp && presp->msg_type == kStunBindingSuccess && presp->tx_id == tx_id &&
+          presp->has_xor_mapped && presp->fingerprint_valid && presp->xor_mapped_port == port_a) {
+        rep.stun_ok = true;
+        rep.mapped_address = presp->xor_mapped_ip;
+        rep.mapped_port = presp->xor_mapped_port;
+      }
+    }
+  }
+
+  // Step 2: Live UDP SRTP stream with out-of-order, replay & tampered frames
+  for (const auto &pkt : wire_packets) {
+    (void)::sendto(sock_a, reinterpret_cast<const char *>(pkt.data()),
+                   static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr *>(&addr_b),
+                   sizeof(addr_b));
+  }
+  for (std::size_t got = 0; got < wire_packets.size(); ++got) {
+    if (!wait_readable(sock_b, 400))
+      break;
+    const auto n = ::recvfrom(sock_b, reinterpret_cast<char *>(rx_buf.data()),
+                              static_cast<int>(rx_buf.size()), 0, nullptr, nullptr);
+    if (n > 0)
+      process_inbound_srtp(
+          std::span<const std::uint8_t>(rx_buf.data(), static_cast<std::size_t>(n)));
+  }
+
+  close_sock(sock_a);
+  close_sock(sock_b);
+#endif
+
+  const auto ordered = jitter.drain_ordered();
+  bool payloads_exact = (ordered.size() == frame_count);
+  for (std::size_t i = 0; i < ordered.size(); ++i) {
+    const std::string expected = "OPUS-FRAME-" + std::to_string(i);
+    const std::string actual(ordered[i].payload.begin(), ordered[i].payload.end());
+    if (ordered[i].header.seq != static_cast<std::uint16_t>(100u + i) || actual != expected)
+      payloads_exact = false;
+  }
+  rep.frames_verified = payloads_exact ? ordered.size() : 0u;
+  rep.reordered_recovered = static_cast<std::size_t>(jitter.reordered_count());
+  rep.rtt_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  rep.ok = rep.stun_ok && payloads_exact && rep.tampered_rejected >= 1u &&
+           rep.replays_rejected >= 1u && rep.reordered_recovered >= 1u;
+  return rep;
+}
+
 // MatrixRTC + XMPP Jingle unified call session state machine (audio/video/screen-share + E2EE key rotation).
 class rtc_call_session {
  public:
@@ -998,6 +1719,17 @@ class rtc_call_session {
     return n;
   }
 
+  [[nodiscard]] media_loopback_report run_media_loopback_check(std::size_t frames = 8) {
+    const auto rep = run_loopback_media_test(media_key_, frames);
+    last_media_report_ = rep;
+    rtt_ms_ = static_cast<std::uint32_t>(std::max<std::int64_t>(1, rep.rtt_us / 1000));
+    return rep;
+  }
+
+  [[nodiscard]] const std::optional<media_loopback_report> &last_media_report() const noexcept {
+    return last_media_report_;
+  }
+
   [[nodiscard]] std::string serialize_stats_json() const {
     json::object root;
     root.insert_or_assign("phase", json::value(std::string(call_phase_name(phase_))));
@@ -1015,6 +1747,20 @@ class rtc_call_session {
     root.insert_or_assign("ice_candidates",
                           json::value(static_cast<std::int64_t>(ice_candidate_count())));
     root.insert_or_assign("rtt_ms", json::value(static_cast<std::int64_t>(rtt_ms_)));
+    root.insert_or_assign("media_stun_ok",
+                          json::value(last_media_report_ ? last_media_report_->stun_ok : false));
+    root.insert_or_assign(
+        "media_frames_verified",
+        json::value(static_cast<std::int64_t>(last_media_report_ ? last_media_report_->frames_verified : 0u)));
+    root.insert_or_assign(
+        "media_replays_rejected",
+        json::value(static_cast<std::int64_t>(last_media_report_ ? last_media_report_->replays_rejected : 0u)));
+    root.insert_or_assign(
+        "media_tampered_rejected",
+        json::value(static_cast<std::int64_t>(last_media_report_ ? last_media_report_->tampered_rejected : 0u)));
+    root.insert_or_assign(
+        "media_transport",
+        json::value(last_media_report_ ? last_media_report_->transport : std::string("idle")));
     return json::dump_canonical(json::value(std::move(root)));
   }
 
@@ -1053,6 +1799,7 @@ class rtc_call_session {
   std::optional<sdp_session_description> local_sdp_;
   std::optional<sdp_session_description> remote_sdp_;
   std::vector<ice_candidate> remote_candidates_;
+  std::optional<media_loopback_report> last_media_report_;
   std::uint32_t rtt_ms_ = 18;
 };
 

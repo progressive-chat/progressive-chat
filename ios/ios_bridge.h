@@ -141,6 +141,7 @@ const char *pchat_ios_hitl_decide(int action);
 const char *pchat_ios_wal_status_json(void);
 const char *pchat_ios_inspector_tab_text(int tab_index);
 const char *pchat_ios_call_signaling_json(void);
+const char *pchat_ios_media_plane_json(void);
 const char *pchat_ios_term_mux_json(void);
 const char *pchat_ios_release_gate_json(void);
 

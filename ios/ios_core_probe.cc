@@ -137,6 +137,7 @@ struct ios_engine {
   std::string wal_status_json_cache;
   std::string inspector_tab_cache;
   std::string call_signaling_json_cache;
+  std::string media_plane_json_cache;
   std::string term_mux_json_cache;
   std::string release_gate_json_cache;
 
@@ -2094,6 +2095,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Radio Station: ") + pchat_ios_radio_station_name() + "\n";
       out += std::string("Now Playing: ") + pchat_ios_radio_now_playing() + "\n";
       out += std::string("Local IPC (ABI v1): ") + pchat_ios_ipc_status_json() + "\n";
+      out += std::string("Media Plane (STUN+SRTP): ") + pchat_ios_media_plane_json() + "\n";
+      out += std::string("VT100 Terminal Mux: ") + pchat_ios_term_mux_json() + "\n";
       out += std::string("Agent-Browse: ") + pchat_ios_agent_browse_status_json() + "\n";
       out += std::string("Quick-Switcher (4 Indexes): ") + pchat_ios_quick_switch_json("") + "\n";
       out += std::string("WM Presets: ") + pchat_ios_wm_presets_json() + "\n";
@@ -2108,6 +2111,14 @@ const char *pchat_ios_call_signaling_json(void) {
   auto &e = eng();
   e.call_signaling_json_cache = e.rt.rtc_call.serialize_stats_json();
   return e.call_signaling_json_cache.c_str();
+}
+
+const char *pchat_ios_media_plane_json(void) {
+  auto &e = eng();
+  if (!e.rt.rtc_call.last_media_report())
+    (void)e.rt.rtc_call.run_media_loopback_check(6);
+  e.media_plane_json_cache = e.rt.rtc_call.last_media_report()->to_json();
+  return e.media_plane_json_cache.c_str();
 }
 
 const char *pchat_ios_term_mux_json(void) {

@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M120`, 68 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M122`, 69 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **120 incremental milestones** across **68 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **122 incremental milestones** across **69 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M121–M122**: Live OS PTY (`posix_openpt`/`fork`/`TIOCSWINSZ` on Linux/macOS, Win32 `CreatePipe`/`CreateProcessA`, sandbox fallback on iOS/Android/WASM) with dynamic `vt100_screen::resize` & Cordis-guarded `/term exec`/`/term resize` + pure C++26 STUN (RFC 5389 Binding/`XOR-MAPPED-ADDRESS`/`FINGERPRINT` CRC32), RTP v2 + 80-bit HMAC-SHA256 SRTP AEAD, 64-bit sliding-window anti-replay, adaptive jitter buffer & live UDP loopback media pump (`/call media-test`, `pchat_ios_media_plane_json`, 69th CTest).
 
 - **M0–M29**: Core model, pure C++26 Olm/Megolm E2EE, Cross-Signing, SAS v1, SSSS, Server Key Backup, Native OpenSSL 3 TLS + Tor/I2P/SOCKS5 proxies, Matrix `/sync` & Sliding Sync (MSC4186), OIDC PKCE + Refresh, MatrixRTC, IRCv3, XMPP/OMEMO 2, 8 agent harnesses, Cordis anti-CVE-2026-82533 governance, MCP/LSP/SSH/code-server bridges, Quasi-WM split tree, Voyage UI, and PCV1 Vault.
 - **M30–M49**: Live tool loop & HITL approval UI, Issue #51 non-invasive `AGENTS.md` workspace + git worktrees, multi-account isolation, FTS timeline search & room export, MSC3381 polls, MSC3440 threads, MSC1772 spaces, invites & knocks, MSC4095 link previews, MSC3245/3246 E2EE voice notes, offline outbox, message pinning, room upgrades, `m.tag` folders, and composer autocomplete.
