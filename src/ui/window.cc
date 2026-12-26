@@ -4922,6 +4922,192 @@ struct thread_drawer_overlay : scene::Node {
   }
 };
 
+// M286: Live Interactive Matrix Login Modal Overlay (Password & MSC3861 OIDC PKCE).
+struct matrix_login_view {
+  bool visible = false;
+  bool oidc_mode = false;
+  std::string phase;
+  std::string homeserver_url;
+  std::string username;
+  std::string resolved_user_id;
+  bool sync_driver_running = false;
+  std::string status_text;
+};
+
+struct matrix_login_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> accent_bar{0u};
+  nodes::Text heading{"Matrix Live Login (Password | OIDC PKCE)", 14.0f, 0u, true};
+  nodes::Text line_hs{"", 12.0f, 0u, false};
+  nodes::Text line_user{"", 12.0f, 0u, false};
+  nodes::Text line_status{"", 11.5f, 0u, true};
+  label_button btn_mode_pw{};
+  label_button btn_mode_oidc{};
+  label_button btn_preset_hs{};
+  label_button btn_preset_local{};
+  label_button btn_launch_oidc{};
+  label_button btn_close{};
+
+  matrix_login_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    accent_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    line_hs.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 74.0f});
+    line_user.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 96.0f});
+    line_status.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 120.0f});
+  }
+
+  void sync(const theme::palette &pal, const matrix_login_view &v, float win_w, float win_h,
+            app::request_queue *q) {
+    if (!v.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float pw = std::clamp(win_w - 64.0f, 360.0f, 480.0f);
+    const float ph = 224.0f;
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = (win_w - pw) * 0.5f,
+                 .y = std::max(54.0f, (win_h - ph) * 0.5f),
+                 .width = pw,
+                 .height = ph,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    accent_bar.setColour(v.sync_driver_running ? pal.thought_green : pal.accent);
+    heading.setColour(pal.text_primary);
+    btn_mode_pw.sync(q, app::login_modal_action_req{"mode_password", ""},
+                     {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 40.0f, .width = 110.0f, .height = 24.0f},
+                     "Password", !v.oidc_mode ? pal.accent_fill : pal.toolbar,
+                     !v.oidc_mode ? pal.on_accent : pal.text_primary, 4.0f);
+    btn_mode_oidc.sync(q, app::login_modal_action_req{"mode_oidc", ""},
+                       {.anchor = scene::anchor::kTopLeft, .x = 132.0f, .y = 40.0f, .width = 118.0f, .height = 24.0f},
+                       "OIDC PKCE", v.oidc_mode ? pal.accent_fill : pal.toolbar,
+                       v.oidc_mode ? pal.on_accent : pal.text_primary, 4.0f);
+    line_hs.setText("Homeserver: " + (v.homeserver_url.empty() ? "https://matrix.org" : v.homeserver_url));
+    line_hs.setColour(pal.text_primary);
+    line_user.setText("User: " + (v.resolved_user_id.empty()
+                                      ? (v.username.empty() ? "(use /login <hs> <user> <pass> or OIDC)" : v.username)
+                                      : v.resolved_user_id));
+    line_user.setColour(pal.text_secondary);
+    std::string st = "[" + v.phase + "] " + v.status_text;
+    if (st.size() > 64u)
+      st = st.substr(0, 61u) + "...";
+    line_status.setText(st);
+    line_status.setColour(v.sync_driver_running ? pal.thought_green : pal.accent);
+
+    btn_preset_hs.sync(q, app::login_modal_action_req{"set_homeserver", "https://matrix.org"},
+                       {.anchor = scene::anchor::kBottomLeft, .origin = scene::anchor::kBottomLeft,
+                        .x = 16.0f, .y = -48.0f, .width = 104.0f, .height = 24.0f},
+                       "matrix.org", pal.toolbar, pal.text_primary, 4.0f);
+    btn_preset_local.sync(q, app::login_modal_action_req{"set_homeserver", "http://127.0.0.1:8008"},
+                          {.anchor = scene::anchor::kBottomLeft, .origin = scene::anchor::kBottomLeft,
+                           .x = 126.0f, .y = -48.0f, .width = 118.0f, .height = 24.0f},
+                          "Tuwunel Local", pal.toolbar, pal.text_secondary, 4.0f);
+    btn_launch_oidc.sync(q, app::connect_wizard_apply_preset{"matrix_oidc"},
+                         {.anchor = scene::anchor::kBottomLeft, .origin = scene::anchor::kBottomLeft,
+                          .x = 16.0f, .y = -14.0f, .width = 136.0f, .height = 26.0f},
+                         "Launch OIDC Flow", pal.thought_green, 0xFF000000u, 4.0f);
+    btn_close.sync(q, app::toggle_login_modal{},
+                   {.anchor = scene::anchor::kBottomRight, .origin = scene::anchor::kBottomRight,
+                    .x = -14.0f, .y = -14.0f, .width = 68.0f, .height = 26.0f},
+                   "Close", pal.accent_fill, pal.on_accent, 4.0f);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(accent_bar);
+    f(heading);
+    f(line_hs);
+    f(line_user);
+    f(line_status);
+    f(btn_mode_pw);
+    f(btn_mode_oidc);
+    f(btn_preset_hs);
+    f(btn_preset_local);
+    f(btn_launch_oidc);
+    f(btn_close);
+  }
+};
+
+// M286: Live MSC1772 Space Hierarchy Drawer Overlay.
+struct space_hierarchy_row_view {
+  std::string room_id;
+  std::string label;
+  bool is_space = false;
+  bool restricted = false;
+  std::uint32_t unread_count = 0u;
+};
+
+struct space_hierarchy_view {
+  bool visible = false;
+  std::vector<space_hierarchy_row_view> rows;
+};
+
+struct space_hierarchy_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> accent_bar{0u};
+  nodes::Text heading{"MSC1772 Spaces Hierarchy", 13.5f, 0u, true};
+  std::array<label_button, 5> row_btns{};
+  label_button btn_close{};
+
+  space_hierarchy_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    accent_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 14.0f, .y = 12.0f});
+  }
+
+  void sync(const theme::palette &pal, const space_hierarchy_view &v, float win_w,
+            app::request_queue *q) {
+    if (!v.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float pw = std::min(360.0f, std::max(260.0f, win_w - 32.0f));
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = 64.0f,
+                 .y = 54.0f,
+                 .width = pw,
+                 .height = 224.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    accent_bar.setColour(pal.accent);
+    heading.setColour(pal.text_primary);
+    for (std::size_t i = 0; i < row_btns.size(); ++i) {
+      if (i < v.rows.size()) {
+        const auto &r = v.rows[i];
+        std::string txt = (r.is_space ? "[SPACE] " : "  # ") + r.label;
+        if (r.restricted)
+          txt += " [Restr]";
+        if (r.unread_count > 0u)
+          txt += " (" + std::to_string(r.unread_count) + ")";
+        if (txt.size() > 38u)
+          txt = txt.substr(0, 35u) + "...";
+        row_btns[i].sync(
+            q, app::select_room{core::room_id{r.room_id}},
+            {.anchor = scene::anchor::kTopLeft, .x = 14.0f,
+             .y = 40.0f + static_cast<float>(i) * 32.0f, .width = pw - 28.0f, .height = 26.0f},
+            txt, pal.toolbar, r.is_space ? pal.accent : pal.text_primary, 4.0f);
+      } else {
+        row_btns[i].setVisible(false);
+      }
+    }
+    btn_close.sync(q, app::toggle_space_hierarchy{},
+                   {.anchor = scene::anchor::kTopRight, .origin = scene::anchor::kTopRight,
+                    .x = -12.0f, .y = 10.0f, .width = 56.0f, .height = 22.0f},
+                   "Close", pal.toolbar, pal.text_secondary, 4.0f);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(accent_bar);
+    f(heading);
+    for (auto &b : row_btns)
+      f(b);
+    f(btn_close);
+  }
+};
+
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
   nodes::Box<> top_chrome{0u};
@@ -4935,6 +5121,7 @@ struct voyage_window : scene::Node {
   label_button accounts_btn{};
   label_button rooms_btn{};
   label_button room_settings_btn{};
+  label_button login_btn{};
   label_button swarm_btn{};
   label_button e2ee_btn{};
   label_button call_btn{};
@@ -4983,6 +5170,8 @@ struct voyage_window : scene::Node {
   sas_modal_overlay sas_overlay{};
   room_settings_overlay room_settings_ov{};
   thread_drawer_overlay thread_drawer_ov{};
+  matrix_login_overlay login_ov{};
+  space_hierarchy_overlay space_hier_ov{};
 
   voyage_window() {
     this->apply({.fill = true});
@@ -5010,7 +5199,9 @@ struct voyage_window : scene::Node {
             std::string_view agents_hint_text, const core::i18n::catalog &i18n, bool drawer_open,
             float width, float height, app::request_queue *q,
             const room_settings_view &room_settings_info = {},
-            const thread_drawer_view &thread_info = {}) {
+            const thread_drawer_view &thread_info = {},
+            const matrix_login_view &login_info = {},
+            const space_hierarchy_view &space_hier_info = {}) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -5083,13 +5274,29 @@ struct voyage_window : scene::Node {
                                "Room",
                                room_settings_info.visible ? pal.accent_fill : pal.surface_raised,
                                room_settings_info.visible ? pal.on_accent : pal.thought_green);
+        if (w >= 1250.0f) {
+          login_btn.sync(q, app::toggle_login_modal{},
+                         {.anchor = scene::anchor::kTopRight,
+                          .origin = scene::anchor::kTopRight,
+                          .x = -960.0f,
+                          .y = 8.0f,
+                          .width = 50.0f,
+                          .height = 28.0f},
+                         "Login",
+                         login_info.visible ? pal.accent_fill : pal.surface_raised,
+                         login_info.visible ? pal.on_accent : pal.accent);
+        } else {
+          login_btn.setVisible(false);
+        }
       } else {
         room_settings_btn.setVisible(false);
+        login_btn.setVisible(false);
       }
     } else {
       keymap_btn.setVisible(false);
       voice_btn.setVisible(false);
       room_settings_btn.setVisible(false);
+      login_btn.setVisible(false);
     }
 
     if (w >= 880.0f) {
@@ -5399,6 +5606,8 @@ struct voyage_window : scene::Node {
     sas_overlay.sync(pal, e2ee_info, w, h, q);
     room_settings_ov.sync(pal, room_settings_info, w, q);
     thread_drawer_ov.sync(pal, thread_info, w, h, q);
+    login_ov.sync(pal, login_info, w, h, q);
+    space_hier_ov.sync(pal, space_hier_info, w, q);
   }
 
   void forEachChild(auto &&f) {
@@ -5436,6 +5645,7 @@ struct voyage_window : scene::Node {
     f(accounts_btn);
     f(rooms_btn);
     f(room_settings_btn);
+    f(login_btn);
     f(swarm_btn);
     f(e2ee_btn);
     f(call_btn);
@@ -5463,6 +5673,8 @@ struct voyage_window : scene::Node {
     f(sas_overlay);
     f(room_settings_ov);
     f(thread_drawer_ov);
+    f(login_ov);
+    f(space_hier_ov);
   }
 };
 

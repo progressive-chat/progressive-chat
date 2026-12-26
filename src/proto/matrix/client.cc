@@ -11893,6 +11893,10 @@ class space_hierarchy_manager {
   [[nodiscard]] std::size_t total_node_count() const noexcept { return nodes_.size(); }
   [[nodiscard]] const std::string &next_batch() const noexcept { return next_batch_; }
 
+  [[nodiscard]] const std::map<std::string, space_node_summary, std::less<>> &nodes() const noexcept {
+    return nodes_;
+  }
+
   [[nodiscard]] std::string serialize_json() const {
     json::object root;
     root.insert_or_assign("spaces", json::value(static_cast<std::int64_t>(root_spaces_.size())));

@@ -9,9 +9,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -46,6 +48,8 @@ constexpr int kIdVoiceBtn = 1023;
 constexpr int kIdModeBtn = 1024;
 constexpr int kIdEmojiBtn = 1025;
 constexpr int kIdAttachBtn = 1026;
+constexpr UINT kTrayCallbackMsg = WM_APP + 42;
+constexpr UINT kTrayIconId = 7001;
 constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
 
 HWND g_rooms = nullptr;
@@ -63,6 +67,7 @@ HWND g_emoji_btn = nullptr;
 HWND g_attach_btn = nullptr;
 int g_simulcast_idx = 1;
 HFONT g_ui_font = nullptr;
+HFONT g_bold_font = nullptr;
 HFONT g_mono_font = nullptr;
 HBRUSH g_bg_brush = nullptr;
 HBRUSH g_panel_brush = nullptr;
@@ -73,6 +78,141 @@ COLORREF g_accent_col = RGB(0, 188, 212);
 COLORREF g_green_col = RGB(129, 199, 132);
 int g_lang_idx = 0;
 int g_account_cycle_idx = 0;
+
+// M285: Parsed native bubble cell row for Win32 owner-draw GDI message bubbles.
+struct win_bubble_row {
+  std::string sender_display_name;
+  std::string avatar_initials;
+  uint32_t avatar_argb = 0xFF00BCD4u;
+  std::string body;
+  std::string shield_badge;
+  std::string delivery_badge;
+  std::string footer;
+  bool outgoing = false;
+  bool compact = false;
+  bool edited = false;
+  int shield_level = 3;
+};
+
+std::vector<win_bubble_row> g_bubbles;
+bool g_tray_added = false;
+int g_last_tray_unread = -1;
+HWND g_login_wnd = nullptr;
+HWND g_login_hs = nullptr;
+HWND g_login_user = nullptr;
+HWND g_login_pass = nullptr;
+constexpr int kLoginConnectBtn = 2301;
+constexpr int kLoginOidcBtn = 2302;
+constexpr int kLoginCancelBtn = 2303;
+
+std::string json_extract_string(const std::string &json, const std::string &key) {
+  const std::string pat = "\"" + key + "\":\"";
+  const std::size_t p = json.find(pat);
+  if (p == std::string::npos)
+    return {};
+  std::string out;
+  for (std::size_t i = p + pat.size(); i < json.size(); ++i) {
+    if (json[i] == '\\' && i + 1 < json.size()) {
+      const char nx = json[++i];
+      if (nx == 'n')
+        out.push_back('\n');
+      else if (nx == 't')
+        out.push_back('\t');
+      else
+        out.push_back(nx);
+    } else if (json[i] == '"') {
+      break;
+    } else {
+      out.push_back(json[i]);
+    }
+  }
+  return out;
+}
+
+bool json_extract_bool(const std::string &json, const std::string &key) {
+  return json.find("\"" + key + "\":true") != std::string::npos;
+}
+
+long long json_extract_int(const std::string &json, const std::string &key, long long def_val = 0) {
+  const std::string pat = "\"" + key + "\":";
+  const std::size_t p = json.find(pat);
+  if (p == std::string::npos)
+    return def_val;
+  char *endp = nullptr;
+  const long long v = std::strtoll(json.c_str() + p + pat.size(), &endp, 10);
+  return (endp == json.c_str() + p + pat.size()) ? def_val : v;
+}
+
+std::string wide_to_utf8(const std::wstring &w);
+
+// M285: Dynamic shell32.dll hooks (DragAcceptFiles / DragQueryFileW / Shell_NotifyIconW)
+// so progressive-chat-win32 requires ZERO extra link libraries beyond user32 & gdi32.
+void enable_win32_drag_drop(HWND hwnd) {
+  HMODULE sh = ::LoadLibraryW(L"shell32.dll");
+  if (!sh)
+    return;
+  using fn_accept = void(WINAPI *)(HWND, BOOL);
+  auto fn = reinterpret_cast<fn_accept>(::GetProcAddress(sh, "DragAcceptFiles"));
+  if (fn)
+    fn(hwnd, TRUE);
+  ::FreeLibrary(sh);
+}
+
+void handle_win32_drop_files(HWND hwnd, HDROP hdrop) {
+  HMODULE sh = ::LoadLibraryW(L"shell32.dll");
+  if (!sh)
+    return;
+  using fn_query = UINT(WINAPI *)(HDROP, UINT, LPWSTR, UINT);
+  using fn_finish = void(WINAPI *)(HDROP);
+  auto qfn = reinterpret_cast<fn_query>(::GetProcAddress(sh, "DragQueryFileW"));
+  auto ffn = reinterpret_cast<fn_finish>(::GetProcAddress(sh, "DragFinish"));
+  if (qfn) {
+    const UINT count = qfn(hdrop, 0xFFFFFFFFu, nullptr, 0);
+    for (UINT i = 0; i < count; ++i) {
+      wchar_t path_buf[MAX_PATH]{};
+      if (qfn(hdrop, i, path_buf, MAX_PATH) > 0) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        uint64_t sz = 0;
+        if (::GetFileAttributesExW(path_buf, GetFileExInfoStandard, &fad)) {
+          sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        }
+        (void)pchat_ios_drop_file(wide_to_utf8(path_buf).c_str(), sz);
+      }
+    }
+  }
+  if (ffn)
+    ffn(hdrop);
+  ::FreeLibrary(sh);
+  (void)hwnd;
+}
+
+void update_win32_tray_icon(HWND hwnd, DWORD action, const std::wstring &tip,
+                            const std::wstring &balloon_title = {},
+                            const std::wstring &balloon_body = {}) {
+  HMODULE sh = ::LoadLibraryW(L"shell32.dll");
+  if (!sh)
+    return;
+  using fn_tray = BOOL(WINAPI *)(DWORD, PNOTIFYICONDATAW);
+  auto fn = reinterpret_cast<fn_tray>(::GetProcAddress(sh, "Shell_NotifyIconW"));
+  if (fn) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = kTrayCallbackMsg;
+    nid.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
+    wcsncpy(nid.szTip, tip.c_str(), 127);
+    if (!balloon_body.empty()) {
+      nid.uFlags |= NIF_INFO;
+      nid.dwInfoFlags = NIIF_INFO;
+      wcsncpy(nid.szInfoTitle, balloon_title.c_str(), 63);
+      wcsncpy(nid.szInfo, balloon_body.c_str(), 255);
+    }
+    (void)fn(action, &nid);
+  }
+  ::FreeLibrary(sh);
+}
 
 // M194: Dynamic Windows 10/11 Immersive Dark Titlebar via dwmapi.dll (zero extra link libs).
 void apply_immersive_dark_titlebar(HWND hwnd, bool dark_mode) {
@@ -217,7 +357,25 @@ void refresh_ui(HWND hwnd) {
     status_line += " | DND";
   if (outbox && std::strstr(outbox, "Outbox: 0") == nullptr)
     status_line += std::string(" | ") + outbox;
+  const std::string drop_json = pchat_ios_dropped_files_json();
+  const std::string drop_sum = json_extract_string(drop_json, "summary");
+  if (!drop_sum.empty())
+    status_line += " | " + drop_sum;
   ::SetWindowTextW(g_status, utf8_to_wide(status_line.c_str()).c_str());
+
+  // Sync Win32 System Tray balloon on unread notifications.
+  const std::string notif_json = pchat_ios_pending_notifications_json();
+  const int unread_n = static_cast<int>(json_extract_int(notif_json, "unread_count", 0));
+  if (g_tray_added && unread_n != g_last_tray_unread) {
+    g_last_tray_unread = unread_n;
+    const std::wstring tip = L"Progressive Chat (" + std::to_wstring(unread_n) + L" unread)";
+    if (unread_n > 0) {
+      update_win32_tray_icon(hwnd, NIM_MODIFY, tip, L"Progressive Chat",
+                             L"You have " + std::to_wstring(unread_n) + L" unread notification(s)");
+    } else {
+      update_win32_tray_icon(hwnd, NIM_MODIFY, tip);
+    }
+  }
 
   const std::string radio_line = std::string(pchat_ios_radio_station_name()) + " | " +
                                  pchat_ios_radio_now_playing() + " (" +
@@ -240,8 +398,50 @@ void refresh_ui(HWND hwnd) {
     ::SetWindowTextW(g_mode_btn, utf8_to_wide(pchat_ios_agent_mode()).c_str());
   }
 
-  const std::wstring tl = normalize_crlf(utf8_to_wide(pchat_ios_rich_timeline_text()));
-  ::SetWindowTextW(g_timeline, tl.c_str());
+  // M285: Rebuild Owner-Draw Native Message Bubble rows from shared C ABI.
+  g_bubbles.clear();
+  ::SendMessageW(g_timeline, LB_RESETCONTENT, 0, 0);
+  const size_t bn = pchat_ios_bubble_count();
+  g_bubbles.reserve(bn);
+  for (size_t i = 0; i < bn; ++i) {
+    const std::string bj = pchat_ios_bubble_json(i);
+    win_bubble_row r;
+    r.sender_display_name = json_extract_string(bj, "sender_display_name");
+    r.avatar_initials = json_extract_string(bj, "avatar_initials");
+    if (r.avatar_initials.empty())
+      r.avatar_initials = "?";
+    r.avatar_argb = static_cast<uint32_t>(json_extract_int(bj, "avatar_argb", 0xFF00BCD4LL));
+    r.body = json_extract_string(bj, "body");
+    r.shield_badge = json_extract_string(bj, "shield_badge");
+    r.delivery_badge = json_extract_string(bj, "delivery_badge");
+    r.outgoing = json_extract_bool(bj, "outgoing");
+    r.compact = json_extract_bool(bj, "compact");
+    r.edited = json_extract_bool(bj, "edited");
+    r.shield_level = static_cast<int>(json_extract_int(bj, "shield_level", 3));
+    const long long thr = json_extract_int(bj, "thread_reply_count", 0);
+    const std::string mfn = json_extract_string(bj, "media_filename");
+    if (const std::size_t rp = bj.find("\"reaction_pills\":["); rp != std::string::npos) {
+      const std::size_t re = bj.find(']', rp);
+      if (re != std::string::npos && re > rp + 18u) {
+        r.footer += bj.substr(rp + 18u, re - (rp + 18u));
+      }
+    }
+    if (thr > 0) {
+      if (!r.footer.empty())
+        r.footer += " | ";
+      r.footer += std::to_string(thr) + " replies";
+    }
+    if (!mfn.empty()) {
+      if (!r.footer.empty())
+        r.footer += " | ";
+      r.footer += "[Media: " + mfn + "]";
+    }
+    g_bubbles.push_back(r);
+    const std::wstring wbody = utf8_to_wide(r.body.c_str());
+    ::SendMessageW(g_timeline, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wbody.c_str()));
+  }
+  if (bn > 0)
+    ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(bn - 1u), 0);
 
   ::SendMessageW(g_rooms, LB_RESETCONTENT, 0, 0);
   const size_t n = pchat_ios_room_count();
@@ -454,6 +654,100 @@ void show_workspace_inspector(HWND owner) {
   ::SetForegroundWindow(g_inspector_wnd);
 }
 
+// M285: Native Win32 Matrix Login Dialog (Homeserver, Username, ES_PASSWORD + OIDC PKCE).
+LRESULT CALLBACK login_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      auto mk = [&](const wchar_t *cls, const wchar_t *txt, DWORD st, int x, int y, int w, int h,
+                    int id) {
+        HWND c = ::CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | st, x, y, w, h, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr,
+                                   nullptr);
+        if (g_ui_font)
+          ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+        return c;
+      };
+      mk(L"STATIC", L"Homeserver URL:", SS_LEFT, 14, 14, 120, 22, 0);
+      g_login_hs = mk(L"EDIT", L"https://matrix.org", WS_BORDER | ES_AUTOHSCROLL, 140, 12, 260, 24, 0);
+      mk(L"STATIC", L"Matrix User ID:", SS_LEFT, 14, 48, 120, 22, 0);
+      g_login_user = mk(L"EDIT", L"@user:matrix.org", WS_BORDER | ES_AUTOHSCROLL, 140, 46, 260, 24, 0);
+      mk(L"STATIC", L"Password:", SS_LEFT, 14, 82, 120, 22, 0);
+      g_login_pass =
+          mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, 140, 80, 260, 24, 0);
+      mk(L"BUTTON", L"Connect", BS_DEFPUSHBUTTON, 14, 122, 120, 28, kLoginConnectBtn);
+      mk(L"BUTTON", L"OIDC PKCE", BS_PUSHBUTTON, 144, 122, 120, 28, kLoginOidcBtn);
+      mk(L"BUTTON", L"Cancel", BS_PUSHBUTTON, 280, 122, 120, 28, kLoginCancelBtn);
+      return 0;
+    }
+    case WM_COMMAND: {
+      const int id = LOWORD(wp);
+      auto get_u8 = [](HWND h) {
+        const int len = ::GetWindowTextLengthW(h);
+        if (len <= 0)
+          return std::string{};
+        std::wstring b(static_cast<std::size_t>(len) + 1u, L'\0');
+        ::GetWindowTextW(h, b.data(), len + 1);
+        b.resize(static_cast<std::size_t>(len));
+        return wide_to_utf8(b);
+      };
+      if (id == kLoginConnectBtn) {
+        const std::string hs = get_u8(g_login_hs);
+        const std::string u = get_u8(g_login_user);
+        const std::string p = get_u8(g_login_pass);
+        (void)pchat_ios_login_modal_action("open", hs.c_str());
+        (void)pchat_ios_login_modal_action("mode_password", "");
+        (void)pchat_ios_login_modal_action("set_homeserver", hs.c_str());
+        (void)pchat_ios_login_modal_action("set_username", u.c_str());
+        (void)pchat_ios_login_modal_action("set_password", p.c_str());
+        if (!hs.empty() && !u.empty() && !p.empty()) {
+          const std::string cmd = "/login " + hs + " " + u + " " + p;
+          pchat_ios_submit_input(cmd.c_str());
+        }
+        ::SetWindowTextW(g_login_pass, L"");
+        ::ShowWindow(hwnd, SW_HIDE);
+      } else if (id == kLoginOidcBtn) {
+        const std::string hs = get_u8(g_login_hs);
+        (void)pchat_ios_login_modal_action("open", hs.c_str());
+        (void)pchat_ios_login_modal_action("mode_oidc", "");
+        const std::string cmd = "/oidc " + hs;
+        pchat_ios_submit_input(cmd.c_str());
+        ::ShowWindow(hwnd, SW_HIDE);
+      } else if (id == kLoginCancelBtn) {
+        (void)pchat_ios_login_modal_action("close", "");
+        ::ShowWindow(hwnd, SW_HIDE);
+      }
+      return 0;
+    }
+    case WM_CLOSE:
+      ::ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+void show_login_dialog(HWND owner) {
+  static bool registered = false;
+  if (!registered) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = login_wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"ProgressiveChatLoginWin32";
+    ::RegisterClassW(&wc);
+    registered = true;
+  }
+  if (!g_login_wnd) {
+    g_login_wnd = ::CreateWindowExW(
+        0, L"ProgressiveChatLoginWin32", L"Matrix Live Login (Password / OIDC PKCE | Ctrl+O)",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 430, 196, owner,
+        nullptr, ::GetModuleHandleW(nullptr), nullptr);
+  }
+  ::ShowWindow(g_login_wnd, SW_SHOW);
+  ::SetForegroundWindow(g_login_wnd);
+}
+
 LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
@@ -462,6 +756,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_ui_font = ::CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                 DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+      g_bold_font = ::CreateFontW(15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                  DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
       g_mono_font = ::CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                   FIXED_PITCH | FF_MODERN, L"Consolas");
@@ -500,8 +797,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
       g_rooms = mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 8, 74, 250, 560,
                    kIdRoomList, g_ui_font);
-      g_timeline = mk(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                      266, 74, 830, 560, kIdTimeline, g_mono_font);
+      g_timeline = mk(L"LISTBOX", L"",
+                      WS_BORDER | WS_VSCROLL | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOTIFY,
+                      266, 74, 830, 560, kIdTimeline, g_ui_font);
       g_attach_btn = mk(L"BUTTON", L"+", BS_PUSHBUTTON, 8, 642, 30, 30, kIdAttachBtn, g_ui_font);
       g_voice_btn = mk(L"BUTTON", L"Mic", BS_PUSHBUTTON, 42, 642, 48, 30, kIdVoiceBtn, g_ui_font);
       g_emoji_btn = mk(L"BUTTON", L":)", BS_PUSHBUTTON, 94, 642, 38, 30, kIdEmojiBtn, g_ui_font);
@@ -509,10 +807,110 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                       g_ui_font);
       mk(L"BUTTON", L"Send", BS_DEFPUSHBUTTON, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
 
+      enable_win32_drag_drop(hwnd);
+      update_win32_tray_icon(hwnd, NIM_ADD, L"Progressive Chat (Pure C++26)");
+      g_tray_added = true;
       ::SetTimer(hwnd, kPollTimerId, 150, nullptr);
       layout_controls(hwnd);
       refresh_ui(hwnd);
       return 0;
+    }
+    case WM_DROPFILES: {
+      handle_win32_drop_files(hwnd, reinterpret_cast<HDROP>(wp));
+      refresh_ui(hwnd);
+      return 0;
+    }
+    case WM_MEASUREITEM: {
+      auto *mis = reinterpret_cast<MEASUREITEMSTRUCT *>(lp);
+      if (mis && mis->CtlID == kIdTimeline && mis->itemID < g_bubbles.size()) {
+        const auto &b = g_bubbles[mis->itemID];
+        const int lines = static_cast<int>((b.body.size() + 68u) / 68u);
+        int h = (b.compact ? 40 : 58) + (lines > 1 ? (lines - 1) * 18 : 0);
+        if (!b.footer.empty())
+          h += 18;
+        if (h > 180)
+          h = 180;
+        mis->itemHeight = static_cast<UINT>(h);
+        return TRUE;
+      }
+      return 0;
+    }
+    case WM_DRAWITEM: {
+      auto *dis = reinterpret_cast<DRAWITEMSTRUCT *>(lp);
+      if (!dis || dis->CtlID != kIdTimeline || dis->itemID >= g_bubbles.size())
+        return 0;
+      const auto &b = g_bubbles[dis->itemID];
+      HDC hdc = dis->hDC;
+      RECT rc = dis->rcItem;
+      HBRUSH bg_br = ::CreateSolidBrush(g_bg_col);
+      ::FillRect(hdc, &rc, bg_br);
+      ::DeleteObject(bg_br);
+
+      const COLORREF av_col = argb_to_colorref(b.avatar_argb);
+      if (!b.compact) {
+        HBRUSH av_br = ::CreateSolidBrush(av_col);
+        HPEN av_pen = ::CreatePen(PS_SOLID, 1, av_col);
+        HGDIOBJ old_b = ::SelectObject(hdc, av_br);
+        HGDIOBJ old_p = ::SelectObject(hdc, av_pen);
+        ::Ellipse(hdc, rc.left + 8, rc.top + 8, rc.left + 36, rc.top + 36);
+        ::SelectObject(hdc, old_b);
+        ::SelectObject(hdc, old_p);
+        ::DeleteObject(av_br);
+        ::DeleteObject(av_pen);
+        RECT arc{rc.left + 8, rc.top + 8, rc.left + 36, rc.top + 36};
+        ::SetBkMode(hdc, TRANSPARENT);
+        ::SetTextColor(hdc, RGB(255, 255, 255));
+        if (g_bold_font)
+          ::SelectObject(hdc, g_bold_font);
+        const std::wstring wi = utf8_to_wide(b.avatar_initials.c_str());
+        ::DrawTextW(hdc, wi.c_str(), -1, &arc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      }
+
+      const int bx = rc.left + (b.outgoing ? 88 : 44);
+      const int br = rc.right - 12;
+      const COLORREF bub_col = b.outgoing ? RGB(22, 59, 66) : g_panel_col;
+      HBRUSH bub_br = ::CreateSolidBrush(bub_col);
+      HPEN bub_pen = ::CreatePen(PS_SOLID, 1, b.shield_level == 2 ? RGB(230, 79, 122) : bub_col);
+      HGDIOBJ old_b = ::SelectObject(hdc, bub_br);
+      HGDIOBJ old_p = ::SelectObject(hdc, bub_pen);
+      ::RoundRect(hdc, bx, rc.top + 4, br, rc.bottom - 4, 12, 12);
+      ::SelectObject(hdc, old_b);
+      ::SelectObject(hdc, old_p);
+      ::DeleteObject(bub_br);
+      ::DeleteObject(bub_pen);
+
+      ::SetBkMode(hdc, TRANSPARENT);
+      std::string hdr = b.compact ? b.shield_badge : (b.sender_display_name + "  " + b.shield_badge);
+      if (b.edited)
+        hdr += " (edited)";
+      if (!b.delivery_badge.empty())
+        hdr += " " + b.delivery_badge;
+      COLORREF hdr_col = b.outgoing ? g_accent_col : av_col;
+      if (b.shield_level == 2)
+        hdr_col = RGB(230, 79, 122);
+      else if (b.shield_level == 0)
+        hdr_col = g_green_col;
+      ::SetTextColor(hdc, hdr_col);
+      if (g_bold_font)
+        ::SelectObject(hdc, g_bold_font);
+      RECT hrc{bx + 10, rc.top + 8, br - 10, rc.top + 26};
+      const std::wstring whdr = utf8_to_wide(hdr.c_str());
+      ::DrawTextW(hdc, whdr.c_str(), -1, &hrc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+      ::SetTextColor(hdc, g_fg_col);
+      if (g_ui_font)
+        ::SelectObject(hdc, g_ui_font);
+      RECT brc{bx + 10, rc.top + 26, br - 10, rc.bottom - (b.footer.empty() ? 6 : 24)};
+      const std::wstring wbody = utf8_to_wide(b.body.c_str());
+      ::DrawTextW(hdc, wbody.c_str(), -1, &brc, DT_LEFT | DT_WORDBREAK);
+
+      if (!b.footer.empty()) {
+        ::SetTextColor(hdc, g_accent_col);
+        RECT frc{bx + 10, rc.bottom - 22, br - 10, rc.bottom - 5};
+        const std::wstring wfoot = utf8_to_wide(b.footer.c_str());
+        ::DrawTextW(hdc, wfoot.c_str(), -1, &frc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+      }
+      return TRUE;
     }
     case WM_SIZE:
       layout_controls(hwnd);
@@ -567,6 +965,12 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const LRESULT idx = ::SendMessageW(g_rooms, LB_GETCURSEL, 0, 0);
         if (idx >= 0) {
           pchat_ios_select_room(static_cast<size_t>(idx));
+          refresh_ui(hwnd);
+        }
+      } else if (id == kIdTimeline && code == LBN_DBLCLK) {
+        const LRESULT idx = ::SendMessageW(g_timeline, LB_GETCURSEL, 0, 0);
+        if (idx >= 0) {
+          (void)pchat_ios_bubble_action(static_cast<size_t>(idx), "react_plus1");
           refresh_ui(hwnd);
         }
       } else if (id == kIdE2eeBtn) {
@@ -667,10 +1071,15 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DESTROY:
       (void)pchat_ios_save_session(session_vault_path().c_str(), kWinVaultKey);
+      if (g_tray_added) {
+        update_win32_tray_icon(hwnd, NIM_DELETE, L"");
+        g_tray_added = false;
+      }
       ::KillTimer(hwnd, kPollTimerId);
       if (g_bg_brush) ::DeleteObject(g_bg_brush);
       if (g_panel_brush) ::DeleteObject(g_panel_brush);
       if (g_ui_font) ::DeleteObject(g_ui_font);
+      if (g_bold_font) ::DeleteObject(g_bold_font);
       if (g_mono_font) ::DeleteObject(g_mono_font);
       ::PostQuitMessage(0);
       return 0;
@@ -825,6 +1234,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         ::MessageBoxW(hwnd, utf8_to_wide(body.c_str()).c_str(),
                       L"Thread Drawer & Spaces Hierarchy (Ctrl+J)", MB_OK);
         refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'O') {
+        show_login_dialog(hwnd);
         continue;
       }
     }

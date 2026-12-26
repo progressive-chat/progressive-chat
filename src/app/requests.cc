@@ -331,6 +331,7 @@ struct login_modal_action_req {
   std::string action;
   std::string arg;
 };
+struct toggle_space_hierarchy {};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -377,7 +378,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              agent_run_cancel_req, toggle_diff_split_mode,
                              toggle_room_settings, room_settings_action_req,
                              call_ratchet_sframe, sas_apply_recovery_key_req,
-                             toggle_login_modal, login_modal_action_req>;
+                             toggle_login_modal, login_modal_action_req,
+                             toggle_space_hierarchy>;
 
 class request_queue {
  public:

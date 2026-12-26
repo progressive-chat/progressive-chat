@@ -168,6 +168,7 @@ class program {
   wm::rich_canvas::room_settings_drawer_model room_settings_{};
   wm::rich_canvas::thread_drawer_model thread_drawer_{};
   wm::rich_canvas::matrix_login_modal_model login_modal_{};
+  bool space_hierarchy_open_ = false;
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -1850,6 +1851,7 @@ class program {
               [&](const login_modal_action_req &r) {
                 (void)login_modal_.apply_action(r.action, r.arg);
               },
+              [&](const toggle_space_hierarchy &) { space_hierarchy_open_ = !space_hierarchy_open_; },
               [&](const jump_to_event_req &r) {
                 if (store_.active_room) {
                   if (const auto *tl = store_.timeline_of(store_.active_room->value)) {
@@ -2134,6 +2136,11 @@ class program {
             } else {
               media_badges.insert_or_assign(mc->mxc_url, "Error: " + mc->error);
             }
+          } else if (const auto disk_blob = rt_.disk_media_cache.get_cached_blob(att.mxc_url);
+                     disk_blob && !disk_blob->empty()) {
+            media_badges.insert_or_assign(
+                att.mxc_url, "Disk LRU " + std::to_string((disk_blob->size() + 1023u) / 1024u) +
+                                 " KiB | E2EE OK");
           }
         }
       }
@@ -2359,11 +2366,42 @@ class program {
       }
     }
 
+    ui::matrix_login_view ml_view;
+    ml_view.visible = login_modal_.is_open();
+    if (ml_view.visible) {
+      ml_view.oidc_mode = (login_modal_.mode() == wm::rich_canvas::login_auth_mode::oidc_pkce);
+      ml_view.phase = std::string(wm::rich_canvas::login_phase_name(login_modal_.phase()));
+      ml_view.homeserver_url = login_modal_.homeserver_url();
+      ml_view.username = login_modal_.username();
+      ml_view.resolved_user_id = login_modal_.resolved_user_id();
+      ml_view.sync_driver_running = login_modal_.sync_driver_running();
+      ml_view.status_text = login_modal_.status_text();
+    }
+
+    ui::space_hierarchy_view sh_view;
+    sh_view.visible = space_hierarchy_open_;
+    if (sh_view.visible) {
+      for (const auto &[rid, nd] : rt_.space_hierarchy.nodes()) {
+        if (sh_view.rows.size() >= 5u)
+          break;
+        sh_view.rows.push_back({rid, nd.name, nd.is_space, nd.restricted, nd.unread_count});
+      }
+      if (sh_view.rows.empty()) {
+        for (const auto &rm : store_.rooms) {
+          if (sh_view.rows.size() >= 5u)
+            break;
+          sh_view.rows.push_back({rm.id.value, rm.name, rm.kind == core::room_kind::space, false,
+                                  rm.unread_count});
+        }
+      }
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
                        tview, dview, aview, sview, rdir, accts_view, sbox_view, cnv_view, qs_view,
                        ts_view, ep_view, mbr_view, lb_view, cw_view, media_badges,
                        decoded_media_images_, rt_.custom_emoji_shortcodes, agents_hint_text,
-                       rt_.i18n, drawer_open_, width_, height_, &requests_, rs_view, td_view);
+                       rt_.i18n, drawer_open_, width_, height_, &requests_, rs_view, td_view,
+                       ml_view, sh_view);
   }
 };
 
