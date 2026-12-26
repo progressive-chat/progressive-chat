@@ -208,6 +208,8 @@ struct ios_engine {
   wm::rich_canvas::sas_verification_modal_model sas_modal{};
   wm::rich_canvas::rtc_call_bar_model rtc_bar{};
   wm::rich_canvas::matrix_login_modal_model login_modal{};
+  wm::rich_canvas::drag_drop_staging_model drag_drop{};
+  wm::rich_canvas::native_notification_queue os_notifs{};
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
@@ -215,6 +217,11 @@ struct ios_engine {
   std::string rtc_bar_json_cache;
   std::string login_modal_json_cache;
   std::string timeline_grouped_json_cache;
+  std::string bubble_cell_json_cache;
+  std::string bubble_action_cache;
+  std::string dropped_files_json_cache;
+  std::string pending_notifs_json_cache;
+  std::string media_b64_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -3656,6 +3663,144 @@ const char *pchat_ios_timeline_grouped_json(void) {
                        : std::vector<wm::rich_canvas::grouped_timeline_row>{};
   e.timeline_grouped_json_cache = wm::rich_canvas::serialize_grouped_timeline_json(rows);
   return e.timeline_grouped_json_cache.c_str();
+}
+
+size_t pchat_ios_bubble_count(void) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  const auto *tl = e.store.timeline_of(rid);
+  return tl ? tl->size() : 0u;
+}
+
+const char *pchat_ios_bubble_json(size_t index) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  const auto *tl = e.store.timeline_of(rid);
+  if (!tl || index >= tl->size()) {
+    e.bubble_cell_json_cache = "{}";
+    return e.bubble_cell_json_cache.c_str();
+  }
+  std::set<std::string, std::less<>> verified{"@anton:progressive.chat"};
+  if (!e.rt.matrix.user.value.empty())
+    verified.insert(e.rt.matrix.user.value);
+  if (e.sas_modal.phase() == wm::rich_canvas::sas_modal_phase::verified)
+    verified.insert(e.sas_modal.peer_user());
+  std::set<std::string, std::less<>> mismatched;
+  if (e.sas_modal.phase() == wm::rich_canvas::sas_modal_phase::mismatched)
+    mismatched.insert(e.sas_modal.peer_user());
+  const auto cells = wm::rich_canvas::build_native_bubble_cells(*tl, verified, mismatched);
+  e.bubble_cell_json_cache =
+      index < cells.size() ? wm::rich_canvas::serialize_native_bubble_cell_json(cells[index])
+                           : std::string("{}");
+  return e.bubble_cell_json_cache.c_str();
+}
+
+const char *pchat_ios_bubble_action(size_t index, const char *action) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  const std::string_view act = action ? std::string_view(action) : std::string_view{};
+  auto it = e.store.timelines.find(rid);
+  if (it == e.store.timelines.end() || index >= it->second.size()) {
+    e.bubble_action_cache = "invalid_index";
+    return e.bubble_action_cache.c_str();
+  }
+  auto &ev = it->second[index];
+  if (act == "react_plus1") {
+    const std::string me = e.rt.matrix.connected ? e.rt.matrix.user.value
+                                                 : std::string("@anton:progressive.chat");
+    bool found = false;
+    for (auto &rx : ev.reactions) {
+      if (rx.key == "+1") {
+        rx.senders.push_back(core::user_id{me});
+        found = true;
+        break;
+      }
+    }
+    if (!found)
+      ev.reactions.push_back({"+1", {core::user_id{me}}, true});
+    e.bubble_action_cache = "reacted:+1";
+  } else if (act == "reply") {
+    e.composer_ctx.begin_reply(rid, ev.id.value, ev.sender_display_name, ev.body, false);
+    e.bubble_action_cache = "reply:" + ev.id.value;
+  } else if (act == "open_thread") {
+    e.thread_drawer.open_from_store(e.store, rid, ev.id.value);
+    e.bubble_action_cache = "thread:" + ev.id.value;
+  } else if (act == "pin") {
+    if (auto *rs = e.store.find_room(rid)) {
+      if (std::find(rs->pinned_events.begin(), rs->pinned_events.end(), ev.id) ==
+          rs->pinned_events.end()) {
+        rs->pinned_events.push_back(ev.id);
+      }
+    }
+    e.bubble_action_cache = "pinned:" + ev.id.value;
+  } else {
+    e.bubble_action_cache = "unknown_action";
+  }
+  return e.bubble_action_cache.c_str();
+}
+
+int pchat_ios_drop_file(const char *path_or_name, uint64_t size_bytes) {
+  auto &e = eng();
+  const bool ok = e.drag_drop.drop_file(path_or_name ? std::string_view(path_or_name)
+                                                     : std::string_view{},
+                                        size_bytes, true);
+  if (ok && !e.drag_drop.items().empty()) {
+    const auto &last = e.drag_drop.items().back();
+    (void)e.attach_tray.stage(last.filename, last.size_bytes, last.encrypted);
+  }
+  return ok ? 1 : 0;
+}
+
+const char *pchat_ios_dropped_files_json(void) {
+  auto &e = eng();
+  e.dropped_files_json_cache = e.drag_drop.serialize_json();
+  return e.dropped_files_json_cache.c_str();
+}
+
+void pchat_ios_clear_dropped_files(void) {
+  auto &e = eng();
+  e.drag_drop.clear();
+  e.attach_tray.clear();
+}
+
+const char *pchat_ios_pending_notifications_json(void) {
+  auto &e = eng();
+  for (const auto &rm : e.store.rooms) {
+    if (rm.unread_count > 0u) {
+      const std::string nid = "unread:" + rm.id.value;
+      (void)e.os_notifs.push({nid, rm.id.value, {}, rm.name,
+                              rm.last_preview.empty() ? std::string("New encrypted message")
+                                                      : rm.last_preview,
+                              rm.highlight_count > 0u, false});
+    }
+  }
+  e.pending_notifs_json_cache = e.os_notifs.serialize_json();
+  return e.pending_notifs_json_cache.c_str();
+}
+
+int pchat_ios_ack_notification(const char *notif_id) {
+  auto &e = eng();
+  return e.os_notifs.acknowledge(notif_id ? std::string_view(notif_id) : std::string_view{}) ? 1 : 0;
+}
+
+const char *pchat_ios_media_bytes_base64(const char *mxc_url) {
+  auto &e = eng();
+  e.media_b64_cache.clear();
+  if (!mxc_url || !*mxc_url)
+    return "";
+  if (const auto *mc = e.rt.media_cache.find(mxc_url); mc && !mc->bytes.empty()) {
+    e.media_b64_cache = crypto::base64_encode(mc->bytes, true);
+    return e.media_b64_cache.c_str();
+  }
+  if (const auto disk_blob = e.rt.disk_media_cache.get_cached_blob(mxc_url);
+      disk_blob && !disk_blob->empty()) {
+    e.media_b64_cache = crypto::base64_encode(*disk_blob, true);
+    return e.media_b64_cache.c_str();
+  }
+  return "";
 }
 
 }  // extern "C"

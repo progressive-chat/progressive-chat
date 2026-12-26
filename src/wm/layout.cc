@@ -4593,4 +4593,329 @@ struct grouped_timeline_row {
   return core::json::dump_canonical(core::json::value(std::move(root)));
 }
 
+// ============================================================================
+// M281: Native Message Bubble Cell Model (macOS NSTableView, iOS UITableView,
+//       Win32 Owner-Draw ListBox) with MXID Avatar Colors, Trust Shields & Media
+// ============================================================================
+
+[[nodiscard]] inline std::uint32_t voyage_mxid_argb(std::string_view mxid) noexcept {
+  static constexpr std::array<std::uint32_t, 8> kPalette = {
+      0xFF368BD6u, 0xFFAC3BA8u, 0xFF03B381u, 0xFFE64F7Au,
+      0xFFFF812Du, 0xFF2DC2C5u, 0xFF5C56F5u, 0xFF74D12Cu,
+  };
+  std::uint32_t h = 2166136261u;
+  for (const unsigned char ch : mxid) {
+    h ^= ch;
+    h *= 16777619u;
+  }
+  return kPalette[h % kPalette.size()];
+}
+
+[[nodiscard]] inline std::string make_avatar_initials(std::string_view display_name,
+                                                      std::string_view fallback_id) {
+  std::string_view src = display_name.empty() ? fallback_id : display_name;
+  while (!src.empty() && (src.front() == '@' || src.front() == ' ' || src.front() == '#'))
+    src.remove_prefix(1u);
+  if (src.empty())
+    return "?";
+  std::string out;
+  out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(src[0]))));
+  const std::size_t sp = src.find(' ');
+  if (sp != std::string_view::npos && sp + 1u < src.size()) {
+    const unsigned char c2 = static_cast<unsigned char>(src[sp + 1u]);
+    if (std::isalnum(c2) != 0)
+      out.push_back(static_cast<char>(std::toupper(c2)));
+  }
+  return out;
+}
+
+struct native_bubble_cell {
+  std::string event_id;
+  std::string sender;
+  std::string sender_display_name;
+  std::string avatar_initials;
+  std::uint32_t avatar_argb = 0xFF00BCD4u;
+  std::string body;
+  bool outgoing = false;
+  bool compact_continuation = false;
+  bool encrypted = false;
+  bool edited = false;
+  bool redacted = false;
+  std::uint8_t shield_level = 3u;  // 0=verified, 1=unverified, 2=mismatch, 3=unencrypted, 4=recovering
+  std::string shield_badge;
+  std::string delivery_badge;
+  std::vector<std::string> reaction_pills;
+  std::string media_mxc_url;
+  std::string media_filename;
+  std::string media_mimetype;
+  std::size_t thread_reply_count = 0u;
+};
+
+[[nodiscard]] inline std::vector<native_bubble_cell> build_native_bubble_cells(
+    const std::vector<core::timeline_event> &events,
+    const std::set<std::string, std::less<>> &verified_senders = {},
+    const std::set<std::string, std::less<>> &mismatched_senders = {},
+    core::moment cluster_window_ms = 300'000) {
+  std::map<std::string, std::size_t, std::less<>> thread_counts;
+  for (const auto &ev : events) {
+    if (ev.thread_root && !ev.thread_root->empty())
+      ++thread_counts[ev.thread_root->value];
+  }
+  const auto grouped =
+      build_grouped_timeline(events, verified_senders, mismatched_senders, cluster_window_ms);
+  std::vector<native_bubble_cell> cells;
+  cells.reserve(events.size());
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    const auto &ev = events[i];
+    const auto &g = grouped[i];
+    native_bubble_cell c;
+    c.event_id = ev.id.value;
+    c.sender = ev.sender.value;
+    c.sender_display_name =
+        ev.sender_display_name.empty() ? ev.sender.value : ev.sender_display_name;
+    c.avatar_initials = make_avatar_initials(c.sender_display_name, c.sender);
+    c.avatar_argb = voyage_mxid_argb(c.sender);
+    c.redacted = (ev.kind == core::message_kind::redacted);
+    c.body = c.redacted ? std::string("[Message redacted]") : ev.body;
+    c.outgoing = ev.outgoing;
+    c.compact_continuation = g.compact_continuation;
+    c.encrypted = ev.encrypted;
+    c.edited = g.edited;
+    c.shield_level = static_cast<std::uint8_t>(g.shield);
+    c.shield_badge = g.shield_badge;
+    c.delivery_badge = g.delivery_badge;
+    c.reaction_pills = g.reaction_pills;
+    if (ev.attachment) {
+      c.media_mxc_url = ev.attachment->mxc_url;
+      c.media_filename = ev.attachment->filename;
+      c.media_mimetype = ev.attachment->mimetype;
+    }
+    if (const auto it = thread_counts.find(ev.id.value); it != thread_counts.end())
+      c.thread_reply_count = it->second;
+    cells.push_back(std::move(c));
+  }
+  return cells;
+}
+
+[[nodiscard]] inline std::string serialize_native_bubble_cell_json(const native_bubble_cell &c) {
+  core::json::object o;
+  o.insert_or_assign("event_id", core::json::value(c.event_id));
+  o.insert_or_assign("sender", core::json::value(c.sender));
+  o.insert_or_assign("sender_display_name", core::json::value(c.sender_display_name));
+  o.insert_or_assign("avatar_initials", core::json::value(c.avatar_initials));
+  o.insert_or_assign("avatar_argb",
+                     core::json::value(static_cast<std::int64_t>(c.avatar_argb)));
+  o.insert_or_assign("body", core::json::value(c.body));
+  o.insert_or_assign("outgoing", core::json::value(c.outgoing));
+  o.insert_or_assign("compact", core::json::value(c.compact_continuation));
+  o.insert_or_assign("encrypted", core::json::value(c.encrypted));
+  o.insert_or_assign("edited", core::json::value(c.edited));
+  o.insert_or_assign("redacted", core::json::value(c.redacted));
+  o.insert_or_assign("shield_level",
+                     core::json::value(static_cast<std::int64_t>(c.shield_level)));
+  o.insert_or_assign("shield_badge", core::json::value(c.shield_badge));
+  o.insert_or_assign("delivery_badge", core::json::value(c.delivery_badge));
+  core::json::array pills;
+  for (const auto &p : c.reaction_pills)
+    pills.push_back(core::json::value(p));
+  o.insert_or_assign("reaction_pills", core::json::value(std::move(pills)));
+  o.insert_or_assign("media_mxc_url", core::json::value(c.media_mxc_url));
+  o.insert_or_assign("media_filename", core::json::value(c.media_filename));
+  o.insert_or_assign("media_mimetype", core::json::value(c.media_mimetype));
+  o.insert_or_assign("thread_reply_count",
+                     core::json::value(static_cast<std::int64_t>(c.thread_reply_count)));
+  return core::json::dump_canonical(core::json::value(std::move(o)));
+}
+
+// ============================================================================
+// M282: Native OS Drag-and-Drop File Staging & Safe Path/MIME Sanitizer
+// ============================================================================
+
+struct dropped_file_item {
+  std::string filename;
+  std::string clean_path;
+  std::string mimetype;
+  std::uint64_t size_bytes = 0;
+  bool encrypted = true;
+  bool is_image = false;
+};
+
+class drag_drop_staging_model {
+ public:
+  static constexpr std::uint64_t kMaxUploadBytes = 100u * 1024u * 1024u;
+
+  bool drop_file(std::string_view raw_path_or_name, std::uint64_t size_bytes,
+                 bool encrypt_e2ee = true) {
+    if (raw_path_or_name.empty() || size_bytes > kMaxUploadBytes)
+      return false;
+    std::string cleaned;
+    std::string_view sv = raw_path_or_name;
+    if (sv.starts_with("file://"))
+      sv.remove_prefix(7u);
+    for (const char ch : sv) {
+      if (static_cast<unsigned char>(ch) >= 0x20u && ch != 0x7Fu)
+        cleaned.push_back(ch);
+    }
+    if (cleaned.empty() || cleaned.find("..") != std::string::npos)
+      return false;
+    const std::size_t slash = cleaned.find_last_of("/\\");
+    std::string fname = (slash == std::string::npos) ? cleaned : cleaned.substr(slash + 1u);
+    if (fname.empty())
+      return false;
+
+    std::string lower_ext;
+    if (const std::size_t dot = fname.find_last_of('.'); dot != std::string::npos) {
+      for (std::size_t i = dot; i < fname.size(); ++i)
+        lower_ext.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(fname[i]))));
+    }
+    std::string mime = "application/octet-stream";
+    bool is_img = false;
+    if (lower_ext == ".png") {
+      mime = "image/png";
+      is_img = true;
+    } else if (lower_ext == ".jpg" || lower_ext == ".jpeg") {
+      mime = "image/jpeg";
+      is_img = true;
+    } else if (lower_ext == ".webp") {
+      mime = "image/webp";
+      is_img = true;
+    } else if (lower_ext == ".gif") {
+      mime = "image/gif";
+      is_img = true;
+    } else if (lower_ext == ".ogg" || lower_ext == ".opus") {
+      mime = "audio/ogg";
+    } else if (lower_ext == ".mp4" || lower_ext == ".webm") {
+      mime = "video/mp4";
+    } else if (lower_ext == ".pdf") {
+      mime = "application/pdf";
+    } else if (lower_ext == ".txt" || lower_ext == ".md" || lower_ext == ".cc") {
+      mime = "text/plain";
+    }
+    items_.push_back({std::move(fname), std::move(cleaned), std::move(mime), size_bytes,
+                      encrypt_e2ee, is_img});
+    return true;
+  }
+
+  void clear() { items_.clear(); }
+  [[nodiscard]] std::size_t count() const noexcept { return items_.size(); }
+  [[nodiscard]] const std::vector<dropped_file_item> &items() const noexcept { return items_; }
+
+  [[nodiscard]] std::string compact_summary() const {
+    if (items_.empty())
+      return {};
+    if (items_.size() == 1u) {
+      return "Staged: " + items_[0].filename + " (" + items_[0].mimetype +
+             (items_[0].encrypted ? ", E2EE)" : ")");
+    }
+    return "Staged: " + std::to_string(items_.size()) + " files (first: " + items_[0].filename +
+           ")";
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(items_.size())));
+    root.insert_or_assign("summary", core::json::value(compact_summary()));
+    core::json::array arr;
+    for (const auto &it : items_) {
+      core::json::object o;
+      o.insert_or_assign("filename", core::json::value(it.filename));
+      o.insert_or_assign("clean_path", core::json::value(it.clean_path));
+      o.insert_or_assign("mimetype", core::json::value(it.mimetype));
+      o.insert_or_assign("size_bytes", core::json::value(static_cast<std::int64_t>(it.size_bytes)));
+      o.insert_or_assign("encrypted", core::json::value(it.encrypted));
+      o.insert_or_assign("is_image", core::json::value(it.is_image));
+      arr.push_back(core::json::value(std::move(o)));
+    }
+    root.insert_or_assign("files", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::vector<dropped_file_item> items_;
+};
+
+// ============================================================================
+// M282: Native Cross-Platform OS Notification & Dock/Tray Badge Queue
+// ============================================================================
+
+struct native_os_notification {
+  std::string id;
+  std::string room_id;
+  std::string event_id;
+  std::string title;
+  std::string body;
+  bool mention = false;
+  bool acknowledged = false;
+};
+
+class native_notification_queue {
+ public:
+  void set_dnd(bool dnd) noexcept { dnd_ = dnd; }
+  [[nodiscard]] bool dnd() const noexcept { return dnd_; }
+
+  bool push(native_os_notification n) {
+    if (dnd_ || n.id.empty())
+      return false;
+    for (const auto &cur : items_) {
+      if (cur.id == n.id)
+        return false;
+    }
+    if (items_.size() >= 64u)
+      items_.erase(items_.begin());
+    items_.push_back(std::move(n));
+    return true;
+  }
+
+  bool acknowledge(std::string_view id) {
+    for (auto &n : items_) {
+      if (n.id == id && !n.acknowledged) {
+        n.acknowledged = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void acknowledge_room(std::string_view room_id) {
+    for (auto &n : items_) {
+      if (n.room_id == room_id)
+        n.acknowledged = true;
+    }
+  }
+
+  [[nodiscard]] std::size_t unread_count() const noexcept {
+    std::size_t cnt = 0;
+    for (const auto &n : items_)
+      if (!n.acknowledged)
+        ++cnt;
+    return cnt;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("dnd", core::json::value(dnd_));
+    root.insert_or_assign("unread_count",
+                          core::json::value(static_cast<std::int64_t>(unread_count())));
+    core::json::array arr;
+    for (const auto &n : items_) {
+      if (n.acknowledged)
+        continue;
+      core::json::object o;
+      o.insert_or_assign("id", core::json::value(n.id));
+      o.insert_or_assign("room_id", core::json::value(n.room_id));
+      o.insert_or_assign("event_id", core::json::value(n.event_id));
+      o.insert_or_assign("title", core::json::value(n.title));
+      o.insert_or_assign("body", core::json::value(n.body));
+      o.insert_or_assign("mention", core::json::value(n.mention));
+      arr.push_back(core::json::value(std::move(o)));
+    }
+    root.insert_or_assign("pending", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  bool dnd_ = false;
+  std::vector<native_os_notification> items_;
+};
+
 }  // namespace pchat::wm::rich_canvas

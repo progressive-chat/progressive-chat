@@ -257,6 +257,15 @@ const char *pchat_ios_rtc_bar_action(const char *action, const char *arg);
 const char *pchat_ios_login_modal_json(void);
 const char *pchat_ios_login_modal_action(const char *action, const char *arg);
 const char *pchat_ios_timeline_grouped_json(void);
+size_t pchat_ios_bubble_count(void);
+const char *pchat_ios_bubble_json(size_t index);
+const char *pchat_ios_bubble_action(size_t index, const char *action);
+int pchat_ios_drop_file(const char *path_or_name, uint64_t size_bytes);
+const char *pchat_ios_dropped_files_json(void);
+void pchat_ios_clear_dropped_files(void);
+const char *pchat_ios_pending_notifications_json(void);
+int pchat_ios_ack_notification(const char *notif_id);
+const char *pchat_ios_media_bytes_base64(const char *mxc_url);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
