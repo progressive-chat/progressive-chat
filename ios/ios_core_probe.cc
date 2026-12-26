@@ -138,6 +138,7 @@ struct ios_engine {
   std::string inspector_tab_cache;
   std::string call_signaling_json_cache;
   std::string term_mux_json_cache;
+  std::string release_gate_json_cache;
 
   void init() {
     if (initialized)
@@ -2082,6 +2083,7 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Bridge Health: ") + pchat_ios_bridge_health_json() + "\n";
       out += std::string("Relays: ") + pchat_ios_relays_json() + "\n";
       out += std::string("Binary WAL (PWF1): ") + pchat_ios_wal_status_json() + "\n";
+      out += std::string("Release Gate (M120): ") + pchat_ios_release_gate_json() + "\n";
       out += std::string("Verify-All: ") + pchat_ios_verify_all_json() + "\n";
       out += std::string("Provider Health: ") + pchat_ios_provider_health_json() + "\n";
       out += std::string("Doctor: ") + pchat_ios_doctor_json() + "\n";
@@ -2112,6 +2114,12 @@ const char *pchat_ios_term_mux_json(void) {
   auto &e = eng();
   e.term_mux_json_cache = e.rt.term_mux.serialize_json();
   return e.term_mux_json_cache.c_str();
+}
+
+const char *pchat_ios_release_gate_json(void) {
+  auto &e = eng();
+  e.release_gate_json_cache = e.rt.serialize_release_gate_json(e.store);
+  return e.release_gate_json_cache.c_str();
 }
 
 }  // extern "C"
