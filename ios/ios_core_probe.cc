@@ -188,6 +188,10 @@ struct ios_engine {
   std::string keymap_label_cache;
   std::string pq_selftest_cache;
   std::string spectrum_json_cache;
+  std::string composer_ctx_json_cache;
+  std::string timeline_scroll_json_cache;
+  wm::rich_canvas::composer_context_state composer_ctx{};
+  wm::rich_canvas::timeline_viewport_state timeline_vp{};
   bool adblock_enabled = true;
   bool voice_recording = false;
   std::uint64_t spectrum_tick = 0;
@@ -777,6 +781,11 @@ void pchat_ios_submit_input(const char *text) {
   ev.sender_display_name = "You";
   ev.body = input;
   ev.outgoing = true;
+  if (e.composer_ctx.active() && e.composer_ctx.room_id == room.value &&
+      !e.composer_ctx.target_event_id.empty()) {
+    ev.reply_to = core::event_id{e.composer_ctx.target_event_id};
+    e.composer_ctx.clear();
+  }
   e.store.append_event(std::move(ev));
 
   const auto *rs = e.store.find_room(room.value);
@@ -2977,6 +2986,36 @@ const char *pchat_ios_spectrum_16_json(void) {
   root.insert_or_assign("bars", core::json::value(std::move(arr)));
   e.spectrum_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.spectrum_json_cache.c_str();
+}
+
+void pchat_ios_begin_reply(const char *event_id, const char *sender, const char *preview) {
+  auto &e = eng();
+  const std::string rid = e.store.active_room ? e.store.active_room->value : "!prog:matrix";
+  e.composer_ctx.begin_reply(rid, event_id ? event_id : "", sender ? sender : "Peer",
+                             preview ? preview : "", false);
+}
+
+void pchat_ios_cancel_composer_context(void) { eng().composer_ctx.clear(); }
+
+const char *pchat_ios_composer_context_json(void) {
+  auto &e = eng();
+  e.composer_ctx_json_cache = e.composer_ctx.serialize_json();
+  return e.composer_ctx_json_cache.c_str();
+}
+
+const char *pchat_ios_timeline_scroll(int delta_up) {
+  auto &e = eng();
+  std::size_t total = 0;
+  if (e.store.active_room) {
+    if (const auto *tl = e.store.timeline_of(e.store.active_room->value))
+      total = tl->size();
+  }
+  if (delta_up == 0)
+    e.timeline_vp.jump_to_latest();
+  else
+    e.timeline_vp.scroll_by(delta_up, total);
+  e.timeline_scroll_json_cache = e.timeline_vp.serialize_json(total);
+  return e.timeline_scroll_json_cache.c_str();
 }
 
 }  // extern "C"

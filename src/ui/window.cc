@@ -247,6 +247,11 @@ struct canvas_overlay_view {
   std::string pending_risk;
   std::string keymap_label = "DEFAULT";
   bool voice_recording = false;
+  std::string composer_ctx_banner;
+  bool composer_ctx_is_edit = false;
+  std::size_t timeline_scroll_offset = 0;
+  std::size_t timeline_unread_below = 0;
+  bool timeline_scrolled_up = false;
 };
 
 struct quick_switcher_hit_view {
@@ -286,6 +291,10 @@ struct message_row_node : scene::Node {
   label_button code_pal_btn{};
   label_button media_btn{};
   label_button react_btn{};
+  label_button reply_btn{};
+  label_button edit_btn{};
+  label_button thread_btn{};
+  label_button pin_btn{};
   label_button spoiler_btn{};
 
   message_row_node() {
@@ -363,11 +372,60 @@ struct message_row_node : scene::Node {
                       .width = 30.0f,
                       .height = 18.0f},
                      "+1", pal.surface_raised, pal.text_tertiary, 4.0f);
+      if (box_w >= 290.0f && ev.kind != core::message_kind::redacted) {
+        reply_btn.sync(q,
+                       app::begin_reply_req{ev.room, ev.id, ev.sender_display_name, ev.body},
+                       {.anchor = scene::anchor::kTopRight,
+                        .origin = scene::anchor::kTopRight,
+                        .x = -42.0f,
+                        .y = 4.0f,
+                        .width = 40.0f,
+                        .height = 18.0f},
+                       "Reply", pal.surface_raised, pal.accent, 4.0f);
+      } else {
+        reply_btn.setVisible(false);
+      }
+      if (box_w >= 340.0f && ev.kind != core::message_kind::redacted) {
+        thread_btn.sync(q, app::open_thread_req{ev.room, ev.id},
+                        {.anchor = scene::anchor::kTopRight,
+                         .origin = scene::anchor::kTopRight,
+                         .x = -86.0f,
+                         .y = 4.0f,
+                         .width = 34.0f,
+                         .height = 18.0f},
+                        "Thr", pal.surface_raised, pal.text_secondary, 4.0f);
+      } else {
+        thread_btn.setVisible(false);
+      }
+      if (box_w >= 390.0f && ev.kind != core::message_kind::redacted) {
+        pin_btn.sync(q, app::toggle_pin_event_req{ev.room, ev.id},
+                     {.anchor = scene::anchor::kTopRight,
+                      .origin = scene::anchor::kTopRight,
+                      .x = -124.0f,
+                      .y = 4.0f,
+                      .width = 30.0f,
+                      .height = 18.0f},
+                     "Pin", pal.surface_raised, pal.text_tertiary, 4.0f);
+      } else {
+        pin_btn.setVisible(false);
+      }
+      if (box_w >= 435.0f && ev.outgoing && ev.kind != core::message_kind::redacted) {
+        edit_btn.sync(q, app::begin_edit_req{ev.room, ev.id, ev.body},
+                      {.anchor = scene::anchor::kTopRight,
+                       .origin = scene::anchor::kTopRight,
+                       .x = -158.0f,
+                       .y = 4.0f,
+                       .width = 34.0f,
+                       .height = 18.0f},
+                      "Edit", pal.surface_raised, pal.thought_green, 4.0f);
+      } else {
+        edit_btn.setVisible(false);
+      }
       if (ev.spoiler) {
         spoiler_btn.sync(q, app::toggle_spoiler_reveal{ev.room, ev.id},
                          {.anchor = scene::anchor::kTopRight,
                           .origin = scene::anchor::kTopRight,
-                          .x = -42.0f,
+                          .x = -196.0f,
                           .y = 4.0f,
                           .width = 52.0f,
                           .height = 18.0f},
@@ -378,6 +436,10 @@ struct message_row_node : scene::Node {
       }
     } else {
       react_btn.setVisible(false);
+      reply_btn.setVisible(false);
+      edit_btn.setVisible(false);
+      thread_btn.setVisible(false);
+      pin_btn.setVisible(false);
       spoiler_btn.setVisible(false);
     }
 
@@ -677,6 +739,10 @@ struct message_row_node : scene::Node {
     f(code_pal_btn);
     f(media_btn);
     f(react_btn);
+    f(reply_btn);
+    f(edit_btn);
+    f(thread_btn);
+    f(pin_btn);
     f(spoiler_btn);
   }
 };
@@ -787,6 +853,11 @@ struct classic_composer : scene::Node {
   nodes::Text context_strip{"", 10.5f, 0u, false};
   composer_send_button send_btn{};
   std::array<autocomplete_pill, 4> ac_pills{};
+  // M198: Voyage Compact Reply / Edit Context Strip above composer.
+  nodes::Box<> ctx_bg{0u};
+  nodes::Box<> ctx_bar{0u};
+  nodes::Text ctx_label{"", 11.5f, 0u, false};
+  label_button ctx_cancel_btn{};
 
   classic_composer() {
     bg.apply({.fill = true});
@@ -876,6 +947,43 @@ struct classic_composer : scene::Node {
     const core::room_id *active_rid = room ? &room->id : nullptr;
     const auto ac =
         core::autocomplete::complete_composer_input(cur_txt, store, active_rid, custom_emoji, 4);
+    const bool has_ctx = !canvas.composer_ctx_banner.empty();
+    if (has_ctx) {
+      ctx_bg.apply({.anchor = scene::anchor::kTopLeft,
+                    .x = 0.0f,
+                    .y = -28.0f,
+                    .width = w,
+                    .height = 28.0f,
+                    .relativeSize = scene::axes::kNone,
+                    .background = pal.surface_raised,
+                    .visible = true});
+      ctx_bar.apply({.anchor = scene::anchor::kTopLeft,
+                     .x = 8.0f,
+                     .y = -24.0f,
+                     .width = 3.0f,
+                     .height = 20.0f,
+                     .relativeSize = scene::axes::kNone,
+                     .cornerRadius = 1.5f,
+                     .background = canvas.composer_ctx_is_edit ? pal.thought_green : pal.accent,
+                     .visible = true});
+      ctx_label.apply({.anchor = scene::anchor::kTopLeft, .x = 18.0f, .y = -21.0f, .visible = true});
+      ctx_label.setText(canvas.composer_ctx_banner);
+      ctx_label.setColour(canvas.composer_ctx_is_edit ? pal.thought_green : pal.accent);
+      ctx_cancel_btn.sync(q, app::cancel_composer_context{},
+                          {.anchor = scene::anchor::kTopRight,
+                           .origin = scene::anchor::kTopRight,
+                           .x = -8.0f,
+                           .y = -25.0f,
+                           .width = 56.0f,
+                           .height = 22.0f},
+                          "Cancel", pal.toolbar, pal.text_secondary, 4.0f);
+    } else {
+      ctx_bg.setVisible(false);
+      ctx_bar.setVisible(false);
+      ctx_label.setVisible(false);
+      ctx_cancel_btn.setVisible(false);
+    }
+    const float ac_y = has_ctx ? -58.0f : -30.0f;
     float px = 46.0f;
     for (std::size_t i = 0; i < ac_pills.size(); ++i) {
       if (i < ac.items.size() && px + 110.0f < w) {
@@ -887,7 +995,7 @@ struct classic_composer : scene::Node {
                          core::autocomplete::apply_completion(cur_txt, ac, i),
                          {.anchor = scene::anchor::kTopLeft,
                           .x = px,
-                          .y = -30.0f,
+                          .y = ac_y,
                           .width = pw,
                           .height = 24.0f},
                          pal.surface_raised, pal.accent);
@@ -908,6 +1016,10 @@ struct classic_composer : scene::Node {
     f(send_btn);
     for (auto &p : ac_pills)
       f(p);
+    f(ctx_bg);
+    f(ctx_bar);
+    f(ctx_label);
+    f(ctx_cancel_btn);
   }
 };
 
@@ -1074,6 +1186,9 @@ struct wm_pane_node : scene::Node {
   label_button browser_home_btn{};
   label_button browser_shield_btn{};
   label_button browser_reader_btn{};
+  label_button tl_up_btn{};
+  label_button tl_down_btn{};
+  label_button tl_latest_btn{};
   std::array<message_row_node, kMaxMessages> messages{};
 
   wm_pane_node() {
@@ -1130,6 +1245,9 @@ struct wm_pane_node : scene::Node {
     browser_home_btn.setVisible(false);
     browser_shield_btn.setVisible(false);
     browser_reader_btn.setVisible(false);
+    tl_up_btn.setVisible(false);
+    tl_down_btn.setVisible(false);
+    tl_latest_btn.setVisible(false);
   }
 
   void sync(const theme::palette &pal, const wm::computed_pane_rect &pane,
@@ -1356,10 +1474,13 @@ struct wm_pane_node : scene::Node {
           const float usable_h =
               pane.bounds.h - top_y - (show_composer_reserve ? 54.0f : 0.0f) - typing_reserve;
           float y = top_y;
-          const std::size_t start =
-              visible_evs.size() > kMaxMessages ? visible_evs.size() - kMaxMessages : 0;
+          const std::size_t total_n = visible_evs.size();
+          const std::size_t eff_off =
+              std::min(canvas.timeline_scroll_offset, total_n > 1u ? total_n - 1u : 0u);
+          const std::size_t end_idx = total_n - eff_off;
+          const std::size_t start = (end_idx > kMaxMessages) ? (end_idx - kMaxMessages) : 0u;
           std::size_t slot = 0;
-          for (std::size_t i = start; i < visible_evs.size() && slot < kMaxMessages; ++i, ++slot) {
+          for (std::size_t i = start; i < end_idx && slot < kMaxMessages; ++i, ++slot) {
             const auto &ev = *visible_evs[i];
             const bool is_last_ev = (i + 1u == visible_evs.size());
             const bool trace_exp = ev.agent_meta && ev.agent_meta->thinking_expanded;
@@ -1375,6 +1496,40 @@ struct wm_pane_node : scene::Node {
             messages[slot].sync(pal, ev, canvas, is_last_ev, media_badges, decoded_images, y,
                                 pane.bounds.w, q);
             y += step;
+          }
+          // M197: Floating Timeline Scroll & Jump-to-Latest controls.
+          const float scroll_y = show_composer_reserve ? -58.0f : -10.0f;
+          if (total_n > 4u && pane.bounds.w >= 260.0f) {
+            tl_up_btn.sync(q, app::timeline_scroll_req{3},
+                           {.anchor = scene::anchor::kBottomRight,
+                            .origin = scene::anchor::kBottomRight,
+                            .x = -12.0f,
+                            .y = scroll_y - 28.0f,
+                            .width = 34.0f,
+                            .height = 22.0f},
+                           "Up", pal.surface_raised, pal.text_secondary, 4.0f);
+            if (canvas.timeline_scrolled_up) {
+              tl_down_btn.sync(q, app::timeline_scroll_req{-3},
+                               {.anchor = scene::anchor::kBottomRight,
+                                .origin = scene::anchor::kBottomRight,
+                                .x = -12.0f,
+                                .y = scroll_y,
+                                .width = 34.0f,
+                                .height = 22.0f},
+                               "Dn", pal.surface_raised, pal.text_secondary, 4.0f);
+              const std::string jlbl =
+                  canvas.timeline_unread_below > 0u
+                      ? ("Latest (" + std::to_string(canvas.timeline_unread_below) + ")")
+                      : "Latest";
+              tl_latest_btn.sync(q, app::timeline_jump_latest{},
+                                 {.anchor = scene::anchor::kBottomRight,
+                                  .origin = scene::anchor::kBottomRight,
+                                  .x = -52.0f,
+                                  .y = scroll_y,
+                                  .width = 78.0f,
+                                  .height = 22.0f},
+                                 jlbl, pal.accent_fill, pal.on_accent, 11.0f);
+            }
           }
         }
         if (!shown_room->typing_users.empty()) {
@@ -1682,6 +1837,9 @@ struct wm_pane_node : scene::Node {
     f(browser_home_btn);
     f(browser_shield_btn);
     f(browser_reader_btn);
+    f(tl_up_btn);
+    f(tl_down_btn);
+    f(tl_latest_btn);
     for (auto &m : messages)
       f(m);
   }

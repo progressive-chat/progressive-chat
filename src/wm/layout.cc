@@ -1928,4 +1928,144 @@ class keymap_engine {
   std::vector<key_binding> bindings_;
 };
 
+// ============================================================================
+// M197-M198: Live Timeline Scroll Viewport & Voyage Compact Reply/Edit Context
+// ============================================================================
+
+struct timeline_viewport_state {
+  std::size_t scroll_offset_from_bottom = 0;
+  std::size_t page_size = 12;
+  std::size_t unread_below = 0;
+
+  void scroll_by(int delta_up, std::size_t total_events) noexcept {
+    const std::size_t max_off = (total_events > page_size) ? (total_events - page_size) : 0u;
+    if (delta_up > 0) {
+      const std::size_t add = static_cast<std::size_t>(delta_up);
+      scroll_offset_from_bottom =
+          (scroll_offset_from_bottom + add > max_off) ? max_off : (scroll_offset_from_bottom + add);
+    } else if (delta_up < 0) {
+      const std::size_t sub = static_cast<std::size_t>(-delta_up);
+      scroll_offset_from_bottom =
+          (sub >= scroll_offset_from_bottom) ? 0u : (scroll_offset_from_bottom - sub);
+    }
+    if (scroll_offset_from_bottom == 0u)
+      unread_below = 0u;
+  }
+
+  void on_new_events(std::size_t count) noexcept {
+    if (count == 0u)
+      return;
+    if (scroll_offset_from_bottom > 0u) {
+      scroll_offset_from_bottom += count;
+      unread_below += count;
+    }
+  }
+
+  void jump_to_latest() noexcept {
+    scroll_offset_from_bottom = 0u;
+    unread_below = 0u;
+  }
+
+  [[nodiscard]] bool is_scrolled_up() const noexcept { return scroll_offset_from_bottom > 0u; }
+
+  [[nodiscard]] std::pair<std::size_t, std::size_t> visible_range(
+      std::size_t total_events, std::size_t window_cap) const noexcept {
+    if (total_events == 0u || window_cap == 0u)
+      return {0u, 0u};
+    const std::size_t eff_off =
+        std::min(scroll_offset_from_bottom, total_events > 1u ? total_events - 1u : 0u);
+    const std::size_t end = total_events - eff_off;
+    const std::size_t start = (end > window_cap) ? (end - window_cap) : 0u;
+    return {start, end};
+  }
+
+  [[nodiscard]] std::string serialize_json(std::size_t total_events) const {
+    const auto [start, end] = visible_range(total_events, page_size);
+    core::json::object root;
+    root.insert_or_assign("total_events",
+                          core::json::value(static_cast<std::int64_t>(total_events)));
+    root.insert_or_assign(
+        "scroll_offset", core::json::value(static_cast<std::int64_t>(scroll_offset_from_bottom)));
+    root.insert_or_assign("unread_below",
+                          core::json::value(static_cast<std::int64_t>(unread_below)));
+    root.insert_or_assign("scrolled_up", core::json::value(is_scrolled_up()));
+    root.insert_or_assign("visible_start", core::json::value(static_cast<std::int64_t>(start)));
+    root.insert_or_assign("visible_end", core::json::value(static_cast<std::int64_t>(end)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+};
+
+enum class composer_context_mode : std::uint8_t {
+  none = 0,
+  reply = 1,
+  edit = 2,
+  thread_reply = 3,
+};
+
+struct composer_context_state {
+  composer_context_mode mode = composer_context_mode::none;
+  std::string room_id;
+  std::string target_event_id;
+  std::string sender_preview;
+  std::string body_preview;
+
+  void begin_reply(std::string rid, std::string eid, std::string sender, std::string preview,
+                   bool as_thread = false) {
+    mode = as_thread ? composer_context_mode::thread_reply : composer_context_mode::reply;
+    room_id = std::move(rid);
+    target_event_id = std::move(eid);
+    sender_preview = std::move(sender);
+    body_preview = std::move(preview);
+  }
+
+  void begin_edit(std::string rid, std::string eid, std::string original_body) {
+    mode = composer_context_mode::edit;
+    room_id = std::move(rid);
+    target_event_id = std::move(eid);
+    sender_preview = "You";
+    body_preview = std::move(original_body);
+  }
+
+  void clear() {
+    mode = composer_context_mode::none;
+    room_id.clear();
+    target_event_id.clear();
+    sender_preview.clear();
+    body_preview.clear();
+  }
+
+  [[nodiscard]] bool active() const noexcept { return mode != composer_context_mode::none; }
+
+  [[nodiscard]] std::string summary_banner() const {
+    if (!active())
+      return {};
+    std::string snippet = body_preview;
+    for (char &c : snippet)
+      if (c == '\n' || c == '\r')
+        c = ' ';
+    if (snippet.size() > 64u)
+      snippet = snippet.substr(0, 61u) + "...";
+    if (mode == composer_context_mode::edit)
+      return "Editing " + target_event_id + ": " + snippet;
+    if (mode == composer_context_mode::thread_reply)
+      return "Thread reply to " + sender_preview + ": " + snippet;
+    return "Replying to " + sender_preview + ": " + snippet;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    const char *mname = (mode == composer_context_mode::reply)          ? "reply"
+                        : (mode == composer_context_mode::edit)         ? "edit"
+                        : (mode == composer_context_mode::thread_reply) ? "thread_reply"
+                                                                        : "none";
+    core::json::object root;
+    root.insert_or_assign("active", core::json::value(active()));
+    root.insert_or_assign("mode", core::json::value(std::string(mname)));
+    root.insert_or_assign("room_id", core::json::value(room_id));
+    root.insert_or_assign("target_event_id", core::json::value(target_event_id));
+    root.insert_or_assign("sender", core::json::value(sender_preview));
+    root.insert_or_assign("banner", core::json::value(summary_banner()));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+};
+
 }  // namespace pchat::wm::rich_canvas

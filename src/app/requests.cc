@@ -230,6 +230,30 @@ struct set_surface_mode_req {
 struct set_accent_preset_req {
   std::uint8_t preset = 0;
 };
+struct begin_reply_req {
+  core::room_id room;
+  core::event_id target_event;
+  std::string sender_preview;
+  std::string body_preview;
+};
+struct begin_edit_req {
+  core::room_id room;
+  core::event_id target_event;
+  std::string original_body;
+};
+struct cancel_composer_context {};
+struct open_thread_req {
+  core::room_id room;
+  core::event_id root_event;
+};
+struct toggle_pin_event_req {
+  core::room_id room;
+  core::event_id event;
+};
+struct timeline_scroll_req {
+  int delta_rows = 0;
+};
+struct timeline_jump_latest {};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -261,7 +285,9 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              browser_toggle_reader, e2ee_run_pq_test, e2ee_pq_ratchet_rekey,
                              cycle_keymap_profile, shadow_hunk_decision, shadow_hunk_commit,
                              voice_toggle_record, toggle_theme_studio, set_surface_mode_req,
-                             set_accent_preset_req>;
+                             set_accent_preset_req, begin_reply_req, begin_edit_req,
+                             cancel_composer_context, open_thread_req, toggle_pin_event_req,
+                             timeline_scroll_req, timeline_jump_latest>;
 
 class request_queue {
  public:

@@ -158,6 +158,9 @@ class program {
   bool browser_reader_mode_ = false;
   bool voice_recording_ = false;
   std::uint64_t ui_frame_tick_ = 0;
+  wm::rich_canvas::timeline_viewport_state timeline_vp_{};
+  wm::rich_canvas::composer_context_state composer_ctx_{};
+  std::string last_vp_room_id_{};
   std::string quick_switch_query_{};
   std::string search_query_{};
   std::string last_export_status_{};
@@ -716,6 +719,23 @@ class program {
     }
 
     const core::moment ts = now_ms();
+    // M198: Apply active Edit context in-place with edit_revision audit history!
+    if (composer_ctx_.mode == wm::rich_canvas::composer_context_mode::edit &&
+        composer_ctx_.room_id == msg.room.value && !composer_ctx_.target_event_id.empty()) {
+      if (auto it = store_.timelines.find(msg.room.value); it != store_.timelines.end()) {
+        for (auto &orig : it->second) {
+          if (orig.id.value == composer_ctx_.target_event_id) {
+            orig.edit_history.push_back(
+                {core::event_id{"$edit-" + std::to_string(next_event_seq_++)}, orig.body, ts});
+            orig.body = msg.text;
+            composer_ctx_.clear();
+            return;
+          }
+        }
+      }
+      composer_ctx_.clear();
+    }
+
     const std::string local_id = "$local-" + std::to_string(next_event_seq_++);
     const std::string txn_id = "pchat-" + std::to_string(next_event_seq_++);
 
@@ -729,6 +749,16 @@ class program {
     ev.origin_server_ts = ts;
     ev.outgoing = true;
     ev.delivery = core::delivery_state::local_echo;
+    if (composer_ctx_.active() && composer_ctx_.room_id == msg.room.value &&
+        !composer_ctx_.target_event_id.empty()) {
+      ev.reply_to = core::event_id{composer_ctx_.target_event_id};
+      if (composer_ctx_.mode == wm::rich_canvas::composer_context_mode::thread_reply)
+        ev.thread_root = core::thread_id{composer_ctx_.target_event_id};
+      composer_ctx_.clear();
+    } else if (store_.active_thread) {
+      ev.thread_root = *store_.active_thread;
+    }
+    timeline_vp_.jump_to_latest();
     const auto mentions = core::markdown::extract_mentions(msg.text);
     ev.mentions_room = mentions.room_mention;
     for (const auto &uid : mentions.user_ids)
@@ -1510,6 +1540,38 @@ class program {
                 palette_ = theme::build_palette(surface_mode_, accent_preset_);
                 broadcast_ecosystem_theme();
               },
+              [&](const begin_reply_req &r) {
+                composer_ctx_.begin_reply(r.room.value, r.target_event.value, r.sender_preview,
+                                          r.body_preview, store_.active_thread.has_value());
+              },
+              [&](const begin_edit_req &r) {
+                composer_ctx_.begin_edit(r.room.value, r.target_event.value, r.original_body);
+              },
+              [&](const cancel_composer_context &) { composer_ctx_.clear(); },
+              [&](const open_thread_req &r) {
+                store_.active_thread = core::thread_id{r.root_event.value};
+                composer_ctx_.begin_reply(r.room.value, r.root_event.value, "Thread",
+                                          r.root_event.value, true);
+              },
+              [&](const toggle_pin_event_req &r) {
+                if (auto *rs = store_.find_room(r.room.value)) {
+                  const auto it =
+                      std::find(rs->pinned_events.begin(), rs->pinned_events.end(), r.event);
+                  if (it != rs->pinned_events.end())
+                    rs->pinned_events.erase(it);
+                  else
+                    rs->pinned_events.push_back(r.event);
+                }
+              },
+              [&](const timeline_scroll_req &r) {
+                std::size_t total = 0;
+                if (store_.active_room) {
+                  if (const auto *tl = store_.timeline_of(store_.active_room->value))
+                    total = tl->size();
+                }
+                timeline_vp_.scroll_by(r.delta_rows, total);
+              },
+              [&](const timeline_jump_latest &) { timeline_vp_.jump_to_latest(); },
           },
           req);
     }
@@ -1812,6 +1874,19 @@ class program {
                               : (rt_.keymap.profile() == kp::emacs_chords) ? "EMACS"
                                                                            : "KEYS";
       cnv_view.voice_recording = voice_recording_;
+      const std::string cur_rid = store_.active_room ? store_.active_room->value : std::string{};
+      if (cur_rid != last_vp_room_id_) {
+        last_vp_room_id_ = cur_rid;
+        timeline_vp_.jump_to_latest();
+      }
+      if (composer_ctx_.active() && composer_ctx_.room_id == cur_rid) {
+        cnv_view.composer_ctx_banner = composer_ctx_.summary_banner();
+        cnv_view.composer_ctx_is_edit =
+            (composer_ctx_.mode == wm::rich_canvas::composer_context_mode::edit);
+      }
+      cnv_view.timeline_scroll_offset = timeline_vp_.scroll_offset_from_bottom;
+      cnv_view.timeline_unread_below = timeline_vp_.unread_below;
+      cnv_view.timeline_scrolled_up = timeline_vp_.is_scrolled_up();
     }
 
     ui::quick_switcher_view qs_view;

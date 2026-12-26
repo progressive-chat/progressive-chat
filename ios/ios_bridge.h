@@ -199,6 +199,10 @@ int pchat_ios_voice_record_toggle(void);
 const char *pchat_ios_pq_run_self_test(void);
 const char *pchat_ios_autocomplete_candidates_json(const char *prefix);
 const char *pchat_ios_spectrum_16_json(void);
+void pchat_ios_begin_reply(const char *event_id, const char *sender, const char *preview);
+void pchat_ios_cancel_composer_context(void);
+const char *pchat_ios_composer_context_json(void);
+const char *pchat_ios_timeline_scroll(int delta_up);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
