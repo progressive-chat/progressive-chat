@@ -154,6 +154,7 @@ struct ios_engine {
   std::string hydra_profiles_json_cache;
   std::string matrix_e2ee_v2_json_cache;
   std::string sticky_threads_json_cache;
+  std::string safety_beacons_json_cache;
 
   void init() {
     if (initialized)
@@ -2064,6 +2065,7 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Outbox: ") + pchat_ios_outbox_summary() + "\n";
       out += std::string("Push/Quiet-Hours & WAL Outbox (M130): ") + pchat_ios_push_outbox_json() + "\n";
       out += std::string("Sticky & Thread Subs (M137-M138): ") + pchat_ios_sticky_threads_json() + "\n";
+      out += std::string("Safety & Beacons (M139-M140): ") + pchat_ios_safety_beacons_json() + "\n";
       out += std::string("Invites: ") + pchat_ios_invites_json() + "\n";
       out += std::string("Direct Chats: ") + pchat_ios_dms_json() + "\n";
       out += std::string("Folders: ") + pchat_ios_folders_json() + "\n";
@@ -2414,6 +2416,34 @@ const char *pchat_ios_sticky_threads_json(void) {
       core::json::value(static_cast<std::int64_t>(e.rt.rtc_notifications_sent)));
   e.sticky_threads_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.sticky_threads_json_cache.c_str();
+}
+
+const char *pchat_ios_safety_beacons_json(void) {
+  auto &e = eng();
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  std::size_t unread_n = 0;
+  for (const auto &r : e.store.rooms)
+    if (r.marked_unread)
+      ++unread_n;
+  core::json::object root;
+  root.insert_or_assign("marked_unread_rooms", core::json::value(static_cast<std::int64_t>(unread_n)));
+  root.insert_or_assign(
+      "active_beacons",
+      core::json::value(static_cast<std::int64_t>(e.rt.beacons.active_count(now_ms))));
+  root.insert_or_assign(
+      "invite_policy_mode",
+      core::json::value(
+          std::string(proto::matrix::invite_permission_name(e.rt.invite_policy.default_action))));
+  root.insert_or_assign(
+      "safety_reports_filed",
+      core::json::value(static_cast<std::int64_t>(e.rt.safety_reports_filed)));
+  root.insert_or_assign(
+      "account_mod_state",
+      core::json::value(std::string(proto::matrix::account_moderation_name(e.rt.account_mod_state))));
+  e.safety_beacons_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.safety_beacons_json_cache.c_str();
 }
 
 }  // extern "C"

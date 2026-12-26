@@ -218,6 +218,7 @@ struct room_summary {
   bool pinned = false;
   bool favourite = false;
   bool low_priority = false;
+  bool marked_unread = false;       // MSC2867 m.marked_unread room account data
   bool has_draft = false;
   bool watching_read_only = false;  // Voyage /watch peeked room without joining
   bool historical = false;          // Retained read-only room after kick/ban/leave/tombstone
