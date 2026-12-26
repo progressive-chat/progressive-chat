@@ -149,6 +149,8 @@ struct ios_engine {
   std::string rich_timeline_cache;
   std::string vt100_screen_cache;
   std::string push_outbox_json_cache;
+  std::string chaos_report_json_cache;
+  std::string release_gate_v2_json_cache;
 
   void init() {
     if (initialized)
@@ -2099,6 +2101,9 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Binary WAL (PWF1): ") + pchat_ios_wal_status_json() + "\n";
       out += std::string("MSC4186 Sliding Sync: ") + pchat_ios_sliding_sync_json() + "\n";
       out += std::string("Release Gate (M120): ") + pchat_ios_release_gate_json() + "\n";
+      out += std::string("Release Gate v2 (M132, 16-Pillar): ") +
+             pchat_ios_release_gate_v2_json() + "\n";
+      out += std::string("Chaos Harness (M131): ") + pchat_ios_chaos_report_json() + "\n";
       out += std::string("Verify-All: ") + pchat_ios_verify_all_json() + "\n";
       out += std::string("Provider Health: ") + pchat_ios_provider_health_json() + "\n";
       out += std::string("Doctor: ") + pchat_ios_doctor_json() + "\n";
@@ -2318,6 +2323,18 @@ const char *pchat_ios_push_outbox_json(void) {
       core::json::value(static_cast<std::int64_t>(e.rt.persistent_outbox.acked_total())));
   e.push_outbox_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.push_outbox_json_cache.c_str();
+}
+
+const char *pchat_ios_chaos_report_json(void) {
+  auto &e = eng();
+  e.chaos_report_json_cache = e.rt.serialize_chaos_report_json();
+  return e.chaos_report_json_cache.c_str();
+}
+
+const char *pchat_ios_release_gate_v2_json(void) {
+  auto &e = eng();
+  e.release_gate_v2_json_cache = e.rt.serialize_release_gate_v2_json(e.store);
+  return e.release_gate_v2_json_cache.c_str();
 }
 
 }  // extern "C"
