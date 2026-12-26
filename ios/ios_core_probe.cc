@@ -144,6 +144,7 @@ struct ios_engine {
   std::string sliding_sync_json_cache;
   std::string dag_json_cache;
   std::string shadow_review_json_cache;
+  std::string eco_broker_json_cache;
 
   void init() {
     if (initialized)
@@ -2103,6 +2104,7 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Radio Station: ") + pchat_ios_radio_station_name() + "\n";
       out += std::string("Now Playing: ") + pchat_ios_radio_now_playing() + "\n";
       out += std::string("Local IPC (ABI v1): ") + pchat_ios_ipc_status_json() + "\n";
+      out += std::string("Ecosystem Broker (M127): ") + pchat_ios_ecosystem_broker_json() + "\n";
       out += std::string("Media Plane (STUN+SRTP): ") + pchat_ios_media_plane_json() + "\n";
       out += std::string("VT100 Terminal Mux: ") + pchat_ios_term_mux_json() + "\n";
       out += std::string("Agent-Browse: ") + pchat_ios_agent_browse_status_json() + "\n";
@@ -2164,6 +2166,12 @@ const char *pchat_ios_shadow_review_json(void) {
   auto &e = eng();
   e.shadow_review_json_cache = e.rt.shadow_review.serialize_json();
   return e.shadow_review_json_cache.c_str();
+}
+
+const char *pchat_ios_ecosystem_broker_json(void) {
+  auto &e = eng();
+  e.eco_broker_json_cache = e.rt.eco_broker.serialize_json();
+  return e.eco_broker_json_cache.c_str();
 }
 
 }  // extern "C"

@@ -1133,4 +1133,158 @@ class rich_canvas_state {
   std::string last_copied_code_;
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 128: Live Skia Voyage GUI Surface Models & Hit-Testing
+//                (VT100 ANSI-16 Pane, MatrixRTC/Jingle Call PiP Floating Card,
+//                 and Cmd/Ctrl+K 4-Index Quick-Switcher Interactive Overlay)
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] constexpr std::uint32_t ansi16_to_argb(std::uint8_t idx, bool bright = false) noexcept {
+  const std::uint8_t c = static_cast<std::uint8_t>((idx & 0x0Fu) | (bright && idx < 8u ? 8u : 0u));
+  switch (c) {
+    case 0: return 0xFF1A1B26u;   // Black
+    case 1: return 0xFFF7768Eu;   // Red
+    case 2: return 0xFF9ECE6Au;   // Green
+    case 3: return 0xFFE0AF68u;   // Yellow
+    case 4: return 0xFF7AA2F7u;   // Blue
+    case 5: return 0xFFBB9AF7u;   // Magenta
+    case 6: return 0xFF7DCFFFu;   // Cyan
+    case 7: return 0xFFC0CAF5u;   // White
+    case 8: return 0xFF565F89u;   // Bright Black
+    case 9: return 0xFFFF9E64u;   // Bright Red
+    case 10: return 0xFFB9F27Cu;  // Bright Green
+    case 11: return 0xFFFFD580u;  // Bright Yellow
+    case 12: return 0xFF89DDFFu;  // Bright Blue
+    case 13: return 0xFFD0A9F5u;  // Bright Magenta
+    case 14: return 0xFFA4FFFFu;  // Bright Cyan
+    default: return 0xFFFFFFFFu;  // Bright White
+  }
+}
+
+struct vt100_pane_view_model {
+  std::string session_name;
+  std::string backend_label;
+  std::string status_strip;
+  std::size_t cols = 80;
+  std::size_t rows = 24;
+  std::vector<std::string> visible_lines;
+  std::vector<std::uint32_t> line_colors;
+};
+
+[[nodiscard]] inline vt100_pane_view_model build_vt100_pane_view(
+    std::string_view session_name, std::string_view backend_label, std::size_t cols,
+    std::size_t rows, std::span<const std::string> raw_lines, std::size_t max_visible = 16) {
+  vt100_pane_view_model out;
+  out.session_name = session_name.empty() ? std::string("default") : std::string(session_name);
+  out.backend_label = backend_label.empty() ? std::string("vt100") : std::string(backend_label);
+  out.cols = cols;
+  out.rows = rows;
+  out.status_strip = "VT100 [" + out.session_name + " | " + out.backend_label + " | " +
+                     std::to_string(cols) + "x" + std::to_string(rows) + "]";
+  const std::size_t start =
+      raw_lines.size() > max_visible ? (raw_lines.size() - max_visible) : 0u;
+  for (std::size_t i = start; i < raw_lines.size(); ++i) {
+    const auto &ln = raw_lines[i];
+    out.visible_lines.push_back(ln);
+    if (ln.starts_with("$") || ln.find("]$") != std::string::npos)
+      out.line_colors.push_back(ansi16_to_argb(6, true));
+    else if (ln.find("ERR") != std::string::npos || ln.find("FAIL") != std::string::npos)
+      out.line_colors.push_back(ansi16_to_argb(1, true));
+    else
+      out.line_colors.push_back(ansi16_to_argb(2, false));
+  }
+  return out;
+}
+
+struct call_pip_view_model {
+  bool visible = false;
+  rect bounds{};
+  std::string title;
+  std::string metrics_line;
+  rect mute_hit{};
+  rect video_hit{};
+  rect end_hit{};
+};
+
+[[nodiscard]] inline call_pip_view_model build_call_pip_view(
+    rect viewport, bool active, std::string_view phase_label, std::size_t participants,
+    std::uint32_t e2ee_epoch, bool stun_ok, std::uint32_t rtt_ms, bool muted, bool video_on) {
+  call_pip_view_model m;
+  m.visible = active;
+  if (!active)
+    return m;
+  const float pw = std::min(286.0f, std::max(200.0f, viewport.w - 32.0f));
+  const float ph = 92.0f;
+  m.bounds = {viewport.x + viewport.w - pw - 16.0f, viewport.y + viewport.h - ph - 66.0f, pw, ph};
+  m.title = "Call PiP [" + std::string(phase_label) + "] " + std::to_string(participants) + " peer(s)";
+  m.metrics_line = "E2EE #" + std::to_string(e2ee_epoch) + " | STUN:" +
+                   std::string(stun_ok ? "OK" : "IDLE") + " | " + std::to_string(rtt_ms) + "ms" +
+                   (muted ? " | MUTED" : "") + (video_on ? " | CAM" : "");
+  const float by = m.bounds.y + 56.0f;
+  m.mute_hit = {m.bounds.x + 12.0f, by, 72.0f, 24.0f};
+  m.video_hit = {m.bounds.x + 92.0f, by, 72.0f, 24.0f};
+  m.end_hit = {m.bounds.x + 172.0f, by, 76.0f, 24.0f};
+  return m;
+}
+
+[[nodiscard]] inline std::string_view hit_test_call_pip(const call_pip_view_model &m, float px,
+                                                        float py) noexcept {
+  if (!m.visible || !m.bounds.contains(px, py))
+    return {};
+  if (m.mute_hit.contains(px, py))
+    return "mute";
+  if (m.video_hit.contains(px, py))
+    return "video";
+  if (m.end_hit.contains(px, py))
+    return "end";
+  return "card";
+}
+
+struct quick_switch_overlay_model {
+  bool visible = false;
+  rect panel_bounds{};
+  std::size_t selected_index = 0;
+  std::vector<rect> row_hits;
+};
+
+[[nodiscard]] inline quick_switch_overlay_model layout_quick_switch_overlay(
+    rect viewport, bool visible, std::size_t hit_count, std::size_t selected_index) {
+  quick_switch_overlay_model m;
+  m.visible = visible;
+  if (!visible)
+    return m;
+  const std::size_t shown = std::min<std::size_t>(hit_count, 8u);
+  m.selected_index = shown > 0u ? std::min(selected_index, shown - 1u) : 0u;
+  const float pw = std::min(560.0f, std::max(280.0f, viewport.w - 48.0f));
+  const float ph = 78.0f + static_cast<float>(shown) * 34.0f;
+  m.panel_bounds = {viewport.x + (viewport.w - pw) * 0.5f, viewport.y + 68.0f, pw, ph};
+  m.row_hits.reserve(shown);
+  for (std::size_t i = 0; i < shown; ++i) {
+    m.row_hits.push_back(
+        {m.panel_bounds.x + 12.0f, m.panel_bounds.y + 62.0f + static_cast<float>(i) * 34.0f,
+         pw - 24.0f, 30.0f});
+  }
+  return m;
+}
+
+[[nodiscard]] inline std::size_t move_quick_switch_selection(std::size_t current, int delta,
+                                                             std::size_t count) noexcept {
+  if (count == 0u)
+    return 0u;
+  const std::int64_t n = static_cast<std::int64_t>(count);
+  const std::int64_t next = ((static_cast<std::int64_t>(current) + delta) % n + n) % n;
+  return static_cast<std::size_t>(next);
+}
+
+[[nodiscard]] inline std::optional<std::size_t> hit_test_quick_switch(
+    const quick_switch_overlay_model &m, float px, float py) noexcept {
+  if (!m.visible || !m.panel_bounds.contains(px, py))
+    return std::nullopt;
+  for (std::size_t i = 0; i < m.row_hits.size(); ++i) {
+    if (m.row_hits[i].contains(px, py))
+      return i;
+  }
+  return std::nullopt;
+}
+
 }  // namespace pchat::wm::rich_canvas

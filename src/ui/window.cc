@@ -933,16 +933,26 @@ struct browser_view {
   bool bookmarked = false;
 };
 
-// Snapshot for active MatrixRTC / Element Call bar.
+// Snapshot for active MatrixRTC / Element Call bar & floating PiP overlay (M128).
 struct call_view {
   bool active = false;
+  bool pip_active = false;
   std::string summary;
+  std::string phase_label;
+  std::size_t participants = 0;
+  std::uint32_t e2ee_epoch = 0;
+  bool stun_ok = false;
+  std::uint32_t rtt_ms = 0;
   bool muted = false;
   bool video_on = false;
 };
 
-// Snapshots for Quasi-WM Terminal PTY and Code Diff viewer applets.
+// Snapshots for Quasi-WM Terminal PTY (M118/M121/M128) and Code Diff viewer applets.
 struct terminal_view {
+  std::string session_name;
+  std::string backend_label;
+  std::size_t cols = 80;
+  std::size_t rows = 24;
   std::vector<std::string> lines;
 };
 
@@ -1424,16 +1434,16 @@ struct wm_pane_node : scene::Node {
         }
       }
     } else if (kind == wm::applet_kind::terminal_pty) {
-      applet_subtitle.setText("Terminal / PTY (VT100 | Cordis Sandbox)");
+      const auto vt_vm = wm::rich_canvas::build_vt100_pane_view(
+          term.session_name, term.backend_label, term.cols, term.rows, term.lines, kMaxCodeLines);
+      applet_subtitle.setText(vt_vm.status_strip + " | Cordis Sandbox");
       applet_detail.setVisible(false);
-      const std::size_t start =
-          term.lines.size() > kMaxCodeLines ? (term.lines.size() - kMaxCodeLines) : 0;
-      for (std::size_t i = 0; i < kMaxCodeLines && (start + i) < term.lines.size(); ++i) {
-        std::string ln = term.lines[start + i];
+      for (std::size_t i = 0; i < kMaxCodeLines && i < vt_vm.visible_lines.size(); ++i) {
+        std::string ln = vt_vm.visible_lines[i];
         if (ln.size() > 84)
           ln = ln.substr(0, 81) + "...";
         code_lines[i].setText(ln);
-        code_lines[i].setColour(ln.starts_with("$") ? pal.accent : pal.thought_green);
+        code_lines[i].setColour(vt_vm.line_colors[i]);
         code_lines[i].setVisible(true);
       }
       if (pane.bounds.h >= 210.0f) {
@@ -1745,6 +1755,81 @@ struct floating_pip_card : scene::Node {
     f(play_btn);
     f(next_btn);
     f(close_btn);
+  }
+};
+
+// Milestone 128: Floating MatrixRTC / Jingle Call PiP Card rendered via wm::rich_canvas model.
+struct call_pip_card : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> accent_bar{0u};
+  nodes::Text heading{"", 12.5f, 0u, true};
+  nodes::Text metrics{"", 11.0f, 0u, false};
+  label_button mute_btn{};
+  label_button video_btn{};
+  label_button end_btn{};
+
+  call_pip_card() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    accent_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 10.0f});
+    metrics.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 30.0f});
+  }
+
+  void sync(const theme::palette &pal, const call_view &call, float win_w, float win_h,
+            app::request_queue *q) {
+    const auto vm = wm::rich_canvas::build_call_pip_view(
+        {0.0f, 0.0f, win_w, win_h}, call.active && call.pip_active,
+        call.phase_label.empty() ? "Connected" : call.phase_label, call.participants,
+        call.e2ee_epoch, call.stun_ok, call.rtt_ms, call.muted, call.video_on);
+    if (!vm.visible) {
+      this->setVisible(false);
+      return;
+    }
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = vm.bounds.x,
+                 .y = vm.bounds.y,
+                 .width = vm.bounds.w,
+                 .height = vm.bounds.h,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    accent_bar.setColour(call.stun_ok ? pal.thought_green : pal.accent);
+    heading.setText(vm.title);
+    heading.setColour(pal.text_primary);
+    metrics.setText(vm.metrics_line);
+    metrics.setColour(pal.text_secondary);
+
+    mute_btn.sync(q, app::call_toggle_mute{},
+                  {.anchor = scene::anchor::kTopLeft,
+                   .x = vm.mute_hit.x - vm.bounds.x,
+                   .y = vm.mute_hit.y - vm.bounds.y,
+                   .width = vm.mute_hit.w,
+                   .height = vm.mute_hit.h},
+                  call.muted ? "Unmute" : "Mute", pal.toolbar, pal.text_primary);
+    video_btn.sync(q, app::call_toggle_video{},
+                   {.anchor = scene::anchor::kTopLeft,
+                    .x = vm.video_hit.x - vm.bounds.x,
+                    .y = vm.video_hit.y - vm.bounds.y,
+                    .width = vm.video_hit.w,
+                    .height = vm.video_hit.h},
+                   call.video_on ? "Cam Off" : "Cam On", pal.toolbar, pal.accent);
+    end_btn.sync(q, app::call_toggle_join{},
+                 {.anchor = scene::anchor::kTopLeft,
+                  .x = vm.end_hit.x - vm.bounds.x,
+                  .y = vm.end_hit.y - vm.bounds.y,
+                  .width = vm.end_hit.w,
+                  .height = vm.end_hit.h},
+                 "Leave", pal.highlight_bg, 0xFFFFFFFFu);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(accent_bar);
+    f(heading);
+    f(metrics);
+    f(mute_btn);
+    f(video_btn);
+    f(end_btn);
   }
 };
 
@@ -2753,6 +2838,7 @@ struct voyage_window : scene::Node {
   agents_hint_bar agents_hint{};
   invites_banner_bar invites_bar{};
   floating_pip_card pip_card{};
+  call_pip_card call_pip{};
   tool_approval_overlay approval_overlay{};
   quick_switcher_overlay qs_overlay{};
   search_export_overlay search_overlay{};
@@ -3088,6 +3174,7 @@ struct voyage_window : scene::Node {
     composer.sync(pal, store, active_room, canvas_info, custom_emoji, composer_rect.x,
                   composer_rect.y, composer_rect.w, q);
     pip_card.sync(pal, wm_mgr, radio_info, q);
+    call_pip.sync(pal, call_info, w, h, q);
     approval_overlay.sync(pal, approval_info, w, q);
     qs_overlay.sync(pal, qs_info, w, q);
     search_overlay.sync(pal, search_info, w, q);
@@ -3135,6 +3222,7 @@ struct voyage_window : scene::Node {
     f(accent_btn);
     f(theme_btn);
     f(pip_card);
+    f(call_pip);
     f(approval_overlay);
     f(qs_overlay);
     f(search_overlay);

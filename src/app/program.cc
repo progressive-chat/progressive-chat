@@ -1488,24 +1488,53 @@ class program {
     cview.active = (cph != proto::matrix::rtc::call_phase::idle &&
                     cph != proto::matrix::rtc::call_phase::ended);
     if (cview.active) {
-      cview.summary = "MatrixRTC [" + std::string(proto::matrix::rtc::call_phase_name(cph)) +
+      cview.pip_active = rt_.rtc_call.pip_overlay_active();
+      cview.phase_label = std::string(proto::matrix::rtc::call_phase_name(cph));
+      cview.participants = rt_.rtc_call.participants().size();
+      cview.e2ee_epoch = rt_.rtc_call.media_key().index;
+      if (const auto &mr = rt_.rtc_call.last_media_report()) {
+        cview.stun_ok = mr->stun_ok;
+        cview.rtt_ms = static_cast<std::uint32_t>(std::max<std::int64_t>(1, mr->rtt_us / 1000));
+      }
+      cview.summary = "MatrixRTC [" + cview.phase_label +
                       "] " + rt_.rtc_call.room().value + " | " +
-                      std::to_string(rt_.rtc_call.participants().size()) +
-                      " peer(s) | E2EE #" + std::to_string(rt_.rtc_call.media_key().index);
+                      std::to_string(cview.participants) +
+                      " peer(s) | E2EE #" + std::to_string(cview.e2ee_epoch);
       cview.muted = rt_.rtc_call.muted();
       cview.video_on = rt_.rtc_call.video_enabled();
     }
 
     ui::terminal_view tview;
-    tview.lines = rt_.executor.terminal().lines();
+    tview.backend_label = std::string(agent::remote::pty_backend_kind());
+    if (const auto *ms = rt_.term_mux.active_session()) {
+      tview.session_name = ms->name;
+      tview.cols = ms->screen.cols();
+      tview.rows = ms->screen.rows();
+      const std::string plain = ms->screen.render_plain_screen();
+      std::size_t pos = 0;
+      while (pos < plain.size()) {
+        const std::size_t nl = plain.find('\n', pos);
+        tview.lines.push_back(nl == std::string::npos ? plain.substr(pos)
+                                                      : plain.substr(pos, nl - pos));
+        pos = nl == std::string::npos ? plain.size() : nl + 1u;
+      }
+    } else {
+      tview.session_name = "sandbox";
+      tview.lines = rt_.executor.terminal().lines();
+    }
 
     ui::diff_view dview;
+    const bool has_shadow_rev = rt_.shadow_review.active() && !rt_.shadow_review.hunks().empty();
     const bool has_wt_diff = !rt_.active_diff_worktree.empty();
-    dview.worktree_name = rt_.active_diff_worktree;
-    dview.path = has_wt_diff ? ("worktree/" + rt_.active_diff_worktree) : rt_.executor.last_diff_path();
+    dview.worktree_name =
+        has_shadow_rev ? ("shadow:" + rt_.shadow_review.label()) : rt_.active_diff_worktree;
+    dview.path = has_shadow_rev ? "shadow-review"
+                                : (has_wt_diff ? ("worktree/" + rt_.active_diff_worktree)
+                                               : rt_.executor.last_diff_path());
     {
-      const std::string &raw_diff =
-          has_wt_diff ? rt_.active_diff_text : rt_.executor.last_diff();
+      const std::string raw_diff =
+          has_shadow_rev ? rt_.shadow_review.format_unified_diff()
+                         : (has_wt_diff ? rt_.active_diff_text : rt_.executor.last_diff());
       std::size_t pos = 0;
       while (pos < raw_diff.size() && dview.lines.size() < ui::kMaxCodeLines) {
         const std::size_t nl = raw_diff.find('\n', pos);
