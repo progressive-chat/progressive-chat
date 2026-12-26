@@ -5863,6 +5863,8 @@ struct runtime_state {
   agent::protocols::hermes_memory_store memory{};
   agent::swarm::swarm_orchestrator swarm{};
   wm::ecosystem::ecosystem_host ecosystem{};
+  // Milestone 127: Cross-App Live Ecosystem IPC Broker (declared before `ipc_server` for RAII order).
+  wm::ecosystem::ecosystem_broker eco_broker{};
   // Declared after `ecosystem` so C++ reverse destruction stops the IPC thread before `ecosystem` dies.
   std::unique_ptr<wm::ecosystem::local_ipc_server> ipc_server{};
   std::vector<mcp_server_binding> mcp_servers{};
@@ -6568,6 +6570,15 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(shadow_review.hunks().size())));
     root.insert_or_assign("review_hunks_accepted",
                           core::json::value(static_cast<std::int64_t>(shadow_review.accepted_count())));
+    root.insert_or_assign("eco_broker_peers",
+                          core::json::value(static_cast<std::int64_t>(eco_broker.peer_count())));
+    root.insert_or_assign(
+        "eco_broker_authed",
+        core::json::value(static_cast<std::int64_t>(eco_broker.authenticated_peer_count())));
+    root.insert_or_assign("eco_broker_events_delivered",
+                          core::json::value(static_cast<std::int64_t>(eco_broker.events_delivered())));
+    root.insert_or_assign("eco_broker_handoffs",
+                          core::json::value(static_cast<std::int64_t>(eco_broker.handoffs().size())));
     root.insert_or_assign("release_gate_passed",
                           core::json::value(static_cast<std::int64_t>(last_release_gate_passed)));
     root.insert_or_assign("release_gate_total", core::json::value(static_cast<std::int64_t>(12)));
@@ -9437,6 +9448,50 @@ struct command_reply {
         worker.enqueue(cmd_browser_fetch{room, fetch_url, rt.proxy});
       return {true, "Ecosystem IPC chat.open_url_in_browser -> " +
                         (fetch_url.empty() ? args[1] : fetch_url)};
+    }
+    if (sub == "broker")
+      return {true, "Ecosystem Broker (M127): " + rt.eco_broker.serialize_json()};
+    if (sub == "discover") {
+      const std::filesystem::path dir =
+          args.size() >= 2 ? std::filesystem::path(args[1]) : std::filesystem::temp_directory_path();
+      const std::size_t n = rt.eco_broker.discover_socket_directory(dir);
+      return {true, "Ecosystem IPC discover (" + dir.generic_string() + "): found " +
+                        std::to_string(n) + " new peer(s) (total=" +
+                        std::to_string(rt.eco_broker.peer_count()) + ")"};
+    }
+    if (sub == "peers") {
+      return {true, "Ecosystem Broker Peers (" + std::to_string(rt.eco_broker.peer_count()) +
+                        ", authed=" + std::to_string(rt.eco_broker.authenticated_peer_count()) +
+                        "): " + rt.eco_broker.serialize_json()};
+    }
+    if (sub == "auth" && args.size() >= 3) {
+      const bool ok = rt.eco_broker.authenticate_remote_peer(args[1], args[2]);
+      return {true, "Ecosystem peer auth [" + args[1] + "]: " + (ok ? "AUTHENTICATED" : "REJECTED")};
+    }
+    if (sub == "subscribe" && args.size() >= 3) {
+      (void)rt.eco_broker.subscribe(args[1], args[2]);
+      return {true, "Subscribed ecosystem peer '" + args[1] + "' to topic '" + args[2] + "'"};
+    }
+    if (sub == "publish" && args.size() >= 3) {
+      std::string payload;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          payload.push_back(' ');
+        payload += args[i];
+      }
+      const std::size_t d = rt.eco_broker.publish_event(args[1], payload, true);
+      return {true, "Published ecosystem event '" + args[1] + "' -> delivered to " +
+                        std::to_string(d) + " peer(s)"};
+    }
+    if (sub == "handoff" && args.size() >= 3) {
+      wm::ecosystem::handoff_ticket t;
+      t.target_app = args[1];
+      t.url = args[2];
+      t.title = args.size() >= 4 ? args[3] : args[2];
+      t.room_id = room.value;
+      const bool ok = rt.eco_broker.send_handoff(args[1], t, true);
+      return {true, std::string("Ecosystem handoff -> ") + args[1] + " (" + args[2] + "): " +
+                        (ok ? "SENT" : "FAILED")};
     }
     if (sub == "events")
       return {true, rt.ecosystem.events_summary()};

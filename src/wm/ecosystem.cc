@@ -844,4 +844,511 @@ class local_ipc_client {
   }
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 127: Cross-App Live Ecosystem IPC Broker (Peer Discovery,
+//                HMAC-SHA256 Challenge-Response Local Auth, Bi-Directional
+//                Pub/Sub Event Delivery, Exponential Backoff & Tab Handoff)
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+[[nodiscard]] inline std::uint32_t eco_rotr32(std::uint32_t x, unsigned n) noexcept {
+  return (x >> n) | (x << (32u - n));
+}
+
+[[nodiscard]] inline std::array<std::uint8_t, 32> eco_sha256(
+    std::span<const std::uint8_t> data) noexcept {
+  static constexpr std::array<std::uint32_t, 64> kK = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
+      0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
+      0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
+      0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+      0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+      0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+      0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
+      0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffaU, 0xa4506cebu, 0xbef9a3f7u,
+      0xc67178f2u};
+  std::array<std::uint32_t, 8> h = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                                    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+  const std::uint64_t bit_len = static_cast<std::uint64_t>(data.size()) * 8ULL;
+  std::vector<std::uint8_t> msg(data.begin(), data.end());
+  msg.push_back(0x80u);
+  while ((msg.size() % 64u) != 56u)
+    msg.push_back(0x00u);
+  for (int i = 7; i >= 0; --i)
+    msg.push_back(static_cast<std::uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+
+  for (std::size_t chunk = 0; chunk < msg.size(); chunk += 64u) {
+    std::uint32_t w[64]{};
+    for (int i = 0; i < 16; ++i) {
+      const std::size_t o = chunk + static_cast<std::size_t>(i) * 4u;
+      w[i] = (static_cast<std::uint32_t>(msg[o]) << 24) |
+             (static_cast<std::uint32_t>(msg[o + 1u]) << 16) |
+             (static_cast<std::uint32_t>(msg[o + 2u]) << 8) | static_cast<std::uint32_t>(msg[o + 3u]);
+    }
+    for (int i = 16; i < 64; ++i) {
+      const std::uint32_t s0 = eco_rotr32(w[i - 15], 7) ^ eco_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const std::uint32_t s1 = eco_rotr32(w[i - 2], 17) ^ eco_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    std::uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; ++i) {
+      const std::uint32_t S1 = eco_rotr32(e, 6) ^ eco_rotr32(e, 11) ^ eco_rotr32(e, 25);
+      const std::uint32_t ch = (e & f) ^ ((~e) & g);
+      const std::uint32_t t1 = hh + S1 + ch + kK[static_cast<std::size_t>(i)] + w[i];
+      const std::uint32_t S0 = eco_rotr32(a, 2) ^ eco_rotr32(a, 13) ^ eco_rotr32(a, 22);
+      const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const std::uint32_t t2 = S0 + maj;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+    h[5] += f;
+    h[6] += g;
+    h[7] += hh;
+  }
+
+  std::array<std::uint8_t, 32> out{};
+  for (std::size_t i = 0; i < 8u; ++i) {
+    out[i * 4u + 0u] = static_cast<std::uint8_t>((h[i] >> 24) & 0xFFu);
+    out[i * 4u + 1u] = static_cast<std::uint8_t>((h[i] >> 16) & 0xFFu);
+    out[i * 4u + 2u] = static_cast<std::uint8_t>((h[i] >> 8) & 0xFFu);
+    out[i * 4u + 3u] = static_cast<std::uint8_t>(h[i] & 0xFFu);
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string eco_hmac_sha256_hex(std::string_view key, std::string_view msg) {
+  std::array<std::uint8_t, 64> kblk{};
+  if (key.size() > 64u) {
+    const auto d = eco_sha256(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(key.data()), key.size()));
+    std::copy(d.begin(), d.end(), kblk.begin());
+  } else {
+    for (std::size_t i = 0; i < key.size(); ++i)
+      kblk[i] = static_cast<std::uint8_t>(key[i]);
+  }
+  std::vector<std::uint8_t> inner(64u + msg.size());
+  std::vector<std::uint8_t> outer(64u + 32u);
+  for (std::size_t i = 0; i < 64u; ++i) {
+    inner[i] = static_cast<std::uint8_t>(kblk[i] ^ 0x36u);
+    outer[i] = static_cast<std::uint8_t>(kblk[i] ^ 0x5Cu);
+  }
+  for (std::size_t i = 0; i < msg.size(); ++i)
+    inner[64u + i] = static_cast<std::uint8_t>(msg[i]);
+  const auto in_dig = eco_sha256(inner);
+  std::copy(in_dig.begin(), in_dig.end(), outer.begin() + 64u);
+  const auto out_dig = eco_sha256(outer);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(64);
+  for (std::uint8_t b : out_dig) {
+    hex.push_back(kHex[(b >> 4) & 0xFu]);
+    hex.push_back(kHex[b & 0xFu]);
+  }
+  return hex;
+}
+
+[[nodiscard]] inline bool eco_ct_equal(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size())
+    return false;
+  unsigned char diff = 0;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+}  // namespace detail
+
+struct ecosystem_peer {
+  std::string peer_id;
+  std::string app_kind = "external";  // progressive-radio, progressive-browser, progressive-chat
+  std::string endpoint;
+  bool authenticated = false;
+  bool online = false;
+  std::set<std::string, std::less<>> subscriptions;
+  std::uint64_t events_delivered = 0;
+  std::uint32_t reconnect_attempts = 0;
+  std::uint32_t next_backoff_ms = 250;
+};
+
+struct handoff_ticket {
+  std::string ticket_id;
+  std::string source_app = "progressive-chat";
+  std::string target_app = "progressive-browser";
+  std::string url;
+  std::string title;
+  std::string room_id;
+  std::string theme_mode = "dark";
+  std::string radio_station;
+};
+
+struct broker_received_event {
+  std::string topic;
+  std::string from_peer;
+  std::string payload_json;
+};
+
+class ecosystem_broker {
+ public:
+  void set_self_app(std::string app_id) { self_app_ = std::move(app_id); }
+  void set_shared_secret(std::string secret) { shared_secret_ = std::move(secret); }
+  [[nodiscard]] const std::string &self_app() const noexcept { return self_app_; }
+
+  void register_peer(std::string peer_id, std::string app_kind, std::string endpoint) {
+    if (peer_id.empty())
+      return;
+    auto &p = peers_[peer_id];
+    p.peer_id = peer_id;
+    p.app_kind = std::move(app_kind);
+    p.endpoint = std::move(endpoint);
+  }
+
+  // Scan a socket directory for `progressive_*.sock` / `pchat_*.sock` peer endpoints.
+  std::size_t discover_socket_directory(const std::filesystem::path &dir) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec))
+      return 0;
+    std::size_t discovered = 0;
+    for (const auto &ent : std::filesystem::directory_iterator(dir, ec)) {
+      const std::string fname = ent.path().filename().string();
+      if (!fname.ends_with(".sock"))
+        continue;
+      if (!fname.starts_with("progressive_") && !fname.starts_with("pchat_"))
+        continue;
+      const std::string stem = fname.substr(0, fname.size() - 5u);
+      std::string kind = "external";
+      if (stem.find("radio") != std::string::npos)
+        kind = "progressive-radio";
+      else if (stem.find("browser") != std::string::npos)
+        kind = "progressive-browser";
+      else if (stem.find("chat") != std::string::npos)
+        kind = "progressive-chat";
+      if (!peers_.contains(stem)) {
+        register_peer(stem, kind, ent.path().string());
+        ++discovered;
+      }
+    }
+    return discovered;
+  }
+
+  [[nodiscard]] std::string issue_challenge(std::string_view peer_id) {
+    const std::uint64_t n = ++nonce_seq_;
+    const std::string seed = std::string(peer_id) + ":" + std::to_string(n) + ":" + self_app_;
+    const auto dig = detail::eco_sha256(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(seed.data()), seed.size()));
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string nonce;
+    nonce.reserve(32);
+    for (std::size_t i = 0; i < 16u; ++i) {
+      nonce.push_back(kHex[(dig[i] >> 4) & 0xFu]);
+      nonce.push_back(kHex[dig[i] & 0xFu]);
+    }
+    pending_challenges_.insert_or_assign(std::string(peer_id), nonce);
+    return nonce;
+  }
+
+  [[nodiscard]] static std::string compute_auth_response(std::string_view shared_secret,
+                                                         std::string_view peer_id,
+                                                         std::string_view nonce) {
+    return detail::eco_hmac_sha256_hex(shared_secret,
+                                       std::string(peer_id) + ":" + std::string(nonce));
+  }
+
+  bool verify_challenge_response(std::string_view peer_id, std::string_view nonce,
+                                 std::string_view response_hex) {
+    const auto it = pending_challenges_.find(peer_id);
+    if (it == pending_challenges_.end() || it->second != nonce) {
+      ++handshakes_rejected_;
+      return false;
+    }
+    // Consume nonce immediately to block challenge replay.
+    pending_challenges_.erase(it);
+    const std::string expected = compute_auth_response(shared_secret_, peer_id, nonce);
+    if (!detail::eco_ct_equal(expected, response_hex)) {
+      ++handshakes_rejected_;
+      return false;
+    }
+    auto &p = peers_[std::string(peer_id)];
+    p.peer_id = std::string(peer_id);
+    p.authenticated = true;
+    p.online = true;
+    p.reconnect_attempts = 0;
+    p.next_backoff_ms = 250;
+    ++handshakes_ok_;
+    return true;
+  }
+
+  // Live 2-step challenge-response auth over OS Local IPC against a registered remote peer.
+  bool authenticate_remote_peer(std::string_view peer_id, std::string_view secret) {
+    const auto it = peers_.find(peer_id);
+    if (it == peers_.end() || it->second.endpoint.empty())
+      return false;
+    auto &peer = it->second;
+
+    json::object p1;
+    p1.insert_or_assign("peer_id", json::value(self_app_));
+    const auto ch_resp = local_ipc_client::send_json_rpc(
+        peer.endpoint,
+        {101, peer.peer_id, "ecosystem.auth.challenge", json::dump_canonical(json::value(std::move(p1)))});
+    if (!ch_resp.ok) {
+      record_peer_failure(peer);
+      return false;
+    }
+    const auto ch_doc = json::parse(ch_resp.result_json);
+    const std::string nonce =
+        ch_doc && ch_doc->is_object() ? std::string(ch_doc->string_at("nonce", "")) : std::string{};
+    if (nonce.empty()) {
+      record_peer_failure(peer);
+      return false;
+    }
+
+    const std::string mac = compute_auth_response(secret, self_app_, nonce);
+    json::object p2;
+    p2.insert_or_assign("peer_id", json::value(self_app_));
+    p2.insert_or_assign("nonce", json::value(nonce));
+    p2.insert_or_assign("hmac", json::value(mac));
+    const auto v_resp = local_ipc_client::send_json_rpc(
+        peer.endpoint,
+        {102, peer.peer_id, "ecosystem.auth.verify", json::dump_canonical(json::value(std::move(p2)))});
+    if (!v_resp.ok) {
+      ++handshakes_rejected_;
+      record_peer_failure(peer);
+      return false;
+    }
+    const auto v_doc = json::parse(v_resp.result_json);
+    const bool authed = v_doc && v_doc->is_object() && v_doc->bool_at("authenticated", false);
+    if (!authed) {
+      ++handshakes_rejected_;
+      return false;
+    }
+    peer.authenticated = true;
+    peer.online = true;
+    peer.reconnect_attempts = 0;
+    peer.next_backoff_ms = 250;
+    ++handshakes_ok_;
+    return true;
+  }
+
+  bool subscribe(std::string_view peer_id, std::string_view topic) {
+    if (peer_id.empty() || topic.empty())
+      return false;
+    auto &p = peers_[std::string(peer_id)];
+    p.peer_id = std::string(peer_id);
+    p.subscriptions.insert(std::string(topic));
+    return true;
+  }
+
+  std::size_t publish_event(std::string_view topic, std::string_view payload_json,
+                            bool deliver_over_ipc = true) {
+    ++events_published_;
+    std::size_t delivered = 0;
+    for (auto &[pid, peer] : peers_) {
+      if (!peer.subscriptions.contains(topic) && !peer.subscriptions.contains("*"))
+        continue;
+      if (deliver_over_ipc && !peer.endpoint.empty()) {
+        json::object params;
+        params.insert_or_assign("topic", json::value(std::string(topic)));
+        params.insert_or_assign("from", json::value(self_app_));
+        params.insert_or_assign("payload", json::value(std::string(payload_json)));
+        const auto resp = local_ipc_client::send_json_rpc(
+            peer.endpoint,
+            {200, pid, "ecosystem.event", json::dump_canonical(json::value(std::move(params)))});
+        if (!resp.ok) {
+          record_peer_failure(peer);
+          continue;
+        }
+        peer.online = true;
+        peer.reconnect_attempts = 0;
+        peer.next_backoff_ms = 250;
+      }
+      ++peer.events_delivered;
+      ++events_delivered_;
+      ++delivered;
+    }
+    return delivered;
+  }
+
+  bool send_handoff(std::string_view target_peer_id, handoff_ticket ticket,
+                    bool deliver_over_ipc = true) {
+    if (ticket.ticket_id.empty())
+      ticket.ticket_id = "ho-" + std::to_string(++handoff_seq_);
+    ticket.source_app = self_app_;
+    if (const auto it = peers_.find(target_peer_id);
+        deliver_over_ipc && it != peers_.end() && !it->second.endpoint.empty()) {
+      json::object p;
+      p.insert_or_assign("ticket_id", json::value(ticket.ticket_id));
+      p.insert_or_assign("source_app", json::value(ticket.source_app));
+      p.insert_or_assign("target_app", json::value(ticket.target_app));
+      p.insert_or_assign("url", json::value(ticket.url));
+      p.insert_or_assign("title", json::value(ticket.title));
+      p.insert_or_assign("room_id", json::value(ticket.room_id));
+      p.insert_or_assign("theme_mode", json::value(ticket.theme_mode));
+      const auto resp = local_ipc_client::send_json_rpc(
+          it->second.endpoint,
+          {300, std::string(target_peer_id), "ecosystem.handoff",
+           json::dump_canonical(json::value(std::move(p)))});
+      if (!resp.ok) {
+        record_peer_failure(it->second);
+        return false;
+      }
+      it->second.online = true;
+    }
+    handoffs_.push_back(std::move(ticket));
+    return true;
+  }
+
+  // Server-side JSON-RPC 2.0 handler ready to mount on `local_ipc_server`.
+  [[nodiscard]] std::string handle_rpc_message(std::string_view raw_json_rpc) {
+    const auto req = decode_ipc_request(raw_json_rpc);
+    if (!req)
+      return encode_ipc_response({0, false, {}, "invalid JSON-RPC 2.0 broker request"});
+    const auto params = json::parse(req->params_json);
+
+    if (req->method == "ecosystem.ping") {
+      json::object res;
+      res.insert_or_assign("pong", json::value(true));
+      res.insert_or_assign("app", json::value(self_app_));
+      res.insert_or_assign("abi", json::value(static_cast<std::int64_t>(kExpectedAbiVersion)));
+      return encode_ipc_response({req->id, true, json::dump_canonical(json::value(std::move(res))), {}});
+    }
+    if (req->method == "ecosystem.auth.challenge") {
+      const std::string pid =
+          params && params->is_object() ? std::string(params->string_at("peer_id", "")) : std::string{};
+      if (pid.empty())
+        return encode_ipc_response({req->id, false, {}, "missing peer_id"});
+      const std::string nonce = issue_challenge(pid);
+      json::object res;
+      res.insert_or_assign("nonce", json::value(nonce));
+      return encode_ipc_response({req->id, true, json::dump_canonical(json::value(std::move(res))), {}});
+    }
+    if (req->method == "ecosystem.auth.verify") {
+      const std::string pid =
+          params && params->is_object() ? std::string(params->string_at("peer_id", "")) : std::string{};
+      const std::string nonce =
+          params && params->is_object() ? std::string(params->string_at("nonce", "")) : std::string{};
+      const std::string mac =
+          params && params->is_object() ? std::string(params->string_at("hmac", "")) : std::string{};
+      const bool ok = verify_challenge_response(pid, nonce, mac);
+      json::object res;
+      res.insert_or_assign("authenticated", json::value(ok));
+      return encode_ipc_response({req->id, ok, json::dump_canonical(json::value(std::move(res))),
+                                  ok ? std::string{} : std::string("challenge verification failed")});
+    }
+    if (req->method == "ecosystem.event") {
+      if (params && params->is_object()) {
+        received_events_.push_back({std::string(params->string_at("topic", "")),
+                                    std::string(params->string_at("from", "")),
+                                    std::string(params->string_at("payload", "{}"))});
+      }
+      return encode_ipc_response({req->id, true, "{\"accepted\":true}", {}});
+    }
+    if (req->method == "ecosystem.handoff") {
+      if (params && params->is_object()) {
+        handoff_ticket t;
+        t.ticket_id = std::string(params->string_at("ticket_id", ""));
+        t.source_app = std::string(params->string_at("source_app", ""));
+        t.target_app = std::string(params->string_at("target_app", self_app_));
+        t.url = std::string(params->string_at("url", ""));
+        t.title = std::string(params->string_at("title", ""));
+        t.room_id = std::string(params->string_at("room_id", ""));
+        t.theme_mode = std::string(params->string_at("theme_mode", "dark"));
+        received_handoffs_.push_back(std::move(t));
+      }
+      return encode_ipc_response({req->id, true, "{\"handoff_accepted\":true}", {}});
+    }
+    return encode_ipc_response({req->id, false, {}, "unknown broker method: " + req->method});
+  }
+
+  [[nodiscard]] std::size_t peer_count() const noexcept { return peers_.size(); }
+  [[nodiscard]] std::size_t authenticated_peer_count() const noexcept {
+    std::size_t c = 0;
+    for (const auto &[_, p] : peers_)
+      if (p.authenticated)
+        ++c;
+    return c;
+  }
+  [[nodiscard]] const ecosystem_peer *find_peer(std::string_view id) const noexcept {
+    const auto it = peers_.find(id);
+    return it == peers_.end() ? nullptr : &it->second;
+  }
+  [[nodiscard]] std::uint64_t events_published() const noexcept { return events_published_; }
+  [[nodiscard]] std::uint64_t events_delivered() const noexcept { return events_delivered_; }
+  [[nodiscard]] std::uint64_t handshakes_ok() const noexcept { return handshakes_ok_; }
+  [[nodiscard]] std::uint64_t handshakes_rejected() const noexcept { return handshakes_rejected_; }
+  [[nodiscard]] const std::vector<handoff_ticket> &handoffs() const noexcept { return handoffs_; }
+  [[nodiscard]] const std::vector<handoff_ticket> &received_handoffs() const noexcept {
+    return received_handoffs_;
+  }
+  [[nodiscard]] const std::vector<broker_received_event> &received_events() const noexcept {
+    return received_events_;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("self_app", json::value(self_app_));
+    root.insert_or_assign("abi", json::value(static_cast<std::int64_t>(kExpectedAbiVersion)));
+    root.insert_or_assign("peers_count", json::value(static_cast<std::int64_t>(peers_.size())));
+    root.insert_or_assign("authenticated_peers",
+                          json::value(static_cast<std::int64_t>(authenticated_peer_count())));
+    root.insert_or_assign("events_published",
+                          json::value(static_cast<std::int64_t>(events_published_)));
+    root.insert_or_assign("events_delivered",
+                          json::value(static_cast<std::int64_t>(events_delivered_)));
+    root.insert_or_assign("handshakes_ok", json::value(static_cast<std::int64_t>(handshakes_ok_)));
+    root.insert_or_assign("handshakes_rejected",
+                          json::value(static_cast<std::int64_t>(handshakes_rejected_)));
+    root.insert_or_assign("handoffs", json::value(static_cast<std::int64_t>(handoffs_.size())));
+    json::array parr;
+    for (const auto &[_, p] : peers_) {
+      json::object o;
+      o.insert_or_assign("peer_id", json::value(p.peer_id));
+      o.insert_or_assign("app_kind", json::value(p.app_kind));
+      o.insert_or_assign("authenticated", json::value(p.authenticated));
+      o.insert_or_assign("online", json::value(p.online));
+      o.insert_or_assign("events_delivered",
+                         json::value(static_cast<std::int64_t>(p.events_delivered)));
+      o.insert_or_assign("reconnect_attempts",
+                         json::value(static_cast<std::int64_t>(p.reconnect_attempts)));
+      o.insert_or_assign("next_backoff_ms",
+                         json::value(static_cast<std::int64_t>(p.next_backoff_ms)));
+      parr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("peers", json::value(std::move(parr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  static void record_peer_failure(ecosystem_peer &p) noexcept {
+    p.online = false;
+    ++p.reconnect_attempts;
+    p.next_backoff_ms = std::min<std::uint32_t>(16000u, p.next_backoff_ms * 2u);
+  }
+
+  std::string self_app_ = "progressive-chat";
+  std::string shared_secret_ = "progressive-ecosystem-local-v1";
+  std::uint64_t nonce_seq_ = 0;
+  std::uint64_t handoff_seq_ = 0;
+  std::uint64_t events_published_ = 0;
+  std::uint64_t events_delivered_ = 0;
+  std::uint64_t handshakes_ok_ = 0;
+  std::uint64_t handshakes_rejected_ = 0;
+  std::map<std::string, ecosystem_peer, std::less<>> peers_;
+  std::map<std::string, std::string, std::less<>> pending_challenges_;
+  std::vector<handoff_ticket> handoffs_;
+  std::vector<handoff_ticket> received_handoffs_;
+  std::vector<broker_received_event> received_events_;
+};
+
 }  // namespace pchat::wm::ecosystem

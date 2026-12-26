@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M126`, 71 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M128`, 72 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **126 incremental milestones** across **71 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **128 incremental milestones** across **72 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M127–M128**: Cross-App Live Ecosystem IPC Broker (`ecosystem_broker`: socket directory peer discovery, HMAC-SHA256 challenge-response local auth with anti-replay nonces, bi-directional pub/sub `ecosystem.event` delivery over OS Local IPC, exponential backoff, cross-app `ecosystem.handoff` & `/ecosystem discover|peers|auth|subscribe|publish|handoff|broker`, `pchat_ios_ecosystem_broker_json`) + Live Skiff/Skia Voyage GUI integration (`call_pip_card` floating MatrixRTC/Jingle PiP overlay, live `vt100_pane_view_model` ANSI-16 terminal rendering, Shadow Review diff display & `quick_switch_overlay_model` hit-testing, 72nd CTest).
 
 - **M125–M126**: Pure C++26 Multi-Agent DAG Scheduler (`dag_scheduler` with Kahn layered topological wave planning, cycle & missing-dependency detection, retries, upstream failure skip propagation, token budget guardrails & `/dag create|add|plan|run|status|cancel|clear`) + Shadow Worktree Sandbox & Selective Hunk-Level Patch Review (`shadow_review_session` with isolated shadow copy, LCS hunk extraction, per-hunk accept/reject, Cordis-guarded atomic commit with automatic pre-review snapshot for `/rewind` via `/review start|stage|diff|accept|reject|commit|discard|status`, `pchat_ios_dag_status_json`, `pchat_ios_shadow_review_json`, 71st CTest).
 
