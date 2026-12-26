@@ -6921,6 +6921,9 @@ struct runtime_state {
   std::uint64_t pq_sigs_verified = 0;
   wm::ecosystem::protocol_bridge_v2 bridge_v2{};
   std::uint64_t stateres_runs = 0;
+  store::crdt::device_state_crdt crdt_state{"pchat-node-local"};
+  std::string last_crdt_snapshot{};
+  std::uint64_t crdt_merges = 0;
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   bool session_autosave = false;
@@ -7717,6 +7720,17 @@ struct runtime_state {
     root.insert_or_assign(
         "bridge_v2_loops_prevented",
         core::json::value(static_cast<std::int64_t>(bridge_v2.loops_prevented())));
+    root.insert_or_assign("crdt_node_id", core::json::value(crdt_state.node_id()));
+    root.insert_or_assign(
+        "crdt_pinned_rooms",
+        core::json::value(static_cast<std::int64_t>(crdt_state.pinned_rooms().size())));
+    root.insert_or_assign(
+        "crdt_preferences",
+        core::json::value(static_cast<std::int64_t>(crdt_state.preferences().active_size())));
+    root.insert_or_assign("crdt_merges",
+                          core::json::value(static_cast<std::int64_t>(crdt_merges)));
+    root.insert_or_assign("crdt_zk_snapshot_ready",
+                          core::json::value(!last_crdt_snapshot.empty()));
     root.insert_or_assign(
         "sync_sched_accounts",
         core::json::value(static_cast<std::int64_t>(sync_scheduler.account_count())));
@@ -18131,6 +18145,60 @@ struct command_reply {
     return {true, "Bridge v2: links=" + std::to_string(rt.bridge_v2.link_count()) +
                       " relayed=" + std::to_string(rt.bridge_v2.messages_relayed()) +
                       " loops_prevented=" + std::to_string(rt.bridge_v2.loops_prevented())};
+  }
+
+  if (cmd == "crdt") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    if (sub == "pin" && args.size() >= 2) {
+      rt.crdt_state.pin_room(args[1], now_ms);
+      return {true, "CRDT OR-Set pinned room: " + args[1] +
+                        " (pinned=" + std::to_string(rt.crdt_state.pinned_rooms().size()) + ")"};
+    }
+    if (sub == "unpin" && args.size() >= 2) {
+      rt.crdt_state.unpin_room(args[1]);
+      return {true, "CRDT OR-Set unpinned room: " + args[1] +
+                        " (pinned=" + std::to_string(rt.crdt_state.pinned_rooms().size()) + ")"};
+    }
+    if (sub == "set" && args.size() >= 3) {
+      rt.crdt_state.set_pref(args[1], args[2], now_ms);
+      return {true, "CRDT LWW-Map set " + args[1] + "=" + args[2] +
+                        " (prefs=" + std::to_string(rt.crdt_state.preferences().active_size()) +
+                        ")"};
+    }
+    if (sub == "seal" && args.size() >= 2) {
+      std::array<std::uint8_t, 16> salt{};
+      std::array<std::uint8_t, 12> iv{};
+      for (std::size_t i = 0; i < 16u; ++i)
+        salt[i] = static_cast<std::uint8_t>(0x41u + i);
+      for (std::size_t i = 0; i < 12u; ++i)
+        iv[i] = static_cast<std::uint8_t>(0x81u + i);
+      rt.last_crdt_snapshot = store::crdt::seal_crdt_snapshot(rt.crdt_state, args[1], salt, iv);
+      return {true, "CRDT Zero-Knowledge AES-256-GCM Snapshot sealed (" +
+                        std::to_string(rt.last_crdt_snapshot.size()) + " bytes)"};
+    }
+    if (sub == "verify" && args.size() >= 2) {
+      if (rt.last_crdt_snapshot.empty())
+        return {true, "CRDT Verify: no sealed snapshot yet (run /crdt seal <key>)"};
+      const auto opened = store::crdt::open_crdt_snapshot(rt.last_crdt_snapshot, args[1]);
+      if (!opened)
+        return {true, "CRDT Zero-Knowledge Verify: REJECTED (wrong key or tampered GCM tag)"};
+      rt.crdt_state.merge(*opened, now_ms);
+      ++rt.crdt_merges;
+      return {true, "CRDT Zero-Knowledge Verify: VERIFIED & MERGED (pinned=" +
+                        std::to_string(rt.crdt_state.pinned_rooms().size()) +
+                        ", prefs=" + std::to_string(rt.crdt_state.preferences().active_size()) +
+                        ")"};
+    }
+    if (sub == "json")
+      return {true, rt.crdt_state.serialize_state_json()};
+    return {true, "CRDT Multi-Device Sync (" + rt.crdt_state.node_id() +
+                      "): pinned=" + std::to_string(rt.crdt_state.pinned_rooms().size()) +
+                      " prefs=" + std::to_string(rt.crdt_state.preferences().active_size()) +
+                      " merges=" + std::to_string(rt.crdt_merges) +
+                      " zk_snapshot=" + std::string(rt.last_crdt_snapshot.empty() ? "NONE" : "READY")};
   }
 
   if (cmd == "release-report") {
