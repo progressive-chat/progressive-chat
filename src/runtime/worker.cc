@@ -15795,7 +15795,7 @@ struct command_reply {
       rs.protocol = core::protocol_kind::matrix;
       rs.name = args[1];
       rs.room_version = "12";
-      rs.encryption = core::encryption_state::encrypted;
+      rs.encryption = core::encryption_state::verified;
       rs.powers.privileged_creators.insert(self_uid);
       for (const auto &c : extra)
         rs.powers.privileged_creators.insert(c);
