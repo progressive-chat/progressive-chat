@@ -10475,4 +10475,540 @@ inline constexpr std::array<msc_registry_entry, 10> kExtendedMscsM235 = {{
   return total_implemented_msc_count_v3() + kExtendedMscsM235.size();
 }
 
+// ============================================================================
+// M241-M242: Invisible-Crypto E2EE Auto-Key-Manager State Machine
+//            (Automatic `device_lists.changed/left` -> `/keys/query` ->
+//             `/keys/claim` -> Olm `m.room_key` Distribution, Forward-Secret
+//             Megolm Rotation on Membership Kick/Leave/Limit, Automatic UTD
+//             `m.room_key_request` / `m.forwarded_room_key` Recovery, and
+//             Per-Message Element-X-Grade E2EE Trust Shield Evaluator)
+// ============================================================================
+
+enum class e2ee_shield_state : std::uint8_t {
+  verified = 0,
+  unverified_device = 1,
+  sender_key_mismatch = 2,
+  unencrypted_in_e2ee_room = 3,
+  utd_recovering = 4,
+};
+
+[[nodiscard]] constexpr std::string_view e2ee_shield_name(e2ee_shield_state s) noexcept {
+  switch (s) {
+    case e2ee_shield_state::verified:
+      return "verified";
+    case e2ee_shield_state::unverified_device:
+      return "unverified_device";
+    case e2ee_shield_state::sender_key_mismatch:
+      return "sender_key_mismatch";
+    case e2ee_shield_state::unencrypted_in_e2ee_room:
+      return "unencrypted_in_e2ee_room";
+    case e2ee_shield_state::utd_recovering:
+      return "utd_recovering";
+  }
+  return "unverified_device";
+}
+
+struct managed_device_entry {
+  std::string user_id;
+  std::string device_id;
+  std::string curve25519_b64;
+  std::string ed25519_b64;
+  std::string claimed_otk_b64;
+  bool signature_valid = false;
+  bool verified = false;
+  bool blacklisted = false;
+};
+
+struct utd_pending_event {
+  std::string room_id;
+  std::string event_id;
+  std::string sender;
+  std::string session_id;
+  std::string sender_key;
+  std::string ciphertext;
+  core::moment origin_server_ts = 0;
+  bool key_request_sent = false;
+};
+
+struct prepared_encrypted_send {
+  bool needs_keys_query = false;
+  bool needs_keys_claim = false;
+  bool rotated_session = false;
+  std::optional<net::http_request> keys_query_req;
+  std::optional<net::http_request> keys_claim_req;
+  std::optional<net::http_request> key_share_to_device_req;
+  std::optional<net::http_request> send_event_req;
+  std::size_t newly_shared_devices = 0;
+  std::size_t blocked_devices = 0;
+  std::string session_id;
+};
+
+class e2ee_auto_manager {
+ public:
+  void configure(std::string homeserver_base, std::string access_token, std::string self_user,
+                 std::string self_device, std::size_t rotation_max_msgs = 100u) {
+    homeserver_ = std::move(homeserver_base);
+    access_token_ = std::move(access_token);
+    self_user_ = std::move(self_user);
+    self_device_ = std::move(self_device);
+    rotation_max_msgs_ = std::max<std::size_t>(1u, rotation_max_msgs);
+  }
+
+  void set_room_members(std::string_view room_id, std::span<const std::string> members) {
+    auto &mset = room_members_[std::string(room_id)];
+    const std::set<std::string, std::less<>> next(members.begin(), members.end());
+    bool someone_left = false;
+    for (const auto &old_u : mset) {
+      if (!next.contains(old_u))
+        someone_left = true;
+    }
+    mset = next;
+    for (const auto &u : mset) {
+      if (!queried_users_.contains(u))
+        dirty_users_.insert(u);
+    }
+    if (someone_left)
+      rooms_pending_rotation_.insert(std::string(room_id));
+  }
+
+  void on_room_membership_changed(std::string_view room_id, std::string_view user_id,
+                                  std::string_view membership) {
+    const std::string rid(room_id);
+    const std::string uid(user_id);
+    if (membership == "join" || membership == "invite") {
+      room_members_[rid].insert(uid);
+      if (!queried_users_.contains(uid))
+        dirty_users_.insert(uid);
+    } else if (membership == "leave" || membership == "ban" || membership == "kick") {
+      if (auto it = room_members_.find(rid); it != room_members_.end())
+        it->second.erase(uid);
+      // Forward secrecy: invalidate active Megolm outbound session immediately on removal.
+      rooms_pending_rotation_.insert(rid);
+      room_shared_devices_.erase(rid);
+    }
+  }
+
+  // Parse `/sync` `device_lists.changed` & `device_lists.left`.
+  std::size_t on_sync_device_lists(std::string_view raw_sync_json) {
+    auto doc = json::parse(raw_sync_json);
+    if (!doc || !doc->is_object())
+      return 0u;
+    const auto *dl = doc->find("device_lists");
+    if (!dl || !dl->is_object())
+      return 0u;
+    std::size_t updates = 0;
+    if (const auto *ch = dl->find("changed"); ch && ch->is_array()) {
+      for (const auto &v : *ch->as_array()) {
+        if (!v.is_string())
+          continue;
+        dirty_users_.insert(v.as_string());
+        ++updates;
+      }
+    }
+    if (const auto *lf = dl->find("left"); lf && lf->is_array()) {
+      for (const auto &v : *lf->as_array()) {
+        if (!v.is_string())
+          continue;
+        const std::string &uid = v.as_string();
+        std::erase_if(devices_, [&](const auto &kv) { return kv.second.user_id == uid; });
+        for (const auto &[rid, members] : room_members_) {
+          if (members.contains(uid)) {
+            rooms_pending_rotation_.insert(rid);
+            room_shared_devices_.erase(rid);
+          }
+        }
+        ++updates;
+      }
+    }
+    return updates;
+  }
+
+  bool verify_device(std::string_view user_id, std::string_view device_id) {
+    auto it = devices_.find(std::string(user_id) + "|" + std::string(device_id));
+    if (it == devices_.end())
+      return false;
+    it->second.verified = true;
+    it->second.blacklisted = false;
+    return true;
+  }
+
+  bool blacklist_device(std::string_view user_id, std::string_view device_id) {
+    auto it = devices_.find(std::string(user_id) + "|" + std::string(device_id));
+    if (it == devices_.end())
+      return false;
+    it->second.blacklisted = true;
+    it->second.verified = false;
+    for (const auto &[rid, members] : room_members_) {
+      if (members.contains(user_id)) {
+        rooms_pending_rotation_.insert(rid);
+        room_shared_devices_.erase(rid);
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::optional<net::http_request> build_pending_keys_query() const {
+    if (dirty_users_.empty())
+      return std::nullopt;
+    std::vector<std::string> users(dirty_users_.begin(), dirty_users_.end());
+    return build_keys_query_request(homeserver_, access_token_, users);
+  }
+
+  std::size_t ingest_keys_query(std::string_view raw_json) {
+    const auto parsed = parse_keys_query_response(raw_json);
+    std::size_t accepted = 0;
+    std::set<std::string, std::less<>> seen_users;
+    for (const auto &dk : parsed) {
+      seen_users.insert(dk.user_id);
+      if (!dk.signature_valid)
+        continue;
+      const std::string key = dk.user_id + "|" + dk.device_id;
+      auto &entry = devices_[key];
+      const bool key_changed =
+          !entry.curve25519_b64.empty() && entry.curve25519_b64 != dk.curve25519_b64;
+      entry.user_id = dk.user_id;
+      entry.device_id = dk.device_id;
+      entry.curve25519_b64 = dk.curve25519_b64;
+      entry.ed25519_b64 = dk.ed25519_b64;
+      entry.signature_valid = true;
+      if (key_changed) {
+        entry.verified = false;
+        entry.claimed_otk_b64.clear();
+      }
+      ++accepted;
+    }
+    for (const auto &u : seen_users) {
+      dirty_users_.erase(u);
+      queried_users_.insert(u);
+    }
+    return accepted;
+  }
+
+  [[nodiscard]] std::optional<net::http_request> build_pending_keys_claim_for_room(
+      std::string_view room_id) const {
+    const auto mit = room_members_.find(room_id);
+    if (mit == room_members_.end())
+      return std::nullopt;
+    std::vector<std::pair<std::string, std::string>> needed;
+    for (const auto &[k, dev] : devices_) {
+      if (!mit->second.contains(dev.user_id) || dev.blacklisted || !dev.signature_valid)
+        continue;
+      if (dev.user_id == self_user_ && dev.device_id == self_device_)
+        continue;
+      if (dev.claimed_otk_b64.empty())
+        needed.emplace_back(dev.user_id, dev.device_id);
+    }
+    if (needed.empty())
+      return std::nullopt;
+    return build_keys_claim_request(homeserver_, access_token_, needed);
+  }
+
+  std::size_t ingest_keys_claim(std::string_view raw_json) {
+    std::map<std::string, std::string, std::less<>> ed_map;
+    for (const auto &[k, dev] : devices_)
+      ed_map.insert_or_assign(k, dev.ed25519_b64);
+    const auto claimed = parse_keys_claim_response(raw_json, ed_map);
+    std::size_t stored = 0;
+    for (const auto &otk : claimed) {
+      if (!otk.signature_valid)
+        continue;
+      if (auto it = devices_.find(otk.user_id + "|" + otk.device_id); it != devices_.end()) {
+        it->second.claimed_otk_b64 = otk.curve25519_b64;
+        ++stored;
+      }
+    }
+    return stored;
+  }
+
+  [[nodiscard]] prepared_encrypted_send prepare_encrypted_send(
+      std::string_view room_id, std::string_view txn_id, std::string_view body_text,
+      const crypto::olm::olm_account &self_olm, megolm_keyring &keyring) {
+    prepared_encrypted_send res;
+    const std::string rid(room_id);
+
+    // Phase 1: Ensure every member's device list is up-to-date.
+    if (auto mit = room_members_.find(rid); mit != room_members_.end()) {
+      std::vector<std::string> missing_users;
+      for (const auto &u : mit->second) {
+        if (dirty_users_.contains(u) || !queried_users_.contains(u))
+          missing_users.push_back(u);
+      }
+      if (!missing_users.empty()) {
+        res.needs_keys_query = true;
+        res.keys_query_req = build_keys_query_request(homeserver_, access_token_, missing_users);
+        return res;
+      }
+    }
+
+    // Phase 2: Check whether Megolm session rotation is required (kick/leave/blacklist/limit).
+    const bool must_rotate =
+        rooms_pending_rotation_.contains(rid) || room_send_counts_[rid] >= rotation_max_msgs_;
+    auto &outbound = must_rotate ? keyring.rotate_outbound(rid) : keyring.ensure_outbound(rid);
+    if (must_rotate) {
+      rooms_pending_rotation_.erase(rid);
+      room_shared_devices_.erase(rid);
+      room_send_counts_[rid] = 0u;
+      ++rotations_total_;
+      res.rotated_session = true;
+    }
+    res.session_id = outbound.session_id();
+
+    auto &shared_entry = room_shared_devices_[rid];
+    if (shared_entry.first != res.session_id) {
+      shared_entry.first = res.session_id;
+      shared_entry.second.clear();
+    }
+
+    // Phase 3: Determine recipient devices needing Olm `m.room_key` share; claim missing OTKs first.
+    std::vector<std::pair<std::string, std::string>> missing_otks;
+    std::vector<key_share_recipient> recipients;
+    if (auto mit = room_members_.find(rid); mit != room_members_.end()) {
+      for (const auto &[compound, dev] : devices_) {
+        if (!mit->second.contains(dev.user_id) || !dev.signature_valid)
+          continue;
+        if (dev.user_id == self_user_ && dev.device_id == self_device_)
+          continue;
+        if (shared_entry.second.contains(compound))
+          continue;
+        if (dev.blacklisted) {
+          ++res.blocked_devices;
+          continue;
+        }
+        if (dev.claimed_otk_b64.empty()) {
+          missing_otks.emplace_back(dev.user_id, dev.device_id);
+          continue;
+        }
+        const auto c25519 = crypto::base64_decode(dev.curve25519_b64);
+        const auto otk = crypto::base64_decode(dev.claimed_otk_b64);
+        if (!c25519 || c25519->size() != 32u || !otk || otk->size() != 32u)
+          continue;
+        key_share_recipient r;
+        r.user_id = dev.user_id;
+        r.device_id = dev.device_id;
+        r.ed25519_b64 = dev.ed25519_b64;
+        r.curve25519_b64 = dev.curve25519_b64;
+        std::copy(c25519->begin(), c25519->end(), r.curve25519_pub.begin());
+        std::copy(otk->begin(), otk->end(), r.one_time_key_pub.begin());
+        r.allowed_by_trust = !dev.blacklisted;
+        recipients.push_back(std::move(r));
+      }
+    }
+
+    if (!missing_otks.empty()) {
+      res.needs_keys_claim = true;
+      res.keys_claim_req = build_keys_claim_request(homeserver_, access_token_, missing_otks);
+      return res;
+    }
+
+    if (!recipients.empty()) {
+      const auto batch = build_megolm_room_key_share_request(
+          homeserver_, access_token_, std::string("rk_") + std::string(txn_id), self_user_,
+          self_device_, self_olm, rid, outbound, recipients);
+      res.key_share_to_device_req = batch.request;
+      res.newly_shared_devices = batch.shared_devices;
+      res.blocked_devices += batch.blocked_devices;
+      for (const auto &r : recipients) {
+        const std::string compound = r.user_id + "|" + r.device_id;
+        shared_entry.second.insert(compound);
+        // Consume one-time key per Matrix Olm 3DH spec so future key shares claim a fresh OTK.
+        if (auto dit = devices_.find(compound); dit != devices_.end())
+          dit->second.claimed_otk_b64.clear();
+      }
+    }
+
+    // Phase 4: Build actual Megolm encrypted timeline PUT request.
+    res.send_event_req = build_encrypted_room_message_request(
+        homeserver_, access_token_, rid, txn_id, self_olm.curve25519_b64(), self_device_, outbound,
+        body_text);
+    ++room_send_counts_[rid];
+    return res;
+  }
+
+  // UTD ("Unable To Decrypt") tracking & automatic `m.room_key_request` / `m.forwarded_room_key` recovery.
+  void record_utd(utd_pending_event ev) {
+    for (const auto &existing : utd_queue_) {
+      if (existing.event_id == ev.event_id)
+        return;
+    }
+    utd_queue_.push_back(std::move(ev));
+  }
+
+  [[nodiscard]] std::vector<net::http_request> build_utd_key_requests(
+      std::string_view txn_prefix = "utd") {
+    std::vector<net::http_request> reqs;
+    std::size_t idx = 0;
+    for (auto &u : utd_queue_) {
+      if (u.key_request_sent)
+        continue;
+      u.key_request_sent = true;
+      ++key_requests_sent_;
+      json::object body;
+      body.insert_or_assign("algorithm", json::value("m.megolm.v1.aes-sha2"));
+      body.insert_or_assign("room_id", json::value(u.room_id));
+      body.insert_or_assign("sender_key", json::value(u.sender_key));
+      body.insert_or_assign("session_id", json::value(u.session_id));
+
+      json::object payload;
+      payload.insert_or_assign("action", json::value("request"));
+      payload.insert_or_assign("body", json::value(std::move(body)));
+      payload.insert_or_assign("request_id",
+                               json::value("req_" + std::to_string(key_requests_sent_)));
+      payload.insert_or_assign("requesting_device_id", json::value(self_device_));
+
+      const std::string target_u = u.sender.empty() ? self_user_ : u.sender;
+      reqs.push_back(build_send_to_device_request(
+          homeserver_, access_token_, "m.room_key_request",
+          std::string(txn_prefix) + "_" + std::to_string(++idx), target_u, "*", payload));
+    }
+    return reqs;
+  }
+
+  [[nodiscard]] net::http_request build_forwarded_room_key_request(
+      std::string_view txn_id, std::string_view target_user, std::string_view target_device,
+      std::string_view room_id, std::string_view session_id, std::string_view session_key_b64,
+      std::string_view sender_key) const {
+    json::object payload;
+    payload.insert_or_assign("algorithm", json::value("m.megolm.v1.aes-sha2"));
+    payload.insert_or_assign("room_id", json::value(std::string(room_id)));
+    payload.insert_or_assign("session_id", json::value(std::string(session_id)));
+    payload.insert_or_assign("session_key", json::value(std::string(session_key_b64)));
+    payload.insert_or_assign("sender_key", json::value(std::string(sender_key)));
+    payload.insert_or_assign("forwarding_curve25519_key_chain", json::value(json::array{}));
+    return build_send_to_device_request(homeserver_, access_token_, "m.forwarded_room_key", txn_id,
+                                        target_user, target_device, payload);
+  }
+
+  std::size_t ingest_forwarded_room_key_and_recover_utds(std::string_view forwarded_content_json,
+                                                       megolm_keyring &keyring,
+                                                       core::chat_store &store) {
+    auto doc = json::parse(forwarded_content_json);
+    if (!doc || !doc->is_object())
+      return 0u;
+    const std::string_view rid = doc->string_at("room_id", "");
+    const std::string_view skey = doc->string_at("session_key", "");
+    if (rid.empty() || skey.empty() || !keyring.import_inbound_key(rid, skey))
+      return 0u;
+
+    std::size_t recovered = 0;
+    std::vector<utd_pending_event> still_pending;
+    for (auto &u : utd_queue_) {
+      const auto *inb = keyring.find_inbound(u.session_id);
+      if (!inb) {
+        still_pending.push_back(std::move(u));
+        continue;
+      }
+      const auto dec = inb->decrypt(u.ciphertext);
+      if (!dec) {
+        still_pending.push_back(std::move(u));
+        continue;
+      }
+      const std::string_view plain(reinterpret_cast<const char *>(dec->plaintext.data()),
+                                   dec->plaintext.size());
+      auto inner = json::parse(plain);
+      std::string body_text(plain);
+      if (inner && inner->is_object()) {
+        if (const auto *c = inner->find("content"); c && c->is_object())
+          body_text = std::string(c->string_at("body", plain));
+      }
+      bool updated = false;
+      if (auto it = store.timelines.find(u.room_id); it != store.timelines.end()) {
+        for (auto &ev : it->second) {
+          if (ev.id.value == u.event_id) {
+            ev.body = body_text;
+            ev.encrypted = true;
+            updated = true;
+            break;
+          }
+        }
+      }
+      if (!updated) {
+        core::timeline_event ev;
+        ev.id = core::event_id{u.event_id};
+        ev.room = core::room_id{u.room_id};
+        ev.sender = core::user_id{u.sender};
+        ev.sender_display_name = u.sender;
+        ev.body = body_text;
+        ev.origin_server_ts = u.origin_server_ts;
+        ev.encrypted = true;
+        store.append_event(std::move(ev));
+      }
+      ++recovered;
+      ++utd_recovered_total_;
+    }
+    utd_queue_ = std::move(still_pending);
+    return recovered;
+  }
+
+  [[nodiscard]] e2ee_shield_state evaluate_event_shield(
+      bool room_encrypted, const core::timeline_event &ev,
+      std::string_view sender_curve25519_key = {}) const {
+    if (room_encrypted && !ev.encrypted)
+      return e2ee_shield_state::unencrypted_in_e2ee_room;
+    for (const auto &u : utd_queue_) {
+      if (u.event_id == ev.id.value)
+        return e2ee_shield_state::utd_recovering;
+    }
+    if (!sender_curve25519_key.empty()) {
+      for (const auto &[_, dev] : devices_) {
+        if (dev.user_id == ev.sender.value && dev.curve25519_b64 == sender_curve25519_key) {
+          if (dev.blacklisted)
+            return e2ee_shield_state::sender_key_mismatch;
+          return dev.verified ? e2ee_shield_state::verified
+                              : e2ee_shield_state::unverified_device;
+        }
+      }
+      return e2ee_shield_state::sender_key_mismatch;
+    }
+    return e2ee_shield_state::unverified_device;
+  }
+
+  [[nodiscard]] std::size_t tracked_device_count() const noexcept { return devices_.size(); }
+  [[nodiscard]] std::size_t dirty_user_count() const noexcept { return dirty_users_.size(); }
+  [[nodiscard]] std::size_t utd_pending_count() const noexcept { return utd_queue_.size(); }
+  [[nodiscard]] std::uint64_t rotations_total() const noexcept { return rotations_total_; }
+  [[nodiscard]] std::uint64_t utd_recovered_total() const noexcept { return utd_recovered_total_; }
+  [[nodiscard]] std::uint64_t key_requests_sent() const noexcept { return key_requests_sent_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    std::size_t verified_n = 0;
+    for (const auto &[_, d] : devices_)
+      if (d.verified)
+        ++verified_n;
+    json::object root;
+    root.insert_or_assign("tracked_devices",
+                          json::value(static_cast<std::int64_t>(devices_.size())));
+    root.insert_or_assign("verified_devices", json::value(static_cast<std::int64_t>(verified_n)));
+    root.insert_or_assign("dirty_users",
+                          json::value(static_cast<std::int64_t>(dirty_users_.size())));
+    root.insert_or_assign("rotations_total",
+                          json::value(static_cast<std::int64_t>(rotations_total_)));
+    root.insert_or_assign("utd_pending",
+                          json::value(static_cast<std::int64_t>(utd_queue_.size())));
+    root.insert_or_assign("utd_recovered_total",
+                          json::value(static_cast<std::int64_t>(utd_recovered_total_)));
+    root.insert_or_assign("key_requests_sent",
+                          json::value(static_cast<std::int64_t>(key_requests_sent_)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::string homeserver_;
+  std::string access_token_;
+  std::string self_user_;
+  std::string self_device_;
+  std::size_t rotation_max_msgs_ = 100u;
+  std::set<std::string, std::less<>> dirty_users_;
+  std::set<std::string, std::less<>> queried_users_;
+  std::set<std::string, std::less<>> rooms_pending_rotation_;
+  std::map<std::string, std::set<std::string, std::less<>>, std::less<>> room_members_;
+  std::map<std::string, managed_device_entry, std::less<>> devices_;
+  std::map<std::string, std::pair<std::string, std::set<std::string, std::less<>>>, std::less<>>
+      room_shared_devices_;
+  std::map<std::string, std::size_t, std::less<>> room_send_counts_;
+  std::vector<utd_pending_event> utd_queue_;
+  std::uint64_t rotations_total_ = 0;
+  std::uint64_t utd_recovered_total_ = 0;
+  std::uint64_t key_requests_sent_ = 0;
+};
+
 }  // namespace pchat::proto::matrix
