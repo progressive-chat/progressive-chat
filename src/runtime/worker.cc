@@ -5522,6 +5522,7 @@ struct runtime_state {
   proto::matrix::secret_gossip_orchestrator secret_gossip{};
   proto::matrix::rtc::matrix_rtc_call_engine rtc_engine{};
   proto::matrix::space_hierarchy_manager space_hierarchy{};
+  proto::matrix::mls_matrix_wire_manager mls_matrix{};
   std::uint64_t chaos_federation_runs = 0;
   proto::matrix::media::dedup_blob_store media_dedup{};
   std::uint64_t packets_dissected = 0;
@@ -8582,6 +8583,11 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(space_hierarchy.space_count())));
     root.insert_or_assign("space_nodes_total",
                           core::json::value(static_cast<std::int64_t>(space_hierarchy.total_node_count())));
+    root.insert_or_assign("mls_matrix_groups",
+                          core::json::value(static_cast<std::int64_t>(mls_matrix.group_count())));
+    root.insert_or_assign(
+        "dehydrated_keys_recovered",
+        core::json::value(static_cast<std::int64_t>(mls_matrix.dehydrated_keys_recovered())));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -10851,6 +10857,11 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(space_hierarchy.space_count())));
     root.insert_or_assign("space_nodes_total",
                           core::json::value(static_cast<std::int64_t>(space_hierarchy.total_node_count())));
+    root.insert_or_assign("mls_matrix_groups",
+                          core::json::value(static_cast<std::int64_t>(mls_matrix.group_count())));
+    root.insert_or_assign(
+        "dehydrated_keys_recovered",
+        core::json::value(static_cast<std::int64_t>(mls_matrix.dehydrated_keys_recovered())));
     root.insert_or_assign("chaos_federation_runs",
                           core::json::value(static_cast<std::int64_t>(chaos_federation_runs)));
     root.insert_or_assign(
@@ -21241,6 +21252,10 @@ struct command_reply {
 
   if (cmd == "space-hierarchy") {
     return {true, rt.space_hierarchy.serialize_json()};
+  }
+
+  if (cmd == "mls-matrix") {
+    return {true, rt.mls_matrix.serialize_json()};
   }
 
   if (cmd == "sync-driver") {

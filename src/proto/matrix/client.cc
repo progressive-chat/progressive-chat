@@ -5229,6 +5229,16 @@ struct dehydrated_device_bundle {
   pickle.insert_or_assign(
       "ed25519_public",
       json::value(crypto::base64_encode(acct.identity_ed25519.public_key, false)));
+  if (!acct.one_time_keys.empty()) {
+    json::object otks;
+    for (const auto &[kid, kp] : acct.one_time_keys) {
+      json::object entry;
+      entry.insert_or_assign("pub", json::value(crypto::base64_encode(kp.public_key, false)));
+      entry.insert_or_assign("sec", json::value(crypto::base64_encode(kp.secret, false)));
+      otks.insert_or_assign(kid, json::value(std::move(entry)));
+    }
+    pickle.insert_or_assign("one_time_keys", json::value(std::move(otks)));
+  }
   const std::string plain = json::dump_canonical(json::value(std::move(pickle)));
 
   static constexpr std::string_view kInfo = "org.matrix.msc3814.v1.olm";
@@ -5308,6 +5318,20 @@ struct dehydrated_device_bundle {
   std::copy_n(c_pub->begin(), 32, acct.identity_x25519.public_key.begin());
   std::copy_n(e_seed->begin(), 32, acct.identity_ed25519.seed.begin());
   std::copy_n(e_pub->begin(), 32, acct.identity_ed25519.public_key.begin());
+  if (const auto *otks = doc->find("one_time_keys"); otks && otks->is_object()) {
+    for (const auto &[kid, v] : *otks->as_object()) {
+      if (!v.is_object())
+        continue;
+      const auto pub = crypto::base64_decode(v.string_at("pub", ""));
+      const auto sec = crypto::base64_decode(v.string_at("sec", ""));
+      if (pub && sec && pub->size() == 32u && sec->size() == 32u) {
+        crypto::x25519_keypair kp{};
+        std::copy_n(pub->begin(), 32, kp.public_key.begin());
+        std::copy_n(sec->begin(), 32, kp.secret.begin());
+        acct.one_time_keys.insert_or_assign(kid, kp);
+      }
+    }
+  }
   return acct;
 }
 
@@ -11916,6 +11940,283 @@ class space_hierarchy_manager {
   std::set<std::string, std::less<>> root_spaces_;
   std::map<std::string, space_node_summary, std::less<>> nodes_;
   std::string next_batch_;
+};
+
+// ============================================================================
+// M269-M270: MSC3814 Dehydrated Device Live Event Catchup &
+//            MSC4244 MLS-Matrix Group E2EE Wire Engine
+// ============================================================================
+
+[[nodiscard]] inline net::http_request build_dehydrated_device_events_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view device_id,
+    std::string_view next_batch = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  if (!next_batch.empty())
+    body.insert_or_assign("next_batch", json::value(std::string(next_batch)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device/" +
+            net::url_encode(device_id) + "/events";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+struct dehydrated_catchup_result {
+  bool ok = false;
+  std::string next_batch;
+  std::size_t keys_imported = 0;
+};
+
+[[nodiscard]] inline dehydrated_catchup_result ingest_dehydrated_to_device_events(
+    crypto::olm::olm_account &dehydrated_olm, std::string_view self_user_id,
+    std::string_view raw_json, megolm_keyring &keyring) {
+  dehydrated_catchup_result out;
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  out.next_batch = std::string(doc->string_at("next_batch", ""));
+  if (const auto *evs = doc->find("events"); evs && evs->is_array()) {
+    for (const auto &ev : *evs->as_array()) {
+      if (!ev.is_object())
+        continue;
+      const auto *content = ev.find("content");
+      if (!content || !content->is_object())
+        continue;
+      const std::string_view etype = ev.string_at("type", "");
+      if (etype == "m.room.encrypted") {
+        if (receive_olm_room_key_to_device(dehydrated_olm, self_user_id, *content, keyring))
+          ++out.keys_imported;
+      } else if (etype == "m.room_key") {
+        const std::string_view rid = content->string_at("room_id", "");
+        const std::string_view skey = content->string_at("session_key", "");
+        if (!rid.empty() && !skey.empty() && keyring.import_inbound_key(rid, skey))
+          ++out.keys_imported;
+      }
+    }
+  }
+  out.ok = true;
+  return out;
+}
+
+// MSC4244 MLS-Matrix Wire Builders & Parsers (KeyPackage, Welcome, Commit, Application).
+[[nodiscard]] inline net::http_request build_mls_key_package_upload_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view device_id, const crypto::e2ee::mls_key_package &kp) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("credential_id", json::value(kp.credential_id));
+  body.insert_or_assign("encryption_key",
+                        json::value(crypto::base64_encode(kp.encryption_key_pub, false)));
+  body.insert_or_assign("init_key", json::value(crypto::base64_encode(kp.init_key_pub, false)));
+  body.insert_or_assign("signature", json::value(crypto::base64_encode(kp.signature, false)));
+  body.insert_or_assign("signature_key",
+                        json::value(crypto::base64_encode(kp.signature_key_pub, false)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/unstable/org.matrix.msc4244/mls/key_packages/" +
+            net::url_encode(user_id) + "/" + net::url_encode(device_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::optional<crypto::e2ee::mls_key_package> parse_mls_key_package_json(
+    std::string_view raw_json) {
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const auto ik = crypto::base64_decode(doc->string_at("init_key", ""));
+  const auto ek = crypto::base64_decode(doc->string_at("encryption_key", ""));
+  const auto sk = crypto::base64_decode(doc->string_at("signature_key", ""));
+  const auto sig = crypto::base64_decode(doc->string_at("signature", ""));
+  if (!ik || !ek || !sk || !sig || ik->size() != 32u || ek->size() != 32u || sk->size() != 32u ||
+      sig->size() != 64u) {
+    return std::nullopt;
+  }
+  crypto::e2ee::mls_key_package kp;
+  kp.credential_id = std::string(doc->string_at("credential_id", ""));
+  std::copy_n(ik->begin(), 32, kp.init_key_pub.begin());
+  std::copy_n(ek->begin(), 32, kp.encryption_key_pub.begin());
+  std::copy_n(sk->begin(), 32, kp.signature_key_pub.begin());
+  std::copy_n(sig->begin(), 64, kp.signature.begin());
+  if (!kp.verify())
+    return std::nullopt;
+  return kp;
+}
+
+[[nodiscard]] inline net::http_request build_mls_welcome_to_device_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view txn_id,
+    std::string_view target_user, std::string_view target_device,
+    const crypto::e2ee::mls_welcome_package &w) {
+  json::object payload;
+  payload.insert_or_assign("confirmation_tag", json::value(w.confirmation_tag_hex));
+  payload.insert_or_assign("encrypted_joiner",
+                           json::value(crypto::base64_encode(w.encrypted_joiner, false)));
+  payload.insert_or_assign("epoch", json::value(static_cast<std::int64_t>(w.epoch)));
+  payload.insert_or_assign("group_context_hash",
+                           json::value(crypto::base64_encode(w.group_context_hash, false)));
+  payload.insert_or_assign("group_id", json::value(w.group_id));
+  payload.insert_or_assign("mac", json::value(crypto::base64_encode(w.mac, false)));
+  payload.insert_or_assign("sender_ephemeral_pub",
+                           json::value(crypto::base64_encode(w.sender_ephemeral_pub, false)));
+  payload.insert_or_assign("target_credential", json::value(w.target_credential));
+  payload.insert_or_assign("transcript_hash",
+                           json::value(crypto::base64_encode(w.transcript_hash, false)));
+  return build_send_to_device_request(homeserver_base, access_token,
+                                      "org.matrix.msc4244.mls.welcome", txn_id, target_user,
+                                      target_device, payload);
+}
+
+[[nodiscard]] inline std::optional<crypto::e2ee::mls_welcome_package> parse_mls_welcome_json(
+    const json::value &obj) {
+  if (!obj.is_object())
+    return std::nullopt;
+  const auto ep = crypto::base64_decode(obj.string_at("sender_ephemeral_pub", ""));
+  const auto ej = crypto::base64_decode(obj.string_at("encrypted_joiner", ""));
+  const auto mc = crypto::base64_decode(obj.string_at("mac", ""));
+  const auto gc = crypto::base64_decode(obj.string_at("group_context_hash", ""));
+  const auto th = crypto::base64_decode(obj.string_at("transcript_hash", ""));
+  if (!ep || !ej || !mc || !gc || !th || ep->size() != 32u || mc->size() != 32u ||
+      gc->size() != 32u || th->size() != 32u) {
+    return std::nullopt;
+  }
+  crypto::e2ee::mls_welcome_package w;
+  w.group_id = std::string(obj.string_at("group_id", ""));
+  w.epoch = static_cast<std::uint64_t>(std::max<std::int64_t>(0, obj.int_at("epoch", 0)));
+  w.target_credential = std::string(obj.string_at("target_credential", ""));
+  w.confirmation_tag_hex = std::string(obj.string_at("confirmation_tag", ""));
+  std::copy_n(ep->begin(), 32, w.sender_ephemeral_pub.begin());
+  w.encrypted_joiner = *ej;
+  std::copy_n(mc->begin(), 32, w.mac.begin());
+  std::copy_n(gc->begin(), 32, w.group_context_hash.begin());
+  std::copy_n(th->begin(), 32, w.transcript_hash.begin());
+  return w;
+}
+
+[[nodiscard]] inline net::http_request build_mls_commit_event_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, const crypto::e2ee::mls_commit_result &c) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("confirmation_tag", json::value(c.confirmation_tag_hex));
+  body.insert_or_assign("epoch", json::value(static_cast<std::int64_t>(c.new_epoch)));
+  body.insert_or_assign("group_id", json::value(c.group_id));
+  body.insert_or_assign("tree_hash", json::value(c.tree_hash_hex));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/org.matrix.msc4244.mls.commit/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_mls_application_event_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view txn_id, const crypto::e2ee::mls_ciphertext &ct) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("body", json::value(crypto::base64_encode(ct.body, false)));
+  body.insert_or_assign("epoch", json::value(static_cast<std::int64_t>(ct.epoch)));
+  body.insert_or_assign("generation", json::value(static_cast<std::int64_t>(ct.generation)));
+  body.insert_or_assign("group_id", json::value(ct.group_id));
+  body.insert_or_assign("mac", json::value(crypto::base64_encode(ct.mac, false)));
+  body.insert_or_assign("sender_leaf", json::value(static_cast<std::int64_t>(ct.sender_leaf)));
+  body.insert_or_assign("signature", json::value(crypto::base64_encode(ct.signature, false)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/send/org.matrix.msc4244.mls.message/" + net::url_encode(txn_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::optional<crypto::e2ee::mls_ciphertext> parse_mls_application_json(
+    std::string_view raw_json) {
+  auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const auto bd = crypto::base64_decode(doc->string_at("body", ""));
+  const auto mc = crypto::base64_decode(doc->string_at("mac", ""));
+  const auto sg = crypto::base64_decode(doc->string_at("signature", ""));
+  if (!bd || !mc || !sg || mc->size() != 32u || sg->size() != 64u)
+    return std::nullopt;
+  crypto::e2ee::mls_ciphertext ct;
+  ct.group_id = std::string(doc->string_at("group_id", ""));
+  ct.epoch = static_cast<std::uint64_t>(std::max<std::int64_t>(0, doc->int_at("epoch", 0)));
+  ct.sender_leaf =
+      static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("sender_leaf", 0)));
+  ct.generation =
+      static_cast<std::uint32_t>(std::max<std::int64_t>(0, doc->int_at("generation", 0)));
+  ct.body = *bd;
+  std::copy_n(mc->begin(), 32, ct.mac.begin());
+  std::copy_n(sg->begin(), 64, ct.signature.begin());
+  return ct;
+}
+
+class mls_matrix_wire_manager {
+ public:
+  void register_group(std::string room_id, crypto::e2ee::mls_group grp) {
+    groups_.insert_or_assign(std::move(room_id), std::move(grp));
+  }
+
+  [[nodiscard]] crypto::e2ee::mls_group *group_of(std::string_view room_id) noexcept {
+    auto it = groups_.find(room_id);
+    return it == groups_.end() ? nullptr : &it->second;
+  }
+
+  void record_dehydrated_rehydration(std::size_t keys_recovered) noexcept {
+    ++dehydrated_rehydrations_;
+    dehydrated_keys_recovered_ += keys_recovered;
+  }
+  void record_mls_tx() noexcept { ++mls_messages_tx_; }
+  void record_mls_rx() noexcept { ++mls_messages_rx_; }
+
+  [[nodiscard]] std::size_t group_count() const noexcept { return groups_.size(); }
+  [[nodiscard]] std::uint64_t dehydrated_rehydrations() const noexcept {
+    return dehydrated_rehydrations_;
+  }
+  [[nodiscard]] std::uint64_t dehydrated_keys_recovered() const noexcept {
+    return dehydrated_keys_recovered_;
+  }
+  [[nodiscard]] std::uint64_t mls_messages_tx() const noexcept { return mls_messages_tx_; }
+  [[nodiscard]] std::uint64_t mls_messages_rx() const noexcept { return mls_messages_rx_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("mls_groups", json::value(static_cast<std::int64_t>(groups_.size())));
+    root.insert_or_assign("mls_messages_tx",
+                          json::value(static_cast<std::int64_t>(mls_messages_tx_)));
+    root.insert_or_assign("mls_messages_rx",
+                          json::value(static_cast<std::int64_t>(mls_messages_rx_)));
+    root.insert_or_assign("dehydrated_rehydrations",
+                          json::value(static_cast<std::int64_t>(dehydrated_rehydrations_)));
+    root.insert_or_assign("dehydrated_keys_recovered",
+                          json::value(static_cast<std::int64_t>(dehydrated_keys_recovered_)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, crypto::e2ee::mls_group, std::less<>> groups_;
+  std::uint64_t dehydrated_rehydrations_ = 0u;
+  std::uint64_t dehydrated_keys_recovered_ = 0u;
+  std::uint64_t mls_messages_tx_ = 0u;
+  std::uint64_t mls_messages_rx_ = 0u;
 };
 
 }  // namespace pchat::proto::matrix

@@ -247,6 +247,7 @@ const char *pchat_ios_push_rules_json(void);
 const char *pchat_ios_cross_signing_status_json(void);
 const char *pchat_ios_rtc_call_status_json(void);
 const char *pchat_ios_space_hierarchy_json(void);
+const char *pchat_ios_dehydrated_mls_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

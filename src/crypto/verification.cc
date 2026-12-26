@@ -1230,6 +1230,38 @@ class mls_group {
     return to_hex(bytes);
   }
 
+  // Export an authenticated epoch-rekey Welcome package for an existing active member
+  // after a Remove/Update Commit so surviving members advance to the new epoch cleanly.
+  [[nodiscard]] std::optional<mls_welcome_package> export_welcome_for_member(
+      const mls_key_package &member_kp) const {
+    if (!member_kp.verify() || !tree_.find_leaf(member_kp.credential_id).has_value())
+      return std::nullopt;
+    const auto gch = compute_group_context_hash();
+    const auto eph = generate_x25519_keypair();
+    const auto shared = x25519_ecdh(eph.secret, member_kp.init_key_pub);
+    if (!shared)
+      return std::nullopt;
+    const byte_vec wk = hkdf_expand_label(*shared, "welcome", gch, 80);
+    std::array<std::uint8_t, 32> aes_k{};
+    std::array<std::uint8_t, 16> iv{};
+    std::array<std::uint8_t, 32> mac_k{};
+    std::copy_n(wk.begin(), 32, aes_k.begin());
+    std::copy_n(wk.begin() + 32, 16, iv.begin());
+    std::copy_n(wk.begin() + 48, 32, mac_k.begin());
+
+    mls_welcome_package w;
+    w.group_id = group_id_;
+    w.epoch = epoch_;
+    w.target_credential = member_kp.credential_id;
+    w.sender_ephemeral_pub = eph.public_key;
+    w.encrypted_joiner = aes256_ctr_crypt(aes_k, iv, secrets_.joiner_secret);
+    w.mac = hmac_sha256(mac_k, w.encrypted_joiner);
+    w.group_context_hash = gch;
+    w.transcript_hash = secrets_.confirmed_transcript_hash;
+    w.confirmation_tag_hex = secrets_.confirmation_tag_hex();
+    return w;
+  }
+
   [[nodiscard]] const std::string &group_id() const noexcept { return group_id_; }
   [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_; }
   [[nodiscard]] const mls_ratchet_tree &tree() const noexcept { return tree_; }
