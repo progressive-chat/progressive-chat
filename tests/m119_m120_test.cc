@@ -18,6 +18,7 @@ import std;
 import pchat.core.types;
 import pchat.core.model;
 import pchat.core.autocomplete;
+import pchat.agent.harness;
 import pchat.wm.layout;
 import pchat.wm.ecosystem;
 import pchat.runtime.worker;
@@ -113,6 +114,11 @@ extern "C++" int main() {
   const auto idx_res =
       runtime::handle_slash_command("/index build", agent_rid, store, rt, worker, &wm_mgr);
   PCHAT_EXPECT(idx_res.handled && rt.code_index.symbols.size() >= 1u);
+  const auto ap_hitl = runtime::handle_slash_command(
+      "/apply-patch src/app.cc return 119;|return 120;", agent_rid, store, rt, worker, &wm_mgr);
+  PCHAT_EXPECT(ap_hitl.handled &&
+               ap_hitl.message.find("requires confirmation") != std::string::npos);
+  rt.agent_cfg.approvals = agent::approval_policy::auto_workspace_ask_network;
   const auto ap_res = runtime::handle_slash_command(
       "/apply-patch src/app.cc return 119;|return 120;", agent_rid, store, rt, worker, &wm_mgr);
   PCHAT_EXPECT(ap_res.handled && ap_res.message.find("Applied atomic patch") != std::string::npos);
@@ -122,9 +128,11 @@ extern "C++" int main() {
     PCHAT_EXPECT(content.find("return 120;") != std::string::npos);
   }
   PCHAT_EXPECT(rt.patch_history.size() == 1u);
-  const auto rw_res = runtime::handle_slash_command(
-      "/rewind " + rt.patch_history.front().snapshot_id, agent_rid, store, rt, worker, &wm_mgr);
-  PCHAT_EXPECT(rw_res.handled);
+  if (!rt.patch_history.empty()) {
+    const auto rw_res = runtime::handle_slash_command(
+        "/rewind " + rt.patch_history.front().snapshot_id, agent_rid, store, rt, worker, &wm_mgr);
+    PCHAT_EXPECT(rw_res.handled);
+  }
   {
     std::ifstream ifs(ws / "src" / "app.cc");
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
