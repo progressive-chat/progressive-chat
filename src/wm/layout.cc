@@ -168,6 +168,7 @@ class workspace_manager {
                                      applet_kind::code_diff, "Code / Files", "workspace://files");
     if (right_id) {
       (void)add_tab(*right_id, applet_kind::file_tree, "Explorer", "workspace://tree");
+      (void)select_tab(*right_id, 0u);
       (void)split_pane(*right_id, split_axis::vertical, 0.62f, applet_kind::terminal_pty,
                        "VT100 Terminal", "term://local");
       focused_pane_ = *right_id;

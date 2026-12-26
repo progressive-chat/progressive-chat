@@ -28,13 +28,16 @@ extern "C++" int main() {
     bool has_code_with_explorer_tab = false;
     bool has_vt100 = false;
     for (const auto &p : lay.panes) {
-      if (p.active_kind() == wm::applet_kind::chat_timeline)
+      if (!p.leaf || !p.leaf->current_tab())
+        continue;
+      const auto k = p.leaf->current_tab()->kind;
+      if (k == wm::applet_kind::chat_timeline)
         has_chat = true;
-      if (p.active_kind() == wm::applet_kind::code_diff && p.tabs.size() == 2u &&
-          p.tabs[1].kind == wm::applet_kind::file_tree) {
+      if (k == wm::applet_kind::code_diff && p.leaf->tabs.size() == 2u &&
+          p.leaf->tabs[1].kind == wm::applet_kind::file_tree) {
         has_code_with_explorer_tab = true;
       }
-      if (p.active_kind() == wm::applet_kind::terminal_pty)
+      if (k == wm::applet_kind::terminal_pty)
         has_vt100 = true;
     }
     PCHAT_EXPECT(has_chat && has_code_with_explorer_tab && has_vt100);
