@@ -571,5 +571,6 @@ target_include_directories(pchat-m203_m204-test PRIVATE "${CMAKE_SOURCE_DIR}/ios
 if(WIN32)
   target_link_libraries(pchat-m203_m204-test PRIVATE ws2_32)
 endif()
+pchat_add_test(m205_m206 pchat_core pchat_wm)
 pchat_add_test(wm pchat_wm)
 pchat_add_test(theme pchat_theme)

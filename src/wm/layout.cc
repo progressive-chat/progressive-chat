@@ -2187,4 +2187,138 @@ class emoji_picker_model {
   std::vector<std::string> recent_;
 };
 
+// ============================================================================
+// M205-M206: Live Inline Rich Cards (MSC2191 LaTeX Math, Markdown Pipe Tables
+//            & Interactive MSC3246 12-Bar Voice Note Waveform Scrubber)
+// ============================================================================
+
+enum class rich_inline_card_kind : std::uint8_t {
+  none = 0,
+  latex_math = 1,
+  markdown_table = 2,
+  voice_waveform = 3,
+};
+
+struct inline_rich_card_view {
+  rich_inline_card_kind kind = rich_inline_card_kind::none;
+  std::string header;
+  std::vector<std::string> lines;
+  std::array<float, 12> waveform_12{};
+  std::uint32_t duration_ms = 0;
+  bool playing = false;
+  float playhead = 0.0f;
+};
+
+[[nodiscard]] inline std::array<float, 12> downsample_msc3246_waveform_12(
+    const std::vector<std::uint16_t> &raw, std::string_view fallback_seed) noexcept {
+  std::array<float, 12> out{};
+  if (!raw.empty()) {
+    for (std::size_t b = 0; b < 12u; ++b) {
+      const std::size_t s0 = (b * raw.size()) / 12u;
+      const std::size_t s1 = std::max(s0 + 1u, ((b + 1u) * raw.size()) / 12u);
+      std::uint32_t acc = 0;
+      std::size_t cnt = 0;
+      for (std::size_t k = s0; k < s1 && k < raw.size(); ++k) {
+        acc += raw[k];
+        ++cnt;
+      }
+      const float avg = cnt > 0u ? (static_cast<float>(acc) / static_cast<float>(cnt * 1024u)) : 0.2f;
+      out[b] = std::clamp(avg, 0.12f, 1.0f);
+    }
+    return out;
+  }
+  std::uint32_t h = 2166136261u;
+  for (unsigned char c : fallback_seed)
+    h = (h ^ c) * 16777619u;
+  for (std::size_t b = 0; b < 12u; ++b) {
+    h = h * 1664525u + 1013904223u;
+    const float v = 0.18f + 0.78f * static_cast<float>((h >> 16) & 0xFFu) / 255.0f;
+    out[b] = std::clamp(v, 0.15f, 0.98f);
+  }
+  return out;
+}
+
+[[nodiscard]] inline inline_rich_card_view build_inline_rich_card(
+    const core::timeline_event &ev, std::string_view playing_voice_id = {},
+    float playhead = 0.0f) {
+  inline_rich_card_view out;
+  if (ev.kind == core::message_kind::redacted)
+    return out;
+
+  // 1. MSC3246 Voice Note Waveform Card
+  const bool is_audio_att =
+      ev.attachment && (ev.attachment->mimetype.starts_with("audio/") ||
+                        !ev.attachment->waveform.empty());
+  const bool is_voice_text = ev.body.starts_with("[Voice");
+  if (is_audio_att || is_voice_text) {
+    out.kind = rich_inline_card_kind::voice_waveform;
+    out.duration_ms = ev.attachment ? ev.attachment->duration_ms : 4200u;
+    if (out.duration_ms == 0u)
+      out.duration_ms = 4000u;
+    out.waveform_12 = downsample_msc3246_waveform_12(
+        ev.attachment ? ev.attachment->waveform : std::vector<std::uint16_t>{}, ev.id.value);
+    out.playing = (!playing_voice_id.empty() && playing_voice_id == ev.id.value);
+    out.playhead = out.playing ? std::clamp(playhead, 0.0f, 1.0f) : 0.0f;
+    const std::uint32_t secs = out.duration_ms / 1000u;
+    out.header = "MSC3246 Voice Note (" + std::to_string(secs / 60u) + ":" +
+                 (secs % 60u < 10u ? "0" : "") + std::to_string(secs % 60u) + ")";
+    return out;
+  }
+
+  // 2. MSC2191 LaTeX / Math Block Card ($$...$$ or inline $...$ with TeX operator)
+  if (const auto d0 = ev.body.find("$$"); d0 != std::string::npos) {
+    if (const auto d1 = ev.body.find("$$", d0 + 2u); d1 != std::string::npos && d1 > d0 + 2u) {
+      out.kind = rich_inline_card_kind::latex_math;
+      out.header = "MSC2191 LaTeX Display Math";
+      std::string expr = ev.body.substr(d0 + 2u, d1 - d0 - 2u);
+      for (char &c : expr)
+        if (c == '\n' || c == '\r')
+          c = ' ';
+      out.lines.push_back(std::move(expr));
+      return out;
+    }
+  }
+  if (const auto s0 = ev.body.find('$'); s0 != std::string::npos) {
+    if (const auto s1 = ev.body.find('$', s0 + 1u); s1 != std::string::npos && s1 > s0 + 2u) {
+      const std::string expr = ev.body.substr(s0 + 1u, s1 - s0 - 1u);
+      if (expr.find('\\') != std::string::npos || expr.find('^') != std::string::npos ||
+          expr.find('_') != std::string::npos) {
+        out.kind = rich_inline_card_kind::latex_math;
+        out.header = "MSC2191 LaTeX Math";
+        out.lines.push_back(expr);
+        return out;
+      }
+    }
+  }
+
+  // 3. Markdown Pipe Table Card (| Col1 | Col2 |\n| --- | --- |)
+  if (ev.body.find('|') != std::string::npos && ev.body.find("---") != std::string::npos) {
+    std::vector<std::string> raw_rows;
+    std::size_t pos = 0;
+    while (pos <= ev.body.size()) {
+      const auto nl = ev.body.find('\n', pos);
+      std::string ln =
+          (nl == std::string::npos) ? ev.body.substr(pos) : ev.body.substr(pos, nl - pos);
+      while (!ln.empty() && (ln.front() == ' ' || ln.front() == '\r'))
+        ln.erase(ln.begin());
+      while (!ln.empty() && (ln.back() == ' ' || ln.back() == '\r'))
+        ln.pop_back();
+      if (ln.size() >= 3u && ln.front() == '|' && ln.back() == '|')
+        raw_rows.push_back(std::move(ln));
+      if (nl == std::string::npos)
+        break;
+      pos = nl + 1u;
+    }
+    if (raw_rows.size() >= 3u && raw_rows[1].find("---") != std::string::npos) {
+      out.kind = rich_inline_card_kind::markdown_table;
+      out.header = "Markdown Table (" + std::to_string(raw_rows.size() - 2u) + " row(s))";
+      out.lines.push_back(raw_rows[0]);
+      out.lines.push_back(raw_rows[2]);
+      return out;
+    }
+  }
+
+  return out;
+}
+
 }  // namespace pchat::wm::rich_canvas

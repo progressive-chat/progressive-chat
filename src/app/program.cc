@@ -165,6 +165,8 @@ class program {
   wm::rich_canvas::composer_context_state composer_ctx_{};
   agent::workspace::workspace_file_tree file_tree_{};
   std::string last_vp_room_id_{};
+  std::string playing_voice_event_id_{};
+  float voice_playhead_ = 0.0f;
   std::string quick_switch_query_{};
   std::string search_query_{};
   std::string last_export_status_{};
@@ -1633,6 +1635,15 @@ class program {
               [&](const workspace_rescan_files &) {
                 file_tree_.scan(rt_.executor.workspace());
               },
+              [&](const toggle_voice_play_req &r) {
+                if (playing_voice_event_id_ == r.event.value) {
+                  playing_voice_event_id_.clear();
+                  voice_playhead_ = 0.0f;
+                } else {
+                  playing_voice_event_id_ = r.event.value;
+                  voice_playhead_ = 0.08f;
+                }
+              },
           },
           req);
     }
@@ -1955,6 +1966,13 @@ class program {
       cnv_view.timeline_scroll_offset = timeline_vp_.scroll_offset_from_bottom;
       cnv_view.timeline_unread_below = timeline_vp_.unread_below;
       cnv_view.timeline_scrolled_up = timeline_vp_.is_scrolled_up();
+      if (!playing_voice_event_id_.empty()) {
+        voice_playhead_ += 0.02f;
+        if (voice_playhead_ > 1.0f)
+          voice_playhead_ = 0.0f;
+      }
+      cnv_view.playing_voice_event_id = playing_voice_event_id_;
+      cnv_view.voice_playhead = voice_playhead_;
     }
 
     ui::quick_switcher_view qs_view;

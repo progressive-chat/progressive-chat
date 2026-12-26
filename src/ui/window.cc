@@ -252,6 +252,8 @@ struct canvas_overlay_view {
   std::size_t timeline_scroll_offset = 0;
   std::size_t timeline_unread_below = 0;
   bool timeline_scrolled_up = false;
+  std::string playing_voice_event_id;
+  float voice_playhead = 0.0f;
 };
 
 struct quick_switcher_hit_view {
@@ -298,6 +300,20 @@ struct message_row_node : scene::Node {
   label_button spoiler_btn{};
   std::array<nodes::Box<>, 3> poll_bars = {nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}};
   std::array<label_button, 3> poll_btns{};
+  // M205-M206: Live Math, Markdown Table & MSC3246 12-Bar Voice Waveform Card.
+  nodes::Box<> rich_card{0u};
+  nodes::Box<> rich_accent{0u};
+  nodes::Text rich_hdr{"", 11.0f, 0u, true};
+  std::array<nodes::Text, 2> rich_lines = {
+      nodes::Text{"", 11.5f, 0u, false},
+      nodes::Text{"", 11.0f, 0u, false},
+  };
+  std::array<nodes::Box<>, 12> voice_bars = {
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+      nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u},
+  };
+  label_button voice_play_btn{};
 
   message_row_node() {
     media_thumb.keepBox(true);
@@ -326,10 +342,15 @@ struct message_row_node : scene::Node {
     const bool has_code = (fence != std::string::npos);
     const bool has_media = ev.attachment.has_value();
     const bool has_poll = ev.poll.has_value() && !ev.poll->choices.empty();
+    const auto rich_vm = wm::rich_canvas::build_inline_rich_card(
+        ev, canvas.playing_voice_event_id, canvas.voice_playhead);
+    const bool has_rich = (rich_vm.kind != wm::rich_canvas::rich_inline_card_kind::none);
     const float poll_extra = has_poll ? 76.0f : 0.0f;
+    const float rich_extra = has_rich ? 56.0f : 0.0f;
     const float trace_extra = (trace_expanded ? 18.0f : 0.0f) + (inline_hitl ? 26.0f : 0.0f);
     const float row_h = (has_trace ? 76.0f : 56.0f) + trace_extra + (has_code ? 26.0f : 0.0f) +
-                        (has_media ? 48.0f : 0.0f) + poll_extra + (has_footer ? 16.0f : 0.0f);
+                        (has_media ? 48.0f : 0.0f) + poll_extra + rich_extra +
+                        (has_footer ? 16.0f : 0.0f);
     const float margin = 12.0f;
     const float box_w = std::max(width - 2.0f * margin, 120.0f);
 
@@ -746,6 +767,90 @@ struct message_row_node : scene::Node {
         pb.setVisible(false);
     }
 
+    // M205-M206: Render Inline MSC2191 LaTeX Math, Markdown Table or MSC3246 Voice Waveform Card.
+    const float rich_y = poll_y + poll_extra;
+    if (has_rich) {
+      rich_card.apply({.anchor = scene::anchor::kTopLeft,
+                       .x = 12.0f,
+                       .y = rich_y,
+                       .width = std::max(box_w - 24.0f, 110.0f),
+                       .height = 50.0f,
+                       .relativeSize = scene::axes::kNone,
+                       .cornerRadius = 6.0f,
+                       .background = pal.toolbar,
+                       .visible = true});
+      rich_accent.apply({.anchor = scene::anchor::kTopLeft,
+                         .x = 12.0f,
+                         .y = rich_y + 4.0f,
+                         .width = 3.0f,
+                         .height = 42.0f,
+                         .relativeSize = scene::axes::kNone,
+                         .cornerRadius = 1.5f,
+                         .background =
+                             (rich_vm.kind == wm::rich_canvas::rich_inline_card_kind::voice_waveform)
+                                 ? pal.thought_green
+                                 : pal.accent,
+                         .visible = true});
+      rich_hdr.apply({.anchor = scene::anchor::kTopLeft, .x = 22.0f, .y = rich_y + 4.0f, .visible = true});
+      rich_hdr.setText(rich_vm.header);
+      rich_hdr.setColour(pal.accent);
+      if (rich_vm.kind == wm::rich_canvas::rich_inline_card_kind::voice_waveform) {
+        rich_lines[0].setVisible(false);
+        rich_lines[1].setVisible(false);
+        voice_play_btn.sync(q, app::toggle_voice_play_req{ev.id},
+                            {.anchor = scene::anchor::kTopLeft,
+                             .x = 22.0f,
+                             .y = rich_y + 22.0f,
+                             .width = 48.0f,
+                             .height = 22.0f},
+                            rich_vm.playing ? "Stop" : "Play",
+                            rich_vm.playing ? pal.accent_fill : pal.surface_raised,
+                            rich_vm.playing ? pal.on_accent : pal.thought_green, 4.0f);
+        for (std::size_t vi = 0; vi < 12u; ++vi) {
+          const float bh = std::clamp(rich_vm.waveform_12[vi] * 22.0f, 4.0f, 22.0f);
+          const float pos_ratio = static_cast<float>(vi) / 12.0f;
+          const bool past = rich_vm.playing && pos_ratio <= rich_vm.playhead;
+          voice_bars[vi].apply({.anchor = scene::anchor::kTopLeft,
+                                .x = 78.0f + static_cast<float>(vi) * 10.0f,
+                                .y = rich_y + 44.0f - bh,
+                                .width = 6.0f,
+                                .height = bh,
+                                .relativeSize = scene::axes::kNone,
+                                .cornerRadius = 2.0f,
+                                .background = past ? pal.accent : pal.thought_green,
+                                .visible = true});
+        }
+      } else {
+        voice_play_btn.setVisible(false);
+        for (auto &vb : voice_bars)
+          vb.setVisible(false);
+        for (std::size_t li = 0; li < 2u; ++li) {
+          if (li < rich_vm.lines.size()) {
+            std::string ln = rich_vm.lines[li];
+            if (ln.size() > 70u)
+              ln = ln.substr(0, 67u) + "...";
+            rich_lines[li].apply({.anchor = scene::anchor::kTopLeft,
+                                  .x = 22.0f,
+                                  .y = rich_y + 19.0f + static_cast<float>(li) * 15.0f,
+                                  .visible = true});
+            rich_lines[li].setText(ln);
+            rich_lines[li].setColour(li == 0u ? pal.text_primary : pal.text_secondary);
+          } else {
+            rich_lines[li].setVisible(false);
+          }
+        }
+      }
+    } else {
+      rich_card.setVisible(false);
+      rich_accent.setVisible(false);
+      rich_hdr.setVisible(false);
+      rich_lines[0].setVisible(false);
+      rich_lines[1].setVisible(false);
+      voice_play_btn.setVisible(false);
+      for (auto &vb : voice_bars)
+        vb.setVisible(false);
+    }
+
     if (has_footer) {
       std::string foot;
       if (ev.reply_to)
@@ -758,7 +863,7 @@ struct message_row_node : scene::Node {
       meta_footer.apply({.anchor = scene::anchor::kTopLeft,
                          .x = 12.0f,
                          .y = (has_trace ? 60.0f : 46.0f) + trace_extra + (has_code ? 26.0f : 0.0f) +
-                              (has_media ? 48.0f : 0.0f) + poll_extra});
+                              (has_media ? 48.0f : 0.0f) + poll_extra + rich_extra});
       meta_footer.setText(foot);
       meta_footer.setColour(pal.accent);
       meta_footer.setVisible(true);
@@ -801,6 +906,14 @@ struct message_row_node : scene::Node {
       f(pb);
     for (auto &pb : poll_btns)
       f(pb);
+    f(rich_card);
+    f(rich_accent);
+    f(rich_hdr);
+    for (auto &rl : rich_lines)
+      f(rl);
+    for (auto &vb : voice_bars)
+      f(vb);
+    f(voice_play_btn);
   }
 };
 
@@ -1555,10 +1668,13 @@ struct wm_pane_node : scene::Node {
             const bool has_code = ev.body.find("```") != std::string::npos;
             const bool has_media = ev.attachment.has_value();
             const bool has_poll = ev.poll.has_value() && !ev.poll->choices.empty();
+            const bool has_rich =
+                wm::rich_canvas::build_inline_rich_card(ev).kind !=
+                wm::rich_canvas::rich_inline_card_kind::none;
             const float step = (ev.agent_meta ? 82.0f : 62.0f) + (trace_exp ? 18.0f : 0.0f) +
                                (inline_hitl ? 26.0f : 0.0f) + (has_code ? 26.0f : 0.0f) +
                                (has_media ? 48.0f : 0.0f) + (has_poll ? 76.0f : 0.0f) +
-                               (has_foot ? 16.0f : 0.0f);
+                               (has_rich ? 56.0f : 0.0f) + (has_foot ? 16.0f : 0.0f);
             if (y + step > top_y + usable_h)
               break;
             messages[slot].sync(pal, ev, canvas, is_last_ev, media_badges, decoded_images, y,
