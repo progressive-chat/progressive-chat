@@ -63,9 +63,13 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M180`, 98 CTest Suites, 108K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M184`, 100 CTest Suites, 109.1K+ LOC)
 
-Continuous pure C++26 delivery has surpassed **108,000+ lines of pure C++26** across **180 incremental milestones** and **98 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **109,100+ lines of pure C++26** across **184 incremental milestones** and **100 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M183–M184 (Centennial 100th CTest)**: **Multi-Node Chaos Federation & Convergence Simulator (`run_federation_chaos_sim`: 3-HS Room v12 Hydra StateRes v2.1 split-brain, shuffled PQ Double Ratchet burst + replay attack + ML-KEM-768 rekey, 3-Device CRDT AES-256-GCM Zero-Knowledge Gossip & Bridge v2 Echo Storm)** + **36-Pillar Release Readiness Gate v7** (`/chaos-federation [json]`, `/release-gate v7 [json]`, sandboxed `/release-report v7 <path.md>`, `/doctor`, Native 6-Tab Inspector & C ABI `pchat_ios_release_gate_v7_json`, **100th CTest**).
+
+- **M181–M182**: **Pure C++26 Post-Quantum Hybrid Double Ratchet (`pq_double_ratchet_session`: PQXDH X25519+ML-KEM-768 handshake, bi-directional X25519 DH ratchet, periodic FIPS 203 ML-KEM-768 Post-Compromise Security KEM ratchet, AES-256-GCM AEAD with header AAD, skipped-key out-of-order recovery & replay rejection)** (`/e2ee pq-ratchet init|send|rekey|status`, C ABI `pchat_ios_pq_ratchet_json`, 99th CTest).
 
 - **M179–M180**: **Unified Multi-Protocol Parity Audit v2 (143 Specs: 90 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs) & 32-Pillar Release Readiness Gate v6** (`/release-gate v6 [json]`, sandboxed `/release-report v6 <path.md>`, preserving v1..v5 gates 100% intact, `/doctor`, Native 6-Tab Inspector & C ABI `pchat_ios_release_gate_v6_json`, 98th CTest).
 

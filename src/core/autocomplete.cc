@@ -279,6 +279,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/replay", "/replay [record <name>|call <tool> <args>|run|status|json] (Tool Replay Sandbox)"},
     {"/adblock", "/adblock [status|defaults|add <rule>|check <url> [host] [type]|json] (Privacy filter)"},
     {"/eq", "/eq [status|preset <flat|voice_clarity|bass_boost|radio_warm|podcast>|band <i> <db>|json]"},
+    {"/chaos-federation", "/chaos-federation [json] (3-HS StateRes + PQDR + CRDT ZK + Bridge Storm)"},
 };
 
 struct emoji_entry {
