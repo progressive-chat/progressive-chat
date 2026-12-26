@@ -9717,4 +9717,524 @@ inline constexpr std::array<msc_registry_entry, 5> kExtendedMscsM158 = {{
   return total_implemented_msc_count() + kExtendedMscsM158.size();
 }
 
+// ============================================================================
+// M171: Matrix Room v12 (Hydra) State Resolution v2.1 Auth-Chain DAG Engine
+//       + 5 Additional Matrix MSCs (MSC3391, MSC3970, MSC3874, MSC4121, MSC4155)
+//       bringing total implemented Matrix MSCs to 90 (`total_implemented_msc_count_v3`).
+// ============================================================================
+
+struct state_key_pair {
+  std::string type;
+  std::string state_key;
+  auto operator<=>(const state_key_pair &) const = default;
+};
+
+struct pdu_state_event {
+  std::string event_id;
+  std::string type;
+  std::string state_key;
+  std::string sender;
+  std::int64_t origin_server_ts = 0;
+  std::string room_version = "12";
+  std::vector<std::string> auth_events;
+  std::string membership;         // join, invite, leave, ban
+  std::string join_rule = "invite";
+  std::string creator_user_id;
+  std::vector<std::string> additional_creators;
+  std::map<std::string, std::int64_t, std::less<>> power_level_users;
+  std::int64_t users_default = 0;
+  std::int64_t events_default = 0;
+  std::int64_t state_default = 50;
+  std::int64_t kick_level = 50;
+  std::int64_t ban_level = 50;
+  std::int64_t invite_level = 0;
+  std::string value_payload;
+};
+
+struct state_res_result {
+  std::map<state_key_pair, std::string> resolved;
+  std::size_t unconflicted_count = 0;
+  std::size_t conflicted_keys = 0;
+  std::size_t auth_diff_count = 0;
+  std::size_t accepted_count = 0;
+  std::size_t rejected_count = 0;
+  std::vector<std::string> rejected_ids;
+};
+
+[[nodiscard]] inline bool is_power_event_for_stateres(const pdu_state_event &ev) noexcept {
+  if (ev.type == "m.room.create" || ev.type == "m.room.power_levels" ||
+      ev.type == "m.room.join_rules" || ev.type == "m.room.third_party_invite")
+    return true;
+  if (ev.type == "m.room.member" &&
+      (ev.membership == "leave" || ev.membership == "ban") && ev.sender != ev.state_key)
+    return true;
+  return false;
+}
+
+[[nodiscard]] inline bool is_hydra_v12_creator(const pdu_state_event *create_ev,
+                                               std::string_view user_id) noexcept {
+  if (!create_ev || create_ev->room_version != "12")
+    return false;
+  if (create_ev->creator_user_id == user_id || create_ev->sender == user_id)
+    return true;
+  for (const auto &c : create_ev->additional_creators)
+    if (c == user_id)
+      return true;
+  return false;
+}
+
+[[nodiscard]] inline std::int64_t effective_stateres_power_level(
+    const std::map<state_key_pair, std::string> &state,
+    const std::map<std::string, pdu_state_event, std::less<>> &store, std::string_view user_id) {
+  const pdu_state_event *create_ev = nullptr;
+  if (const auto cit = state.find({"m.room.create", ""}); cit != state.end()) {
+    if (const auto eit = store.find(cit->second); eit != store.end())
+      create_ev = &eit->second;
+  }
+  if (is_hydra_v12_creator(create_ev, user_id))
+    return std::numeric_limits<std::int64_t>::max();
+  if (const auto pit = state.find({"m.room.power_levels", ""}); pit != state.end()) {
+    if (const auto eit = store.find(pit->second); eit != store.end()) {
+      const auto uit = eit->second.power_level_users.find(user_id);
+      if (uit != eit->second.power_level_users.end())
+        return uit->second;
+      return eit->second.users_default;
+    }
+  }
+  if (create_ev && (create_ev->creator_user_id == user_id || create_ev->sender == user_id))
+    return 100;
+  return 0;
+}
+
+[[nodiscard]] inline bool check_state_event_auth(
+    const pdu_state_event &ev, const std::map<state_key_pair, std::string> &state,
+    const std::map<std::string, pdu_state_event, std::less<>> &store) {
+  if (ev.type == "m.room.create")
+    return !state.contains({"m.room.create", ""});
+
+  const pdu_state_event *create_ev = nullptr;
+  if (const auto cit = state.find({"m.room.create", ""}); cit != state.end()) {
+    if (const auto eit = store.find(cit->second); eit != store.end())
+      create_ev = &eit->second;
+  }
+  if (!create_ev)
+    return false;
+
+  const pdu_state_event *pl_ev = nullptr;
+  if (const auto pit = state.find({"m.room.power_levels", ""}); pit != state.end()) {
+    if (const auto eit = store.find(pit->second); eit != store.end())
+      pl_ev = &eit->second;
+  }
+
+  const std::int64_t sender_pl = effective_stateres_power_level(state, store, ev.sender);
+  const std::int64_t state_def = pl_ev ? pl_ev->state_default : 50;
+
+  if (ev.type == "m.room.member") {
+    // Self-join on public room or creator initial join.
+    if (ev.membership == "join" && ev.sender == ev.state_key) {
+      if (is_hydra_v12_creator(create_ev, ev.sender) || create_ev->sender == ev.sender)
+        return true;
+      std::string jrule = "invite";
+      if (const auto jit = state.find({"m.room.join_rules", ""}); jit != state.end()) {
+        if (const auto je = store.find(jit->second); je != store.end())
+          jrule = je->second.join_rule;
+      }
+      if (jrule == "public")
+        return true;
+      if (const auto mit = state.find({"m.room.member", ev.state_key}); mit != state.end()) {
+        if (const auto me = store.find(mit->second); me != store.end())
+          return me->second.membership == "invite" || me->second.membership == "join";
+      }
+      return false;
+    }
+    // Self-leave is always allowed if joined/invited.
+    if (ev.membership == "leave" && ev.sender == ev.state_key)
+      return true;
+    // Kick or ban of another user: Room v12 creators are immune!
+    if (ev.membership == "ban" || ev.membership == "leave") {
+      if (is_hydra_v12_creator(create_ev, ev.state_key))
+        return false;
+      const std::int64_t target_pl = effective_stateres_power_level(state, store, ev.state_key);
+      const std::int64_t req = (ev.membership == "ban") ? (pl_ev ? pl_ev->ban_level : 50)
+                                                        : (pl_ev ? pl_ev->kick_level : 50);
+      return sender_pl >= req && sender_pl > target_pl;
+    }
+    if (ev.membership == "invite") {
+      const std::int64_t req = pl_ev ? pl_ev->invite_level : 0;
+      return sender_pl >= req;
+    }
+    return false;
+  }
+
+  // Non-member state events require sender membership=join (except initial create).
+  if (const auto mit = state.find({"m.room.member", ev.sender}); mit != state.end()) {
+    if (const auto me = store.find(mit->second); me == store.end() || me->second.membership != "join")
+      return false;
+  } else if (!is_hydra_v12_creator(create_ev, ev.sender)) {
+    return false;
+  }
+
+  if (ev.type == "m.room.power_levels") {
+    if (sender_pl < state_def)
+      return false;
+    // Enforce Matrix power-level escalation & Room v12 creator immunity rules.
+    for (const auto &[uid, new_pl] : ev.power_level_users) {
+      if (is_hydra_v12_creator(create_ev, uid))
+        return false;  // Room v12 Hydra forbids listing creators in PL users map.
+      const std::int64_t old_pl = effective_stateres_power_level(state, store, uid);
+      if (new_pl != old_pl) {
+        if (new_pl > sender_pl)
+          return false;
+        if (uid != ev.sender && old_pl >= sender_pl)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  return sender_pl >= state_def;
+}
+
+[[nodiscard]] inline state_res_result resolve_state_v21(
+    const std::vector<std::map<state_key_pair, std::string>> &state_sets,
+    const std::map<std::string, pdu_state_event, std::less<>> &store) {
+  state_res_result out;
+  if (state_sets.empty())
+    return out;
+
+  std::set<state_key_pair> all_keys;
+  for (const auto &ss : state_sets)
+    for (const auto &[k, _] : ss)
+      all_keys.insert(k);
+
+  std::map<state_key_pair, std::string> unconflicted;
+  std::map<state_key_pair, std::set<std::string, std::less<>>> conflicted;
+  for (const auto &k : all_keys) {
+    std::set<std::string, std::less<>> vals;
+    bool present_in_all = true;
+    for (const auto &ss : state_sets) {
+      if (const auto it = ss.find(k); it != ss.end())
+        vals.insert(it->second);
+      else
+        present_in_all = false;
+    }
+    if (present_in_all && vals.size() == 1u)
+      unconflicted[k] = *vals.begin();
+    else
+      conflicted[k] = std::move(vals);
+  }
+  out.unconflicted_count = unconflicted.size();
+  out.conflicted_keys = conflicted.size();
+
+  if (conflicted.empty()) {
+    out.resolved = unconflicted;
+    return out;
+  }
+
+  // Gather auth-chain closure for each branch and compute auth difference.
+  auto collect_auth_chain = [&](const std::map<state_key_pair, std::string> &ss) {
+    std::set<std::string, std::less<>> chain;
+    std::vector<std::string> stack;
+    for (const auto &[_, eid] : ss)
+      stack.push_back(eid);
+    while (!stack.empty()) {
+      std::string cur = std::move(stack.back());
+      stack.pop_back();
+      if (!chain.insert(cur).second)
+        continue;
+      if (const auto it = store.find(cur); it != store.end()) {
+        for (const auto &ae : it->second.auth_events)
+          if (!chain.contains(ae))
+            stack.push_back(ae);
+      }
+    }
+    return chain;
+  };
+
+  std::vector<std::set<std::string, std::less<>>> chains;
+  chains.reserve(state_sets.size());
+  std::set<std::string, std::less<>> union_chains;
+  for (const auto &ss : state_sets) {
+    auto ch = collect_auth_chain(ss);
+    for (const auto &id : ch)
+      union_chains.insert(id);
+    chains.push_back(std::move(ch));
+  }
+
+  std::set<std::string, std::less<>> full_conflicted;
+  for (const auto &[_, vals] : conflicted)
+    for (const auto &id : vals)
+      full_conflicted.insert(id);
+  for (const auto &id : union_chains) {
+    bool in_all = true;
+    for (const auto &ch : chains) {
+      if (!ch.contains(id)) {
+        in_all = false;
+        break;
+      }
+    }
+    if (!in_all)
+      full_conflicted.insert(id);
+  }
+  out.auth_diff_count = full_conflicted.size();
+
+  // Partition into power events vs normal events.
+  std::set<std::string, std::less<>> power_set;
+  std::vector<std::string> normal_events;
+  for (const auto &id : full_conflicted) {
+    const auto it = store.find(id);
+    if (it == store.end())
+      continue;
+    if (is_power_event_for_stateres(it->second))
+      power_set.insert(id);
+    else
+      normal_events.push_back(id);
+  }
+  // Include auth dependencies of power events within full_conflicted.
+  {
+    std::vector<std::string> q(power_set.begin(), power_set.end());
+    while (!q.empty()) {
+      std::string cur = std::move(q.back());
+      q.pop_back();
+      if (const auto it = store.find(cur); it != store.end()) {
+        for (const auto &ae : it->second.auth_events) {
+          if (full_conflicted.contains(ae) && power_set.insert(ae).second)
+            q.push_back(ae);
+        }
+      }
+    }
+    std::erase_if(normal_events, [&](const std::string &id) { return power_set.contains(id); });
+  }
+
+  // Kahn's reverse topological power-ordered sort over power_set.
+  auto reverse_topo_sort = [&](const std::set<std::string, std::less<>> &subset) {
+    std::map<std::string, std::size_t, std::less<>> indeg;
+    std::map<std::string, std::vector<std::string>, std::less<>> adj;
+    for (const auto &id : subset)
+      indeg[id] = 0u;
+    for (const auto &id : subset) {
+      if (const auto it = store.find(id); it != store.end()) {
+        for (const auto &ae : it->second.auth_events) {
+          if (subset.contains(ae)) {
+            adj[ae].push_back(id);
+            ++indeg[id];
+          }
+        }
+      }
+    }
+    auto rank_better = [&](const std::string &a, const std::string &b) {
+      const auto &ea = store.at(a);
+      const auto &eb = store.at(b);
+      const std::int64_t pa = effective_stateres_power_level(unconflicted, store, ea.sender);
+      const std::int64_t pb = effective_stateres_power_level(unconflicted, store, eb.sender);
+      if (pa != pb)
+        return pa > pb;  // higher power first
+      if (ea.origin_server_ts != eb.origin_server_ts)
+        return ea.origin_server_ts < eb.origin_server_ts;  // earlier ts first
+      return ea.event_id < eb.event_id;
+    };
+    std::vector<std::string> ready;
+    for (const auto &[id, d] : indeg)
+      if (d == 0u)
+        ready.push_back(id);
+    std::vector<std::string> ordered;
+    ordered.reserve(subset.size());
+    while (!ready.empty()) {
+      std::sort(ready.begin(), ready.end(), rank_better);
+      std::string cur = std::move(ready.front());
+      ready.erase(ready.begin());
+      ordered.push_back(cur);
+      for (const auto &nxt : adj[cur]) {
+        if (--indeg[nxt] == 0u)
+          ready.push_back(nxt);
+      }
+    }
+    return ordered;
+  };
+
+  std::map<state_key_pair, std::string> resolved = unconflicted;
+  auto apply_iterative = [&](const std::vector<std::string> &ordered) {
+    for (const auto &id : ordered) {
+      const auto it = store.find(id);
+      if (it == store.end())
+        continue;
+      if (check_state_event_auth(it->second, resolved, store)) {
+        resolved[{it->second.type, it->second.state_key}] = id;
+        ++out.accepted_count;
+      } else {
+        ++out.rejected_count;
+        out.rejected_ids.push_back(id);
+      }
+    }
+  };
+
+  apply_iterative(reverse_topo_sort(power_set));
+
+  // Mainline sort for remaining non-power events by depth along resolved power_levels auth chain.
+  std::map<std::string, std::size_t, std::less<>> mainline_pos;
+  if (const auto pit = resolved.find({"m.room.power_levels", ""}); pit != resolved.end()) {
+    std::vector<std::string> chain;
+    std::string cur = pit->second;
+    std::set<std::string, std::less<>> seen;
+    while (!cur.empty() && seen.insert(cur).second) {
+      chain.push_back(cur);
+      std::string next_pl;
+      if (const auto it = store.find(cur); it != store.end()) {
+        for (const auto &ae : it->second.auth_events) {
+          if (const auto aeit = store.find(ae);
+              aeit != store.end() && aeit->second.type == "m.room.power_levels") {
+            next_pl = ae;
+            break;
+          }
+        }
+      }
+      cur = std::move(next_pl);
+    }
+    for (std::size_t i = 0; i < chain.size(); ++i)
+      mainline_pos[chain[i]] = chain.size() - i;  // older power levels get smaller depth
+  }
+  auto ml_depth = [&](const std::string &id) -> std::size_t {
+    if (const auto it = store.find(id); it != store.end()) {
+      for (const auto &ae : it->second.auth_events) {
+        if (const auto mit = mainline_pos.find(ae); mit != mainline_pos.end())
+          return mit->second;
+      }
+    }
+    return 0u;
+  };
+  std::sort(normal_events.begin(), normal_events.end(),
+            [&](const std::string &a, const std::string &b) {
+              const auto da = ml_depth(a);
+              const auto db = ml_depth(b);
+              if (da != db)
+                return da < db;
+              const auto &ea = store.at(a);
+              const auto &eb = store.at(b);
+              if (ea.origin_server_ts != eb.origin_server_ts)
+                return ea.origin_server_ts < eb.origin_server_ts;
+              return ea.event_id < eb.event_id;
+            });
+  apply_iterative(normal_events);
+
+  // Final overlay of unconflicted state per Matrix spec.
+  for (const auto &[k, v] : unconflicted)
+    resolved[k] = v;
+  out.resolved = std::move(resolved);
+  return out;
+}
+
+// MSC3391: Deleting Account Data (global or room-scoped).
+[[nodiscard]] inline net::http_request build_msc3391_delete_account_data_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view event_type, std::string_view room_id = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "DELETE";
+  if (room_id.empty()) {
+    req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/account_data/" +
+              net::url_encode(event_type);
+  } else {
+    req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/rooms/" +
+              net::url_encode(room_id) + "/account_data/" + net::url_encode(event_type);
+  }
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+// MSC3970: Unthreaded / Private Event-Level Read Receipt Request.
+[[nodiscard]] inline net::http_request build_msc3970_receipt_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view event_id, std::string_view receipt_type = "m.read.private",
+    std::string_view thread_id = "main") {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  if (!thread_id.empty())
+    body.insert_or_assign("thread_id", json::value(std::string(thread_id)));
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) + "/receipt/" +
+            net::url_encode(receipt_type) + "/" + net::url_encode(event_id);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC3874: Filtering `/messages` by `related_by_rel_types` & `related_by_senders`.
+[[nodiscard]] inline std::string build_msc3874_rel_filter_json(
+    const std::vector<std::string> &rel_types, const std::vector<std::string> &senders = {}) {
+  json::object root;
+  if (!rel_types.empty()) {
+    json::array rt;
+    for (const auto &r : rel_types)
+      rt.emplace_back(r);
+    root.insert_or_assign("related_by_rel_types", json::value(std::move(rt)));
+  }
+  if (!senders.empty()) {
+    json::array sn;
+    for (const auto &s : senders)
+      sn.emplace_back(s);
+    root.insert_or_assign("related_by_senders", json::value(std::move(sn)));
+  }
+  return json::dump_canonical(json::value(std::move(root)));
+}
+
+// MSC4121: Room Tag Ordering & Precision Normalization (`m.favourite`, `m.lowpriority`, custom).
+[[nodiscard]] inline net::http_request build_msc4121_room_tag_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view room_id, std::string_view tag, double order) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  const double clamped = std::clamp(order, 0.0, 1.0);
+  json::object body;
+  body.insert_or_assign("order", json::value(clamped));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) + "/rooms/" +
+            net::url_encode(room_id) + "/tags/" + net::url_encode(tag);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC4155: Server-Synced Ignored Users Invite Filtering (`m.ignored_user_list`).
+[[nodiscard]] inline net::http_request build_msc4155_ignored_users_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    const std::vector<std::string> &ignored_users) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object map_obj;
+  for (const auto &u : ignored_users)
+    map_obj.insert_or_assign(u, json::value(json::object{}));
+  json::object body;
+  body.insert_or_assign("ignored_users", json::value(std::move(map_obj)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/user/" + net::url_encode(user_id) +
+            "/account_data/m.ignored_user_list";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+inline constexpr std::array<msc_registry_entry, 5> kExtendedMscsM171 = {{
+    {"MSC3391", "v1.x", "AccountData", "DELETE /account_data/{type}", "Account data deletion"},
+    {"MSC3970", "v1.x", "Receipts", "m.read.private+thread_id", "Unthreaded & private read receipts"},
+    {"MSC3874", "v1.x", "Relations", "related_by_rel_types", "Relation-filtered timeline pagination"},
+    {"MSC4121", "v1.x", "Spaces", "m.tag order normalization", "Deterministic room tag ordering"},
+    {"MSC4155", "v1.x", "Safety", "m.ignored_user_list", "Ignored users invite filtering sync"},
+}};
+
+[[nodiscard]] constexpr std::size_t total_implemented_msc_count_v3() noexcept {
+  return total_implemented_msc_count_v2() + kExtendedMscsM171.size();
+}
+
 }  // namespace pchat::proto::matrix

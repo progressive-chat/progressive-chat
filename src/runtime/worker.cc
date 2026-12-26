@@ -6919,6 +6919,8 @@ struct runtime_state {
   std::string last_pq_signature_msg{};
   std::uint64_t pq_sigs_issued = 0;
   std::uint64_t pq_sigs_verified = 0;
+  wm::ecosystem::protocol_bridge_v2 bridge_v2{};
+  std::uint64_t stateres_runs = 0;
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   bool session_autosave = false;
@@ -7704,6 +7706,17 @@ struct runtime_state {
         "msc_v2_total_implemented",
         core::json::value(
             static_cast<std::int64_t>(proto::matrix::total_implemented_msc_count_v2())));
+    root.insert_or_assign(
+        "msc_v3_total_implemented",
+        core::json::value(
+            static_cast<std::int64_t>(proto::matrix::total_implemented_msc_count_v3())));
+    root.insert_or_assign("stateres_v21_runs",
+                          core::json::value(static_cast<std::int64_t>(stateres_runs)));
+    root.insert_or_assign("bridge_v2_links",
+                          core::json::value(static_cast<std::int64_t>(bridge_v2.link_count())));
+    root.insert_or_assign(
+        "bridge_v2_loops_prevented",
+        core::json::value(static_cast<std::int64_t>(bridge_v2.loops_prevented())));
     root.insert_or_assign(
         "sync_sched_accounts",
         core::json::value(static_cast<std::int64_t>(sync_scheduler.account_count())));
@@ -18038,6 +18051,86 @@ struct command_reply {
     for (const auto &p : rep.pillars)
       out += " | " + p.name + ":" + (p.passed ? "OK" : "FAIL");
     return {true, std::move(out)};
+  }
+
+  if (cmd == "stateres") {
+    std::map<std::string, proto::matrix::pdu_state_event, std::less<>> evs;
+    evs["$create"] = {"$create", "m.room.create", "", "@creator:ex", 1000, "12", {}, "", "public",
+                      "@creator:ex", {}, {}, 0, 0, 50, 50, 50, 0, ""};
+    evs["$join_c"] = {"$join_c", "m.room.member", "@creator:ex", "@creator:ex", 1001, "12",
+                      {"$create"}, "join", "", "", {}, {}, 0, 0, 50, 50, 50, 0, ""};
+    evs["$join_a"] = {"$join_a", "m.room.member", "@admin:ex", "@admin:ex", 1002, "12",
+                      {"$create"}, "join", "", "", {}, {}, 0, 0, 50, 50, 50, 0, ""};
+    evs["$pl0"] = {"$pl0", "m.room.power_levels", "", "@creator:ex", 1003, "12",
+                   {"$create", "$join_c"}, "", "", "", {}, {{"@admin:ex", 100}}, 0, 0, 50, 50, 50, 0, ""};
+    evs["$ban_creator"] = {"$ban_creator", "m.room.member", "@creator:ex", "@admin:ex", 1005, "12",
+                           {"$create", "$pl0", "$join_a"}, "ban", "", "", {}, {}, 0, 0, 50, 50, 50, 0, ""};
+    evs["$topic_a"] = {"$topic_a", "m.room.topic", "", "@creator:ex", 1004, "12",
+                       {"$create", "$pl0", "$join_c"}, "", "", "", {}, {}, 0, 0, 50, 50, 50, 0, "Alpha"};
+    evs["$topic_b"] = {"$topic_b", "m.room.topic", "", "@admin:ex", 1006, "12",
+                       {"$create", "$pl0", "$join_a"}, "", "", "", {}, {}, 0, 0, 50, 50, 50, 0, "Beta"};
+    std::map<proto::matrix::state_key_pair, std::string> s1{
+        {{"m.room.create", ""}, "$create"},
+        {{"m.room.member", "@creator:ex"}, "$join_c"},
+        {{"m.room.member", "@admin:ex"}, "$join_a"},
+        {{"m.room.power_levels", ""}, "$pl0"},
+        {{"m.room.topic", ""}, "$topic_a"}};
+    std::map<proto::matrix::state_key_pair, std::string> s2{
+        {{"m.room.create", ""}, "$create"},
+        {{"m.room.member", "@creator:ex"}, "$ban_creator"},
+        {{"m.room.member", "@admin:ex"}, "$join_a"},
+        {{"m.room.power_levels", ""}, "$pl0"},
+        {{"m.room.topic", ""}, "$topic_b"}};
+    const auto res = proto::matrix::resolve_state_v21({s1, s2}, evs);
+    ++rt.stateres_runs;
+    if (!args.empty() && args[0] == "json") {
+      core::json::object o;
+      o.insert_or_assign("msc_v3_total", core::json::value(static_cast<std::int64_t>(
+                                             proto::matrix::total_implemented_msc_count_v3())));
+      o.insert_or_assign("unconflicted", core::json::value(static_cast<std::int64_t>(res.unconflicted_count)));
+      o.insert_or_assign("conflicted_keys", core::json::value(static_cast<std::int64_t>(res.conflicted_keys)));
+      o.insert_or_assign("accepted", core::json::value(static_cast<std::int64_t>(res.accepted_count)));
+      o.insert_or_assign("rejected", core::json::value(static_cast<std::int64_t>(res.rejected_count)));
+      o.insert_or_assign("resolved_size", core::json::value(static_cast<std::int64_t>(res.resolved.size())));
+      return {true, core::json::dump_canonical(core::json::value(std::move(o)))};
+    }
+    return {true, "Matrix StateRes v2.1 (Room v12 Hydra, " +
+                      std::to_string(proto::matrix::total_implemented_msc_count_v3()) +
+                      " MSCs): unconflicted=" + std::to_string(res.unconflicted_count) +
+                      " conflicted=" + std::to_string(res.conflicted_keys) +
+                      " accepted=" + std::to_string(res.accepted_count) +
+                      " rejected=" + std::to_string(res.rejected_count) +
+                      " resolved=" + std::to_string(res.resolved.size())};
+  }
+
+  if (cmd == "bridge-v2") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "link" && args.size() >= 4) {
+      rt.bridge_v2.add_link({args[1], args[2], args[3], args.size() >= 5 ? args[4] : "", "matrix.org", true});
+      return {true, "Bridge v2 link registered: " + args[1] + " (" + args[2] + " <-> " + args[3] + ")"};
+    }
+    if (sub == "relay" && args.size() >= 4) {
+      wm::ecosystem::bridge_message bm;
+      bm.source_proto = (args[1] == "irc")    ? wm::ecosystem::bridge_protocol::irc
+                        : (args[1] == "xmpp") ? wm::ecosystem::bridge_protocol::xmpp
+                                              : wm::ecosystem::bridge_protocol::matrix;
+      bm.channel_or_room = args[2];
+      bm.sender_id = "@anton:progressive.chat";
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          bm.body.push_back(' ');
+        bm.body += args[i];
+      }
+      const auto out = rt.bridge_v2.relay(bm);
+      return {true, "Bridge v2 relayed -> " + std::to_string(out.size()) +
+                        " target(s) (loops_prevented=" +
+                        std::to_string(rt.bridge_v2.loops_prevented()) + ")"};
+    }
+    if (sub == "json")
+      return {true, rt.bridge_v2.serialize_json()};
+    return {true, "Bridge v2: links=" + std::to_string(rt.bridge_v2.link_count()) +
+                      " relayed=" + std::to_string(rt.bridge_v2.messages_relayed()) +
+                      " loops_prevented=" + std::to_string(rt.bridge_v2.loops_prevented())};
   }
 
   if (cmd == "release-report") {
