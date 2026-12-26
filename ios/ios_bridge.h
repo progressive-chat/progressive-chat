@@ -142,6 +142,7 @@ const char *pchat_ios_wal_status_json(void);
 const char *pchat_ios_inspector_tab_text(int tab_index);
 const char *pchat_ios_call_signaling_json(void);
 const char *pchat_ios_term_mux_json(void);
+const char *pchat_ios_release_gate_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
