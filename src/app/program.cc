@@ -159,6 +159,7 @@ class program {
   bool attach_tray_open_ = false;
   wm::rich_canvas::composer_attachment_tray attach_tray_{};
   wm::rich_canvas::call_grid_model call_grid_{};
+  wm::rich_canvas::media_lightbox_model lightbox_{};
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -1719,17 +1720,27 @@ class program {
                   file_tree_.scan(rt_.executor.workspace());
                 active_preview_file_ = r.rel_path;
                 active_preview_lines_.clear();
-                if (const auto pv = file_tree_.preview_file(r.rel_path, ui::kMaxCodeLines)) {
-                  std::size_t pos = 0;
-                  while (pos < pv->size() && active_preview_lines_.size() < ui::kMaxCodeLines) {
-                    const std::size_t nl = pv->find('\n', pos);
-                    active_preview_lines_.push_back(nl == std::string::npos
-                                                        ? pv->substr(pos)
-                                                        : pv->substr(pos, nl - pos));
-                    pos = (nl == std::string::npos) ? pv->size() : nl + 1u;
+                  if (const auto pv = file_tree_.preview_file(r.rel_path, ui::kMaxCodeLines)) {
+                    std::size_t pos = 0;
+                    while (pos < pv->size() && active_preview_lines_.size() < ui::kMaxCodeLines) {
+                      const std::size_t nl = pv->find('\n', pos);
+                      active_preview_lines_.push_back(nl == std::string::npos
+                                                          ? pv->substr(pos)
+                                                          : pv->substr(pos, nl - pos));
+                      pos = (nl == std::string::npos) ? pv->size() : nl + 1u;
+                    }
                   }
+              },
+              [&](const open_media_lightbox_req &r) {
+                if (store_.active_room) {
+                  if (const auto *tl = store_.timeline_of(store_.active_room->value))
+                    (void)lightbox_.open_from_timeline(*tl, r.event_id);
                 }
               },
+              [&](const lightbox_zoom_req &r) { lightbox_.zoom_by(r.delta); },
+              [&](const lightbox_rotate_req &) { lightbox_.rotate_cw(); },
+              [&](const lightbox_step_req &r) { lightbox_.step(r.delta); },
+              [&](const close_media_lightbox_req &) { lightbox_.close(); },
           },
           req);
     }
@@ -2135,9 +2146,25 @@ class program {
       }
     }
 
+    ui::media_lightbox_view lb_view;
+    lb_view.visible = lightbox_.is_open();
+    if (const auto *cur = lightbox_.current()) {
+      lb_view.filename = cur->filename;
+      lb_view.mxc_url = cur->mxc_url;
+      lb_view.meta_line = cur->mimetype + " " + std::to_string(cur->width) + "x" +
+                          std::to_string(cur->height);
+      lb_view.badge_line = std::string(cur->encrypted ? "[E2EE]" : "[Plain]") + " " +
+                           (cur->exif_stripped ? "[EXIF Stripped]" : "[EXIF]") + " " +
+                           std::to_string(static_cast<int>(lightbox_.zoom() * 100.0f + 0.5f)) + "%";
+      lb_view.zoom_pct = static_cast<int>(lightbox_.zoom() * 100.0f + 0.5f);
+      lb_view.rotation_deg = lightbox_.rotation_deg();
+      lb_view.index = lightbox_.index();
+      lb_view.total = lightbox_.total();
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
                        tview, dview, aview, sview, rdir, accts_view, sbox_view, cnv_view, qs_view,
-                       ts_view, ep_view, mbr_view, media_badges, decoded_media_images_,
+                       ts_view, ep_view, mbr_view, lb_view, media_badges, decoded_media_images_,
                        rt_.custom_emoji_shortcodes, agents_hint_text, rt_.i18n, drawer_open_,
                        width_, height_, &requests_);
   }

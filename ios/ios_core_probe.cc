@@ -190,8 +190,10 @@ struct ios_engine {
   std::string file_preview_cache;
   std::string space_tree_json_cache;
   std::string call_grid_json_cache;
+  std::string lightbox_json_cache;
   wm::rich_canvas::space_tree_model space_tree{};
   wm::rich_canvas::call_grid_model call_grid{};
+  wm::rich_canvas::media_lightbox_model lightbox{};
   wm::rich_canvas::composer_attachment_tray attach_tray{};
   std::string emoji_picker_json_cache;
   std::string workspace_files_json_cache;
@@ -3180,6 +3182,40 @@ int pchat_ios_call_set_simulcast(const char *layer) {
   auto &e = eng();
   return e.call_grid.set_simulcast_layer(layer ? std::string_view(layer) : std::string_view{}) ? 1
                                                                                                 : 0;
+}
+
+int pchat_ios_open_media_lightbox(const char *event_id) {
+  auto &e = eng();
+  const std::string rid = e.store.active_room ? e.store.active_room->value : std::string{};
+  if (const auto *tl = e.store.timeline_of(rid)) {
+    if (e.lightbox.open_from_timeline(*tl, event_id ? std::string_view(event_id)
+                                                    : std::string_view{})) {
+      return 1;
+    }
+  }
+  e.lightbox.open_single({"$demo-media", "mxc://progressive.chat/demo", "voyage_preview.png",
+                          "image/png", "LEHV6nWB2yk8pyo0adR*.7kCMdnj", 1280u, 720u, 96'000u, true,
+                          true});
+  return 1;
+}
+
+const char *pchat_ios_lightbox_action(const char *action) {
+  auto &e = eng();
+  const std::string_view act = action ? std::string_view(action) : std::string_view{};
+  if (act == "zoom_in") e.lightbox.zoom_in();
+  else if (act == "zoom_out") e.lightbox.zoom_out();
+  else if (act == "rotate") e.lightbox.rotate_cw();
+  else if (act == "next") e.lightbox.step(1);
+  else if (act == "prev") e.lightbox.step(-1);
+  else if (act == "close") e.lightbox.close();
+  e.lightbox_json_cache = e.lightbox.serialize_json();
+  return e.lightbox_json_cache.c_str();
+}
+
+const char *pchat_ios_media_lightbox_json(void) {
+  auto &e = eng();
+  e.lightbox_json_cache = e.lightbox.serialize_json();
+  return e.lightbox_json_cache.c_str();
 }
 
 }  // extern "C"

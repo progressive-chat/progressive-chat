@@ -293,6 +293,17 @@ struct open_workspace_file_req {
 struct call_set_simulcast_req {
   std::string layer;
 };
+struct open_media_lightbox_req {
+  std::string event_id;
+};
+struct lightbox_zoom_req {
+  float delta = 0.25f;
+};
+struct lightbox_rotate_req {};
+struct lightbox_step_req {
+  int delta = 1;
+};
+struct close_media_lightbox_req {};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -332,7 +343,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              toggle_voice_play_req, toggle_members_panel, insert_mention_req,
                              toggle_attach_tray, stage_attachment_req, clear_attachments_req,
                              toggle_attachment_e2ee, open_workspace_file_req,
-                             call_set_simulcast_req>;
+                             call_set_simulcast_req, open_media_lightbox_req, lightbox_zoom_req,
+                             lightbox_rotate_req, lightbox_step_req, close_media_lightbox_req>;
 
 class request_queue {
  public:

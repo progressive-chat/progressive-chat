@@ -219,6 +219,9 @@ const char *pchat_ios_preview_workspace_file(const char *rel_path);
 const char *pchat_ios_space_tree_json(void);
 const char *pchat_ios_call_grid_json(void);
 int pchat_ios_call_set_simulcast(const char *layer);
+int pchat_ios_open_media_lightbox(const char *event_id);
+const char *pchat_ios_lightbox_action(const char *action);
+const char *pchat_ios_media_lightbox_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

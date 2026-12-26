@@ -2928,4 +2928,229 @@ class call_grid_model {
   std::string simulcast_layer_ = "h";
 };
 
+// ============================================================================
+// M219-M220: Interactive Rich Media Lightbox (Gallery/Zoom/Rotate/BlurHash/E2EE)
+//            & MSC4095 Encrypted OpenGraph Link Preview Card Builder (Bidi-Safe)
+// ============================================================================
+
+struct media_gallery_item {
+  std::string event_id;
+  std::string mxc_url;
+  std::string filename;
+  std::string mimetype;
+  std::string blurhash;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint64_t size_bytes = 0;
+  bool encrypted = false;
+  bool exif_stripped = true;
+};
+
+class media_lightbox_model {
+ public:
+  bool open_from_timeline(const std::vector<core::timeline_event> &tl,
+                          std::string_view event_id = "") {
+    gallery_.clear();
+    for (const auto &ev : tl) {
+      if (!ev.attachment)
+        continue;
+      const auto &att = *ev.attachment;
+      media_gallery_item it;
+      it.event_id = ev.id.value;
+      it.mxc_url = att.mxc_url;
+      it.filename = att.filename.empty() ? "attachment" : att.filename;
+      it.mimetype = att.mimetype.empty() ? "application/octet-stream" : att.mimetype;
+      it.blurhash = att.blurhash;
+      it.width = att.width;
+      it.height = att.height;
+      it.size_bytes = att.size_bytes;
+      it.encrypted = att.encrypted;
+      it.exif_stripped = true;
+      gallery_.push_back(std::move(it));
+    }
+    if (gallery_.empty()) {
+      open_ = false;
+      return false;
+    }
+    index_ = gallery_.size() - 1u;
+    if (!event_id.empty()) {
+      for (std::size_t i = 0; i < gallery_.size(); ++i) {
+        if (gallery_[i].event_id == event_id) {
+          index_ = i;
+          break;
+        }
+      }
+    }
+    zoom_ = 1.0f;
+    rotation_deg_ = 0;
+    open_ = true;
+    return true;
+  }
+
+  void open_single(media_gallery_item item) {
+    gallery_.clear();
+    gallery_.push_back(std::move(item));
+    index_ = 0u;
+    zoom_ = 1.0f;
+    rotation_deg_ = 0;
+    open_ = true;
+  }
+
+  void close() noexcept { open_ = false; }
+
+  void zoom_by(float delta) noexcept { zoom_ = std::clamp(zoom_ + delta, 0.5f, 4.0f); }
+  void zoom_in() noexcept { zoom_by(0.25f); }
+  void zoom_out() noexcept { zoom_by(-0.25f); }
+  void rotate_cw() noexcept { rotation_deg_ = (rotation_deg_ + 90) % 360; }
+
+  void step(int delta) noexcept {
+    if (gallery_.empty())
+      return;
+    const std::size_t n = gallery_.size();
+    if (delta >= 0) {
+      index_ = (index_ + static_cast<std::size_t>(delta)) % n;
+    } else {
+      const std::size_t back = static_cast<std::size_t>(-delta) % n;
+      index_ = (index_ + n - back) % n;
+    }
+    zoom_ = 1.0f;
+    rotation_deg_ = 0;
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return open_ && !gallery_.empty(); }
+  [[nodiscard]] float zoom() const noexcept { return zoom_; }
+  [[nodiscard]] int rotation_deg() const noexcept { return rotation_deg_; }
+  [[nodiscard]] std::size_t index() const noexcept { return index_; }
+  [[nodiscard]] std::size_t total() const noexcept { return gallery_.size(); }
+
+  [[nodiscard]] const media_gallery_item *current() const noexcept {
+    if (!is_open())
+      return nullptr;
+    return &gallery_[std::min(index_, gallery_.size() - 1u)];
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("open", core::json::value(is_open()));
+    root.insert_or_assign("index", core::json::value(static_cast<std::int64_t>(index_)));
+    root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(gallery_.size())));
+    root.insert_or_assign("zoom_pct",
+                          core::json::value(static_cast<std::int64_t>(zoom_ * 100.0f + 0.5f)));
+    root.insert_or_assign("rotation_deg",
+                          core::json::value(static_cast<std::int64_t>(rotation_deg_)));
+    if (const auto *cur = current()) {
+      root.insert_or_assign("event_id", core::json::value(cur->event_id));
+      root.insert_or_assign("mxc_url", core::json::value(cur->mxc_url));
+      root.insert_or_assign("filename", core::json::value(cur->filename));
+      root.insert_or_assign("mimetype", core::json::value(cur->mimetype));
+      root.insert_or_assign("blurhash", core::json::value(cur->blurhash));
+      root.insert_or_assign("encrypted", core::json::value(cur->encrypted));
+      root.insert_or_assign("exif_stripped", core::json::value(cur->exif_stripped));
+      root.insert_or_assign("dimensions",
+                            core::json::value(std::to_string(cur->width) + "x" +
+                                              std::to_string(cur->height)));
+    }
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  bool open_ = false;
+  std::size_t index_ = 0;
+  float zoom_ = 1.0f;
+  int rotation_deg_ = 0;
+  std::vector<media_gallery_item> gallery_;
+};
+
+struct link_preview_card_view {
+  bool valid = false;
+  std::string url;
+  std::string host;
+  std::string title;
+  std::string description;
+  std::string site_name;
+  std::string badge;  // "[E2EE Preview]" or "[OpenGraph]"
+  bool embedded_encrypted = false;
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("valid", core::json::value(valid));
+    root.insert_or_assign("url", core::json::value(url));
+    root.insert_or_assign("host", core::json::value(host));
+    root.insert_or_assign("title", core::json::value(title));
+    root.insert_or_assign("description", core::json::value(description));
+    root.insert_or_assign("site_name", core::json::value(site_name));
+    root.insert_or_assign("badge", core::json::value(badge));
+    root.insert_or_assign("embedded_encrypted", core::json::value(embedded_encrypted));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+};
+
+[[nodiscard]] inline link_preview_card_view build_link_preview_card(
+    const core::timeline_event &ev) {
+  auto strip_bidi = [](std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(sv[i]);
+      // Strip UTF-8 bidi override sequences (E2 80 AA..AE, E2 81 A6..A9).
+      if (i + 2u < sv.size() && c == 0xE2u) {
+        const unsigned char b1 = static_cast<unsigned char>(sv[i + 1u]);
+        const unsigned char b2 = static_cast<unsigned char>(sv[i + 2u]);
+        if ((b1 == 0x80u && b2 >= 0xAAu && b2 <= 0xAEu) ||
+            (b1 == 0x81u && b2 >= 0xA6u && b2 <= 0xA9u)) {
+          i += 2u;
+          continue;
+        }
+      }
+      out.push_back(sv[i]);
+    }
+    return out;
+  };
+  auto extract_host = [](std::string_view u) {
+    const auto scheme = u.find("://");
+    const std::size_t start = (scheme == std::string_view::npos) ? 0u : (scheme + 3u);
+    std::size_t end = u.find_first_of("/?#", start);
+    if (end == std::string_view::npos)
+      end = u.size();
+    return std::string(u.substr(start, end - start));
+  };
+
+  link_preview_card_view card;
+  if (!ev.previews.empty()) {
+    const auto &pv = ev.previews.front();
+    card.valid = !pv.url.empty();
+    card.url = strip_bidi(pv.url);
+    card.host = extract_host(card.url);
+    card.title = strip_bidi(pv.title.empty() ? card.host : pv.title);
+    card.description = strip_bidi(pv.description);
+    card.site_name = strip_bidi(pv.site_name.empty() ? card.host : pv.site_name);
+    card.embedded_encrypted = pv.embedded_encrypted;
+    card.badge = pv.embedded_encrypted ? "[E2EE Preview]" : "[OpenGraph]";
+  } else {
+    const auto pos = ev.body.find("https://");
+    if (pos != std::string::npos) {
+      std::size_t end = pos;
+      while (end < ev.body.size() && !std::isspace(static_cast<unsigned char>(ev.body[end])) &&
+             ev.body[end] != ')' && ev.body[end] != '>' && ev.body[end] != '"') {
+        ++end;
+      }
+      card.url = strip_bidi(std::string_view(ev.body).substr(pos, end - pos));
+      card.host = extract_host(card.url);
+      if (!card.host.empty()) {
+        card.valid = true;
+        card.title = card.host;
+        card.site_name = card.host;
+        card.description = card.url;
+        card.embedded_encrypted = ev.encrypted;
+        card.badge = ev.encrypted ? "[E2EE Preview]" : "[OpenGraph]";
+      }
+    }
+  }
+  if (card.title.size() > 72u)
+    card.title = card.title.substr(0, 69u) + "...";
+  if (card.description.size() > 110u)
+    card.description = card.description.substr(0, 107u) + "...";
+  return card;
+}
+
 }  // namespace pchat::wm::rich_canvas

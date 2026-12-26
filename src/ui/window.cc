@@ -295,6 +295,7 @@ struct message_row_node : scene::Node {
   label_button code_copy_btn{};
   label_button code_pal_btn{};
   label_button media_btn{};
+  label_button media_view_btn{};
   label_button react_btn{};
   label_button reply_btn{};
   label_button edit_btn{};
@@ -709,8 +710,21 @@ struct message_row_node : scene::Node {
                        is_cached ? "Cached" : (att.encrypted ? "Decrypt" : "Fetch"),
                        is_cached ? pal.surface_raised : pal.accent_fill,
                        is_cached ? pal.thought_green : pal.on_accent, 4.0f);
+        if (box_w >= 280.0f) {
+          media_view_btn.sync(q, app::open_media_lightbox_req{ev.id.value},
+                              {.anchor = scene::anchor::kTopRight,
+                               .origin = scene::anchor::kTopRight,
+                               .x = -86.0f,
+                               .y = media_y + 9.0f,
+                               .width = 48.0f,
+                               .height = 24.0f},
+                              "View", pal.toolbar, pal.accent, 4.0f);
+        } else {
+          media_view_btn.setVisible(false);
+        }
       } else {
         media_btn.setVisible(false);
+        media_view_btn.setVisible(false);
       }
     } else {
       media_card.setVisible(false);
@@ -719,6 +733,7 @@ struct message_row_node : scene::Node {
       media_title.setVisible(false);
       media_meta.setVisible(false);
       media_btn.setVisible(false);
+      media_view_btn.setVisible(false);
     }
 
     // M199: Interactive MSC3381 Poll Option Bars & One-Click Vote Buttons.
@@ -899,6 +914,7 @@ struct message_row_node : scene::Node {
     f(code_copy_btn);
     f(code_pal_btn);
     f(media_btn);
+    f(media_view_btn);
     f(react_btn);
     f(reply_btn);
     f(edit_btn);
@@ -4023,6 +4039,148 @@ struct members_roster_overlay : scene::Node {
   }
 };
 
+// M219: Interactive Rich Media Lightbox Overlay (Gallery Prev/Next, Zoom +/-, Rotate 90, E2EE/EXIF).
+struct media_lightbox_view {
+  bool visible = false;
+  std::string filename;
+  std::string mxc_url;
+  std::string meta_line;
+  std::string badge_line;
+  int zoom_pct = 100;
+  int rotation_deg = 0;
+  std::size_t index = 0;
+  std::size_t total = 0;
+};
+
+struct media_lightbox_overlay : scene::Node {
+  nodes::Box<> backdrop{0xCC000000u};
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"", 14.0f, 0u, true};
+  nodes::Text meta_lbl{"", 11.5f, 0u, false};
+  nodes::Box<> stage_box{0u};
+  nodes::Image<decoded_media_source> preview_img{decoded_media_source{}, nodes::fit::cover{}};
+  nodes::Text stage_hint{"", 12.0f, 0u, false};
+  label_button prev_btn{};
+  label_button next_btn{};
+  label_button zoom_out_btn{};
+  label_button zoom_in_btn{};
+  label_button rot_btn{};
+  label_button close_btn{};
+
+  media_lightbox_overlay() {
+    backdrop.apply({.fill = true});
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    meta_lbl.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 36.0f});
+    preview_img.keepBox(true);
+    stage_hint.apply({.anchor = scene::anchor::kCentre, .origin = scene::anchor::kCentre});
+  }
+
+  void sync(const theme::palette &pal, const media_lightbox_view &v,
+            const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
+            float win_w, float win_h, app::request_queue *q) {
+    if (!v.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float cw = std::clamp(win_w - 80.0f, 360.0f, 640.0f);
+    const float ch = std::clamp(win_h - 100.0f, 260.0f, 440.0f);
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = (win_w - cw) * 0.5f,
+                 .y = (win_h - ch) * 0.5f,
+                 .width = cw,
+                 .height = ch,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    backdrop.setVisible(false);
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.accent);
+    heading.setText("Media Lightbox [" + std::to_string(v.index + 1u) + "/" +
+                    std::to_string(std::max<std::size_t>(v.total, 1u)) + "] " + v.filename);
+    heading.setColour(pal.text_primary);
+    meta_lbl.setText(v.meta_line + " | " + v.badge_line);
+    meta_lbl.setColour(pal.thought_green);
+
+    const float st_h = std::max(ch - 116.0f, 100.0f);
+    stage_box.apply({.anchor = scene::anchor::kTopLeft,
+                     .x = 16.0f,
+                     .y = 60.0f,
+                     .width = cw - 32.0f,
+                     .height = st_h,
+                     .relativeSize = scene::axes::kNone,
+                     .cornerRadius = 6.0f,
+                     .background = pal.canvas,
+                     .visible = true});
+    if (const auto it = decoded_images.find(v.mxc_url); it != decoded_images.end() && it->second) {
+      const float scale = std::clamp(static_cast<float>(v.zoom_pct) / 100.0f, 0.5f, 1.8f);
+      const float iw = std::min(cw - 48.0f, 180.0f * scale);
+      const float ih = std::min(st_h - 16.0f, 140.0f * scale);
+      if (preview_img.source().key != v.mxc_url ||
+          preview_img.source().images != &decoded_images) {
+        preview_img.setSource(decoded_media_source{&decoded_images, v.mxc_url});
+      }
+      preview_img.apply({.anchor = scene::anchor::kTopLeft,
+                         .x = (cw - iw) * 0.5f,
+                         .y = 60.0f + (st_h - ih) * 0.5f,
+                         .width = iw,
+                         .height = ih,
+                         .relativeSize = scene::axes::kNone,
+                         .visible = true});
+      stage_hint.setVisible(false);
+    } else {
+      preview_img.setVisible(false);
+      stage_hint.setText("Zoom " + std::to_string(v.zoom_pct) + "% | Rot " +
+                         std::to_string(v.rotation_deg) + " deg | " + v.mxc_url);
+      stage_hint.setColour(pal.text_secondary);
+      stage_hint.setVisible(true);
+    }
+
+    const float by = ch - 40.0f;
+    prev_btn.sync(q, app::lightbox_step_req{-1},
+                  {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = by, .width = 52.0f, .height = 26.0f},
+                  "Prev", pal.toolbar, pal.text_primary);
+    next_btn.sync(q, app::lightbox_step_req{1},
+                  {.anchor = scene::anchor::kTopLeft, .x = 74.0f, .y = by, .width = 52.0f, .height = 26.0f},
+                  "Next", pal.toolbar, pal.text_primary);
+    zoom_out_btn.sync(q, app::lightbox_zoom_req{-0.25f},
+                      {.anchor = scene::anchor::kTopLeft, .x = 136.0f, .y = by, .width = 36.0f, .height = 26.0f},
+                      "Z-", pal.toolbar, pal.accent);
+    zoom_in_btn.sync(q, app::lightbox_zoom_req{0.25f},
+                     {.anchor = scene::anchor::kTopLeft, .x = 178.0f, .y = by, .width = 36.0f, .height = 26.0f},
+                     "Z+", pal.toolbar, pal.accent);
+    rot_btn.sync(q, app::lightbox_rotate_req{},
+                 {.anchor = scene::anchor::kTopLeft, .x = 220.0f, .y = by, .width = 64.0f, .height = 26.0f},
+                 "Rot 90", pal.toolbar, pal.text_primary);
+    close_btn.sync(q, app::close_media_lightbox_req{},
+                   {.anchor = scene::anchor::kTopRight,
+                    .origin = scene::anchor::kTopRight,
+                    .x = -16.0f,
+                    .y = by,
+                    .width = 64.0f,
+                    .height = 26.0f},
+                   "Close", pal.accent_fill, pal.on_accent);
+  }
+
+  void forEachChild(auto &&f) {
+    f(backdrop);
+    f(card);
+    f(border_top);
+    f(heading);
+    f(meta_lbl);
+    f(stage_box);
+    f(preview_img);
+    f(stage_hint);
+    f(prev_btn);
+    f(next_btn);
+    f(zoom_out_btn);
+    f(zoom_in_btn);
+    f(rot_btn);
+    f(close_btn);
+  }
+};
+
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
   nodes::Box<> top_chrome{0u};
@@ -4072,6 +4230,7 @@ struct voyage_window : scene::Node {
   theme_studio_overlay theme_overlay{};
   emoji_picker_overlay emoji_overlay{};
   members_roster_overlay members_overlay{};
+  media_lightbox_overlay lightbox_overlay{};
   sas_modal_overlay sas_overlay{};
 
   voyage_window() {
@@ -4093,6 +4252,7 @@ struct voyage_window : scene::Node {
             const search_panel_view &search_info, const canvas_overlay_view &canvas_info,
             const quick_switcher_view &qs_info, const theme_studio_view &theme_info,
             const emoji_picker_view &emoji_info, const members_roster_view &members_info,
+            const media_lightbox_view &lightbox_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             const std::map<std::string, std::string, std::less<>> &custom_emoji,
@@ -4437,6 +4597,7 @@ struct voyage_window : scene::Node {
     theme_overlay.sync(pal, theme_info, w, q);
     emoji_overlay.sync(pal, emoji_info, w, q);
     members_overlay.sync(pal, members_info, w, q);
+    lightbox_overlay.sync(pal, lightbox_info, decoded_images, w, h, q);
     sas_overlay.sync(pal, e2ee_info, w, h, q);
   }
 
@@ -4491,6 +4652,7 @@ struct voyage_window : scene::Node {
     f(theme_overlay);
     f(emoji_overlay);
     f(members_overlay);
+    f(lightbox_overlay);
     f(sas_overlay);
   }
 };
