@@ -225,6 +225,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/patch-history", "/patch-history [clear] (list applied atomic patches & /rewind snapshots)"},
     {"/mls", "/mls init|add|remove|commit|encrypt|export-secret|status (RFC 9420 E2EE)"},
     {"/security-fuzz", "/security-fuzz [rounds] (8-parser deterministic fuzz & property corpus)"},
+    {"/quick-switch", "/quick-switch [query...] (Cmd/Ctrl+K 4-index switcher: rooms, cmds, symbols, browser)"},
+    {"/canvas", "/canvas [palette <name|next|list>|toggle <ev_id>|meter|status] (Voyage rich canvas)"},
 };
 
 struct emoji_entry {

@@ -6,6 +6,8 @@ export module pchat.wm.layout;
 import std;
 import pchat.core.types;
 import pchat.core.json;
+import pchat.core.model;
+import pchat.core.rich_text;
 
 export namespace pchat::wm {
 
@@ -477,6 +479,134 @@ class workspace_manager {
     return out;
   }
 
+  // Milestone 112: Interactive drag-resize dividers, tab hit-test/close, double-click zoom & drop-to-split.
+  struct divider_drag_session {
+    bool active = false;
+    std::uint32_t split_node_id = 0;
+    float start_ratio = 0.5f;
+  };
+
+  enum class drop_zone : std::uint8_t {
+    none = 0,
+    left = 1,
+    right = 2,
+    top = 3,
+    bottom = 4,
+    center_tab = 5,
+  };
+
+  bool begin_divider_drag(rect viewport, float px, float py, float slop_px = 10.0f) noexcept {
+    const computed_layout layout = compute(viewport, 4.0f, 0.0f);
+    const auto hit = hit_test_divider(layout, px, py, slop_px);
+    if (!hit) {
+      drag_ = {};
+      return false;
+    }
+    const layout_node *node = find_node(root_.get(), *hit);
+    if (!node || !node->is_split) {
+      drag_ = {};
+      return false;
+    }
+    drag_ = {true, *hit, node->ratio};
+    return true;
+  }
+
+  bool update_divider_drag(rect viewport, float px, float py) noexcept {
+    if (!drag_.active)
+      return false;
+    return drag_divider_to(drag_.split_node_id, viewport, px, py);
+  }
+
+  void end_divider_drag() noexcept { drag_.active = false; }
+
+  [[nodiscard]] const divider_drag_session &active_drag() const noexcept { return drag_; }
+
+  [[nodiscard]] static std::optional<std::uint32_t> hit_test_pane(
+      const computed_layout &layout, float px, float py) noexcept {
+    for (const auto &p : layout.panes) {
+      if (p.bounds.contains(px, py))
+        return p.pane_id;
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] static std::optional<std::size_t> hit_test_pane_tab(
+      const computed_pane_rect &pane, float px, float py, float header_h = 34.0f) noexcept {
+    if (!pane.leaf || pane.leaf->tabs.empty())
+      return std::nullopt;
+    if (py < pane.bounds.y || py > pane.bounds.y + header_h)
+      return std::nullopt;
+    const std::size_t count = std::min<std::size_t>(pane.leaf->tabs.size(), 6u);
+    const float strip_x = pane.bounds.x + 8.0f;
+    const float tab_w = std::clamp((pane.bounds.w * 0.55f) / static_cast<float>(count), 48.0f, 110.0f);
+    for (std::size_t i = 0; i < count; ++i) {
+      const float tx = strip_x + static_cast<float>(i) * (tab_w + 4.0f);
+      if (px >= tx && px <= tx + tab_w)
+        return i;
+    }
+    return std::nullopt;
+  }
+
+  bool close_tab(std::uint32_t target_pane_id, std::size_t tab_index) {
+    layout_node *node = find_node(root_.get(), target_pane_id);
+    if (!node || node->is_split || tab_index >= node->leaf.tabs.size())
+      return false;
+    if (node->leaf.tabs.size() <= 1u)
+      return close_pane(target_pane_id);
+    node->leaf.tabs.erase(node->leaf.tabs.begin() + static_cast<std::ptrdiff_t>(tab_index));
+    if (node->leaf.active_tab >= node->leaf.tabs.size())
+      node->leaf.active_tab = node->leaf.tabs.size() - 1u;
+    return true;
+  }
+
+  void double_click_zoom(std::uint32_t pane_id) noexcept {
+    if (find_node(root_.get(), pane_id) == nullptr)
+      return;
+    focused_pane_ = pane_id;
+    toggle_maximize(pane_id);
+  }
+
+  [[nodiscard]] static drop_zone compute_drop_zone(rect pane_bounds, float px, float py) noexcept {
+    if (!pane_bounds.contains(px, py) || pane_bounds.w <= 1.0f || pane_bounds.h <= 1.0f)
+      return drop_zone::none;
+    const float rx = (px - pane_bounds.x) / pane_bounds.w;
+    const float ry = (py - pane_bounds.y) / pane_bounds.h;
+    if (rx < 0.25f)
+      return drop_zone::left;
+    if (rx > 0.75f)
+      return drop_zone::right;
+    if (ry < 0.25f)
+      return drop_zone::top;
+    if (ry > 0.75f)
+      return drop_zone::bottom;
+    return drop_zone::center_tab;
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> drop_applet_into_pane(
+      std::uint32_t target_pane_id, drop_zone zone, applet_kind kind, std::string title,
+      std::string target_ref = {}) {
+    if (zone == drop_zone::none)
+      return std::nullopt;
+    if (zone == drop_zone::center_tab) {
+      if (add_tab(target_pane_id, kind, std::move(title), std::move(target_ref)))
+        return target_pane_id;
+      return std::nullopt;
+    }
+    const split_axis axis =
+        (zone == drop_zone::left || zone == drop_zone::right) ? split_axis::horizontal
+                                                              : split_axis::vertical;
+    const auto new_id = split_pane(target_pane_id, axis, 0.5f, kind, std::move(title),
+                                   std::move(target_ref));
+    if (!new_id)
+      return std::nullopt;
+    if (zone == drop_zone::left || zone == drop_zone::top) {
+      if (layout_node *parent = find_parent_of(root_.get(), *new_id); parent && parent->is_split) {
+        std::swap(parent->first, parent->second);
+      }
+    }
+    return new_id;
+  }
+
  private:
   std::uint32_t next_id_ = 1;
   std::unique_ptr<layout_node> root_;
@@ -484,6 +614,19 @@ class workspace_manager {
   std::optional<std::uint32_t> maximized_pane_;
   std::vector<floating_pane> floating_;
   std::map<std::string, std::string, std::less<>> presets_;
+  divider_drag_session drag_{};
+
+  static layout_node *find_parent_of(layout_node *node, std::uint32_t child_id) noexcept {
+    if (!node || !node->is_split)
+      return nullptr;
+    if ((node->first && node->first->id == child_id) ||
+        (node->second && node->second->id == child_id)) {
+      return node;
+    }
+    if (auto *p = find_parent_of(node->first.get(), child_id))
+      return p;
+    return find_parent_of(node->second.get(), child_id);
+  }
 
   std::unique_ptr<layout_node> make_leaf(applet_kind kind, std::string title,
                                          std::string target_ref) {
@@ -688,3 +831,306 @@ class workspace_manager {
 };
 
 }  // namespace pchat::wm
+
+// Milestone 111: Pure C++26 headless Voyage Rich Canvas render & interaction models
+// (collapsible Agent Thinking & Tool-Call Trace Cards with clickable HITL actions,
+// 18-palette line-numbered Code Blocks, and Context Window Ring Meter).
+export namespace pchat::wm::rich_canvas {
+
+enum class trace_card_action : std::uint8_t {
+  none = 0,
+  toggle_collapse = 1,
+  approve = 2,
+  always_allow = 3,
+  deny = 4,
+};
+
+struct thinking_trace_card {
+  std::string event_id;
+  std::string header_summary;
+  std::string thinking_excerpt;
+  std::vector<std::string> tool_lines;
+  bool collapsed = true;
+  bool has_pending_hitl = false;
+  std::string pending_tool_name;
+  std::string pending_risk_label;
+  rect card_rect{};
+  rect toggle_hit{};
+  rect approve_hit{};
+  rect always_hit{};
+  rect deny_hit{};
+
+  [[nodiscard]] trace_card_action hit_test(float px, float py) const noexcept {
+    if (toggle_hit.contains(px, py))
+      return trace_card_action::toggle_collapse;
+    if (has_pending_hitl) {
+      if (approve_hit.contains(px, py))
+        return trace_card_action::approve;
+      if (always_hit.contains(px, py))
+        return trace_card_action::always_allow;
+      if (deny_hit.contains(px, py))
+        return trace_card_action::deny;
+    }
+    return trace_card_action::none;
+  }
+};
+
+[[nodiscard]] inline thinking_trace_card build_thinking_card(
+    const core::timeline_event &ev, bool collapsed, bool has_pending_hitl,
+    std::string_view pending_tool, std::string_view pending_risk, rect area) {
+  thinking_trace_card card;
+  card.event_id = ev.id.value;
+  card.collapsed = collapsed;
+  card.has_pending_hitl = has_pending_hitl;
+  card.pending_tool_name = std::string(pending_tool);
+  card.pending_risk_label = std::string(pending_risk);
+  card.card_rect = area;
+
+  if (ev.agent_meta) {
+    const auto &meta = *ev.agent_meta;
+    const std::int64_t tenths = (meta.thinking_ms / 100);
+    card.header_summary = "Thought " + std::to_string(tenths / 10) + "." +
+                          std::to_string(tenths % 10) + "s | " +
+                          std::to_string(meta.tool_calls.size()) + " tool(s) | " +
+                          meta.harness_profile + " (" + meta.model_id + ")";
+    card.thinking_excerpt = meta.thinking_text;
+    if (card.thinking_excerpt.size() > 140u)
+      card.thinking_excerpt = card.thinking_excerpt.substr(0, 137u) + "...";
+    for (const auto &tc : meta.tool_calls) {
+      std::string line = std::string(tc.succeeded ? "[OK] " : "[ERR] ") + tc.tool_name;
+      if (!tc.arguments_summary.empty())
+        line += "(" + tc.arguments_summary + ")";
+      if (!tc.result_summary.empty())
+        line += " -> " + tc.result_summary;
+      if (tc.duration_ms > 0)
+        line += " [" + std::to_string(tc.duration_ms) + "ms]";
+      card.tool_lines.push_back(std::move(line));
+    }
+  } else {
+    card.header_summary = "Agent Trace";
+  }
+
+  const float btn_h = 20.0f;
+  card.toggle_hit = {area.x + std::max(area.w - 66.0f, 8.0f), area.y + 4.0f, 58.0f, btn_h};
+  if (has_pending_hitl) {
+    const float bar_y = area.y + std::max(area.h - 26.0f, 24.0f);
+    card.approve_hit = {area.x + 8.0f, bar_y, 64.0f, 22.0f};
+    card.always_hit = {area.x + 78.0f, bar_y, 64.0f, 22.0f};
+    card.deny_hit = {area.x + 148.0f, bar_y, 56.0f, 22.0f};
+  }
+  return card;
+}
+
+struct code_span_view {
+  std::string text;
+  std::uint32_t color_argb = 0xFFE6E6E6u;
+  core::rich_text::token_kind kind = core::rich_text::token_kind::plain;
+};
+
+struct code_line_view {
+  std::uint32_t line_number = 1;
+  std::string plain_text;
+  std::vector<code_span_view> spans;
+};
+
+struct code_block_card {
+  std::string language;
+  std::string palette_name;
+  std::uint32_t bg_argb = 0xFF1E1E1Eu;
+  std::vector<code_line_view> lines;
+  std::string raw_code;
+  rect copy_hit{};
+
+  [[nodiscard]] std::string format_numbered_preview(std::size_t max_lines = 4) const {
+    std::string out;
+    const std::size_t n = std::min(lines.size(), max_lines);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (i > 0)
+        out += " | ";
+      out += std::to_string(lines[i].line_number) + ": " + lines[i].plain_text;
+    }
+    if (lines.size() > n)
+      out += " (+" + std::to_string(lines.size() - n) + " more)";
+    return out;
+  }
+};
+
+[[nodiscard]] inline std::optional<code_block_card> build_code_block_card(
+    std::string_view markdown_body, core::rich_text::syntax_palette_id palette_id,
+    float width = 480.0f) {
+  const std::size_t fence = markdown_body.find("```");
+  if (fence == std::string_view::npos)
+    return std::nullopt;
+  const std::size_t nl = markdown_body.find('\n', fence + 3u);
+  if (nl == std::string_view::npos)
+    return std::nullopt;
+  std::string lang(markdown_body.substr(fence + 3u, nl - (fence + 3u)));
+  while (!lang.empty() && (lang.back() == '\r' || lang.back() == ' '))
+    lang.pop_back();
+  if (lang.empty())
+    lang = "text";
+  const std::size_t end_f = markdown_body.find("```", nl + 1u);
+  const std::string_view body =
+      end_f == std::string_view::npos ? markdown_body.substr(nl + 1u)
+                                      : markdown_body.substr(nl + 1u, end_f - (nl + 1u));
+
+  const auto &pal = core::rich_text::palette_for(palette_id);
+  code_block_card card;
+  card.language = std::move(lang);
+  card.palette_name = std::string(pal.name);
+  card.bg_argb = pal.bg;
+  card.raw_code = std::string(body);
+  card.copy_hit = {std::max(width - 68.0f, 16.0f), 4.0f, 54.0f, 18.0f};
+
+  std::size_t pos = 0;
+  std::uint32_t ln = 1;
+  while (pos <= body.size() && ln <= 64u) {
+    const std::size_t next_nl = body.find('\n', pos);
+    std::string_view line_sv =
+        next_nl == std::string_view::npos ? body.substr(pos) : body.substr(pos, next_nl - pos);
+    if (!line_sv.empty() && line_sv.back() == '\r')
+      line_sv.remove_suffix(1u);
+    if (next_nl == std::string_view::npos && line_sv.empty() && ln > 1u)
+      break;
+    code_line_view cl;
+    cl.line_number = ln++;
+    cl.plain_text = std::string(line_sv);
+    const auto toks = core::rich_text::highlight_code(card.language, line_sv);
+    cl.spans.reserve(toks.size());
+    for (const auto &t : toks) {
+      cl.spans.push_back({t.text, core::rich_text::token_color(pal, t.kind), t.kind});
+    }
+    card.lines.push_back(std::move(cl));
+    if (next_nl == std::string_view::npos)
+      break;
+    pos = next_nl + 1u;
+  }
+  return card;
+}
+
+enum class context_severity : std::uint8_t {
+  ok = 0,
+  warn = 1,
+  critical = 2,
+};
+
+struct context_meter_view {
+  std::uint32_t used_tokens = 0;
+  std::uint32_t limit_tokens = 128000;
+  float fill_ratio = 0.0f;
+  int percent = 0;
+  context_severity severity = context_severity::ok;
+  bool compaction_recommended = false;
+  std::string harness_name;
+  std::string model_id;
+  double estimated_cost_usd = 0.0;
+  std::string compact_label;
+};
+
+[[nodiscard]] inline context_meter_view compute_context_meter(
+    std::uint32_t used_tokens, std::uint32_t limit_tokens, std::string_view harness_name,
+    std::string_view model_id, double estimated_cost_usd) {
+  context_meter_view v;
+  v.used_tokens = used_tokens;
+  v.limit_tokens = std::max<std::uint32_t>(limit_tokens, 1u);
+  v.fill_ratio =
+      std::clamp(static_cast<float>(used_tokens) / static_cast<float>(v.limit_tokens), 0.0f, 1.0f);
+  v.percent = static_cast<int>(std::lround(v.fill_ratio * 100.0f));
+  if (v.percent >= 90)
+    v.severity = context_severity::critical;
+  else if (v.percent >= 70)
+    v.severity = context_severity::warn;
+  else
+    v.severity = context_severity::ok;
+  v.compaction_recommended = (v.percent >= 80);
+  v.harness_name = std::string(harness_name);
+  v.model_id = std::string(model_id);
+  v.estimated_cost_usd = estimated_cost_usd;
+
+  auto fmt_k = [](std::uint32_t n) -> std::string {
+    if (n >= 1000u)
+      return std::to_string(n / 1000u) + "k";
+    return std::to_string(n);
+  };
+  const int cents = static_cast<int>(std::lround(std::max(0.0, estimated_cost_usd) * 100.0));
+  const std::string cost_str = "$" + std::to_string(cents / 100) + "." +
+                               (cents % 100 < 10 ? "0" : "") + std::to_string(cents % 100);
+  v.compact_label = std::to_string(v.percent) + "% (" + fmt_k(v.used_tokens) + "/" +
+                    fmt_k(v.limit_tokens) + ") | " + v.harness_name + " | " + cost_str;
+  if (v.compaction_recommended)
+    v.compact_label += " [Compact!]";
+  return v;
+}
+
+class rich_canvas_state {
+ public:
+  bool toggle_card(std::string_view event_id, bool default_expanded = false) {
+    const bool cur = is_expanded(event_id, default_expanded);
+    const bool next = !cur;
+    expanded_cards_.insert_or_assign(std::string(event_id), next);
+    return next;
+  }
+
+  [[nodiscard]] bool is_expanded(std::string_view event_id,
+                                 bool default_expanded = false) const noexcept {
+    if (const auto it = expanded_cards_.find(event_id); it != expanded_cards_.end())
+      return it->second;
+    return default_expanded;
+  }
+
+  void set_palette(core::rich_text::syntax_palette_id id) noexcept { palette_id_ = id; }
+
+  bool set_palette_by_name(std::string_view name) noexcept {
+    std::string needle(name);
+    for (char &c : needle)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (std::size_t i = 0; i < core::rich_text::kVoyageSyntaxPalettes.size(); ++i) {
+      std::string cand(core::rich_text::kVoyageSyntaxPalettes[i].name);
+      for (char &c : cand)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      std::string slug = cand;
+      for (char &c : slug)
+        if (c == ' ')
+          c = '_';
+      if (cand == needle || slug == needle || std::to_string(i) == needle) {
+        palette_id_ = static_cast<core::rich_text::syntax_palette_id>(i);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  core::rich_text::syntax_palette_id cycle_palette() noexcept {
+    const std::size_t next =
+        (static_cast<std::size_t>(palette_id_) + 1u) % core::rich_text::kVoyageSyntaxPalettes.size();
+    palette_id_ = static_cast<core::rich_text::syntax_palette_id>(next);
+    return palette_id_;
+  }
+
+  [[nodiscard]] core::rich_text::syntax_palette_id palette_id() const noexcept {
+    return palette_id_;
+  }
+
+  [[nodiscard]] std::string_view palette_name() const noexcept {
+    return core::rich_text::palette_for(palette_id_).name;
+  }
+
+  void record_copy(std::string code) { last_copied_code_ = std::move(code); }
+  [[nodiscard]] const std::string &last_copied_code() const noexcept { return last_copied_code_; }
+
+  [[nodiscard]] std::size_t expanded_count() const noexcept {
+    std::size_t n = 0;
+    for (const auto &[_, exp] : expanded_cards_)
+      if (exp)
+        ++n;
+    return n;
+  }
+
+ private:
+  std::map<std::string, bool, std::less<>> expanded_cards_;
+  core::rich_text::syntax_palette_id palette_id_ =
+      core::rich_text::syntax_palette_id::tokyo_night;
+  std::string last_copied_code_;
+};
+
+}  // namespace pchat::wm::rich_canvas
