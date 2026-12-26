@@ -189,6 +189,26 @@ struct toggle_spoiler_reveal {
   core::room_id room;
   core::event_id event;
 };
+struct toggle_trace_collapse {
+  core::room_id room;
+  core::event_id event;
+};
+struct cycle_syntax_palette {};
+struct copy_code_block {
+  std::string code;
+};
+struct toggle_quick_switcher {};
+struct quick_switch_query {
+  std::string query;
+};
+struct quick_switch_select {
+  std::string kind;
+  std::string target_id;
+};
+struct wm_select_tab {
+  std::uint32_t pane_id = 0;
+  std::size_t tab_index = 0;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -213,7 +233,10 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              e2ee_xsign_upload, e2ee_ssss_upload, e2ee_ssss_restore,
                              toggle_search_panel, search_set_query, export_active_room,
                              accept_invite_req, reject_invite_req, clear_thread_filter,
-                             select_folder_req, jump_to_room_req, toggle_spoiler_reveal>;
+                             select_folder_req, jump_to_room_req, toggle_spoiler_reveal,
+                             toggle_trace_collapse, cycle_syntax_palette, copy_code_block,
+                             toggle_quick_switcher, quick_switch_query, quick_switch_select,
+                             wm_select_tab>;
 
 class request_queue {
  public:

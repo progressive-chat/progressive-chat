@@ -128,6 +128,8 @@ struct ios_engine {
   std::string patch_history_json_cache;
   std::string mls_status_json_cache;
   std::string security_fuzz_json_cache;
+  std::string quick_switch_json_cache;
+  std::string canvas_status_json_cache;
 
   void init() {
     if (initialized)
@@ -1969,6 +1971,20 @@ const char *pchat_ios_security_fuzz_json(void) {
   root.insert_or_assign("clean", core::json::value(rep.passed == rep.total));
   e.security_fuzz_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.security_fuzz_json_cache.c_str();
+}
+
+const char *pchat_ios_quick_switch_json(const char *query) {
+  auto &e = eng();
+  e.quick_switch_json_cache =
+      e.rt.serialize_quick_switch_json(e.store, query ? std::string_view(query) : std::string_view{},
+                                       16);
+  return e.quick_switch_json_cache.c_str();
+}
+
+const char *pchat_ios_canvas_status_json(void) {
+  auto &e = eng();
+  e.canvas_status_json_cache = e.rt.serialize_canvas_status_json(e.store);
+  return e.canvas_status_json_cache.c_str();
 }
 
 }  // extern "C"

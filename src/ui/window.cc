@@ -11,6 +11,7 @@ import skiff.nodes.image;
 import skiff.widgets.textarea;
 import pchat.core.types;
 import pchat.core.model;
+import pchat.core.rich_text;
 import pchat.core.i18n;
 import pchat.core.autocomplete;
 import pchat.theme.palette;
@@ -237,6 +238,29 @@ struct decoded_media_source {
   }
 };
 
+struct canvas_overlay_view {
+  core::rich_text::syntax_palette_id syntax_palette =
+      core::rich_text::syntax_palette_id::tokyo_night;
+  std::string context_strip;
+  bool pending_hitl = false;
+  std::string pending_tool;
+  std::string pending_risk;
+};
+
+struct quick_switcher_hit_view {
+  std::string kind;
+  std::string id;
+  std::string title;
+  std::string detail;
+};
+
+struct quick_switcher_view {
+  bool visible = false;
+  std::string query;
+  std::string summary;
+  std::vector<quick_switcher_hit_view> hits;
+};
+
 struct message_row_node : scene::Node {
   nodes::Box<> bubble{0u};
   nodes::Box<> quote_bar{0u};
@@ -246,11 +270,18 @@ struct message_row_node : scene::Node {
   nodes::Image<decoded_media_source> media_thumb{decoded_media_source{}, nodes::fit::cover{}};
   nodes::Text sender_line{"", 12.0f, 0u, true};
   nodes::Text trace_line{"", 11.5f, 0u, false};
+  nodes::Text trace_detail{"", 11.0f, 0u, false};
   nodes::Text body_line{"", 14.0f, 0u, false};
   nodes::Text code_line{"", 11.5f, 0u, false};
   nodes::Text media_title{"", 12.0f, 0u, true};
   nodes::Text media_meta{"", 11.0f, 0u, false};
   nodes::Text meta_footer{"", 11.0f, 0u, false};
+  label_button trace_toggle_btn{};
+  label_button hitl_approve_btn{};
+  label_button hitl_always_btn{};
+  label_button hitl_deny_btn{};
+  label_button code_copy_btn{};
+  label_button code_pal_btn{};
   label_button media_btn{};
   label_button react_btn{};
   label_button spoiler_btn{};
@@ -259,6 +290,7 @@ struct message_row_node : scene::Node {
     media_thumb.keepBox(true);
     sender_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 6.0f});
     trace_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 22.0f});
+    trace_detail.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 38.0f});
     body_line.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 24.0f});
     code_line.apply({.anchor = scene::anchor::kTopLeft, .x = 18.0f, .y = 48.0f});
     media_title.apply({.anchor = scene::anchor::kTopLeft, .x = 58.0f, .y = 50.0f});
@@ -267,17 +299,21 @@ struct message_row_node : scene::Node {
   }
 
   void sync(const theme::palette &pal, const core::timeline_event &ev,
+            const canvas_overlay_view &canvas, bool show_inline_hitl,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             float y, float width, app::request_queue *q) {
     const bool is_agent = (ev.kind == core::message_kind::agent_response);
     const bool has_trace = ev.agent_meta.has_value();
+    const bool trace_expanded = has_trace && ev.agent_meta->thinking_expanded;
+    const bool inline_hitl = has_trace && show_inline_hitl && canvas.pending_hitl;
     const bool has_footer = ev.reply_to.has_value() || !ev.reactions.empty();
     const bool is_quote = ev.body.starts_with("> ");
     const std::size_t fence = ev.body.find("```");
     const bool has_code = (fence != std::string::npos);
     const bool has_media = ev.attachment.has_value();
-    const float row_h = (has_trace ? 76.0f : 56.0f) + (has_code ? 26.0f : 0.0f) +
+    const float trace_extra = (trace_expanded ? 18.0f : 0.0f) + (inline_hitl ? 26.0f : 0.0f);
+    const float row_h = (has_trace ? 76.0f : 56.0f) + trace_extra + (has_code ? 26.0f : 0.0f) +
                         (has_media ? 48.0f : 0.0f) + (has_footer ? 16.0f : 0.0f);
     const float margin = 12.0f;
     const float box_w = std::max(width - 2.0f * margin, 120.0f);
@@ -345,18 +381,64 @@ struct message_row_node : scene::Node {
 
     const float body_x = is_quote ? 16.0f : 12.0f;
     if (has_trace) {
-      const auto &meta = *ev.agent_meta;
-      const double secs = static_cast<double>(meta.thinking_ms) / 1000.0;
-      std::string summary = "Thought for " + std::to_string(static_cast<int>(secs)) + "." +
-                            std::to_string(static_cast<int>(secs * 10.0) % 10) + "s | " +
-                            std::to_string(meta.tool_calls.size()) + " tool calls | " +
-                            meta.harness_profile + " (" + meta.model_id + ")";
-      trace_line.setText(summary);
+      const auto tcard = wm::rich_canvas::build_thinking_card(
+          ev, !trace_expanded, inline_hitl, canvas.pending_tool, canvas.pending_risk,
+          {0.0f, 0.0f, box_w, row_h});
+      trace_line.setText(tcard.header_summary);
       trace_line.setColour(pal.thought_green);
       trace_line.setVisible(true);
-      body_line.apply({.anchor = scene::anchor::kTopLeft, .x = body_x, .y = 40.0f});
+      if (box_w >= 240.0f && !ev.id.empty()) {
+        trace_toggle_btn.sync(q, app::toggle_trace_collapse{ev.room, ev.id},
+                              {.anchor = scene::anchor::kTopRight,
+                               .origin = scene::anchor::kTopRight,
+                               .x = -42.0f,
+                               .y = 20.0f,
+                               .width = 50.0f,
+                               .height = 18.0f},
+                              trace_expanded ? "Fold" : "Trace", pal.surface_raised,
+                              pal.thought_green, 4.0f);
+      } else {
+        trace_toggle_btn.setVisible(false);
+      }
+      if (trace_expanded) {
+        std::string det = tcard.thinking_excerpt;
+        if (!tcard.tool_lines.empty()) {
+          if (!det.empty())
+            det += " | ";
+          det += tcard.tool_lines.front();
+        }
+        if (det.size() > 86u)
+          det = det.substr(0, 83u) + "...";
+        trace_detail.setText(det.empty() ? "No hidden reasoning excerpt." : det);
+        trace_detail.setColour(pal.text_secondary);
+        trace_detail.setVisible(true);
+      } else {
+        trace_detail.setVisible(false);
+      }
+      if (inline_hitl && box_w >= 240.0f) {
+        const float hy = trace_expanded ? 56.0f : 38.0f;
+        hitl_approve_btn.sync(q, app::approve_pending_tool{false},
+                              {.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = hy, .width = 62.0f, .height = 20.0f},
+                              "Approve", pal.thought_green, 0xFF000000u, 4.0f);
+        hitl_always_btn.sync(q, app::approve_pending_tool{true},
+                             {.anchor = scene::anchor::kTopLeft, .x = 80.0f, .y = hy, .width = 58.0f, .height = 20.0f},
+                             "Always", pal.accent_fill, pal.on_accent, 4.0f);
+        hitl_deny_btn.sync(q, app::deny_pending_tool{},
+                           {.anchor = scene::anchor::kTopLeft, .x = 144.0f, .y = hy, .width = 52.0f, .height = 20.0f},
+                           "Deny", pal.highlight_bg, 0xFFFFFFFFu, 4.0f);
+      } else {
+        hitl_approve_btn.setVisible(false);
+        hitl_always_btn.setVisible(false);
+        hitl_deny_btn.setVisible(false);
+      }
+      body_line.apply({.anchor = scene::anchor::kTopLeft, .x = body_x, .y = 40.0f + trace_extra});
     } else {
       trace_line.setVisible(false);
+      trace_detail.setVisible(false);
+      trace_toggle_btn.setVisible(false);
+      hitl_approve_btn.setVisible(false);
+      hitl_always_btn.setVisible(false);
+      hitl_deny_btn.setVisible(false);
       body_line.apply({.anchor = scene::anchor::kTopLeft, .x = body_x, .y = 26.0f});
     }
 
@@ -392,8 +474,55 @@ struct message_row_node : scene::Node {
     body_line.setColour(ev.kind == core::message_kind::redacted ? pal.text_tertiary
                                                                 : pal.text_primary);
 
-    const float code_y = has_trace ? 58.0f : 44.0f;
-    if (has_code && !code_snippet.empty()) {
+    const float code_y = (has_trace ? 58.0f : 44.0f) + trace_extra;
+    const auto code_model =
+        (has_code && ev.kind != core::message_kind::redacted)
+            ? wm::rich_canvas::build_code_block_card(ev.body, canvas.syntax_palette, box_w)
+            : std::nullopt;
+    if (code_model) {
+      code_card.apply({.anchor = scene::anchor::kTopLeft,
+                       .x = 12.0f,
+                       .y = code_y,
+                       .width = std::max(box_w - 24.0f, 80.0f),
+                       .height = 22.0f,
+                       .relativeSize = scene::axes::kNone,
+                       .cornerRadius = 4.0f,
+                       .background = code_model->bg_argb,
+                       .visible = true});
+      std::string preview = "[" + code_model->language + " | " + code_model->palette_name + "] " +
+                            code_model->format_numbered_preview(2);
+      if (preview.size() > 68u)
+        preview = preview.substr(0, 65u) + "...";
+      code_line.apply({.anchor = scene::anchor::kTopLeft, .x = 18.0f, .y = code_y + 4.0f});
+      code_line.setText(preview);
+      const std::uint32_t tok_col =
+          (!code_model->lines.empty() && !code_model->lines.front().spans.empty())
+              ? code_model->lines.front().spans.front().color_argb
+              : pal.thought_green;
+      code_line.setColour(tok_col);
+      code_line.setVisible(true);
+      if (box_w >= 260.0f) {
+        code_copy_btn.sync(q, app::copy_code_block{code_model->raw_code},
+                           {.anchor = scene::anchor::kTopRight,
+                            .origin = scene::anchor::kTopRight,
+                            .x = -16.0f,
+                            .y = code_y + 2.0f,
+                            .width = 42.0f,
+                            .height = 18.0f},
+                           "Copy", pal.surface_raised, pal.text_primary, 3.0f);
+        code_pal_btn.sync(q, app::cycle_syntax_palette{},
+                          {.anchor = scene::anchor::kTopRight,
+                           .origin = scene::anchor::kTopRight,
+                           .x = -62.0f,
+                           .y = code_y + 2.0f,
+                           .width = 34.0f,
+                           .height = 18.0f},
+                          "Pal", pal.surface_raised, pal.accent, 3.0f);
+      } else {
+        code_copy_btn.setVisible(false);
+        code_pal_btn.setVisible(false);
+      }
+    } else if (has_code && !code_snippet.empty()) {
       code_card.apply({.anchor = scene::anchor::kTopLeft,
                        .x = 12.0f,
                        .y = code_y,
@@ -407,9 +536,13 @@ struct message_row_node : scene::Node {
       code_line.setText(code_snippet);
       code_line.setColour(pal.thought_green);
       code_line.setVisible(true);
+      code_copy_btn.setVisible(false);
+      code_pal_btn.setVisible(false);
     } else {
       code_card.setVisible(false);
       code_line.setVisible(false);
+      code_copy_btn.setVisible(false);
+      code_pal_btn.setVisible(false);
     }
 
     const float media_y = code_y + (has_code ? 26.0f : 0.0f);
@@ -507,7 +640,7 @@ struct message_row_node : scene::Node {
       }
       meta_footer.apply({.anchor = scene::anchor::kTopLeft,
                          .x = 12.0f,
-                         .y = (has_trace ? 60.0f : 46.0f) + (has_code ? 26.0f : 0.0f) +
+                         .y = (has_trace ? 60.0f : 46.0f) + trace_extra + (has_code ? 26.0f : 0.0f) +
                               (has_media ? 48.0f : 0.0f)});
       meta_footer.setText(foot);
       meta_footer.setColour(pal.accent);
@@ -528,11 +661,18 @@ struct message_row_node : scene::Node {
     f(media_thumb);
     f(sender_line);
     f(trace_line);
+    f(trace_detail);
     f(body_line);
     f(code_line);
     f(media_title);
     f(media_meta);
     f(meta_footer);
+    f(trace_toggle_btn);
+    f(hitl_approve_btn);
+    f(hitl_always_btn);
+    f(hitl_deny_btn);
+    f(code_copy_btn);
+    f(code_pal_btn);
     f(media_btn);
     f(react_btn);
     f(spoiler_btn);
@@ -642,6 +782,7 @@ struct classic_composer : scene::Node {
   widgets::TextArea<composer_submit> input{widgets::Theme{}, "Message or /help...",
                                            composer_submit{sink}};
   nodes::Icon meter_ring{icons::context_ring(0.0f, 0u, 0u), 0u};
+  nodes::Text context_strip{"", 10.5f, 0u, false};
   composer_send_button send_btn{};
   std::array<autocomplete_pill, 4> ac_pills{};
 
@@ -654,10 +795,14 @@ struct classic_composer : scene::Node {
                       .x = -50.0f,
                       .width = 18.0f,
                       .height = 18.0f});
+    context_strip.apply({.anchor = scene::anchor::kTopRight,
+                         .origin = scene::anchor::kTopRight,
+                         .x = -74.0f,
+                         .y = 4.0f});
   }
 
   void sync(const theme::palette &pal, const core::chat_store &store,
-            const core::room_summary *room,
+            const core::room_summary *room, const canvas_overlay_view &canvas,
             const std::map<std::string, std::string, std::less<>> &custom_emoji, float x, float y,
             float w, app::request_queue *q) {
     this->apply({.anchor = scene::anchor::kTopLeft,
@@ -709,6 +854,13 @@ struct classic_composer : scene::Node {
       meter_ring.setShape(icons::context_ring(ratio, pal.divider, pal.accent));
       meter_ring.setColour(pal.accent);
     }
+    if (is_agent && !canvas.context_strip.empty() && w >= 420.0f) {
+      context_strip.setText(canvas.context_strip);
+      context_strip.setColour(pal.text_tertiary);
+      context_strip.setVisible(true);
+    } else {
+      context_strip.setVisible(false);
+    }
 
     const std::string cur_txt(input.plainText());
     send_btn.sync(sink, cur_txt,
@@ -750,6 +902,7 @@ struct classic_composer : scene::Node {
     f(attach_btn);
     f(input);
     f(meter_ring);
+    f(context_strip);
     f(send_btn);
     for (auto &p : ac_pills)
       f(p);
@@ -933,6 +1086,7 @@ struct wm_pane_node : scene::Node {
 
   void sync(const theme::palette &pal, const wm::computed_pane_rect &pane,
             const core::chat_store &store, const core::room_summary *active_room,
+            const canvas_overlay_view &canvas,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             const radio_view &radio, const browser_view &browser, const terminal_view &term,
@@ -1159,14 +1313,19 @@ struct wm_pane_node : scene::Node {
           std::size_t slot = 0;
           for (std::size_t i = start; i < visible_evs.size() && slot < kMaxMessages; ++i, ++slot) {
             const auto &ev = *visible_evs[i];
+            const bool is_last_ev = (i + 1u == visible_evs.size());
+            const bool trace_exp = ev.agent_meta && ev.agent_meta->thinking_expanded;
+            const bool inline_hitl = ev.agent_meta && is_last_ev && canvas.pending_hitl;
             const bool has_foot = ev.reply_to.has_value() || !ev.reactions.empty();
             const bool has_code = ev.body.find("```") != std::string::npos;
             const bool has_media = ev.attachment.has_value();
-            const float step = (ev.agent_meta ? 82.0f : 62.0f) + (has_code ? 26.0f : 0.0f) +
+            const float step = (ev.agent_meta ? 82.0f : 62.0f) + (trace_exp ? 18.0f : 0.0f) +
+                               (inline_hitl ? 26.0f : 0.0f) + (has_code ? 26.0f : 0.0f) +
                                (has_media ? 48.0f : 0.0f) + (has_foot ? 16.0f : 0.0f);
             if (y + step > top_y + usable_h)
               break;
-            messages[slot].sync(pal, ev, media_badges, decoded_images, y, pane.bounds.w, q);
+            messages[slot].sync(pal, ev, canvas, is_last_ev, media_badges, decoded_images, y,
+                                pane.bounds.w, q);
             y += step;
           }
         }
@@ -1590,7 +1749,23 @@ struct floating_pip_card : scene::Node {
 };
 
 struct divider_bar : nodes::Box<> {
+  app::request_queue *sink = nullptr;
+  std::uint32_t split_id = 0;
+
   divider_bar() : nodes::Box<>(0u) {}
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool hoverChangesAppearance() const { return true; }
+  [[nodiscard]] bool onClick(float, float) {
+    if (sink && split_id != 0)
+      sink->push(app::wm_nudge_split{split_id, 0.05f});
+    return true;
+  }
+
+  void bind_split(app::request_queue *q, std::uint32_t id) noexcept {
+    sink = q;
+    split_id = id;
+  }
 };
 
 // Snapshot passed from controller to render the Voyage E2EE & Transport Inspector overlay.
@@ -2438,6 +2613,109 @@ struct search_export_overlay : scene::Node {
   }
 };
 
+// Milestone 112: Unified Cmd/Ctrl+K Quick-Switcher Overlay (Rooms, Commands, Code Symbols, Browser Tabs).
+struct quick_switcher_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"Quick Switcher (Cmd/Ctrl+K - 4 Indexes)", 13.5f, 0u, true};
+  nodes::Text summary_line{"", 11.5f, 0u, false};
+  label_button chip_all{};
+  label_button chip_rooms{};
+  label_button chip_cmds{};
+  label_button chip_code{};
+  label_button chip_web{};
+  std::array<label_button, 5> hit_btns{};
+  label_button btn_close{};
+
+  quick_switcher_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    summary_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 38.0f});
+  }
+
+  void sync(const theme::palette &pal, const quick_switcher_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float panel_w = std::min(520.0f, std::max(340.0f, win_w - 32.0f));
+    this->apply({.anchor = scene::anchor::kTopRight,
+                 .origin = scene::anchor::kTopRight,
+                 .x = -16.0f,
+                 .y = 54.0f,
+                 .width = panel_w,
+                 .height = 286.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.accent);
+    heading.setColour(pal.text_primary);
+    summary_line.setText(info.summary);
+    summary_line.setColour(pal.accent);
+
+    auto cbg = [&](std::string_view k) { return info.query == k ? pal.accent_fill : pal.toolbar; };
+    auto cfg = [&](std::string_view k) { return info.query == k ? pal.on_accent : pal.text_primary; };
+    chip_all.sync(q, app::quick_switch_query{""},
+                  {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 60.0f, .width = 48.0f, .height = 22.0f},
+                  "All", cbg(""), cfg(""), 4.0f);
+    chip_rooms.sync(q, app::quick_switch_query{"prog"},
+                    {.anchor = scene::anchor::kTopLeft, .x = 70.0f, .y = 60.0f, .width = 62.0f, .height = 22.0f},
+                    "Rooms", cbg("prog"), cfg("prog"), 4.0f);
+    chip_cmds.sync(q, app::quick_switch_query{"/mls"},
+                   {.anchor = scene::anchor::kTopLeft, .x = 138.0f, .y = 60.0f, .width = 58.0f, .height = 22.0f},
+                   "Cmds", cbg("/mls"), cfg("/mls"), 4.0f);
+    chip_code.sync(q, app::quick_switch_query{"vault"},
+                   {.anchor = scene::anchor::kTopLeft, .x = 202.0f, .y = 60.0f, .width = 58.0f, .height = 22.0f},
+                   "Code", cbg("vault"), cfg("vault"), 4.0f);
+    chip_web.sync(q, app::quick_switch_query{"about"},
+                  {.anchor = scene::anchor::kTopLeft, .x = 266.0f, .y = 60.0f, .width = 56.0f, .height = 22.0f},
+                  "Web", cbg("about"), cfg("about"), 4.0f);
+
+    for (std::size_t i = 0; i < hit_btns.size(); ++i) {
+      if (i < info.hits.size()) {
+        const auto &h = info.hits[i];
+        std::string lbl = "[" + h.kind + "] " + h.title + " - " + h.detail;
+        if (lbl.size() > 62u)
+          lbl = lbl.substr(0, 59u) + "...";
+        hit_btns[i].sync(q, app::quick_switch_select{h.kind, h.id},
+                         {.anchor = scene::anchor::kTopLeft,
+                          .x = 16.0f,
+                          .y = 90.0f + static_cast<float>(i) * 28.0f,
+                          .width = panel_w - 32.0f,
+                          .height = 24.0f},
+                         lbl, pal.toolbar, pal.text_primary, 4.0f);
+      } else {
+        hit_btns[i].setVisible(false);
+      }
+    }
+    btn_close.sync(q, app::toggle_quick_switcher{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -14.0f,
+                    .y = -12.0f,
+                    .width = 64.0f,
+                    .height = 28.0f},
+                   "Close", pal.toolbar, pal.text_secondary);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(summary_line);
+    f(chip_all);
+    f(chip_rooms);
+    f(chip_cmds);
+    f(chip_code);
+    f(chip_web);
+    for (auto &hb : hit_btns)
+      f(hb);
+    f(btn_close);
+  }
+};
+
 // Complete Voyage + Quasi-WM application window.
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
@@ -2445,6 +2723,7 @@ struct voyage_window : scene::Node {
   icon_button menu_btn{icons::menu()};
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
   nodes::Text status_pill{"", 11.5f, 0u, false};
+  label_button qs_btn{};
   label_button search_btn{};
   label_button accounts_btn{};
   label_button rooms_btn{};
@@ -2475,6 +2754,7 @@ struct voyage_window : scene::Node {
   invites_banner_bar invites_bar{};
   floating_pip_card pip_card{};
   tool_approval_overlay approval_overlay{};
+  quick_switcher_overlay qs_overlay{};
   search_export_overlay search_overlay{};
   accounts_switcher_overlay accounts_overlay{};
   room_directory_overlay rooms_overlay{};
@@ -2497,7 +2777,8 @@ struct voyage_window : scene::Node {
             const terminal_view &term_info, const diff_view &diff_info,
             const tool_approval_view &approval_info, const swarm_panel_view &swarm_info,
             const rooms_panel_view &rooms_info, const accounts_panel_view &accounts_info,
-            const search_panel_view &search_info,
+            const search_panel_view &search_info, const canvas_overlay_view &canvas_info,
+            const quick_switcher_view &qs_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             const std::map<std::string, std::string, std::less<>> &custom_emoji,
@@ -2529,6 +2810,21 @@ struct voyage_window : scene::Node {
     menu_btn.sync(q, app::toggle_drawer{},
                   {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
                   0u, pal.accent);
+
+    if (w >= 950.0f) {
+      qs_btn.sync(q, app::toggle_quick_switcher{},
+                  {.anchor = scene::anchor::kTopRight,
+                   .origin = scene::anchor::kTopRight,
+                   .x = -718.0f,
+                   .y = 8.0f,
+                   .width = 56.0f,
+                   .height = 28.0f},
+                  "Cmd+K",
+                  qs_info.visible ? pal.accent_fill : pal.surface_raised,
+                  qs_info.visible ? pal.on_accent : pal.accent);
+    } else {
+      qs_btn.setVisible(false);
+    }
 
     if (w >= 880.0f) {
       search_btn.sync(q, app::toggle_search_panel{},
@@ -2769,8 +3065,8 @@ struct voyage_window : scene::Node {
     for (std::size_t i = 0; i < layout.panes.size() && i < kMaxPanes; ++i) {
       const auto &p = layout.panes[i];
       const bool is_focused_chat = p.focused || (!has_composer_pane && i == 0);
-      panes[i].sync(pal, p, store, active_room, media_badges, decoded_images, radio_info,
-                    browser_info, term_info, diff_info, i18n, is_focused_chat, q);
+      panes[i].sync(pal, p, store, active_room, canvas_info, media_badges, decoded_images,
+                    radio_info, browser_info, term_info, diff_info, i18n, is_focused_chat, q);
       if (is_focused_chat) {
         composer_rect = {p.bounds.x, p.bounds.y + p.bounds.h - 50.0f, p.bounds.w, 50.0f};
         has_composer_pane = true;
@@ -2778,6 +3074,7 @@ struct voyage_window : scene::Node {
     }
     for (std::size_t i = 0; i < layout.dividers.size() && i < kMaxDividers; ++i) {
       const auto &div = layout.dividers[i];
+      dividers[i].bind_split(q, div.split_node_id);
       dividers[i].apply({.anchor = scene::anchor::kTopLeft,
                          .x = div.bounds.x,
                          .y = div.bounds.y,
@@ -2788,10 +3085,11 @@ struct voyage_window : scene::Node {
                          .visible = true});
     }
 
-    composer.sync(pal, store, active_room, custom_emoji, composer_rect.x, composer_rect.y,
-                  composer_rect.w, q);
+    composer.sync(pal, store, active_room, canvas_info, custom_emoji, composer_rect.x,
+                  composer_rect.y, composer_rect.w, q);
     pip_card.sync(pal, wm_mgr, radio_info, q);
     approval_overlay.sync(pal, approval_info, w, q);
+    qs_overlay.sync(pal, qs_info, w, q);
     search_overlay.sync(pal, search_info, w, q);
     accounts_overlay.sync(pal, accounts_info, w, q);
     rooms_overlay.sync(pal, rooms_info, w, q);
@@ -2823,6 +3121,7 @@ struct voyage_window : scene::Node {
     f(menu_btn);
     f(brand_title);
     f(status_pill);
+    f(qs_btn);
     f(search_btn);
     f(accounts_btn);
     f(rooms_btn);
@@ -2837,6 +3136,7 @@ struct voyage_window : scene::Node {
     f(theme_btn);
     f(pip_card);
     f(approval_overlay);
+    f(qs_overlay);
     f(search_overlay);
     f(accounts_overlay);
     f(rooms_overlay);

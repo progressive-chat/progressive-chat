@@ -4764,6 +4764,193 @@ struct runtime_state {
     return rep;
   }
 
+  // Milestone 111 + 112: Voyage Rich Canvas state & Unified 4-Index Quick-Switcher (Cmd/Ctrl+K).
+  wm::rich_canvas::rich_canvas_state rich_canvas{};
+
+  struct quick_switch_hit {
+    std::string index_kind;  // "room" | "command" | "symbol" | "browser_tab"
+    std::string id;
+    std::string title;
+    std::string detail;
+    int score = 0;
+  };
+
+  struct quick_switch_report {
+    std::string query;
+    std::size_t rooms_hits = 0;
+    std::size_t commands_hits = 0;
+    std::size_t symbols_hits = 0;
+    std::size_t browser_hits = 0;
+    std::vector<quick_switch_hit> hits;
+  };
+
+  [[nodiscard]] quick_switch_report quick_switch_search(const core::chat_store &chat,
+                                                        std::string_view query,
+                                                        std::size_t limit = 16) const {
+    quick_switch_report rep;
+    rep.query = std::string(query);
+    auto lower_copy = [](std::string_view s) {
+      std::string out(s);
+      for (char &c : out)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      return out;
+    };
+    const std::string qlow = lower_copy(query);
+    auto score_match = [&](std::string_view a, std::string_view b = {}) -> int {
+      if (qlow.empty())
+        return 10;
+      const std::string al = lower_copy(a);
+      const std::string bl = lower_copy(b);
+      if (al == qlow || (!bl.empty() && bl == qlow))
+        return 100;
+      if (al.starts_with(qlow) || (!bl.empty() && bl.starts_with(qlow)))
+        return 75;
+      if (al.find(qlow) != std::string::npos || (!bl.empty() && bl.find(qlow) != std::string::npos))
+        return 45;
+      return 0;
+    };
+
+    std::vector<quick_switch_hit> all_hits;
+    // Index 1: Rooms across Matrix / IRC / XMPP / Agent
+    for (const auto &r : chat.rooms) {
+      const int sc = std::max(score_match(r.name, r.id.value), score_match(r.topic_plain));
+      if (sc > 0) {
+        ++rep.rooms_hits;
+        all_hits.push_back({"room", r.id.value, r.name,
+                            std::string(core::protocol_badge(r.protocol)) + " " + r.id.value,
+                            sc + (r.unread_count > 0 ? 5 : 0)});
+      }
+    }
+
+    // Index 2: Slash commands catalog
+    {
+      const std::string slash_q = qlow.starts_with('/') ? qlow : ("/" + qlow);
+      const auto ac = core::autocomplete::complete_composer_input(slash_q, chat, nullptr, {}, 24);
+      for (const auto &it : ac.items) {
+        std::string_view bare = it.insert_text;
+        if (!bare.empty() && bare.front() == '/')
+          bare.remove_prefix(1);
+        const int sc = qlow.empty() ? 9 : std::max(score_match(bare, it.insert_text), 40);
+        ++rep.commands_hits;
+        all_hits.push_back({"command", it.insert_text, it.label, it.detail, sc});
+      }
+    }
+
+    // Index 3: Workspace code index symbols
+    if (!code_index.symbols.empty()) {
+      if (qlow.empty()) {
+        for (std::size_t i = 0; i < code_index.symbols.size() && i < 4u; ++i) {
+          const auto &s = code_index.symbols[i];
+          ++rep.symbols_hits;
+          all_hits.push_back({"symbol", s.rel_path + ":" + std::to_string(s.line), s.name,
+                              s.kind + " in " + s.rel_path, 8});
+        }
+      } else {
+        for (const auto &s : code_index.search(qlow, 12)) {
+          const int sc = score_match(s.name, s.rel_path);
+          ++rep.symbols_hits;
+          all_hits.push_back({"symbol", s.rel_path + ":" + std::to_string(s.line), s.name,
+                              s.kind + " in " + s.rel_path, std::max(sc, 45)});
+        }
+      }
+    }
+
+    // Index 4: Progressive Browser tabs & bookmarks
+    for (std::size_t i = 0; i < browser.tabs().size(); ++i) {
+      const auto &t = browser.tabs()[i];
+      const int sc = score_match(t.title, t.url);
+      if (sc > 0) {
+        ++rep.browser_hits;
+        all_hits.push_back(
+            {"browser_tab", t.url, t.title.empty() ? t.url : t.title, "Tab #" + std::to_string(i),
+             sc});
+      }
+    }
+    for (const auto &bm : browser.bookmarks()) {
+      const int sc = score_match(bm);
+      if (sc > 0) {
+        ++rep.browser_hits;
+        all_hits.push_back({"browser_tab", bm, bm, "Bookmark", sc});
+      }
+    }
+
+    std::ranges::stable_sort(all_hits, [](const quick_switch_hit &a, const quick_switch_hit &b) {
+      if (a.score != b.score)
+        return a.score > b.score;
+      return a.title < b.title;
+    });
+    if (all_hits.size() > limit)
+      all_hits.resize(limit);
+    rep.hits = std::move(all_hits);
+    return rep;
+  }
+
+  [[nodiscard]] std::string serialize_quick_switch_json(const core::chat_store &chat,
+                                                        std::string_view query,
+                                                        std::size_t limit = 16) const {
+    const auto rep = quick_switch_search(chat, query, limit);
+    core::json::object root;
+    root.insert_or_assign("query", core::json::value(rep.query));
+    root.insert_or_assign("indexes", core::json::value(static_cast<std::int64_t>(4)));
+    root.insert_or_assign("rooms_hits",
+                          core::json::value(static_cast<std::int64_t>(rep.rooms_hits)));
+    root.insert_or_assign("commands_hits",
+                          core::json::value(static_cast<std::int64_t>(rep.commands_hits)));
+    root.insert_or_assign("symbols_hits",
+                          core::json::value(static_cast<std::int64_t>(rep.symbols_hits)));
+    root.insert_or_assign("browser_hits",
+                          core::json::value(static_cast<std::int64_t>(rep.browser_hits)));
+    root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(rep.hits.size())));
+    core::json::array arr;
+    for (const auto &h : rep.hits) {
+      core::json::object o;
+      o.insert_or_assign("kind", core::json::value(h.index_kind));
+      o.insert_or_assign("id", core::json::value(h.id));
+      o.insert_or_assign("title", core::json::value(h.title));
+      o.insert_or_assign("detail", core::json::value(h.detail));
+      o.insert_or_assign("score", core::json::value(static_cast<std::int64_t>(h.score)));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("hits", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] wm::rich_canvas::context_meter_view active_context_meter(
+      const core::chat_store &chat) const {
+    std::uint32_t used = 0;
+    std::uint32_t limit = 128000;
+    if (chat.active_room) {
+      if (const auto *rs = chat.find_room(chat.active_room->value)) {
+        used = rs->context_used_tokens;
+        if (rs->context_limit_tokens > 0)
+          limit = rs->context_limit_tokens;
+      }
+    }
+    const std::string model =
+        provider.model_id.empty() ? std::string("claude-sonnet-4") : provider.model_id;
+    return wm::rich_canvas::compute_context_meter(
+        used, limit, agent::harness_name(agent_cfg.profile), model,
+        usage.estimated_cost_usd(model));
+  }
+
+  [[nodiscard]] std::string serialize_canvas_status_json(const core::chat_store &chat) const {
+    const auto meter = active_context_meter(chat);
+    core::json::object root;
+    root.insert_or_assign("palette", core::json::value(std::string(rich_canvas.palette_name())));
+    root.insert_or_assign(
+        "palettes_total",
+        core::json::value(static_cast<std::int64_t>(core::rich_text::kVoyageSyntaxPalettes.size())));
+    root.insert_or_assign("expanded_cards",
+                          core::json::value(static_cast<std::int64_t>(rich_canvas.expanded_count())));
+    root.insert_or_assign("context_percent",
+                          core::json::value(static_cast<std::int64_t>(meter.percent)));
+    root.insert_or_assign("context_label", core::json::value(meter.compact_label));
+    root.insert_or_assign("compaction_recommended",
+                          core::json::value(meter.compaction_recommended));
+    root.insert_or_assign("pending_hitl", core::json::value(pending_approval.active));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
   [[nodiscard]] static std::optional<agent::harness_profile> parse_harness_name(
       std::string_view raw) noexcept {
     std::string low(raw);
@@ -5991,6 +6178,13 @@ struct runtime_state {
       active_mls_ep = static_cast<std::int64_t>(it->second.epoch());
     root.insert_or_assign("mls_active_epoch", core::json::value(active_mls_ep));
     root.insert_or_assign("fuzz_parsers_total", core::json::value(static_cast<std::int64_t>(8)));
+    root.insert_or_assign("rich_canvas_palette",
+                          core::json::value(std::string(rich_canvas.palette_name())));
+    root.insert_or_assign(
+        "rich_canvas_palettes_total",
+        core::json::value(static_cast<std::int64_t>(core::rich_text::kVoyageSyntaxPalettes.size())));
+    root.insert_or_assign("quick_switch_indexes", core::json::value(static_cast<std::int64_t>(4)));
+    root.insert_or_assign("wm_interactive_drag", core::json::value(true));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -13775,6 +13969,75 @@ struct command_reply {
                                           e2ee, {}, rt.proxy, true, dur_ms, std::move(wf)});
     return {true, "Uploading MSC3245/MSC3246 voice " + fname + " (" + std::to_string(dur_ms) +
                       "ms) [" + ascii + "]..."};
+  }
+
+  if (cmd == "quick-switch") {
+    std::string q;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      if (i > 0)
+        q.push_back(' ');
+      q += args[i];
+    }
+    const auto rep = rt.quick_switch_search(chat, q, 12);
+    std::string out = "Quick-Switcher (M112, 4 indexes): " + std::to_string(rep.hits.size()) +
+                      " hit(s) [rooms=" + std::to_string(rep.rooms_hits) +
+                      ", cmds=" + std::to_string(rep.commands_hits) +
+                      ", symbols=" + std::to_string(rep.symbols_hits) +
+                      ", browser=" + std::to_string(rep.browser_hits) + "]";
+    for (std::size_t i = 0; i < rep.hits.size() && i < 6u; ++i) {
+      out += " | [" + rep.hits[i].index_kind + "] " + rep.hits[i].title;
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "canvas") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "palette") {
+      if (args.size() >= 2 && args[1] == "next") {
+        (void)rt.rich_canvas.cycle_palette();
+        return {true, "Voyage Rich Canvas syntax palette -> " +
+                          std::string(rt.rich_canvas.palette_name()) + " (18 palettes)"};
+      }
+      if (args.size() >= 2 && args[1] == "list") {
+        std::string out = "Voyage 18 Syntax Palettes:";
+        for (std::size_t i = 0; i < core::rich_text::kVoyageSyntaxPalettes.size(); ++i)
+          out += " [" + std::to_string(i) + ":" +
+                 std::string(core::rich_text::kVoyageSyntaxPalettes[i].name) + "]";
+        return {true, std::move(out)};
+      }
+      if (args.size() >= 2) {
+        std::string name;
+        for (std::size_t i = 1; i < args.size(); ++i) {
+          if (i > 1)
+            name.push_back(' ');
+          name += args[i];
+        }
+        if (rt.rich_canvas.set_palette_by_name(name))
+          return {true, "Voyage Rich Canvas syntax palette -> " +
+                            std::string(rt.rich_canvas.palette_name())};
+        return {true, "Unknown syntax palette '" + name + "'. Use /canvas palette list"};
+      }
+      return {true, "Active syntax palette: " + std::string(rt.rich_canvas.palette_name()) +
+                        " (18 palettes available)"};
+    }
+    if (sub == "toggle" && args.size() >= 2) {
+      const bool exp = rt.rich_canvas.toggle_card(args[1]);
+      if (auto it = chat.timelines.find(room.value); it != chat.timelines.end()) {
+        for (auto &ev : it->second) {
+          if (ev.id.value == args[1] && ev.agent_meta)
+            ev.agent_meta->thinking_expanded = exp;
+        }
+      }
+      return {true, "Agent thinking card " + args[1] + " -> " + (exp ? "EXPANDED" : "COLLAPSED")};
+    }
+    if (sub == "meter" || sub == "status") {
+      const auto m = rt.active_context_meter(chat);
+      return {true, "Voyage Rich Canvas (M111): palette=" +
+                        std::string(rt.rich_canvas.palette_name()) + " | expanded=" +
+                        std::to_string(rt.rich_canvas.expanded_count()) + " | meter=" +
+                        m.compact_label};
+    }
+    return {true, "Usage: /canvas [palette <name|next|list>|toggle <event_id>|meter|status]"};
   }
 
   if (cmd == "vault") {

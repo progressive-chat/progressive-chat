@@ -152,6 +152,8 @@ class program {
   bool rooms_panel_open_ = false;
   bool accounts_panel_open_ = false;
   bool search_panel_open_ = false;
+  bool quick_switcher_open_ = false;
+  std::string quick_switch_query_{};
   std::string search_query_{};
   std::string last_export_status_{};
   std::uint32_t demo_worker_seq_ = 1;
@@ -1365,6 +1367,55 @@ class program {
                     append_system_notice(target, rep.message);
                 }
               },
+              [&](const toggle_trace_collapse &r) {
+                const bool exp = rt_.rich_canvas.toggle_card(r.event.value);
+                if (auto it = store_.timelines.find(r.room.value); it != store_.timelines.end()) {
+                  for (auto &ev : it->second) {
+                    if (ev.id == r.event && ev.agent_meta)
+                      ev.agent_meta->thinking_expanded = exp;
+                  }
+                }
+              },
+              [&](const cycle_syntax_palette &) {
+                (void)rt_.rich_canvas.cycle_palette();
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                append_system_notice(target, "Syntax palette: " +
+                                                 std::string(rt_.rich_canvas.palette_name()));
+              },
+              [&](const copy_code_block &r) {
+                rt_.rich_canvas.record_copy(r.code);
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                append_system_notice(target, "Copied code block (" +
+                                                 std::to_string(r.code.size()) + " bytes).");
+              },
+              [&](const toggle_quick_switcher &) {
+                quick_switcher_open_ = !quick_switcher_open_;
+              },
+              [&](const quick_switch_query &r) {
+                quick_switch_query_ = r.query;
+                quick_switcher_open_ = true;
+              },
+              [&](const quick_switch_select &r) {
+                quick_switcher_open_ = false;
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                if (r.kind == "room") {
+                  store_.active_room = core::room_id{r.target_id};
+                } else if (r.kind == "command") {
+                  const auto rep = runtime::handle_slash_command(r.target_id, target, store_, rt_,
+                                                                 worker_, &wm_);
+                  if (rep.handled && !rep.message.empty())
+                    append_system_notice(target, rep.message);
+                } else if (r.kind == "browser_tab") {
+                  const std::string u = rt_.browser.begin_navigate(r.target_id);
+                  append_system_notice(target, "Switched Progressive Browser -> " + u);
+                } else {
+                  append_system_notice(target, "Quick-Switch symbol: " + r.target_id);
+                }
+              },
+              [&](const wm_select_tab &r) { (void)wm_.select_tab(r.pane_id, r.tab_index); },
           },
           req);
     }
@@ -1597,10 +1648,31 @@ class program {
       }
     }
 
+    ui::canvas_overlay_view cnv_view;
+    cnv_view.syntax_palette = rt_.rich_canvas.palette_id();
+    cnv_view.context_strip = rt_.active_context_meter(store_).compact_label;
+    cnv_view.pending_hitl = aview.visible;
+    cnv_view.pending_tool = aview.tool_name;
+    cnv_view.pending_risk = aview.risk_label;
+
+    ui::quick_switcher_view qs_view;
+    qs_view.visible = quick_switcher_open_;
+    if (qs_view.visible) {
+      qs_view.query = quick_switch_query_;
+      const auto qrep = rt_.quick_switch_search(store_, quick_switch_query_, 5);
+      qs_view.summary = "4 Indexes -> " + std::to_string(qrep.hits.size()) + " hit(s) [rooms=" +
+                        std::to_string(qrep.rooms_hits) + ", cmds=" +
+                        std::to_string(qrep.commands_hits) + ", sym=" +
+                        std::to_string(qrep.symbols_hits) + ", web=" +
+                        std::to_string(qrep.browser_hits) + "]";
+      for (const auto &h : qrep.hits)
+        qs_view.hits.push_back({h.index_kind, h.id, h.title, h.detail});
+    }
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
-                       tview, dview, aview, sview, rdir, accts_view, sbox_view, media_badges,
-                       decoded_media_images_, rt_.custom_emoji_shortcodes, agents_hint_text,
-                       rt_.i18n, drawer_open_, width_, height_, &requests_);
+                       tview, dview, aview, sview, rdir, accts_view, sbox_view, cnv_view, qs_view,
+                       media_badges, decoded_media_images_, rt_.custom_emoji_shortcodes,
+                       agents_hint_text, rt_.i18n, drawer_open_, width_, height_, &requests_);
   }
 };
 
