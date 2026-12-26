@@ -5521,6 +5521,7 @@ struct runtime_state {
   matrix_push_notification_dispatcher push_dispatcher{};
   proto::matrix::secret_gossip_orchestrator secret_gossip{};
   proto::matrix::rtc::matrix_rtc_call_engine rtc_engine{};
+  proto::matrix::space_hierarchy_manager space_hierarchy{};
   std::uint64_t chaos_federation_runs = 0;
   proto::matrix::media::dedup_blob_store media_dedup{};
   std::uint64_t packets_dissected = 0;
@@ -8577,6 +8578,10 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(rtc_engine.sframe_epoch())));
     root.insert_or_assign("rtc_auto_ratchets",
                           core::json::value(static_cast<std::int64_t>(rtc_engine.auto_ratchets())));
+    root.insert_or_assign("spaces_indexed",
+                          core::json::value(static_cast<std::int64_t>(space_hierarchy.space_count())));
+    root.insert_or_assign("space_nodes_total",
+                          core::json::value(static_cast<std::int64_t>(space_hierarchy.total_node_count())));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -10842,6 +10847,10 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(rtc_engine.sframe_epoch())));
     root.insert_or_assign("rtc_auto_ratchets",
                           core::json::value(static_cast<std::int64_t>(rtc_engine.auto_ratchets())));
+    root.insert_or_assign("spaces_indexed",
+                          core::json::value(static_cast<std::int64_t>(space_hierarchy.space_count())));
+    root.insert_or_assign("space_nodes_total",
+                          core::json::value(static_cast<std::int64_t>(space_hierarchy.total_node_count())));
     root.insert_or_assign("chaos_federation_runs",
                           core::json::value(static_cast<std::int64_t>(chaos_federation_runs)));
     root.insert_or_assign(
@@ -21228,6 +21237,10 @@ struct command_reply {
       return {true, "MatrixRTC SFrame epoch ratcheted: " + rt.rtc_engine.serialize_json()};
     }
     return {true, rt.rtc_engine.serialize_json()};
+  }
+
+  if (cmd == "space-hierarchy") {
+    return {true, rt.space_hierarchy.serialize_json()};
   }
 
   if (cmd == "sync-driver") {

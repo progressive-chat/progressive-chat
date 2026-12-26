@@ -212,6 +212,7 @@ struct ios_engine {
   std::string push_rules_json_cache;
   std::string cross_signing_json_cache;
   std::string rtc_call_json_cache;
+  std::string space_hierarchy_json_cache;
   std::string room_roster_json_cache;
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
@@ -3467,6 +3468,12 @@ const char *pchat_ios_rtc_call_status_json(void) {
   auto &e = eng();
   e.rtc_call_json_cache = e.rt.rtc_engine.serialize_json();
   return e.rtc_call_json_cache.c_str();
+}
+
+const char *pchat_ios_space_hierarchy_json(void) {
+  auto &e = eng();
+  e.space_hierarchy_json_cache = e.rt.space_hierarchy.serialize_json();
+  return e.space_hierarchy_json_cache.c_str();
 }
 
 }  // extern "C"

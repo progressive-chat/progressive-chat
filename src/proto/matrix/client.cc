@@ -11714,4 +11714,208 @@ class secret_gossip_orchestrator {
   std::uint64_t requests_rejected_untrusted_ = 0;
 };
 
+// ============================================================================
+// M267-M268: Live MSC1772 Spaces Full Tree Manager (`m.space.child`,
+//            `m.space.parent`, `/hierarchy` Lexicographic Ordering, Recursive
+//            Unread Rollup & Matrix 1.2+ Restricted Join-Rule Evaluator)
+// ============================================================================
+
+[[nodiscard]] inline net::http_request build_set_space_parent_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view child_room_id, std::string_view space_room_id, std::string_view via_server,
+    bool canonical = true) {
+  json::array via;
+  if (!via_server.empty())
+    via.emplace_back(std::string(via_server));
+  json::object content;
+  content.insert_or_assign("canonical", json::value(canonical));
+  content.insert_or_assign("via", json::value(std::move(via)));
+  return build_put_room_state_request(homeserver_base, access_token, child_room_id,
+                                      "m.space.parent", space_room_id, content);
+}
+
+[[nodiscard]] inline net::http_request build_remove_space_child_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view space_room_id, std::string_view child_room_id) {
+  json::object empty_content;
+  return build_put_room_state_request(homeserver_base, access_token, space_room_id, "m.space.child",
+                                      child_room_id, empty_content);
+}
+
+struct space_node_summary {
+  std::string room_id;
+  std::string name;
+  std::string room_type;
+  std::string join_rule = "invite";
+  std::string order_key;
+  bool is_space = false;
+  bool suggested = false;
+  bool restricted = false;
+  std::uint32_t num_joined_members = 0;
+  std::uint32_t unread_count = 0;
+  std::uint32_t highlight_count = 0;
+  std::vector<std::string> child_room_ids;
+};
+
+class space_hierarchy_manager {
+ public:
+  std::size_t ingest_hierarchy_json(std::string_view root_space_id, std::string_view raw_json,
+                                    const core::chat_store *store = nullptr) {
+    auto doc = json::parse(raw_json);
+    if (!doc || !doc->is_object())
+      return 0u;
+    next_batch_ = std::string(doc->string_at("next_batch", ""));
+    const auto *rooms = doc->find("rooms");
+    if (!rooms || !rooms->is_array())
+      return 0u;
+
+    std::size_t ingested = 0u;
+    std::map<std::string, std::vector<std::tuple<std::string, bool, std::string>>, std::less<>>
+        edges;  // parent -> [(order, suggested, child_id)]
+
+    for (const auto &r : *rooms->as_array()) {
+      if (!r.is_object())
+        continue;
+      const std::string rid(r.string_at("room_id", ""));
+      if (rid.empty())
+        continue;
+      auto &node = nodes_[rid];
+      node.room_id = rid;
+      node.name = std::string(r.string_at("name", rid));
+      node.room_type = std::string(r.string_at("room_type", ""));
+      node.join_rule = std::string(r.string_at("join_rule", "invite"));
+      node.is_space = (node.room_type == "m.space" || rid == root_space_id);
+      node.restricted =
+          (node.join_rule == "restricted" || node.join_rule == "knock_restricted");
+      node.num_joined_members =
+          static_cast<std::uint32_t>(std::max<std::int64_t>(0, r.int_at("num_joined_members", 0)));
+      if (store) {
+        if (const auto *rs = store->find_room(rid)) {
+          node.unread_count = rs->unread_count;
+          node.highlight_count = rs->highlight_count;
+        }
+      }
+      if (const auto *cs = r.find("children_state"); cs && cs->is_array()) {
+        for (const auto &ev : *cs->as_array()) {
+          if (!ev.is_object() || ev.string_at("type", "") != "m.space.child")
+            continue;
+          const std::string cid(ev.string_at("state_key", ""));
+          const auto *content = ev.find("content");
+          if (cid.empty() || !content || !content->is_object())
+            continue;
+          const auto *via = content->find("via");
+          if (!via || !via->is_array() || via->as_array()->empty())
+            continue;
+          const std::string ord(content->string_at("order", ""));
+          const bool sug = content->bool_at("suggested", false);
+          edges[rid].emplace_back(ord, sug, cid);
+        }
+      }
+      if (node.is_space)
+        root_spaces_.insert(rid);
+      ++ingested;
+    }
+
+    for (auto &[pid, vec] : edges) {
+      // MSC1772 ordering: explicit `order` keys lexicographically first, then unset orders by room_id.
+      std::sort(vec.begin(), vec.end(), [](const auto &a, const auto &b) {
+        const auto &oa = std::get<0>(a);
+        const auto &ob = std::get<0>(b);
+        if (oa.empty() != ob.empty())
+          return !oa.empty();
+        if (oa != ob)
+          return oa < ob;
+        return std::get<2>(a) < std::get<2>(b);
+      });
+      auto &pnode = nodes_[pid];
+      pnode.child_room_ids.clear();
+      for (const auto &[ord, sug, cid] : vec) {
+        pnode.child_room_ids.push_back(cid);
+        if (auto cit = nodes_.find(cid); cit != nodes_.end()) {
+          cit->second.order_key = ord;
+          cit->second.suggested = sug;
+        }
+      }
+    }
+
+    // Roll up unread & highlight badges from child rooms into each parent Space.
+    for (const auto &sid : root_spaces_) {
+      std::set<std::string, std::less<>> visited;
+      auto [u, h] = rollup_counts(sid, visited);
+      if (auto it = nodes_.find(sid); it != nodes_.end()) {
+        it->second.unread_count = u;
+        it->second.highlight_count = h;
+      }
+    }
+    return ingested;
+  }
+
+  // Matrix 1.2+ restricted join rule eligibility: true if local user is already in ANY allowed Space.
+  [[nodiscard]] static bool can_join_restricted_room(
+      const std::vector<std::string> &allow_space_ids, const core::chat_store &store) noexcept {
+    for (const auto &sid : allow_space_ids) {
+      if (!sid.empty() && store.find_room(sid) != nullptr)
+        return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] const space_node_summary *find_node(std::string_view room_id) const noexcept {
+    auto it = nodes_.find(room_id);
+    return it == nodes_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] std::size_t space_count() const noexcept { return root_spaces_.size(); }
+  [[nodiscard]] std::size_t total_node_count() const noexcept { return nodes_.size(); }
+  [[nodiscard]] const std::string &next_batch() const noexcept { return next_batch_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("spaces", json::value(static_cast<std::int64_t>(root_spaces_.size())));
+    root.insert_or_assign("total_nodes", json::value(static_cast<std::int64_t>(nodes_.size())));
+    root.insert_or_assign("next_batch", json::value(next_batch_));
+    json::array arr;
+    for (const auto &[rid, n] : nodes_) {
+      json::object o;
+      o.insert_or_assign("room_id", json::value(rid));
+      o.insert_or_assign("name", json::value(n.name));
+      o.insert_or_assign("is_space", json::value(n.is_space));
+      o.insert_or_assign("restricted", json::value(n.restricted));
+      o.insert_or_assign("join_rule", json::value(n.join_rule));
+      o.insert_or_assign("unread_count", json::value(static_cast<std::int64_t>(n.unread_count)));
+      o.insert_or_assign("highlight_count",
+                         json::value(static_cast<std::int64_t>(n.highlight_count)));
+      o.insert_or_assign("children",
+                         json::value(static_cast<std::int64_t>(n.child_room_ids.size())));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("nodes", json::value(std::move(arr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::pair<std::uint32_t, std::uint32_t> rollup_counts(
+      const std::string &rid, std::set<std::string, std::less<>> &visited) const {
+    if (!visited.insert(rid).second)
+      return {0u, 0u};
+    auto it = nodes_.find(rid);
+    if (it == nodes_.end())
+      return {0u, 0u};
+    if (!it->second.is_space)
+      return {it->second.unread_count, it->second.highlight_count};
+    std::uint32_t u = 0u;
+    std::uint32_t h = 0u;
+    for (const auto &cid : it->second.child_room_ids) {
+      const auto [cu, ch] = rollup_counts(cid, visited);
+      u += cu;
+      h += ch;
+    }
+    return {u, h};
+  }
+
+  std::set<std::string, std::less<>> root_spaces_;
+  std::map<std::string, space_node_summary, std::less<>> nodes_;
+  std::string next_batch_;
+};
+
 }  // namespace pchat::proto::matrix
