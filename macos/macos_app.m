@@ -30,6 +30,48 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
 }
 
+// M283: Native macOS NSDraggingDestination root view accepting Finder file drops.
+@interface PChatDropRootView : NSView <NSDraggingDestination>
+@property(nonatomic, copy) void (^onFilesDropped)(void);
+@end
+
+@implementation PChatDropRootView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+  self = [super initWithFrame:frameRect];
+  if (self) {
+    self.wantsLayer = YES;
+    [self registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+  }
+  return self;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  return NSDragOperationCopy;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+  NSPasteboard *pb = [sender draggingPasteboard];
+  NSArray<NSURL *> *urls =
+      [pb readObjectsForClasses:@[ [NSURL class] ]
+                        options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+  BOOL any = NO;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  for (NSURL *u in urls) {
+    NSString *path = u.path;
+    if (path.length == 0)
+      continue;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    uint64_t sz = (uint64_t)[attrs fileSize];
+    if (pchat_ios_drop_file(path.UTF8String, sz) != 0)
+      any = YES;
+  }
+  if (any && self.onFilesDropped)
+    self.onFilesDropped();
+  return any;
+}
+@end
+
 @interface PChatMacAppDelegate
     : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
                 NSTextFieldDelegate, AVPlayerItemMetadataOutputPushDelegate>
@@ -50,7 +92,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 @property(nonatomic, strong) NSTextView *drawerTextView;
 @property(nonatomic, assign) BOOL drawerVisible;
 @property(nonatomic, strong) NSTableView *roomTable;
-@property(nonatomic, strong) NSTextView *timelineView;
+@property(nonatomic, strong) NSTableView *timelineTable;
 @property(nonatomic, strong) NSButton *voiceButton;
 @property(nonatomic, strong) NSTextField *composerField;
 @property(nonatomic, strong) NSTimer *pollTimer;
@@ -78,8 +120,12 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   self.window.title = @"Progressive Chat (Pure C++26 | macOS arm64)";
   self.window.minSize = NSMakeSize(820, 520);
 
-  NSView *root = self.window.contentView;
-  root.wantsLayer = YES;
+  PChatDropRootView *root = [[PChatDropRootView alloc] initWithFrame:NSMakeRect(0, 0, 1140, 740)];
+  __weak PChatMacAppDelegate *weakSelf = self;
+  root.onFilesDropped = ^{
+    [weakSelf refreshUI];
+  };
+  self.window.contentView = root;
 
   // Top Voyage chrome bar
   self.topBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 692, 1140, 48)];
@@ -242,14 +288,21 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   sideScroll.documentView = self.roomTable;
   [self.mainSplitView addArrangedSubview:sideScroll];
 
-  // Timeline view (center pane)
+  // Timeline view (center pane -- M283 Native AppKit Message Bubble Cells)
   NSScrollView *tlScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 888, 598)];
   tlScroll.hasVerticalScroller = YES;
-  self.timelineView = [[NSTextView alloc] initWithFrame:tlScroll.bounds];
-  self.timelineView.editable = NO;
-  self.timelineView.font = [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular];
-  self.timelineView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-  tlScroll.documentView = self.timelineView;
+  tlScroll.drawsBackground = YES;
+  self.timelineTable = [[NSTableView alloc] initWithFrame:tlScroll.bounds];
+  NSTableColumn *tlCol = [[NSTableColumn alloc] initWithIdentifier:@"bubble"];
+  tlCol.width = 860;
+  tlCol.resizingMask = NSTableColumnAutoresizingMask;
+  [self.timelineTable addTableColumn:tlCol];
+  self.timelineTable.headerView = nil;
+  self.timelineTable.selectionHighlightStyle = NSTableViewSelectionHighlightStyleNone;
+  self.timelineTable.intercellSpacing = NSMakeSize(0.0, 4.0);
+  self.timelineTable.dataSource = self;
+  self.timelineTable.delegate = self;
+  tlScroll.documentView = self.timelineTable;
   [self.mainSplitView addArrangedSubview:tlScroll];
 
   // Optional 3rd live split drawer (Browser Reader + AdBlock + PQ Telemetry)
@@ -387,12 +440,32 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     st = [st stringByAppendingString:@" | DND"];
   if (outbox && strstr(outbox, "Outbox: 0") == NULL)
     st = [st stringByAppendingFormat:@" | %s", outbox];
+  const char *droppedRaw = pchat_ios_dropped_files_json();
+  NSData *droppedData =
+      droppedRaw ? [NSData dataWithBytes:droppedRaw length:strlen(droppedRaw)] : nil;
+  NSDictionary *droppedDoc =
+      droppedData ? [NSJSONSerialization JSONObjectWithData:droppedData options:0 error:nil] : nil;
+  NSString *dropSum = [droppedDoc isKindOfClass:[NSDictionary class]] ? droppedDoc[@"summary"] : nil;
+  if ([dropSum isKindOfClass:[NSString class]] && dropSum.length > 0)
+    st = [st stringByAppendingFormat:@" | %@", dropSum];
   self.statusLabel.stringValue = st;
   self.statusLabel.textColor = pchat_mac_color(pal.text_secondary);
 
-  self.timelineView.backgroundColor = pchat_mac_color(pal.canvas);
-  self.timelineView.textColor = pchat_mac_color(pal.text_primary);
-  self.timelineView.string = [NSString stringWithUTF8String:pchat_ios_rich_timeline_text()];
+  // M283: Sync native macOS Dock unread badge from OS notification queue.
+  const char *notifRaw = pchat_ios_pending_notifications_json();
+  NSData *notifData = notifRaw ? [NSData dataWithBytes:notifRaw length:strlen(notifRaw)] : nil;
+  NSDictionary *notifDoc =
+      notifData ? [NSJSONSerialization JSONObjectWithData:notifData options:0 error:nil] : nil;
+  NSInteger unreadNotifs =
+      [notifDoc isKindOfClass:[NSDictionary class]] ? [notifDoc[@"unread_count"] integerValue] : 0;
+  [NSApp dockTile].badgeLabel =
+      (unreadNotifs > 0) ? [NSString stringWithFormat:@"%ld", (long)unreadNotifs] : nil;
+
+  self.timelineTable.backgroundColor = pchat_mac_color(pal.canvas);
+  [self.timelineTable reloadData];
+  NSInteger bCount = (NSInteger)pchat_ios_bubble_count();
+  if (bCount > 0)
+    [self.timelineTable scrollRowToVisible:bCount - 1];
 
   NSString *station = [NSString stringWithUTF8String:pchat_ios_radio_station_name()];
   NSString *nowPlaying = [NSString stringWithUTF8String:pchat_ios_radio_now_playing()];
@@ -1077,21 +1150,213 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   [self refreshUI];
 }
 
+- (void)onBubbleReact:(NSButton *)sender {
+  (void)pchat_ios_bubble_action((size_t)sender.tag, "react_plus1");
+  [self refreshUI];
+}
+
+- (void)onBubbleReply:(NSButton *)sender {
+  (void)pchat_ios_bubble_action((size_t)sender.tag, "reply");
+  [self refreshUI];
+}
+
+- (void)onBubbleThread:(NSButton *)sender {
+  (void)pchat_ios_bubble_action((size_t)sender.tag, "open_thread");
+  [self refreshUI];
+}
+
+- (NSDictionary *)bubbleDictForRow:(NSInteger)row {
+  const char *raw = pchat_ios_bubble_json((size_t)row);
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+}
+
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
-  (void)tableView;
+  if (tableView == self.timelineTable)
+    return (NSInteger)pchat_ios_bubble_count();
   return (NSInteger)pchat_ios_room_count();
 }
 
-- (id)tableView:(NSTableView *)tableView
-    objectValueForTableColumn:(NSTableColumn *)tableColumn
-                          row:(NSInteger)row {
-  (void)tableView;
-  (void)tableColumn;
-  return [NSString stringWithUTF8String:pchat_ios_room_label((size_t)row)];
+- (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row {
+  if (tableView != self.timelineTable)
+    return 32.0;
+  NSDictionary *b = [self bubbleDictForRow:row];
+  BOOL compact = [b[@"compact"] boolValue];
+  NSString *body = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
+  NSArray *pills = [b[@"reaction_pills"] isKindOfClass:[NSArray class]] ? b[@"reaction_pills"] : @[];
+  NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
+  CGFloat lines = (CGFloat)MAX(1, (NSInteger)((body.length + 68) / 68));
+  CGFloat h = (compact ? 42.0 : 62.0) + (lines - 1.0) * 18.0;
+  if (pills.count > 0 || [b[@"thread_reply_count"] integerValue] > 0)
+    h += 18.0;
+  if (mxc.length > 0)
+    h += 72.0;
+  return MIN(h, 280.0);
+}
+
+- (NSView *)tableView:(NSTableView *)tableView
+    viewForTableColumn:(NSTableColumn *)tableColumn
+                   row:(NSInteger)row {
+  if (tableView != self.timelineTable) {
+    NSTextField *tf = [tableView makeViewWithIdentifier:@"roomCell" owner:self];
+    if (!tf) {
+      tf = [NSTextField labelWithString:@""];
+      tf.identifier = @"roomCell";
+      tf.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+    }
+    pchat_ios_palette pal = pchat_ios_current_palette();
+    const char *lbl = pchat_ios_room_label((size_t)row);
+    tf.stringValue = lbl ? [NSString stringWithUTF8String:lbl] : @"";
+    tf.textColor = pchat_mac_color(pal.text_primary);
+    return tf;
+  }
+
+  pchat_ios_palette pal = pchat_ios_current_palette();
+  NSDictionary *b = [self bubbleDictForRow:row];
+  CGFloat rowH = [self tableView:tableView heightOfRow:row];
+  CGFloat colW = MAX(320.0, tableColumn.width);
+  NSView *cell = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, colW, rowH)];
+  cell.wantsLayer = YES;
+
+  BOOL outgoing = [b[@"outgoing"] boolValue];
+  BOOL compact = [b[@"compact"] boolValue];
+  NSInteger shieldLvl = [b[@"shield_level"] integerValue];
+  uint32_t avArgb = (uint32_t)[b[@"avatar_argb"] unsignedLongLongValue];
+  if (avArgb == 0)
+    avArgb = pal.accent;
+
+  if (!compact) {
+    NSView *av = [[NSView alloc] initWithFrame:NSMakeRect(10.0, rowH - 36.0, 30.0, 30.0)];
+    av.wantsLayer = YES;
+    av.layer.cornerRadius = 15.0;
+    av.layer.backgroundColor = pchat_mac_color(avArgb).CGColor;
+    NSString *initStr = [b[@"avatar_initials"] isKindOfClass:[NSString class]] ? b[@"avatar_initials"] : @"?";
+    NSTextField *avLbl = [NSTextField labelWithString:initStr];
+    avLbl.font = [NSFont boldSystemFontOfSize:11.5];
+    avLbl.textColor = [NSColor whiteColor];
+    avLbl.alignment = NSTextAlignmentCenter;
+    avLbl.frame = NSMakeRect(0, 6.0, 30.0, 18.0);
+    [av addSubview:avLbl];
+    [cell addSubview:av];
+  }
+
+  CGFloat bx = outgoing ? 90.0 : 48.0;
+  CGFloat bw = MAX(220.0, colW - bx - 16.0);
+  NSView *bubble = [[NSView alloc] initWithFrame:NSMakeRect(bx, 4.0, bw, MAX(32.0, rowH - 8.0))];
+  bubble.wantsLayer = YES;
+  bubble.layer.cornerRadius = 10.0;
+  bubble.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  bubble.layer.backgroundColor =
+      outgoing ? [pchat_mac_color(pal.accent) colorWithAlphaComponent:0.18].CGColor
+               : pchat_mac_color(pal.surface_raised).CGColor;
+  [cell addSubview:bubble];
+
+  NSString *sender = [b[@"sender_display_name"] isKindOfClass:[NSString class]]
+                         ? b[@"sender_display_name"]
+                         : @"";
+  NSString *shield = [b[@"shield_badge"] isKindOfClass:[NSString class]] ? b[@"shield_badge"] : @"";
+  NSString *deliv = [b[@"delivery_badge"] isKindOfClass:[NSString class]] ? b[@"delivery_badge"] : @"";
+  BOOL edited = [b[@"edited"] boolValue];
+  NSString *hdr = compact
+                      ? [NSString stringWithFormat:@"%@%@%@", shield, edited ? @" (edited)" : @"",
+                                                   deliv.length ? [@" " stringByAppendingString:deliv] : @""]
+                      : [NSString stringWithFormat:@"%@  %@%@%@", sender, shield,
+                                                   edited ? @" (edited)" : @"",
+                                                   deliv.length ? [@" " stringByAppendingString:deliv] : @""];
+  NSTextField *hdrLbl = [NSTextField labelWithString:hdr];
+  hdrLbl.font = [NSFont boldSystemFontOfSize:11.5];
+  if (shieldLvl == 2)
+    hdrLbl.textColor = [NSColor systemRedColor];
+  else if (shieldLvl == 0)
+    hdrLbl.textColor = pchat_mac_color(pal.thought_green);
+  else
+    hdrLbl.textColor = outgoing ? pchat_mac_color(pal.accent) : pchat_mac_color(avArgb);
+  hdrLbl.frame = NSMakeRect(10.0, bubble.frame.size.height - 22.0, MAX(120.0, bw - 146.0), 17.0);
+  hdrLbl.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  [bubble addSubview:hdrLbl];
+
+  // Inline hover/quick action buttons directly on every native message bubble
+  NSButton *rxBtn = [NSButton buttonWithTitle:@"+1" target:self action:@selector(onBubbleReact:)];
+  rxBtn.tag = row;
+  rxBtn.bezelStyle = NSBezelStyleInline;
+  rxBtn.frame = NSMakeRect(bw - 134.0, bubble.frame.size.height - 23.0, 34.0, 18.0);
+  rxBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+  [bubble addSubview:rxBtn];
+
+  NSButton *repBtn = [NSButton buttonWithTitle:@"Reply" target:self action:@selector(onBubbleReply:)];
+  repBtn.tag = row;
+  repBtn.bezelStyle = NSBezelStyleInline;
+  repBtn.frame = NSMakeRect(bw - 96.0, bubble.frame.size.height - 23.0, 48.0, 18.0);
+  repBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+  [bubble addSubview:repBtn];
+
+  NSButton *thrBtn = [NSButton buttonWithTitle:@"Thr" target:self action:@selector(onBubbleThread:)];
+  thrBtn.tag = row;
+  thrBtn.bezelStyle = NSBezelStyleInline;
+  thrBtn.frame = NSMakeRect(bw - 44.0, bubble.frame.size.height - 23.0, 36.0, 18.0);
+  thrBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+  [bubble addSubview:thrBtn];
+
+  NSString *body = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
+  NSTextField *bodyLbl = [NSTextField wrappingLabelWithString:body];
+  bodyLbl.font = [NSFont systemFontOfSize:13.0];
+  bodyLbl.textColor = pchat_mac_color(pal.text_primary);
+  CGFloat footH = 0.0;
+  NSArray *pills = [b[@"reaction_pills"] isKindOfClass:[NSArray class]] ? b[@"reaction_pills"] : @[];
+  NSInteger thrN = [b[@"thread_reply_count"] integerValue];
+  if (pills.count > 0 || thrN > 0)
+    footH = 18.0;
+  NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
+  CGFloat mediaH = (mxc.length > 0) ? 68.0 : 0.0;
+  bodyLbl.frame = NSMakeRect(10.0, 6.0 + footH + mediaH, MAX(140.0, bw - 20.0),
+                             MAX(18.0, bubble.frame.size.height - 30.0 - footH - mediaH));
+  bodyLbl.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  [bubble addSubview:bodyLbl];
+
+  if (mxc.length > 0) {
+    const char *b64 = pchat_ios_media_bytes_base64(mxc.UTF8String);
+    NSImage *img = nil;
+    if (b64 && *b64) {
+      NSData *rawImg =
+          [[NSData alloc] initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
+                                              options:NSDataBase64DecodingIgnoreUnknownCharacters];
+      if (rawImg)
+        img = [[NSImage alloc] initWithData:rawImg];
+    }
+    if (img) {
+      NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10.0, 6.0 + footH, 96.0, 60.0)];
+      iv.image = img;
+      iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+      [bubble addSubview:iv];
+    } else {
+      NSString *fn = [b[@"media_filename"] isKindOfClass:[NSString class]] ? b[@"media_filename"] : mxc;
+      NSTextField *ml = [NSTextField labelWithString:[NSString stringWithFormat:@"[Media] %@", fn]];
+      ml.font = [NSFont systemFontOfSize:11.5];
+      ml.textColor = pchat_mac_color(pal.accent);
+      ml.frame = NSMakeRect(10.0, 8.0 + footH, MAX(120.0, bw - 20.0), 18.0);
+      [bubble addSubview:ml];
+    }
+  }
+
+  if (footH > 0.0) {
+    NSMutableString *foot = [NSMutableString string];
+    for (NSString *p in pills)
+      [foot appendFormat:@"[%@] ", p];
+    if (thrN > 0)
+      [foot appendFormat:@"| %ld thread reply(s)", (long)thrN];
+    NSTextField *fLbl = [NSTextField labelWithString:foot];
+    fLbl.font = [NSFont boldSystemFontOfSize:11.0];
+    fLbl.textColor = pchat_mac_color(pal.accent);
+    fLbl.frame = NSMakeRect(10.0, 4.0, MAX(120.0, bw - 20.0), 16.0);
+    [bubble addSubview:fLbl];
+  }
+  return cell;
 }
 
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
-  (void)notification;
+  if (notification.object != self.roomTable)
+    return;
   NSInteger row = self.roomTable.selectedRow;
   if (row >= 0) {
     pchat_ios_select_room((size_t)row);

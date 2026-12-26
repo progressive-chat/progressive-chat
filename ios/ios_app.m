@@ -178,8 +178,193 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 
 @end
 
+// M284: Native iOS/iPadOS Voyage Message Bubble Cell (Avatar, Trust Shield, Media & Reactions).
+@interface PChatBubbleCell : UITableViewCell
+@property(strong, nonatomic) UILabel *avatarLabel;
+@property(strong, nonatomic) UIView *bubbleView;
+@property(strong, nonatomic) UILabel *headerLabel;
+@property(strong, nonatomic) UILabel *bodyLabel;
+@property(strong, nonatomic) UIImageView *mediaImageView;
+@property(strong, nonatomic) NSLayoutConstraint *mediaHeightConstraint;
+@property(strong, nonatomic) UILabel *footerLabel;
+@property(strong, nonatomic) NSLayoutConstraint *bubbleLeadingConstraint;
+@property(strong, nonatomic) NSLayoutConstraint *bubbleTrailingConstraint;
+- (void)configureWithBubble:(NSDictionary *)b palette:(pchat_ios_palette)pal;
+@end
+
+@implementation PChatBubbleCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+  self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+  if (self) {
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    self.backgroundColor = [UIColor clearColor];
+
+    self.avatarLabel = [[UILabel alloc] init];
+    self.avatarLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.avatarLabel.font = [UIFont boldSystemFontOfSize:12.0];
+    self.avatarLabel.textColor = [UIColor whiteColor];
+    self.avatarLabel.textAlignment = NSTextAlignmentCenter;
+    self.avatarLabel.layer.cornerRadius = 15.0;
+    self.avatarLabel.clipsToBounds = YES;
+    [self.contentView addSubview:self.avatarLabel];
+
+    self.bubbleView = [[UIView alloc] init];
+    self.bubbleView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.bubbleView.layer.cornerRadius = 12.0;
+    [self.contentView addSubview:self.bubbleView];
+
+    self.headerLabel = [[UILabel alloc] init];
+    self.headerLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.headerLabel.font = [UIFont boldSystemFontOfSize:11.5];
+    [self.bubbleView addSubview:self.headerLabel];
+
+    self.bodyLabel = [[UILabel alloc] init];
+    self.bodyLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.bodyLabel.font = [UIFont systemFontOfSize:14.5];
+    self.bodyLabel.numberOfLines = 0;
+    [self.bubbleView addSubview:self.bodyLabel];
+
+    self.mediaImageView = [[UIImageView alloc] init];
+    self.mediaImageView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.mediaImageView.contentMode = UIViewContentModeScaleAspectFill;
+    self.mediaImageView.clipsToBounds = YES;
+    self.mediaImageView.layer.cornerRadius = 8.0;
+    [self.bubbleView addSubview:self.mediaImageView];
+
+    self.footerLabel = [[UILabel alloc] init];
+    self.footerLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.footerLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    self.footerLabel.numberOfLines = 0;
+    [self.bubbleView addSubview:self.footerLabel];
+
+    self.bubbleLeadingConstraint =
+        [self.bubbleView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor
+                                                      constant:48.0];
+    self.bubbleTrailingConstraint =
+        [self.bubbleView.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor
+                                                       constant:-14.0];
+    self.mediaHeightConstraint = [self.mediaImageView.heightAnchor constraintEqualToConstant:0.0];
+
+    [NSLayoutConstraint activateConstraints:@[
+      [self.avatarLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor
+                                                     constant:10.0],
+      [self.avatarLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:6.0],
+      [self.avatarLabel.widthAnchor constraintEqualToConstant:30.0],
+      [self.avatarLabel.heightAnchor constraintEqualToConstant:30.0],
+
+      self.bubbleLeadingConstraint,
+      self.bubbleTrailingConstraint,
+      [self.bubbleView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:4.0],
+      [self.bubbleView.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor
+                                                   constant:-4.0],
+
+      [self.headerLabel.topAnchor constraintEqualToAnchor:self.bubbleView.topAnchor constant:7.0],
+      [self.headerLabel.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor
+                                                     constant:10.0],
+      [self.headerLabel.trailingAnchor constraintEqualToAnchor:self.bubbleView.trailingAnchor
+                                                      constant:-10.0],
+
+      [self.bodyLabel.topAnchor constraintEqualToAnchor:self.headerLabel.bottomAnchor constant:3.0],
+      [self.bodyLabel.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor
+                                                   constant:10.0],
+      [self.bodyLabel.trailingAnchor constraintEqualToAnchor:self.bubbleView.trailingAnchor
+                                                    constant:-10.0],
+
+      [self.mediaImageView.topAnchor constraintEqualToAnchor:self.bodyLabel.bottomAnchor
+                                                    constant:4.0],
+      [self.mediaImageView.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor
+                                                        constant:10.0],
+      [self.mediaImageView.widthAnchor constraintEqualToConstant:120.0],
+      self.mediaHeightConstraint,
+
+      [self.footerLabel.topAnchor constraintEqualToAnchor:self.mediaImageView.bottomAnchor
+                                                 constant:4.0],
+      [self.footerLabel.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor
+                                                     constant:10.0],
+      [self.footerLabel.trailingAnchor constraintEqualToAnchor:self.bubbleView.trailingAnchor
+                                                      constant:-10.0],
+      [self.footerLabel.bottomAnchor constraintEqualToAnchor:self.bubbleView.bottomAnchor
+                                                    constant:-7.0],
+    ]];
+  }
+  return self;
+}
+
+- (void)configureWithBubble:(NSDictionary *)b palette:(pchat_ios_palette)pal {
+  BOOL outgoing = [b[@"outgoing"] boolValue];
+  BOOL compact = [b[@"compact"] boolValue];
+  NSInteger shieldLvl = [b[@"shield_level"] integerValue];
+  uint32_t avArgb = (uint32_t)[b[@"avatar_argb"] unsignedLongLongValue];
+  if (avArgb == 0)
+    avArgb = pal.accent;
+
+  self.avatarLabel.hidden = compact;
+  self.avatarLabel.backgroundColor = PChatColorFromARGB(avArgb);
+  self.avatarLabel.text =
+      [b[@"avatar_initials"] isKindOfClass:[NSString class]] ? b[@"avatar_initials"] : @"?";
+
+  self.bubbleLeadingConstraint.constant = outgoing ? 64.0 : 48.0;
+  self.bubbleTrailingConstraint.constant = outgoing ? -10.0 : -24.0;
+  self.bubbleView.backgroundColor =
+      outgoing ? [PChatColorFromARGB(pal.accent) colorWithAlphaComponent:0.20]
+               : PChatColorFromARGB(pal.surface_raised);
+
+  NSString *sender = [b[@"sender_display_name"] isKindOfClass:[NSString class]]
+                         ? b[@"sender_display_name"]
+                         : @"";
+  NSString *shield = [b[@"shield_badge"] isKindOfClass:[NSString class]] ? b[@"shield_badge"] : @"";
+  NSString *deliv = [b[@"delivery_badge"] isKindOfClass:[NSString class]] ? b[@"delivery_badge"] : @"";
+  BOOL edited = [b[@"edited"] boolValue];
+  self.headerLabel.text =
+      compact
+          ? [NSString stringWithFormat:@"%@%@%@", shield, edited ? @" (edited)" : @"",
+                                       deliv.length ? [@" " stringByAppendingString:deliv] : @""]
+          : [NSString stringWithFormat:@"%@  %@%@%@", sender, shield, edited ? @" (edited)" : @"",
+                                       deliv.length ? [@" " stringByAppendingString:deliv] : @""];
+  if (shieldLvl == 2)
+    self.headerLabel.textColor = [UIColor systemRedColor];
+  else if (shieldLvl == 0)
+    self.headerLabel.textColor = PChatColorFromARGB(pal.thought_green);
+  else
+    self.headerLabel.textColor = outgoing ? PChatColorFromARGB(pal.accent) : PChatColorFromARGB(avArgb);
+
+  self.bodyLabel.text = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
+  self.bodyLabel.textColor = PChatColorFromARGB(pal.text_primary);
+
+  NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
+  UIImage *decoded = nil;
+  if (mxc.length > 0) {
+    const char *b64 = pchat_ios_media_bytes_base64(mxc.UTF8String);
+    if (b64 && *b64) {
+      NSData *rawImg =
+          [[NSData alloc] initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
+                                              options:NSDataBase64DecodingIgnoreUnknownCharacters];
+      if (rawImg)
+        decoded = [UIImage imageWithData:rawImg];
+    }
+  }
+  self.mediaImageView.image = decoded;
+  self.mediaHeightConstraint.constant = decoded ? 84.0 : 0.0;
+
+  NSArray *pills = [b[@"reaction_pills"] isKindOfClass:[NSArray class]] ? b[@"reaction_pills"] : @[];
+  NSInteger thrN = [b[@"thread_reply_count"] integerValue];
+  NSMutableString *foot = [NSMutableString string];
+  for (NSString *p in pills)
+    [foot appendFormat:@"[%@] ", p];
+  if (thrN > 0)
+    [foot appendFormat:@"| %ld replies", (long)thrN];
+  if (mxc.length > 0 && !decoded) {
+    NSString *fn = [b[@"media_filename"] isKindOfClass:[NSString class]] ? b[@"media_filename"] : mxc;
+    [foot appendFormat:@" [Media: %@]", fn];
+  }
+  self.footerLabel.text = foot;
+  self.footerLabel.textColor = PChatColorFromARGB(pal.accent);
+}
+@end
+
 @interface PChatViewController
-    : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
+    : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate,
+                        UIDocumentPickerDelegate>
 @property(strong, nonatomic) UIView *topBar;
 @property(strong, nonatomic) UILabel *titleLabel;
 @property(strong, nonatomic) UILabel *statusLabel;
@@ -191,7 +376,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 @property(strong, nonatomic) UIButton *accentBtn;
 
 @property(strong, nonatomic) UITableView *roomTable;
-@property(strong, nonatomic) UITextView *timelineView;
+@property(strong, nonatomic) UITableView *timelineTable;
 
 @property(strong, nonatomic) UIView *radioCard;
 @property(strong, nonatomic) UILabel *radioStationLabel;
@@ -277,13 +462,16 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.roomTable.separatorStyle = UITableViewCellSeparatorStyleNone;
   [self.view addSubview:self.roomTable];
 
-  // Live timeline
-  self.timelineView = [[UITextView alloc] init];
-  self.timelineView.translatesAutoresizingMaskIntoConstraints = NO;
-  self.timelineView.editable = NO;
-  self.timelineView.font = [UIFont systemFontOfSize:14.5];
-  self.timelineView.textContainerInset = UIEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
-  [self.view addSubview:self.timelineView];
+  // Live native Voyage Bubble Timeline (M284)
+  self.timelineTable = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+  self.timelineTable.translatesAutoresizingMaskIntoConstraints = NO;
+  self.timelineTable.dataSource = self;
+  self.timelineTable.delegate = self;
+  self.timelineTable.separatorStyle = UITableViewCellSeparatorStyleNone;
+  self.timelineTable.rowHeight = UITableViewAutomaticDimension;
+  self.timelineTable.estimatedRowHeight = 76.0;
+  [self.timelineTable registerClass:[PChatBubbleCell class] forCellReuseIdentifier:@"bubble"];
+  [self.view addSubview:self.timelineTable];
 
   // Compiled-in Progressive Radio Quasi-WM dock with real AVPlayer playback
   self.radioCard = [[UIView alloc] init];
@@ -407,10 +595,10 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     [self.roomTable.bottomAnchor constraintEqualToAnchor:self.autocompleteScroll.topAnchor],
     self.sidebarWidthConstraint,
 
-    [self.timelineView.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor],
-    [self.timelineView.leadingAnchor constraintEqualToAnchor:self.roomTable.trailingAnchor],
-    [self.timelineView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-    [self.timelineView.bottomAnchor constraintEqualToAnchor:self.radioCard.topAnchor],
+    [self.timelineTable.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor],
+    [self.timelineTable.leadingAnchor constraintEqualToAnchor:self.roomTable.trailingAnchor],
+    [self.timelineTable.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.timelineTable.bottomAnchor constraintEqualToAnchor:self.radioCard.topAnchor],
 
     // Progressive Radio dock
     [self.radioCard.leadingAnchor constraintEqualToAnchor:self.roomTable.trailingAnchor],
@@ -519,6 +707,13 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     baseStatus = [baseStatus stringByAppendingString:@" | DND"];
   if (outbox && strstr(outbox, "Outbox: 0") == NULL)
     baseStatus = [baseStatus stringByAppendingFormat:@" | %s", outbox];
+  const char *dropRaw = pchat_ios_dropped_files_json();
+  NSData *dropData = dropRaw ? [NSData dataWithBytes:dropRaw length:strlen(dropRaw)] : nil;
+  NSDictionary *dropDoc =
+      dropData ? [NSJSONSerialization JSONObjectWithData:dropData options:0 error:nil] : nil;
+  NSString *dropSum = [dropDoc isKindOfClass:[NSDictionary class]] ? dropDoc[@"summary"] : nil;
+  if ([dropSum isKindOfClass:[NSString class]] && dropSum.length > 0)
+    baseStatus = [baseStatus stringByAppendingFormat:@" | %@", dropSum];
   self.statusLabel.text = baseStatus;
 
   for (UIButton *b in @[ self.roomsBtn, self.hubBtn, self.radioToggleBtn, self.themeBtn, self.attachBtn, self.findBtn, self.voiceBtn, self.emojiBtn ]) {
@@ -534,13 +729,14 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.roomTable.backgroundColor = cSidebar;
   [self.roomTable reloadData];
 
-  self.timelineView.backgroundColor = cCanvas;
-  self.timelineView.textColor = cText;
-  const char *tl = pchat_ios_rich_timeline_text();
-  self.timelineView.text = tl ? [NSString stringWithUTF8String:tl] : @"";
-  if (self.timelineView.text.length > 0) {
-    NSRange end = NSMakeRange(self.timelineView.text.length - 1, 1);
-    [self.timelineView scrollRangeToVisible:end];
+  self.timelineTable.backgroundColor = cCanvas;
+  [self.timelineTable reloadData];
+  NSInteger bCount = (NSInteger)pchat_ios_bubble_count();
+  if (bCount > 0) {
+    NSIndexPath *last = [NSIndexPath indexPathForRow:bCount - 1 inSection:0];
+    [self.timelineTable scrollToRowAtIndexPath:last
+                              atScrollPosition:UITableViewScrollPositionBottom
+                                      animated:NO];
   }
 
   self.radioCard.backgroundColor = cToolbar;
@@ -1154,6 +1350,20 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                             (void)pchat_ios_stage_attachment("voice_ios.ogg", 18400, 1);
                                             [self refreshUI];
                                           }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Pick File from Files App..."
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                                            UIDocumentPickerViewController *dp =
+                                                [[UIDocumentPickerViewController alloc]
+                                                    initWithDocumentTypes:@[@"public.item"]
+                                                                   inMode:UIDocumentPickerModeImport];
+#pragma clang diagnostic pop
+                                            dp.delegate = self;
+                                            [self presentViewController:dp animated:YES completion:nil];
+                                          }]];
   [sheet addAction:[UIAlertAction actionWithTitle:@"Nested Spaces & Call Simulcast (Q/H/F)"
                                             style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
@@ -1480,20 +1690,47 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   return YES;
 }
 
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+  (void)controller;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  for (NSURL *u in urls) {
+    NSString *path = u.path;
+    if (path.length == 0)
+      continue;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    uint64_t sz = (uint64_t)[attrs fileSize];
+    (void)pchat_ios_drop_file(path.UTF8String, sz);
+  }
+  [self refreshUI];
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-  (void)tableView;
   (void)section;
+  if (tableView == self.timelineTable)
+    return (NSInteger)pchat_ios_bubble_count();
   return (NSInteger)pchat_ios_room_count();
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  pchat_ios_palette pal = pchat_ios_current_palette();
+  if (tableView == self.timelineTable) {
+    PChatBubbleCell *cell =
+        (PChatBubbleCell *)[tableView dequeueReusableCellWithIdentifier:@"bubble"
+                                                           forIndexPath:indexPath];
+    const char *raw = pchat_ios_bubble_json((size_t)indexPath.row);
+    NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+    id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    NSDictionary *dict = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+    [cell configureWithBubble:dict palette:pal];
+    return cell;
+  }
   UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"room"];
   if (!cell) {
     cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                   reuseIdentifier:@"room"];
   }
-  pchat_ios_palette pal = pchat_ios_current_palette();
   BOOL selected = ((size_t)indexPath.row == pchat_ios_active_room_index());
   cell.backgroundColor =
       selected ? PChatColorFromARGB(pal.surface_raised) : PChatColorFromARGB(pal.sidebar);
@@ -1505,8 +1742,72 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   return cell;
 }
 
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+  if (tableView != self.timelineTable)
+    return nil;
+  size_t idx = (size_t)indexPath.row;
+  UIContextualAction *reply = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:@"Reply"
+                        handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+                          (void)a;
+                          (void)v;
+                          pchat_ios_haptic_light();
+                          (void)pchat_ios_bubble_action(idx, "reply");
+                          [self refreshUI];
+                          done(YES);
+                        }];
+  reply.backgroundColor = [UIColor systemTealColor];
+  UIContextualAction *thr = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:@"Thread"
+                        handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+                          (void)a;
+                          (void)v;
+                          pchat_ios_haptic_light();
+                          (void)pchat_ios_bubble_action(idx, "open_thread");
+                          [self refreshUI];
+                          done(YES);
+                        }];
+  thr.backgroundColor = [UIColor systemIndigoColor];
+  return [UISwipeActionsConfiguration configurationWithActions:@[ reply, thr ]];
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+  if (tableView != self.timelineTable)
+    return nil;
+  size_t idx = (size_t)indexPath.row;
+  UIContextualAction *react = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:@"+1"
+                        handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+                          (void)a;
+                          (void)v;
+                          pchat_ios_haptic_light();
+                          (void)pchat_ios_bubble_action(idx, "react_plus1");
+                          [self refreshUI];
+                          done(YES);
+                        }];
+  react.backgroundColor = [UIColor systemGreenColor];
+  UIContextualAction *pin = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:@"Pin"
+                        handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+                          (void)a;
+                          (void)v;
+                          (void)pchat_ios_bubble_action(idx, "pin");
+                          [self refreshUI];
+                          done(YES);
+                        }];
+  pin.backgroundColor = [UIColor systemOrangeColor];
+  return [UISwipeActionsConfiguration configurationWithActions:@[ react, pin ]];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-  (void)tableView;
+  if (tableView != self.roomTable)
+    return;
   pchat_ios_haptic_light();
   pchat_ios_select_room((size_t)indexPath.row);
   self.drawerOpen = NO;
