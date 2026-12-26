@@ -11327,7 +11327,64 @@ struct command_reply {
       return {true, "Fed VT100 demo output to terminal buffer (" +
                         std::to_string(rt.executor.terminal().lines().size()) + " lines)."};
     }
-    return {true, "Terminal buffer lines=" + std::to_string(rt.executor.terminal().lines().size())};
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "new" && args.size() >= 2) {
+      agent::remote::term_backend bk = agent::remote::term_backend::local;
+      if (args.size() >= 3) {
+        if (args[2] == "ssh")
+          bk = agent::remote::term_backend::ssh;
+        else if (args[2] == "code-server")
+          bk = agent::remote::term_backend::code_server;
+        else if (args[2] == "agyremote")
+          bk = agent::remote::term_backend::agyremote;
+      }
+      const std::string target = args.size() >= 4 ? args[3] : std::string("local");
+      if (!rt.term_mux.create_session(args[1], bk, target))
+        return {true, "Terminal session already exists or invalid name: " + args[1]};
+      if (wm_mgr)
+        (void)wm_mgr->add_tab(wm_mgr->focused_pane(), wm::applet_kind::terminal_pty,
+                              "Term:" + args[1], "term://" + args[1]);
+      return {true, "Created VT100 terminal session '" + args[1] + "' (backend=" +
+                        std::string(agent::remote::term_backend_name(bk)) + ", target=" + target +
+                        ", 80x24)"};
+    }
+    if (sub == "attach" && args.size() >= 2) {
+      if (!rt.term_mux.attach(args[1]))
+        return {true, "Terminal session not found: " + args[1]};
+      return {true, "Attached to VT100 terminal session '" + args[1] + "'"};
+    }
+    if (sub == "send" && args.size() >= 2) {
+      std::string line;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          line.push_back(' ');
+        line += args[i];
+      }
+      if (!rt.term_mux.send_input(line))
+        return {true, "No active VT100 terminal session (run /term new <name>)."};
+      return {true, "Sent to VT100 '" + rt.term_mux.active_name() + "': " + line};
+    }
+    if (sub == "screen") {
+      const auto *s = rt.term_mux.active_session();
+      if (!s)
+        return {true, "No active VT100 terminal session."};
+      return {true, "VT100 [" + s->name + " | " + s->screen.title() + "]:\n" +
+                        s->screen.render_plain_screen()};
+    }
+    if (sub == "close" && args.size() >= 2) {
+      return {true, rt.term_mux.close_session(args[1])
+                        ? ("Closed VT100 terminal session '" + args[1] + "'")
+                        : ("Terminal session not found: " + args[1])};
+    }
+    if (sub == "list") {
+      const auto names = rt.term_mux.list_names();
+      std::string out = "VT100 Terminal Mux (M118, " + std::to_string(names.size()) + " session(s)):";
+      for (const auto &n : names)
+        out += (n == rt.term_mux.active_name() ? " [*" : " [") + n + "]";
+      return {true, std::move(out)};
+    }
+    return {true, "Terminal buffer lines=" + std::to_string(rt.executor.terminal().lines().size()) +
+                      " | VT100 mux sessions=" + std::to_string(rt.term_mux.session_count())};
   }
 
   if (cmd == "patch-preview") {
@@ -12409,63 +12466,6 @@ struct command_reply {
                       " pip=" + (rt.rtc_call.pip_overlay_active() ? "on" : "off") +
                       " ice=" + std::to_string(rt.rtc_call.ice_candidate_count()) +
                       " e2ee_epoch=" + std::to_string(rt.rtc_call.media_key().index)};
-  }
-
-  if (cmd == "term") {
-    const std::string sub = args.empty() ? "list" : args[0];
-    if (sub == "new" && args.size() >= 2) {
-      agent::remote::term_backend bk = agent::remote::term_backend::local;
-      if (args.size() >= 3) {
-        if (args[2] == "ssh")
-          bk = agent::remote::term_backend::ssh;
-        else if (args[2] == "code-server")
-          bk = agent::remote::term_backend::code_server;
-        else if (args[2] == "agyremote")
-          bk = agent::remote::term_backend::agyremote;
-      }
-      const std::string target = args.size() >= 4 ? args[3] : std::string("local");
-      if (!rt.term_mux.create_session(args[1], bk, target))
-        return {true, "Terminal session already exists or invalid name: " + args[1]};
-      if (wm_mgr)
-        (void)wm_mgr->add_tab(wm_mgr->focused_pane(), wm::applet_kind::terminal_pty,
-                              "Term:" + args[1], "term://" + args[1]);
-      return {true, "Created VT100 terminal session '" + args[1] + "' (backend=" +
-                        std::string(agent::remote::term_backend_name(bk)) + ", target=" + target +
-                        ", 80x24)"};
-    }
-    if (sub == "attach" && args.size() >= 2) {
-      if (!rt.term_mux.attach(args[1]))
-        return {true, "Terminal session not found: " + args[1]};
-      return {true, "Attached to VT100 terminal session '" + args[1] + "'"};
-    }
-    if (sub == "send" && args.size() >= 2) {
-      std::string line;
-      for (std::size_t i = 1; i < args.size(); ++i) {
-        if (i > 1)
-          line.push_back(' ');
-        line += args[i];
-      }
-      if (!rt.term_mux.send_input(line))
-        return {true, "No active VT100 terminal session (run /term new <name>)."};
-      return {true, "Sent to VT100 '" + rt.term_mux.active_name() + "': " + line};
-    }
-    if (sub == "screen") {
-      const auto *s = rt.term_mux.active_session();
-      if (!s)
-        return {true, "No active VT100 terminal session."};
-      return {true, "VT100 [" + s->name + " | " + s->screen.title() + "]:\n" +
-                        s->screen.render_plain_screen()};
-    }
-    if (sub == "close" && args.size() >= 2) {
-      return {true, rt.term_mux.close_session(args[1])
-                        ? ("Closed VT100 terminal session '" + args[1] + "'")
-                        : ("Terminal session not found: " + args[1])};
-    }
-    const auto names = rt.term_mux.list_names();
-    std::string out = "VT100 Terminal Mux (M118, " + std::to_string(names.size()) + " session(s)):";
-    for (const auto &n : names)
-      out += (n == rt.term_mux.active_name() ? " [*" : " [") + n + "]";
-    return {true, std::move(out)};
   }
 
   if (cmd == "wm") {
