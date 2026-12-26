@@ -82,7 +82,7 @@ std::pair<native_sock, std::uint16_t> bind_loopback() {
   return {ls, ntohs(bound.sin_port)};
 }
 
-bool send_all_raw(native_sock s, std::span<const std::uint8_t> data) {
+bool m24_send_all_raw(native_sock s, std::span<const std::uint8_t> data) {
   std::size_t off = 0;
   while (off < data.size()) {
     const int n = static_cast<int>(
@@ -96,8 +96,8 @@ bool send_all_raw(native_sock s, std::span<const std::uint8_t> data) {
 }
 
 bool send_all_str(native_sock s, std::string_view text) {
-  return send_all_raw(s, std::span<const std::uint8_t>(
-                             reinterpret_cast<const std::uint8_t *>(text.data()), text.size()));
+  return m24_send_all_raw(s, std::span<const std::uint8_t>(
+                                 reinterpret_cast<const std::uint8_t *>(text.data()), text.size()));
 }
 
 // Read full HTTP request (headers + Content-Length body) cleanly on Linux, macOS, and WinHTTP.
@@ -158,7 +158,7 @@ void run_mock_ssh_connection(native_sock c, const crypto::ed25519_keypair &host_
 
   auto send_pkt = [&](std::span<const std::uint8_t> payload) {
     const auto w = tx.seal_packet(payload);
-    return send_all_raw(c, w);
+    return m24_send_all_raw(c, w);
   };
 
   // 1. Exchange banners.
