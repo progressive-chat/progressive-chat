@@ -54,7 +54,7 @@ extern "C++" int main() {
     core::room_summary room;
     room.id = rid;
     room.name = "Threads";
-    store.upsert_room(room);
+    store.rooms.push_back(room);
 
     core::timeline_event root;
     root.id = core::event_id{"$root1"};
