@@ -1136,4 +1136,117 @@ inline void gcm_inc32(std::array<std::uint8_t, 16> &ctr) noexcept {
   return plain;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 159: FIPS 202 Keccak-f[1600] (SHA3-256, SHA3-512, SHAKE128, SHAKE256)
+//                Foundation for Pure C++26 Post-Quantum FIPS 203 ML-KEM-768
+// ---------------------------------------------------------------------------
+namespace detail {
+
+inline void keccak_f1600(std::array<std::uint64_t, 25> &st) noexcept {
+  static constexpr std::array<std::uint64_t, 24> kRC = {
+      0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+      0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+      0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+      0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+      0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+      0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
+  };
+  static constexpr std::array<unsigned int, 24> kRho = {
+      1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+  };
+  static constexpr std::array<std::size_t, 24> kPi = {
+      10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+  };
+  auto rotl64 = [](std::uint64_t x, unsigned int n) noexcept -> std::uint64_t {
+    return (x << n) | (x >> (64u - n));
+  };
+
+  for (std::size_t r = 0; r < 24u; ++r) {
+    std::array<std::uint64_t, 5> bc{};
+    for (std::size_t i = 0; i < 5u; ++i)
+      bc[i] = st[i] ^ st[i + 5u] ^ st[i + 10u] ^ st[i + 15u] ^ st[i + 20u];
+    for (std::size_t i = 0; i < 5u; ++i) {
+      const std::uint64_t t = bc[(i + 4u) % 5u] ^ rotl64(bc[(i + 1u) % 5u], 1u);
+      for (std::size_t j = 0; j < 25u; j += 5u)
+        st[j + i] ^= t;
+    }
+    std::uint64_t t = st[1];
+    for (std::size_t i = 0; i < 24u; ++i) {
+      const std::size_t j = kPi[i];
+      bc[0] = st[j];
+      st[j] = rotl64(t, kRho[i]);
+      t = bc[0];
+    }
+    for (std::size_t j = 0; j < 25u; j += 5u) {
+      for (std::size_t i = 0; i < 5u; ++i)
+        bc[i] = st[j + i];
+      for (std::size_t i = 0; i < 5u; ++i)
+        st[j + i] ^= (~bc[(i + 1u) % 5u]) & bc[(i + 2u) % 5u];
+    }
+    st[0] ^= kRC[r];
+  }
+}
+
+[[nodiscard]] inline byte_vec keccak_sponge(std::span<const std::uint8_t> data,
+                                            std::size_t rate_bytes, std::uint8_t domain_suffix,
+                                            std::size_t out_len) {
+  std::array<std::uint64_t, 25> st{};
+  byte_vec buf(data.begin(), data.end());
+  buf.push_back(domain_suffix);
+  while ((buf.size() % rate_bytes) != 0u)
+    buf.push_back(0x00u);
+  buf.back() ^= 0x80u;
+
+  for (std::size_t off = 0; off < buf.size(); off += rate_bytes) {
+    for (std::size_t i = 0; i < rate_bytes / 8u; ++i) {
+      std::uint64_t lane = 0;
+      for (std::size_t b = 0; b < 8u; ++b)
+        lane |= static_cast<std::uint64_t>(buf[off + i * 8u + b]) << (b * 8u);
+      st[i] ^= lane;
+    }
+    keccak_f1600(st);
+  }
+
+  byte_vec out;
+  out.reserve(out_len);
+  while (out.size() < out_len) {
+    for (std::size_t i = 0; i < rate_bytes / 8u && out.size() < out_len; ++i) {
+      for (std::size_t b = 0; b < 8u && out.size() < out_len; ++b)
+        out.push_back(static_cast<std::uint8_t>((st[i] >> (b * 8u)) & 0xFFu));
+    }
+    if (out.size() < out_len)
+      keccak_f1600(st);
+  }
+  return out;
+}
+
+}  // namespace detail
+
+[[nodiscard]] inline sha256_digest sha3_256(std::span<const std::uint8_t> data) {
+  const auto v = detail::keccak_sponge(data, 136u, 0x06u, 32u);
+  sha256_digest out{};
+  std::copy_n(v.begin(), 32u, out.begin());
+  return out;
+}
+
+[[nodiscard]] inline sha256_digest sha3_256(std::string_view text) {
+  return sha3_256(std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t *>(text.data()), text.size()));
+}
+
+[[nodiscard]] inline sha512_digest sha3_512(std::span<const std::uint8_t> data) {
+  const auto v = detail::keccak_sponge(data, 72u, 0x06u, 64u);
+  sha512_digest out{};
+  std::copy_n(v.begin(), 64u, out.begin());
+  return out;
+}
+
+[[nodiscard]] inline byte_vec shake128(std::span<const std::uint8_t> data, std::size_t out_len) {
+  return detail::keccak_sponge(data, 168u, 0x1Fu, out_len);
+}
+
+[[nodiscard]] inline byte_vec shake256(std::span<const std::uint8_t> data, std::size_t out_len) {
+  return detail::keccak_sponge(data, 136u, 0x1Fu, out_len);
+}
+
 }  // namespace pchat::crypto

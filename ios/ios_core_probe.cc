@@ -166,6 +166,7 @@ struct ios_engine {
   std::string parity_matrix_json_cache;
   std::string release_gate_v4_json_cache;
   std::string sync_sched_json_cache;
+  std::string pq_e2ee_json_cache;
 
   void init() {
     if (initialized)
@@ -2569,6 +2570,20 @@ const char *pchat_ios_sync_sched_json(void) {
   auto &e = eng();
   e.sync_sched_json_cache = e.rt.sync_scheduler.serialize_json(0);
   return e.sync_sched_json_cache.c_str();
+}
+
+const char *pchat_ios_pq_e2ee_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("scheme", core::json::value(std::string("X25519+ML-KEM-768")));
+  root.insert_or_assign("fips_standard", core::json::value(std::string("FIPS-203")));
+  root.insert_or_assign("ek_bytes", core::json::value(static_cast<std::int64_t>(crypto::kMlkem768EkBytes)));
+  root.insert_or_assign("ct_bytes", core::json::value(static_cast<std::int64_t>(crypto::kMlkem768CtBytes)));
+  root.insert_or_assign("identity_ready", core::json::value(e.rt.pq_identity.has_value()));
+  root.insert_or_assign("handshakes_verified",
+                        core::json::value(static_cast<std::int64_t>(e.rt.pq_handshakes_verified)));
+  e.pq_e2ee_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.pq_e2ee_json_cache.c_str();
 }
 
 }  // extern "C"
