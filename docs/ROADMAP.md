@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M146`, 81 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M148`, 82 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **146 incremental milestones** across **81 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **148 incremental milestones** across **82 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M147–M148**: **IRCv3 Deep Parity (25 Specs) & Pure C++26 SASL SCRAM-SHA-256** — full `CHATHISTORY` pagination (`LATEST`/`BEFORE`/`AFTER`/`BETWEEN`/`AROUND`/`TARGETS`), `netjoin`/`netsplit` batch collapsing, Soju bouncer (`soju.im/bouncer-networks` `LISTNETWORKS`/`ADDNETWORK`/`DELNETWORK`), `labeled-response` tracking, `cap-notify` (`CAP NEW`/`DEL`), `draft/message-redaction` & `draft/message-edit`, `extended-join`/`account-notify`/`away-notify`/`chghost`/`setname`/`multi-prefix` (`~&@%+`), `MONITOR +/-/L/S` online buddy tracker, RFC 5802/7677 `SCRAM-SHA-256` over pure C++26 `pbkdf2_hmac_sha256`, `/irc networks|monitor|scram|redact|edit|history|parity`, `/doctor` telemetry, and C ABI `pchat_ios_irc_v3_json` (82nd CTest).
 
 - **M145–M146**: **80 Matrix MSCs in `src/`** — adding **MSC3967** (no UIA on first cross-signing upload), **MSC3827** (`/publicRooms` `room_types` filter via `/public-rooms`), **MSC3939** (account lock state), **MSC4027** (animated thumbnails), **MSC4126** (rich `/context` thread summary), **MSC4142** (member summary counts), Matrix v1.17 **MSC4190**/**MSC4326** (Appservice device management & masquerading via `/as-device`), **MSC4230** (encrypted event authenticity shield), **MSC3903** (QR Rendezvous v2 ECDH-v1), **MSC4178** (`m.transcription` voice/media transcriptions via `/transcribe`), and **MSC4193** (knock expiry metadata) + `/msc-all` & C ABI `pchat_ios_msc80_catalog_json` (81st CTest).
 

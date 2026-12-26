@@ -608,6 +608,35 @@ class sha512_hasher {
   return out;
 }
 
+// RFC 2898 / RFC 7677 PBKDF2-HMAC-SHA256 (used by SASL SCRAM-SHA-256 for IRCv3 & XMPP).
+[[nodiscard]] inline byte_vec pbkdf2_hmac_sha256(std::span<const std::uint8_t> password,
+                                                 std::span<const std::uint8_t> salt,
+                                                 std::uint32_t iterations, std::size_t out_len) {
+  byte_vec out;
+  out.reserve(out_len);
+  if (iterations == 0 || out_len == 0)
+    return out;
+  std::uint32_t block_index = 1;
+  while (out.size() < out_len) {
+    byte_vec salt_block(salt.begin(), salt.end());
+    salt_block.push_back(static_cast<std::uint8_t>((block_index >> 24) & 0xFFu));
+    salt_block.push_back(static_cast<std::uint8_t>((block_index >> 16) & 0xFFu));
+    salt_block.push_back(static_cast<std::uint8_t>((block_index >> 8) & 0xFFu));
+    salt_block.push_back(static_cast<std::uint8_t>(block_index & 0xFFu));
+    sha256_digest u = hmac_sha256(password, salt_block);
+    sha256_digest acc = u;
+    for (std::uint32_t i = 1; i < iterations; ++i) {
+      u = hmac_sha256(password, u);
+      for (std::size_t j = 0; j < 32; ++j)
+        acc[j] ^= u[j];
+    }
+    const std::size_t take = std::min<std::size_t>(32, out_len - out.size());
+    out.insert(out.end(), acc.begin(), acc.begin() + static_cast<std::ptrdiff_t>(take));
+    ++block_index;
+  }
+  return out;
+}
+
 // FIPS 197 AES-256 block cipher (pure C++26, zero external dependencies).
 class aes256_cipher {
  public:
