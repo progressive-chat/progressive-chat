@@ -6084,8 +6084,8 @@ class multi_list_sliding_sync_controller {
     net::http_request req;
     req.method = "POST";
     req.url = std::move(url);
-    req.headers["Authorization"] = "Bearer " + std::string(access_token);
-    req.headers["Content-Type"] = "application/json";
+    req.headers.emplace_back("Authorization", "Bearer " + std::string(access_token));
+    req.headers.emplace_back("Content-Type", "application/json");
     req.body = json::dump_canonical(json::value(std::move(body)));
     return req;
   }
