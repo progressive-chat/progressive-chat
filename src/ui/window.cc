@@ -2660,21 +2660,27 @@ struct swarm_panel_view {
   std::string swarm_summary;
   std::string ecosystem_summary;
   std::string mcp_summary;
+  std::string mission_summary;
+  std::string active_agent_mode = "build";
   std::vector<std::string> board_lines;
 };
 
 struct swarm_ecosystem_overlay : scene::Node {
   nodes::Box<> card{0u};
   nodes::Box<> border_top{0u};
-  nodes::Text heading{"Swarm Board & Ecosystem Host (ABI v1)", 13.5f, 0u, true};
+  nodes::Text heading{"Agent Mission Control & Swarm Board (M202)", 13.5f, 0u, true};
   nodes::Text line_swarm{"", 11.5f, 0u, false};
   nodes::Text line_eco{"", 11.5f, 0u, false};
   nodes::Text line_mcp{"", 11.5f, 0u, false};
+  nodes::Text line_mission{"", 11.0f, 0u, true};
   std::array<nodes::Text, 3> board_rows = {
       nodes::Text{"", 11.0f, 0u, false},
       nodes::Text{"", 11.0f, 0u, false},
       nodes::Text{"", 11.0f, 0u, false},
   };
+  std::array<label_button, 3> mode_btns{};
+  label_button btn_snapshot{};
+  label_button btn_rescan{};
   label_button btn_spawn{};
   label_button btn_ping_browser{};
   label_button btn_ping_radio{};
@@ -2685,11 +2691,12 @@ struct swarm_ecosystem_overlay : scene::Node {
     border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
     heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
     line_swarm.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 40.0f});
-    line_eco.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 62.0f});
-    line_mcp.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 84.0f});
+    line_eco.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 60.0f});
+    line_mcp.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 80.0f});
+    line_mission.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 102.0f});
     for (std::size_t i = 0; i < board_rows.size(); ++i) {
       board_rows[i].apply(
-          {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 110.0f + static_cast<float>(i) * 20.0f});
+          {.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 126.0f + static_cast<float>(i) * 20.0f});
     }
   }
 
@@ -2699,13 +2706,13 @@ struct swarm_ecosystem_overlay : scene::Node {
       this->setVisible(false);
       return;
     }
-    const float panel_w = std::min(500.0f, std::max(320.0f, win_w - 32.0f));
+    const float panel_w = std::min(520.0f, std::max(340.0f, win_w - 32.0f));
     this->apply({.anchor = scene::anchor::kTopRight,
                  .origin = scene::anchor::kTopRight,
                  .x = -16.0f,
                  .y = 54.0f,
                  .width = panel_w,
-                 .height = 228.0f,
+                 .height = 286.0f,
                  .relativeSize = scene::axes::kNone,
                  .visible = true});
     card.setColour(pal.surface_raised);
@@ -2717,22 +2724,58 @@ struct swarm_ecosystem_overlay : scene::Node {
         s = s.substr(0, n - 3) + "...";
       return s;
     };
-    line_swarm.setText(clip(info.swarm_summary, 66));
+    line_swarm.setText(clip(info.swarm_summary, 68));
     line_swarm.setColour(pal.accent);
-    line_eco.setText(clip(info.ecosystem_summary, 66));
+    line_eco.setText(clip(info.ecosystem_summary, 68));
     line_eco.setColour(pal.text_secondary);
-    line_mcp.setText(clip(info.mcp_summary, 66));
+    line_mcp.setText(clip(info.mcp_summary, 68));
     line_mcp.setColour(pal.thought_green);
+    line_mission.setText(clip(info.mission_summary, 68));
+    line_mission.setColour(pal.accent);
 
     for (std::size_t i = 0; i < board_rows.size(); ++i) {
       if (i < info.board_lines.size()) {
-        board_rows[i].setText(clip(info.board_lines[i], 66));
+        board_rows[i].setText(clip(info.board_lines[i], 68));
         board_rows[i].setColour(pal.text_primary);
         board_rows[i].setVisible(true);
       } else {
         board_rows[i].setVisible(false);
       }
     }
+
+    static constexpr std::array<std::pair<const char *, const char *>, 3> kModes = {{
+        {"build", "Build"},
+        {"plan", "Plan"},
+        {"explore", "Explore"},
+    }};
+    for (std::size_t mi = 0; mi < 3u; ++mi) {
+      const bool active = (info.active_agent_mode == kModes[mi].first);
+      mode_btns[mi].sync(q, app::set_agent_mode_req{kModes[mi].first},
+                         {.anchor = scene::anchor::kBottomLeft,
+                          .origin = scene::anchor::kBottomLeft,
+                          .x = 16.0f + static_cast<float>(mi) * 76.0f,
+                          .y = -52.0f,
+                          .width = 70.0f,
+                          .height = 26.0f},
+                         kModes[mi].second, active ? pal.badge_agent : pal.toolbar,
+                         active ? 0xFFFFFFFFu : pal.text_primary);
+    }
+    btn_snapshot.sync(q, app::create_snapshot_req{"ui-mission"},
+                      {.anchor = scene::anchor::kBottomLeft,
+                       .origin = scene::anchor::kBottomLeft,
+                       .x = 248.0f,
+                       .y = -52.0f,
+                       .width = 96.0f,
+                       .height = 26.0f},
+                      "+ Snapshot", pal.toolbar, pal.thought_green);
+    btn_rescan.sync(q, app::workspace_rescan_files{},
+                    {.anchor = scene::anchor::kBottomLeft,
+                     .origin = scene::anchor::kBottomLeft,
+                     .x = 350.0f,
+                     .y = -52.0f,
+                     .width = 86.0f,
+                     .height = 26.0f},
+                    "Rescan FS", pal.toolbar, pal.accent);
 
     btn_spawn.sync(q, app::swarm_spawn_demo{},
                    {.anchor = scene::anchor::kBottomLeft,
@@ -2775,8 +2818,13 @@ struct swarm_ecosystem_overlay : scene::Node {
     f(line_swarm);
     f(line_eco);
     f(line_mcp);
+    f(line_mission);
     for (auto &r : board_rows)
       f(r);
+    for (auto &m : mode_btns)
+      f(m);
+    f(btn_snapshot);
+    f(btn_rescan);
     f(btn_spawn);
     f(btn_ping_browser);
     f(btn_ping_radio);

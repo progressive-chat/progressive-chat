@@ -206,6 +206,8 @@ const char *pchat_ios_composer_context_json(void);
 const char *pchat_ios_timeline_scroll(int delta_up);
 const char *pchat_ios_emoji_picker_json(const char *category, const char *query);
 const char *pchat_ios_pick_emoji(const char *shortcode);
+const char *pchat_ios_workspace_files_json(const char *filter);
+const char *pchat_ios_cycle_agent_mode(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

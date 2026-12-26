@@ -266,6 +266,13 @@ struct vote_poll_req {
   core::event_id poll_event;
   std::string answer_id;
 };
+struct set_agent_mode_req {
+  std::string mode;
+};
+struct create_snapshot_req {
+  std::string label;
+};
+struct workspace_rescan_files {};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -300,7 +307,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              set_accent_preset_req, begin_reply_req, begin_edit_req,
                              cancel_composer_context, open_thread_req, toggle_pin_event_req,
                              timeline_scroll_req, timeline_jump_latest, toggle_emoji_picker,
-                             select_emoji_category, pick_emoji_req, vote_poll_req>;
+                             select_emoji_category, pick_emoji_req, vote_poll_req,
+                             set_agent_mode_req, create_snapshot_req, workspace_rescan_files>;
 
 class request_queue {
  public:

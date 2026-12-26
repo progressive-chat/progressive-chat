@@ -163,6 +163,7 @@ class program {
   std::uint64_t ui_frame_tick_ = 0;
   wm::rich_canvas::timeline_viewport_state timeline_vp_{};
   wm::rich_canvas::composer_context_state composer_ctx_{};
+  agent::workspace::workspace_file_tree file_tree_{};
   std::string last_vp_room_id_{};
   std::string quick_switch_query_{};
   std::string search_query_{};
@@ -1613,6 +1614,25 @@ class program {
                   }
                 }
               },
+              [&](const set_agent_mode_req &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"agent:pchat-core"};
+                const auto rep = runtime::handle_slash_command(
+                    "/mode " + r.mode, target, store_, rt_, worker_, &wm_);
+                if (!rep.message.empty())
+                  append_system_notice(target, rep.message);
+              },
+              [&](const create_snapshot_req &r) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"agent:pchat-core"};
+                const auto rep = runtime::handle_slash_command(
+                    "/snapshot create " + r.label, target, store_, rt_, worker_, &wm_);
+                if (!rep.message.empty())
+                  append_system_notice(target, rep.message);
+              },
+              [&](const workspace_rescan_files &) {
+                file_tree_.scan(rt_.executor.workspace());
+              },
           },
           req);
     }
@@ -1792,6 +1812,13 @@ class program {
       sview.ecosystem_summary = rt_.ecosystem.list_summary();
       sview.mcp_summary = "MCP servers attached: " + std::to_string(rt_.mcp_servers.size()) +
                           " | SSH known hosts: " + std::to_string(rt_.ssh_hosts.size());
+      if (file_tree_.total_entries() == 0u)
+        file_tree_.scan(rt_.executor.workspace());
+      sview.active_agent_mode = std::string(agent::agent_mode_name(rt_.agent_cfg.mode));
+      sview.mission_summary = "Mode: " + sview.active_agent_mode + " | Tasks: " +
+                              std::to_string(rt_.tasks.items().size()) + " | Files: " +
+                              std::to_string(file_tree_.total_entries()) + " | Snapshots: " +
+                              std::to_string(rt_.snapshots.size());
       const auto &board = rt_.swarm.board();
       const std::size_t start = board.size() > 3 ? (board.size() - 3) : 0;
       for (std::size_t i = start; i < board.size(); ++i)

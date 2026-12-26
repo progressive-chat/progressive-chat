@@ -183,7 +183,9 @@ struct ios_engine {
   std::string release_gate_v8_json_cache;
   std::string release_gate_v9_json_cache;
   std::string emoji_picker_json_cache;
+  std::string workspace_files_json_cache;
   wm::rich_canvas::emoji_picker_model emoji_picker{};
+  agent::workspace::workspace_file_tree file_tree{};
   std::string dissector_media_json_cache;
   std::string import_playlist_json_cache;
   std::string eq_preset_cache;
@@ -3060,6 +3062,22 @@ const char *pchat_ios_pick_emoji(const char *shortcode) {
   }
   e.emoji_picker_json_cache = e.emoji_picker.serialize_json("Recent", "");
   return e.emoji_picker_json_cache.c_str();
+}
+
+const char *pchat_ios_workspace_files_json(const char *filter) {
+  auto &e = eng();
+  e.file_tree.scan(e.rt.executor.workspace());
+  e.workspace_files_json_cache =
+      e.file_tree.serialize_json(filter ? std::string_view(filter) : std::string_view{}, 32u);
+  return e.workspace_files_json_cache.c_str();
+}
+
+const char *pchat_ios_cycle_agent_mode(void) {
+  auto &e = eng();
+  const std::string cur(agent::agent_mode_name(e.rt.agent_cfg.mode));
+  const char *next = (cur == "build") ? "plan" : (cur == "plan" ? "explore" : "build");
+  (void)pchat_ios_set_agent_mode(next);
+  return pchat_ios_agent_mode();
 }
 
 }  // extern "C"

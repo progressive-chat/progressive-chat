@@ -2507,4 +2507,198 @@ class memory_knowledge_graph {
   std::vector<memory_contradiction> contradictions_;
 };
 
+// ============================================================================
+// M201: Pure C++26 Live Workspace File Explorer Tree (Sandboxed, Expand/Collapse,
+//       File Type Badges, Fuzzy Filter & Safe Preview Reader)
+// ============================================================================
+
+struct file_tree_entry {
+  std::string rel_path;
+  std::string name;
+  std::string badge;  // "DIR", "C++", "ObjC", "Py", "CMake", "MD", "JSON", "FILE"
+  bool is_dir = false;
+  bool expanded = true;
+  std::uint32_t depth = 0;
+  std::uint64_t size_bytes = 0;
+};
+
+class workspace_file_tree {
+ public:
+  void scan(const std::filesystem::path &root, std::size_t max_entries = 256u,
+            std::uint32_t max_depth = 4u) {
+    root_ = root;
+    entries_.clear();
+    std::error_code ec;
+    if (root.empty() || !std::filesystem::is_directory(root, ec))
+      return;
+    scan_dir(root, "", 0u, max_entries, max_depth);
+  }
+
+  bool toggle_dir(std::string_view rel_path) {
+    const std::string key(rel_path);
+    if (collapsed_dirs_.contains(key)) {
+      collapsed_dirs_.erase(key);
+      for (auto &e : entries_)
+        if (e.rel_path == key)
+          e.expanded = true;
+      return true;
+    }
+    collapsed_dirs_.insert(key);
+    for (auto &e : entries_)
+      if (e.rel_path == key)
+        e.expanded = false;
+    return false;
+  }
+
+  [[nodiscard]] std::vector<file_tree_entry> visible_entries(
+      std::string_view filter = "") const {
+    auto lower = [](std::string_view sv) {
+      std::string s;
+      s.reserve(sv.size());
+      for (char c : sv)
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+      return s;
+    };
+    const std::string fl = lower(filter);
+    std::vector<file_tree_entry> out;
+    for (const auto &e : entries_) {
+      if (fl.empty()) {
+        // Hide descendants of any collapsed directory.
+        bool hidden = false;
+        for (const auto &cd : collapsed_dirs_) {
+          if (e.rel_path.size() > cd.size() && e.rel_path.starts_with(cd) &&
+              e.rel_path[cd.size()] == '/') {
+            hidden = true;
+            break;
+          }
+        }
+        if (hidden)
+          continue;
+      } else {
+        if (lower(e.rel_path).find(fl) == std::string::npos)
+          continue;
+      }
+      out.push_back(e);
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::optional<std::string> preview_file(std::string_view rel_path,
+                                                        std::size_t max_lines = 40u) const {
+    if (root_.empty() || rel_path.empty() || rel_path.find("..") != std::string_view::npos ||
+        rel_path.front() == '/' || rel_path.front() == '\\') {
+      return std::nullopt;
+    }
+    const auto full = root_ / std::filesystem::path(rel_path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(full, ec))
+      return std::nullopt;
+    std::ifstream ifs(full, std::ios::binary);
+    if (!ifs)
+      return std::nullopt;
+    std::string out;
+    std::string line;
+    std::size_t n = 0;
+    while (n < max_lines && std::getline(ifs, line)) {
+      if (n > 0u)
+        out.push_back('\n');
+      out += line;
+      ++n;
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::size_t total_entries() const noexcept { return entries_.size(); }
+
+  [[nodiscard]] std::string serialize_json(std::string_view filter = "",
+                                           std::size_t limit = 32u) const {
+    const auto vis = visible_entries(filter);
+    core::json::object root;
+    root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(entries_.size())));
+    root.insert_or_assign("visible", core::json::value(static_cast<std::int64_t>(vis.size())));
+    core::json::array arr;
+    for (std::size_t i = 0; i < vis.size() && i < limit; ++i) {
+      const auto &e = vis[i];
+      core::json::object o;
+      o.insert_or_assign("path", core::json::value(e.rel_path));
+      o.insert_or_assign("name", core::json::value(e.name));
+      o.insert_or_assign("badge", core::json::value(e.badge));
+      o.insert_or_assign("is_dir", core::json::value(e.is_dir));
+      o.insert_or_assign("depth", core::json::value(static_cast<std::int64_t>(e.depth)));
+      o.insert_or_assign("bytes", core::json::value(static_cast<std::int64_t>(e.size_bytes)));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("entries", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  [[nodiscard]] static std::string badge_for(const std::filesystem::path &p, bool is_dir) {
+    if (is_dir)
+      return "DIR";
+    const std::string ext = p.extension().string();
+    const std::string fn = p.filename().string();
+    if (fn == "CMakeLists.txt" || ext == ".cmake")
+      return "CMake";
+    if (ext == ".cc" || ext == ".cpp" || ext == ".h" || ext == ".hpp")
+      return "C++";
+    if (ext == ".m" || ext == ".mm")
+      return "ObjC";
+    if (ext == ".py")
+      return "Py";
+    if (ext == ".md")
+      return "MD";
+    if (ext == ".json")
+      return "JSON";
+    return "FILE";
+  }
+
+  void scan_dir(const std::filesystem::path &dir, const std::string &rel_prefix,
+                std::uint32_t depth, std::size_t max_entries, std::uint32_t max_depth) {
+    if (depth > max_depth || entries_.size() >= max_entries)
+      return;
+    std::error_code ec;
+    std::vector<std::filesystem::directory_entry> children;
+    for (const auto &de : std::filesystem::directory_iterator(dir, ec)) {
+      if (ec)
+        break;
+      const std::string nm = de.path().filename().string();
+      if (nm == ".git" || nm == "build" || nm == "node_modules" || nm == ".cache")
+        continue;
+      children.push_back(de);
+    }
+    std::sort(children.begin(), children.end(), [](const auto &a, const auto &b) {
+      std::error_code ea, eb;
+      const bool da = a.is_directory(ea);
+      const bool db = b.is_directory(eb);
+      if (da != db)
+        return da > db;
+      return a.path().filename().string() < b.path().filename().string();
+    });
+    for (const auto &de : children) {
+      if (entries_.size() >= max_entries)
+        break;
+      std::error_code e2;
+      const bool is_d = de.is_directory(e2);
+      const std::string nm = de.path().filename().string();
+      const std::string rel = rel_prefix.empty() ? nm : (rel_prefix + "/" + nm);
+      file_tree_entry item;
+      item.rel_path = rel;
+      item.name = nm;
+      item.badge = badge_for(de.path(), is_d);
+      item.is_dir = is_d;
+      item.expanded = !collapsed_dirs_.contains(rel);
+      item.depth = depth;
+      item.size_bytes = is_d ? 0u : static_cast<std::uint64_t>(de.file_size(e2));
+      entries_.push_back(std::move(item));
+      if (is_d && depth + 1u <= max_depth)
+        scan_dir(de.path(), rel, depth + 1u, max_entries, max_depth);
+    }
+  }
+
+  std::filesystem::path root_;
+  std::vector<file_tree_entry> entries_;
+  std::set<std::string, std::less<>> collapsed_dirs_;
+};
+
 }  // namespace pchat::agent::workspace
