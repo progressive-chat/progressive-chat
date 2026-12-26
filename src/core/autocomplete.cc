@@ -272,6 +272,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/svl", "/svl [start <goal>|verify [fail]|status|json] (Solve-Verify-Loop consensus)"},
     {"/keymap", "/keymap [profile default|vim|emacs|bind|resolve|conflicts|json] (Modal keymaps)"},
     {"/a11y", "/a11y [json] (Voyage VoiceOver/TalkBack/AT-SPI semantic accessibility tree)"},
+    {"/stateres", "/stateres [demo|json] (Matrix Room v12 Hydra State Resolution v2.1 DAG engine)"},
+    {"/bridge-v2", "/bridge-v2 [link|relay|status|json] (Matrix<->IRCv3<->XMPP bridge + loop guard)"},
 };
 
 struct emoji_entry {

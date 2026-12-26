@@ -1350,4 +1350,257 @@ class ecosystem_broker {
   std::vector<broker_received_event> received_events_;
 };
 
+// ============================================================================
+// M172: Bi-Directional Multi-Protocol Room Bridge Engine v2
+//       (Matrix <-> IRCv3 <-> XMPP Puppet/Relay Mapper + SHA-256 Loop Guard +
+//        Reply/Reaction/Media URI Cross-Transcoding)
+// ============================================================================
+
+enum class bridge_protocol : std::uint8_t { matrix = 0, irc = 1, xmpp = 2 };
+
+[[nodiscard]] constexpr std::string_view bridge_protocol_name(bridge_protocol p) noexcept {
+  switch (p) {
+    case bridge_protocol::matrix:
+      return "matrix";
+    case bridge_protocol::irc:
+      return "irc";
+    case bridge_protocol::xmpp:
+      return "xmpp";
+  }
+  return "matrix";
+}
+
+struct bridge_link {
+  std::string link_id;
+  std::string matrix_room_id;
+  std::string irc_channel;
+  std::string xmpp_muc_jid;
+  std::string matrix_homeserver = "matrix.org";
+  bool enabled = true;
+};
+
+struct bridge_message {
+  bridge_protocol source_proto = bridge_protocol::matrix;
+  std::string channel_or_room;
+  std::string sender_id;
+  std::string body;
+  std::string reply_to_id;
+  std::string reaction_key;
+  std::string media_uri;
+  std::int64_t timestamp_ms = 0;
+};
+
+struct bridge_delivery {
+  bridge_protocol target_proto = bridge_protocol::irc;
+  std::string target_channel;
+  std::string mapped_sender;
+  std::string formatted_body;
+  std::string mapped_media_uri;
+  std::string reply_tag;
+  std::string content_hash;
+};
+
+[[nodiscard]] inline std::string sanitize_irc_puppet_nick(std::string_view raw,
+                                                          std::string_view suffix) {
+  std::string base;
+  for (char c : raw) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    if (std::isalnum(uc) || c == '_' || c == '-')
+      base.push_back(c);
+  }
+  if (base.empty())
+    base = "user";
+  if (std::isdigit(static_cast<unsigned char>(base.front())))
+    base.insert(base.begin(), 'u');
+  if (base.size() > 16u)
+    base.resize(16u);
+  return base + std::string(suffix);
+}
+
+[[nodiscard]] inline std::string map_bridge_sender(bridge_protocol from, bridge_protocol to,
+                                                   std::string_view sender,
+                                                   std::string_view homeserver = "matrix.org") {
+  if (from == to)
+    return std::string(sender);
+  // Extract canonical localpart.
+  std::string local(sender);
+  if (from == bridge_protocol::matrix) {
+    if (!local.empty() && local.front() == '@')
+      local.erase(local.begin());
+    if (const auto colon = local.find(':'); colon != std::string::npos)
+      local.resize(colon);
+  } else if (from == bridge_protocol::xmpp) {
+    if (const auto slash = local.rfind('/'); slash != std::string::npos && slash + 1u < local.size())
+      local = local.substr(slash + 1u);
+    else if (const auto at = local.find('@'); at != std::string::npos)
+      local.resize(at);
+  } else if (from == bridge_protocol::irc) {
+    if (local.ends_with("[m]") || local.ends_with("[x]"))
+      local.resize(local.size() - 3u);
+  }
+  if (local.empty())
+    local = "guest";
+
+  if (to == bridge_protocol::irc) {
+    return sanitize_irc_puppet_nick(local, from == bridge_protocol::matrix ? "[m]" : "[x]");
+  }
+  if (to == bridge_protocol::matrix) {
+    std::string clean;
+    for (char c : local) {
+      const unsigned char uc = static_cast<unsigned char>(c);
+      if (std::isalnum(uc) || c == '_' || c == '-' || c == '.')
+        clean.push_back(static_cast<char>(std::tolower(uc)));
+    }
+    if (clean.empty())
+      clean = "bridged";
+    const std::string pfx = (from == bridge_protocol::irc) ? "_irc_" : "_xmpp_";
+    return "@" + pfx + clean + ":" + std::string(homeserver);
+  }
+  // Target XMPP MUC nick.
+  return local + (from == bridge_protocol::matrix ? " [matrix]" : " [irc]");
+}
+
+[[nodiscard]] inline std::string translate_bridge_media_uri(std::string_view uri,
+                                                            bridge_protocol target) {
+  if (uri.empty())
+    return {};
+  if (target != bridge_protocol::matrix && uri.starts_with("mxc://")) {
+    const std::string_view rest = uri.substr(6u);
+    const auto slash = rest.find('/');
+    if (slash != std::string_view::npos && slash > 0u && slash + 1u < rest.size()) {
+      const std::string_view host = rest.substr(0u, slash);
+      const std::string_view mid = rest.substr(slash + 1u);
+      return "https://" + std::string(host) + "/_matrix/media/v3/download/" + std::string(host) +
+             "/" + std::string(mid);
+    }
+  }
+  return std::string(uri);
+}
+
+class protocol_bridge_v2 {
+ public:
+  explicit protocol_bridge_v2(std::size_t ring_capacity = 256u)
+      : ring_capacity_(std::max<std::size_t>(16u, ring_capacity)) {}
+
+  void add_link(bridge_link link) {
+    if (link.link_id.empty())
+      return;
+    links_[link.link_id] = std::move(link);
+  }
+
+  bool remove_link(std::string_view link_id) {
+    const auto it = links_.find(link_id);
+    if (it == links_.end())
+      return false;
+    links_.erase(it);
+    return true;
+  }
+
+  [[nodiscard]] std::string compute_loop_hash(std::string_view link_id, std::string_view body,
+                                              std::string_view media_uri,
+                                              std::string_view reaction_key) const {
+    const std::string material =
+        std::string(link_id) + "\x1f" + std::string(body) + "\x1f" + std::string(media_uri) +
+        "\x1f" + std::string(reaction_key);
+    const auto dig = detail::eco_sha256(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(material.data()), material.size()));
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(32u);
+    for (std::size_t i = 0; i < 16u; ++i) {
+      hex.push_back(kHex[(dig[i] >> 4) & 0xFu]);
+      hex.push_back(kHex[dig[i] & 0xFu]);
+    }
+    return hex;
+  }
+
+  [[nodiscard]] std::vector<bridge_delivery> relay(const bridge_message &msg) {
+    std::vector<bridge_delivery> deliveries;
+    for (const auto &[lid, lnk] : links_) {
+      if (!lnk.enabled)
+        continue;
+      const bool matches =
+          (msg.source_proto == bridge_protocol::matrix && lnk.matrix_room_id == msg.channel_or_room) ||
+          (msg.source_proto == bridge_protocol::irc && lnk.irc_channel == msg.channel_or_room) ||
+          (msg.source_proto == bridge_protocol::xmpp && lnk.xmpp_muc_jid == msg.channel_or_room);
+      if (!matches)
+        continue;
+
+      const std::string h = compute_loop_hash(lid, msg.body, msg.media_uri, msg.reaction_key);
+      if (seen_set_.contains(h)) {
+        ++loops_prevented_;
+        continue;
+      }
+      remember_hash(h);
+
+      auto emit_target = [&](bridge_protocol dst, const std::string &target_chan) {
+        if (dst == msg.source_proto || target_chan.empty())
+          return;
+        bridge_delivery d;
+        d.target_proto = dst;
+        d.target_channel = target_chan;
+        d.mapped_sender = map_bridge_sender(msg.source_proto, dst, msg.sender_id, lnk.matrix_homeserver);
+        d.mapped_media_uri = translate_bridge_media_uri(msg.media_uri, dst);
+        d.content_hash = h;
+        if (!msg.reply_to_id.empty()) {
+          if (dst == bridge_protocol::irc)
+            d.reply_tag = "+draft/reply=" + msg.reply_to_id;
+          else if (dst == bridge_protocol::xmpp)
+            d.reply_tag = "<reply id='" + msg.reply_to_id + "'/>";
+          else
+            d.reply_tag = "m.in_reply_to:" + msg.reply_to_id;
+        }
+        if (!msg.reaction_key.empty()) {
+          d.formatted_body = "<" + d.mapped_sender + "> reacted " + msg.reaction_key;
+        } else {
+          d.formatted_body = "<" + d.mapped_sender + "> " + msg.body;
+          if (!d.mapped_media_uri.empty())
+            d.formatted_body += " [" + d.mapped_media_uri + "]";
+        }
+        deliveries.push_back(std::move(d));
+        ++messages_relayed_;
+      };
+
+      emit_target(bridge_protocol::matrix, lnk.matrix_room_id);
+      emit_target(bridge_protocol::irc, lnk.irc_channel);
+      emit_target(bridge_protocol::xmpp, lnk.xmpp_muc_jid);
+    }
+    return deliveries;
+  }
+
+  [[nodiscard]] std::size_t link_count() const noexcept { return links_.size(); }
+  [[nodiscard]] std::uint64_t messages_relayed() const noexcept { return messages_relayed_; }
+  [[nodiscard]] std::uint64_t loops_prevented() const noexcept { return loops_prevented_; }
+  [[nodiscard]] std::size_t ring_size() const noexcept { return seen_ring_.size(); }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("links", json::value(static_cast<std::int64_t>(links_.size())));
+    root.insert_or_assign("messages_relayed",
+                          json::value(static_cast<std::int64_t>(messages_relayed_)));
+    root.insert_or_assign("loops_prevented",
+                          json::value(static_cast<std::int64_t>(loops_prevented_)));
+    root.insert_or_assign("loop_ring_entries",
+                          json::value(static_cast<std::int64_t>(seen_ring_.size())));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  void remember_hash(const std::string &h) {
+    if (seen_ring_.size() >= ring_capacity_) {
+      seen_set_.erase(seen_ring_.front());
+      seen_ring_.erase(seen_ring_.begin());
+    }
+    seen_ring_.push_back(h);
+    seen_set_.insert(h);
+  }
+
+  std::size_t ring_capacity_ = 256u;
+  std::map<std::string, bridge_link, std::less<>> links_;
+  std::vector<std::string> seen_ring_;
+  std::set<std::string, std::less<>> seen_set_;
+  std::uint64_t messages_relayed_ = 0;
+  std::uint64_t loops_prevented_ = 0;
+};
+
 }  // namespace pchat::wm::ecosystem

@@ -173,6 +173,7 @@ struct ios_engine {
   std::string a11y_keymap_json_cache;
   std::string release_gate_v5_json_cache;
   std::string pq_sig_json_cache;
+  std::string bridge_stateres_json_cache;
 
   void init() {
     if (initialized)
@@ -2138,6 +2139,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              pchat_ios_pq_e2ee_json() + "\n";
       out += std::string("PQ Hybrid Signatures (M169-M170, Ed25519+XMSS-SHAKE-128): ") +
              pchat_ios_pq_sig_json() + "\n";
+      out += std::string("StateRes v2.1 & Bridge v2 (M171-M172, 90 MSCs): ") +
+             pchat_ios_bridge_stateres_json() + "\n";
       out += std::string("Sync Scheduler (M157, 85 MSCs): ") + pchat_ios_sync_sched_json() + "\n";
       out += std::string("WebRTC SCTP & Simulcast (M161-M162): ") + pchat_ios_webrtc_data_json() + "\n";
       out += std::string("Storage & BM25 (M163-M164): ") + pchat_ios_storage_bm25_json() + "\n";
@@ -2678,6 +2681,26 @@ const char *pchat_ios_pq_sig_json(void) {
           e.rt.pq_sig_identity ? e.rt.pq_sig_identity->xmss.remaining_signatures() : 0u)));
   e.pq_sig_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.pq_sig_json_cache.c_str();
+}
+
+const char *pchat_ios_bridge_stateres_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign(
+      "msc_v3_total",
+      core::json::value(static_cast<std::int64_t>(proto::matrix::total_implemented_msc_count_v3())));
+  root.insert_or_assign("stateres_v21_runs",
+                        core::json::value(static_cast<std::int64_t>(e.rt.stateres_runs)));
+  root.insert_or_assign("bridge_links",
+                        core::json::value(static_cast<std::int64_t>(e.rt.bridge_v2.link_count())));
+  root.insert_or_assign(
+      "bridge_messages_relayed",
+      core::json::value(static_cast<std::int64_t>(e.rt.bridge_v2.messages_relayed())));
+  root.insert_or_assign(
+      "bridge_loops_prevented",
+      core::json::value(static_cast<std::int64_t>(e.rt.bridge_v2.loops_prevented())));
+  e.bridge_stateres_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.bridge_stateres_json_cache.c_str();
 }
 
 }  // extern "C"
