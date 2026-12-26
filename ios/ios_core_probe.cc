@@ -124,6 +124,8 @@ struct ios_engine {
   std::string inbox_json_cache;
   std::string agent_profiles_json_cache;
   std::string room_templates_json_cache;
+  std::string bridge_health_json_cache;
+  std::string patch_history_json_cache;
 
   void init() {
     if (initialized)
@@ -1912,6 +1914,41 @@ const char *pchat_ios_room_templates_json(void) {
   auto &e = eng();
   e.room_templates_json_cache = e.rt.room_templates.serialize_json();
   return e.room_templates_json_cache.c_str();
+}
+
+const char *pchat_ios_bridge_health_json(void) {
+  auto &e = eng();
+  const auto bh = e.rt.evaluate_bridge_health(e.store, &e.worker);
+  core::json::object root;
+  root.insert_or_assign("status", core::json::value(bh.status));
+  root.insert_or_assign("rules", core::json::value(static_cast<std::int64_t>(bh.rules)));
+  root.insert_or_assign("orphan_rules",
+                        core::json::value(static_cast<std::int64_t>(bh.orphan_rules)));
+  root.insert_or_assign("forwarded", core::json::value(static_cast<std::int64_t>(bh.forwarded)));
+  root.insert_or_assign("loop_blocked",
+                        core::json::value(static_cast<std::int64_t>(bh.loop_blocked)));
+  root.insert_or_assign("auto_relayed",
+                        core::json::value(static_cast<std::int64_t>(bh.auto_relayed)));
+  root.insert_or_assign("matrix_up", core::json::value(bh.matrix_up));
+  root.insert_or_assign("irc_up", core::json::value(bh.irc_up));
+  root.insert_or_assign("xmpp_up", core::json::value(bh.xmpp_up));
+  e.bridge_health_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.bridge_health_json_cache.c_str();
+}
+
+const char *pchat_ios_patch_history_json(void) {
+  auto &e = eng();
+  core::json::array arr;
+  for (const auto &p : e.rt.patch_history) {
+    core::json::object o;
+    o.insert_or_assign("seq", core::json::value(static_cast<std::int64_t>(p.seq)));
+    o.insert_or_assign("path", core::json::value(p.rel_path));
+    o.insert_or_assign("snapshot_id", core::json::value(p.snapshot_id));
+    o.insert_or_assign("ts", core::json::value(p.timestamp_ms));
+    arr.emplace_back(std::move(o));
+  }
+  e.patch_history_json_cache = core::json::dump_canonical(core::json::value(std::move(arr)));
+  return e.patch_history_json_cache.c_str();
 }
 
 }  // extern "C"
