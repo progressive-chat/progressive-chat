@@ -6749,6 +6749,8 @@ struct runtime_state {
   proto::xmpp::xmpp_session xmpp_sess{proto::xmpp::xmpp_config{}};
   proto::matrix::rtc::rtc_call_session rtc_call{};
   proto::matrix::rtc::audio_io_engine audio_io{};
+  proto::matrix::rtc::webrtc_datachannel_mux dc_mux{};
+  proto::matrix::rtc::twcc_bandwidth_estimator twcc_bwe{};
   proto::matrix::multi_account_sync_scheduler sync_scheduler{};
   std::optional<crypto::pq_hybrid_keypair> pq_identity{};
   std::uint64_t pq_handshakes_verified = 0;
@@ -7544,6 +7546,10 @@ struct runtime_state {
     root.insert_or_assign("pq_identity_ready", core::json::value(pq_identity.has_value()));
     root.insert_or_assign("pq_handshakes_verified",
                           core::json::value(static_cast<std::int64_t>(pq_handshakes_verified)));
+    root.insert_or_assign("webrtc_datachannels",
+                          core::json::value(static_cast<std::int64_t>(dc_mux.channel_count())));
+    root.insert_or_assign("twcc_estimated_bps",
+                          core::json::value(static_cast<std::int64_t>(twcc_bwe.estimated_bps())));
     root.insert_or_assign(
         "ircv3_specs_implemented",
         core::json::value(static_cast<std::int64_t>(proto::irc::kImplementedIrcV3Specs.size())));
@@ -14405,6 +14411,31 @@ struct command_reply {
                         " replays_blocked=" + std::to_string(rep.replays_rejected) +
                         " reordered_ok=" + std::to_string(rep.reordered_recovered) +
                         " rtt=" + std::to_string(rep.rtt_us) + "us"};
+    }
+    if (sub == "datachannel") {
+      const std::string label = args.size() >= 2 ? args[1] : "chat-sync";
+      const std::string msg = args.size() >= 3 ? args[2] : "hello-webrtc-sctp";
+      const auto open_wire = rt.dc_mux.open_channel(label, "pchat/v1");
+      proto::matrix::rtc::webrtc_datachannel_mux peer;
+      const auto open_rx = peer.on_sctp_packet(open_wire);
+      const bool ack_ok = open_rx.is_dcep_open && open_rx.reply_wire.has_value() &&
+                          rt.dc_mux.on_sctp_packet(*open_rx.reply_wire).is_dcep_ack;
+      const auto data_wire = rt.dc_mux.send_text(open_rx.stream_id, msg);
+      const auto data_rx =
+          data_wire ? peer.on_sctp_packet(*data_wire)
+                    : proto::matrix::rtc::webrtc_datachannel_mux::rx_outcome{};
+      const bool ok = ack_ok && data_rx.valid && data_rx.text == msg;
+      return {true, "WebRTC SCTP+DCEP DataChannel [" + label + "]: " +
+                        std::string(ok ? "VERIFIED" : "FAILED") +
+                        " | channels=" + std::to_string(rt.dc_mux.channel_count()) +
+                        " | rx='" + data_rx.text + "'"};
+    }
+    if (sub == "simulcast" || sub == "video-stats") {
+      rt.twcc_bwe.on_feedback(20, 21, 1100, false);
+      return {true, "WebRTC Video Simulcast & TWCC (M162): layer=" +
+                        std::string(proto::matrix::rtc::simulcast_layer_name(
+                            rt.twcc_bwe.recommended_layer())) +
+                        " | est_bps=" + std::to_string(rt.twcc_bwe.estimated_bps())};
     }
     if (sub == "stats") {
       return {true, "Call Signaling Stats (M117): " + rt.rtc_call.serialize_stats_json()};

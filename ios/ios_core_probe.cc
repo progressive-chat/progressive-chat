@@ -167,6 +167,7 @@ struct ios_engine {
   std::string release_gate_v4_json_cache;
   std::string sync_sched_json_cache;
   std::string pq_e2ee_json_cache;
+  std::string webrtc_data_json_cache;
 
   void init() {
     if (initialized)
@@ -2584,6 +2585,21 @@ const char *pchat_ios_pq_e2ee_json(void) {
                         core::json::value(static_cast<std::int64_t>(e.rt.pq_handshakes_verified)));
   e.pq_e2ee_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
   return e.pq_e2ee_json_cache.c_str();
+}
+
+const char *pchat_ios_webrtc_data_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("datachannels",
+                        core::json::value(static_cast<std::int64_t>(e.rt.dc_mux.channel_count())));
+  root.insert_or_assign("twcc_estimated_bps",
+                        core::json::value(static_cast<std::int64_t>(e.rt.twcc_bwe.estimated_bps())));
+  root.insert_or_assign(
+      "simulcast_layer",
+      core::json::value(
+          std::string(proto::matrix::rtc::simulcast_layer_name(e.rt.twcc_bwe.recommended_layer()))));
+  e.webrtc_data_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.webrtc_data_json_cache.c_str();
 }
 
 }  // extern "C"
