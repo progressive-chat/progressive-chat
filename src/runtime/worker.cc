@@ -4853,6 +4853,8 @@ struct runtime_state {
   std::string last_release_gate_v4_verdict = "PENDING";
   std::size_t last_release_gate_v5_passed = 0;
   std::string last_release_gate_v5_verdict = "PENDING";
+  std::size_t last_release_gate_v6_passed = 0;
+  std::string last_release_gate_v6_verdict = "PENDING";
 
   // Milestone 131: Deterministic Chaos & Crash-Recovery Harness (8 Scenarios).
   struct chaos_case_result {
@@ -6057,6 +6059,213 @@ struct runtime_state {
     md += "- **Post-Quantum E2EE**: **FIPS 203 ML-KEM-768 + X25519 Hybrid** (Pure C++26, 0% Rust)\n";
     md += "- **Matrix MSCs**: **" + std::to_string(gate.msc_v2_count) + " MSCs**\n\n";
     md += "## 28-Pillar Release Gate v5\n\n";
+    md += "| # | Pillar | Status | Detail |\n";
+    md += "| --- | --- | --- | --- |\n";
+    for (std::size_t i = 0; i < gate.pillars.size(); ++i) {
+      const auto &p = gate.pillars[i];
+      md += "| " + std::to_string(i + 1u) + " | " + p.name + " | " +
+            (p.passed ? "PASS" : "FAIL") + " | " + p.detail + " |\n";
+    }
+    md += "\n## Doctor Diagnostics JSON\n\n```json\n" + run_doctor_diagnostics(chat, wm_mgr) +
+          "\n```\n";
+    return md;
+  }
+
+  // Milestone 179 + 180: 32-Pillar Release Readiness Gate v6 (143 Protocol Specs: 90 Matrix MSCs
+  //                      + 25 IRCv3 + 28 XMPP XEPs; PQ XMSS+Ed25519 Signatures; StateRes v2.1 &
+  //                      Bridge v2; CRDT AES-256-GCM ZK Sync; MemGraph RRF, Replay, AdBlock & EQ).
+  struct release_gate_v6_report {
+    std::size_t passed = 0;
+    std::size_t total = 32;
+    std::int64_t elapsed_ms = 0;
+    std::int64_t v6_budget_ms = 5000;
+    bool benchmark_ok = true;
+    std::size_t msc_v3_count = proto::matrix::total_implemented_msc_count_v3();
+    std::size_t total_protocol_specs_v2 =
+        proto::matrix::total_implemented_msc_count_v3() + proto::irc::kImplementedIrcV3Specs.size() +
+        proto::xmpp::kImplementedXmppXeps.size();
+    std::string verdict = "READY";
+    std::vector<release_gate_pillar> pillars;
+  };
+
+  [[nodiscard]] release_gate_v6_report run_release_gate_v6(const core::chat_store &chat) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto base = run_release_gate_v5(chat);
+    release_gate_v6_report rep;
+    rep.pillars = base.pillars;
+    rep.passed = base.passed;
+    rep.total = base.total;
+    auto rec = [&](std::string name, bool ok, std::string detail) {
+      ++rep.total;
+      if (ok)
+        ++rep.passed;
+      rep.pillars.push_back({std::move(name), ok, std::move(detail)});
+    };
+
+    // 29. M169-M170: Pure C++26 WOTS+/XMSS-SHAKE-128 & Hybrid Ed25519+XMSS Signatures
+    {
+      std::array<std::uint8_t, 32> seed{};
+      for (std::size_t i = 0; i < 32u; ++i)
+        seed[i] = static_cast<std::uint8_t>(0x21u + i);
+      const auto xkp = crypto::xmss_keygen(seed, 4u);
+      auto hkp = crypto::pq_hybrid_sig_keygen(seed, 2u);
+      const std::string payload = "pchat-gate-v6-attestation";
+      const auto pb = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size());
+      const auto sig = crypto::pq_hybrid_sign(hkp, pb);
+      bool ok = crypto::to_hex(xkp.pk.root) == "5544e3b9eb8d1c55b5172471408b8d9e" &&
+                sig.has_value() &&
+                crypto::pq_hybrid_verify(hkp.ed25519.public_key, hkp.xmss.pk, pb, *sig);
+      if (ok) {
+        auto bad = *sig;
+        bad.xmss_sig.r[0] ^= 0x01u;
+        ok = !crypto::pq_hybrid_verify(hkp.ed25519.public_key, hkp.xmss.pk, pb, bad);
+      }
+      rec("PQ-XMSS-Ed25519-Sig", ok,
+          ok ? "WOTS+/XMSS-SHAKE-128 + Hybrid Ed25519+XMSS Signatures OK" : "M169-170 fail");
+    }
+
+    // 30. M171-M172: Room v12 Hydra StateRes v2.1, 90 Matrix MSCs (143 Specs) & Bridge v2
+    {
+      std::map<std::string, proto::matrix::pdu_state_event, std::less<>> evs;
+      evs["$c"] = {"$c", "m.room.create", "", "@c:ex", 1000, "12", {}, "", "public",
+                   "@c:ex", {}, {}, 0, 0, 50, 50, 50, 0, ""};
+      evs["$jc"] = {"$jc", "m.room.member", "@c:ex", "@c:ex", 1001, "12",
+                    {"$c"}, "join", "", "", {}, {}, 0, 0, 50, 50, 50, 0, ""};
+      evs["$ja"] = {"$ja", "m.room.member", "@a:ex", "@a:ex", 1002, "12",
+                    {"$c"}, "join", "", "", {}, {}, 0, 0, 50, 50, 50, 0, ""};
+      evs["$pl"] = {"$pl", "m.room.power_levels", "", "@c:ex", 1003, "12",
+                    {"$c", "$jc"}, "", "", "", {}, {{"@a:ex", 100}}, 0, 0, 50, 50, 50, 0, ""};
+      evs["$ban"] = {"$ban", "m.room.member", "@c:ex", "@a:ex", 1004, "12",
+                     {"$c", "$pl", "$ja"}, "ban", "", "", {}, {}, 0, 0, 50, 50, 50, 0, ""};
+      std::map<proto::matrix::state_key_pair, std::string> s1{
+          {{"m.room.create", ""}, "$c"},
+          {{"m.room.member", "@c:ex"}, "$jc"},
+          {{"m.room.member", "@a:ex"}, "$ja"},
+          {{"m.room.power_levels", ""}, "$pl"}};
+      std::map<proto::matrix::state_key_pair, std::string> s2 = s1;
+      s2[{"m.room.member", "@c:ex"}] = "$ban";
+      const auto sr = proto::matrix::resolve_state_v21({s1, s2}, evs);
+
+      wm::ecosystem::protocol_bridge_v2 br;
+      br.add_link({"g6", "!r:ex", "#r", "r@muc.ex", "ex", true});
+      const auto d1 = br.relay({wm::ecosystem::bridge_protocol::matrix, "!r:ex", "@u:ex", "ping", "", "", "", 0});
+      const auto d2 = br.relay({wm::ecosystem::bridge_protocol::irc, "#r", "u[m]", "ping", "", "", "", 0});
+      const bool ok = proto::matrix::total_implemented_msc_count_v3() == 90u &&
+                      rep.total_protocol_specs_v2 == 143u && sr.rejected_count == 1u &&
+                      sr.resolved.at({"m.room.member", "@c:ex"}) == "$jc" && d1.size() == 2u &&
+                      d2.empty() && br.loops_prevented() == 1u;
+      rec("StateResV21-90MSC-BridgeV2", ok,
+          ok ? "StateRes v2.1 + 90 MSCs (143 Specs) + Bridge v2 Loop Guard OK" : "M171-172 fail");
+    }
+
+    // 31. M173-M174: Offline-First CRDT Sync (OR-Set/LWW/HLC) & AES-256-GCM Zero-Knowledge Snapshots
+    {
+      store::crdt::device_state_crdt a("dev-a"), b("dev-b");
+      a.pin_room("!ops:ex", 100);
+      a.set_pref("keymap", "vim", 101);
+      b.pin_room("!dev:ex", 102);
+      b.set_pref("keymap", "emacs", 105);
+      auto ab = a;
+      ab.merge(b, 110);
+      auto ba = b;
+      ba.merge(a, 110);
+      std::array<std::uint8_t, 16> salt{};
+      std::array<std::uint8_t, 12> iv{};
+      salt.fill(0x22u);
+      iv.fill(0x77u);
+      const std::string env = store::crdt::seal_crdt_snapshot(ab, "GateV6RecoveryKey", salt, iv);
+      const auto opened = store::crdt::open_crdt_snapshot(env, "GateV6RecoveryKey");
+      const auto wrong = store::crdt::open_crdt_snapshot(env, "WrongKey");
+      const bool ok = ab.logically_equal(ba) && opened.has_value() && opened->logically_equal(ab) &&
+                      !wrong.has_value();
+      rec("CRDT-ZK-AES256GCM", ok,
+          ok ? "HLC/LWW/OR-Set CRDT + HKDF/AES-256-GCM ZK Snapshot OK" : "M173-174 fail");
+    }
+
+    // 32. M175-M178: Memory Knowledge Graph (64-D RRF), Tool Replay, AdBlock & 5-Band Biquad EQ
+    {
+      agent::workspace::memory_knowledge_graph kg;
+      (void)kg.assert_fact("pchat", "lang", "C++20", "old", 0.7, 1, true);
+      (void)kg.assert_fact("pchat", "lang", "C++26", "new", 1.0, 2, true);
+      const auto kh = kg.query_hybrid_rrf("pchat lang C++26", 1u);
+
+      agent::tool_replay_sandbox sb;
+      sb.begin_record("g6");
+      sb.record_call("probe", "{}", "ok", "", 0, 1);
+      sb.begin_replay(true);
+      const auto rr = sb.replay_call("probe", "{}");
+
+      applets::browser::adblock_filter_engine ab;
+      ab.load_default_privacy_list();
+      const auto blk = ab.evaluate("https://ads.doubleclick.net/x.js", "example.com", "script");
+
+      proto::matrix::rtc::five_band_eq eq(48000.0);
+      (void)eq.apply_preset("voice_clarity");
+      std::vector<std::int16_t> pcm(2400, 0);
+      for (std::size_t i = 0; i < pcm.size(); ++i)
+        pcm[i] = static_cast<std::int16_t>(
+            std::llround(0.25 * 32767.0 * std::sin(2.0 * 3.141592653589793 * 3600.0 * i / 48000.0)));
+      const double in_db = proto::matrix::rtc::five_band_eq::compute_rms_dbfs(pcm);
+      eq.process_pcm16_inplace(pcm);
+      const double out_db = proto::matrix::rtc::five_band_eq::compute_rms_dbfs(pcm);
+
+      const bool ok = kg.contradiction_count() == 1u && !kh.empty() && kh[0].object == "C++26" &&
+                      rr.matched && blk.blocked && (out_db > in_db + 3.0);
+      rec("MemGraph-Replay-AdBlock-EQ", ok,
+          ok ? "64-D RRF KG + Tool Replay + AdBlock + 5-Band Biquad EQ OK" : "M175-178 fail");
+    }
+
+    rep.elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    rep.benchmark_ok = base.benchmark_ok && (rep.elapsed_ms <= rep.v6_budget_ms);
+    rep.verdict = (rep.passed == rep.total && rep.benchmark_ok) ? "READY" : "BLOCKED";
+    return rep;
+  }
+
+  [[nodiscard]] std::string serialize_release_gate_v6_json(const core::chat_store &chat) const {
+    const auto rep = run_release_gate_v6(chat);
+    core::json::object root;
+    root.insert_or_assign("milestone", core::json::value(static_cast<std::int64_t>(180)));
+    root.insert_or_assign("gate_version", core::json::value(static_cast<std::int64_t>(6)));
+    root.insert_or_assign("passed", core::json::value(static_cast<std::int64_t>(rep.passed)));
+    root.insert_or_assign("total", core::json::value(static_cast<std::int64_t>(rep.total)));
+    root.insert_or_assign("msc_v3_count",
+                          core::json::value(static_cast<std::int64_t>(rep.msc_v3_count)));
+    root.insert_or_assign(
+        "total_protocol_specs_v2",
+        core::json::value(static_cast<std::int64_t>(rep.total_protocol_specs_v2)));
+    root.insert_or_assign("pq_hybrid_kem", core::json::value(std::string("X25519+ML-KEM-768")));
+    root.insert_or_assign("pq_hybrid_sig",
+                          core::json::value(std::string("Ed25519+XMSS-SHAKE-128")));
+    root.insert_or_assign("elapsed_ms", core::json::value(rep.elapsed_ms));
+    root.insert_or_assign("benchmark_ok", core::json::value(rep.benchmark_ok));
+    root.insert_or_assign("verdict", core::json::value(rep.verdict));
+    core::json::array arr;
+    for (const auto &p : rep.pillars) {
+      core::json::object o;
+      o.insert_or_assign("name", core::json::value(p.name));
+      o.insert_or_assign("passed", core::json::value(p.passed));
+      o.insert_or_assign("detail", core::json::value(p.detail));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("pillars", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] std::string format_release_report_v6_markdown(
+      const core::chat_store &chat, const wm::workspace_manager *wm_mgr = nullptr) const {
+    const auto gate = run_release_gate_v6(chat);
+    std::string md;
+    md += "# Progressive Chat -- Milestone 180 Release Readiness Report (32-Pillar Gate v6, 143 Specs)\n\n";
+    md += "- **Verdict**: **" + gate.verdict + "** (" + std::to_string(gate.passed) + "/" +
+          std::to_string(gate.total) + " pillars passed in " + std::to_string(gate.elapsed_ms) +
+          " ms)\n";
+    md += "- **Post-Quantum Stack**: **FIPS 203 ML-KEM-768 + X25519 KEM** & **XMSS-SHAKE-128 + Ed25519 Hybrid Signatures** (Pure C++26, 0% Rust)\n";
+    md += "- **Unified Protocol Parity v2**: **" + std::to_string(gate.total_protocol_specs_v2) +
+          " specs** (**" + std::to_string(gate.msc_v3_count) + " Matrix MSCs** + 25 IRCv3 + 28 XMPP XEPs)\n\n";
+    md += "## 32-Pillar Release Gate v6\n\n";
     md += "| # | Pillar | Status | Detail |\n";
     md += "| --- | --- | --- | --- |\n";
     for (std::size_t i = 0; i < gate.pillars.size(); ++i) {
@@ -7840,6 +8049,17 @@ struct runtime_state {
     root.insert_or_assign("release_gate_v5_total", core::json::value(static_cast<std::int64_t>(28)));
     root.insert_or_assign("release_gate_v5_verdict",
                           core::json::value(last_release_gate_v5_verdict));
+    root.insert_or_assign("release_gate_v6_passed",
+                          core::json::value(static_cast<std::int64_t>(last_release_gate_v6_passed)));
+    root.insert_or_assign("release_gate_v6_total", core::json::value(static_cast<std::int64_t>(32)));
+    root.insert_or_assign("release_gate_v6_verdict",
+                          core::json::value(last_release_gate_v6_verdict));
+    root.insert_or_assign(
+        "parity_v2_total_protocol_specs",
+        core::json::value(static_cast<std::int64_t>(
+            proto::matrix::total_implemented_msc_count_v3() +
+            proto::irc::kImplementedIrcV3Specs.size() +
+            proto::xmpp::kImplementedXmppXeps.size())));
     root.insert_or_assign(
         "keymap_profile",
         core::json::value(std::string(wm::rich_canvas::keymap_profile_name(keymap.profile()))));
@@ -18024,6 +18244,21 @@ struct command_reply {
   }
 
   if (cmd == "release-gate") {
+    if (!args.empty() && args[0] == "v6") {
+      const auto rep6 = rt.run_release_gate_v6(chat);
+      rt.last_release_gate_v6_passed = rep6.passed;
+      rt.last_release_gate_v6_verdict = rep6.verdict;
+      if (args.size() >= 2 && args[1] == "json")
+        return {true, rt.serialize_release_gate_v6_json(chat)};
+      std::string out = "Release Gate v6 (M180): " + std::to_string(rep6.passed) + "/" +
+                        std::to_string(rep6.total) + " pillars " + rep6.verdict +
+                        " (specs_v2=" + std::to_string(rep6.total_protocol_specs_v2) +
+                        ", mscs_v3=" + std::to_string(rep6.msc_v3_count) + ", " +
+                        std::to_string(rep6.elapsed_ms) + "ms)";
+      for (const auto &p : rep6.pillars)
+        out += " | " + p.name + ":" + (p.passed ? "OK" : "FAIL");
+      return {true, std::move(out)};
+    }
     if (!args.empty() && args[0] == "v5") {
       const auto rep5 = rt.run_release_gate_v5(chat);
       rt.last_release_gate_v5_passed = rep5.passed;
@@ -18347,14 +18582,15 @@ struct command_reply {
 
   if (cmd == "release-report") {
     if (args.empty())
-      return {true, "Usage: /release-report [v2|v3|v4|v5] <workspace_rel_path.md>"};
+      return {true, "Usage: /release-report [v2|v3|v4|v5|v6] <workspace_rel_path.md>"};
+    const bool is_v6 = (args[0] == "v6");
     const bool is_v5 = (args[0] == "v5");
     const bool is_v4 = (args[0] == "v4");
     const bool is_v3 = (args[0] == "v3");
     const bool is_v2 = (args[0] == "v2");
-    if ((is_v2 || is_v3 || is_v4 || is_v5) && args.size() < 2)
-      return {true, "Usage: /release-report v2|v3|v4|v5 <workspace_rel_path.md>"};
-    const std::string &rel_path = (is_v2 || is_v3 || is_v4 || is_v5) ? args[1] : args[0];
+    if ((is_v2 || is_v3 || is_v4 || is_v5 || is_v6) && args.size() < 2)
+      return {true, "Usage: /release-report v2|v3|v4|v5|v6 <workspace_rel_path.md>"};
+    const std::string &rel_path = (is_v2 || is_v3 || is_v4 || is_v5 || is_v6) ? args[1] : args[0];
     const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), rel_path);
     if (!resolved)
       return {true, "Release report path escapes workspace sandbox."};
@@ -18362,7 +18598,15 @@ struct command_reply {
     std::size_t passed_n = 0;
     std::size_t total_n = 0;
     std::string verdict;
-    if (is_v5) {
+    if (is_v6) {
+      const auto rep6 = rt.run_release_gate_v6(chat);
+      rt.last_release_gate_v6_passed = rep6.passed;
+      rt.last_release_gate_v6_verdict = rep6.verdict;
+      passed_n = rep6.passed;
+      total_n = rep6.total;
+      verdict = rep6.verdict;
+      md = rt.format_release_report_v6_markdown(chat, wm_mgr);
+    } else if (is_v5) {
       const auto rep5 = rt.run_release_gate_v5(chat);
       rt.last_release_gate_v5_passed = rep5.passed;
       rt.last_release_gate_v5_verdict = rep5.verdict;
@@ -18412,11 +18656,12 @@ struct command_reply {
     ofs.write(md.data(), static_cast<std::streamsize>(md.size()));
     ofs.flush();
     return {true, std::string("Exported ") +
-                      (is_v5 ? "M168 Release Readiness Report v5 ("
-                             : (is_v4 ? "M156 Release Readiness Report v4 ("
-                                      : (is_v3 ? "M144 Release Readiness Report v3 ("
-                                               : (is_v2 ? "M132 Release Readiness Report v2 ("
-                                                        : "M120 Release Readiness Report (")))) +
+                      (is_v6 ? "M180 Release Readiness Report v6 ("
+                             : (is_v5 ? "M168 Release Readiness Report v5 ("
+                                      : (is_v4 ? "M156 Release Readiness Report v4 ("
+                                               : (is_v3 ? "M144 Release Readiness Report v3 ("
+                                                        : (is_v2 ? "M132 Release Readiness Report v2 ("
+                                                                 : "M120 Release Readiness Report ("))))) +
                       std::to_string(md.size()) + " bytes, " + std::to_string(passed_n) + "/" +
                       std::to_string(total_n) + " " + verdict + ") -> " + rel_path};
   }
