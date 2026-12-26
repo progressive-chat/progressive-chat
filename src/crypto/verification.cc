@@ -1032,7 +1032,7 @@ class mls_group {
 
     for (const auto &kp : newly_added) {
       const auto eph = generate_x25519_keypair();
-      const auto shared = x25519_ecdh(eph.secret_key, kp.init_key_pub);
+      const auto shared = x25519_ecdh(eph.secret, kp.init_key_pub);
       if (!shared)
         continue;
       const byte_vec wk = hkdf_expand_label(*shared, "welcome", gch, 80);
@@ -1060,7 +1060,7 @@ class mls_group {
 
   [[nodiscard]] static std::optional<mls_group> join_from_welcome(
       const mls_welcome_package &w, mls_identity joiner_id, const mls_ratchet_tree &tree_snapshot) {
-    const auto shared = x25519_ecdh(joiner_id.init_kp.secret_key, w.sender_ephemeral_pub);
+    const auto shared = x25519_ecdh(joiner_id.init_kp.secret, w.sender_ephemeral_pub);
     if (!shared)
       return std::nullopt;
     const byte_vec wk = hkdf_expand_label(*shared, "welcome", w.group_context_hash, 80);
