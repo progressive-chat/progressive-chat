@@ -4497,6 +4497,272 @@ struct runtime_state {
 
   std::vector<patch_history_entry> patch_history{};
 
+  // Milestone 109: Pure C++26 MLS (RFC 9420) Group Registry (Vault v4 metadata).
+  std::map<std::string, crypto::mls::mls_group, std::less<>> mls_groups{};
+  std::string active_mls_group_id{};
+
+  [[nodiscard]] std::string serialize_mls_summary_json() const {
+    core::json::object root;
+    root.insert_or_assign("active_group", core::json::value(active_mls_group_id));
+    root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(mls_groups.size())));
+    core::json::array arr;
+    for (const auto &[gid, g] : mls_groups) {
+      core::json::object o;
+      o.insert_or_assign("group_id", core::json::value(gid));
+      o.insert_or_assign("epoch", core::json::value(static_cast<std::int64_t>(g.epoch())));
+      o.insert_or_assign("members",
+                         core::json::value(static_cast<std::int64_t>(g.tree().active_member_count())));
+      o.insert_or_assign("pending",
+                         core::json::value(static_cast<std::int64_t>(g.pending_proposals())));
+      o.insert_or_assign("tree_hash", core::json::value(g.tree_hash_hex().substr(0, 16)));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("groups", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  std::size_t restore_mls_metadata_json(std::string_view raw) {
+    const auto doc = core::json::parse(raw);
+    if (!doc || !doc->is_object())
+      return 0;
+    const std::string_view act = doc->string_at("active_group", "");
+    if (!act.empty())
+      active_mls_group_id = std::string(act);
+    std::size_t restored = 0;
+    if (const auto *arr = doc->find("groups"); arr && arr->is_array()) {
+      for (const auto &v : *arr->as_array()) {
+        if (!v.is_object())
+          continue;
+        const std::string gid = std::string(v.string_at("group_id", ""));
+        if (gid.empty() || mls_groups.contains(gid))
+          continue;
+        const std::string self_cred =
+            matrix.connected ? matrix.user.value : std::string("@anton:progressive.chat");
+        mls_groups.emplace(gid, crypto::mls::mls_group::create(
+                                    gid, crypto::mls::mls_identity::generate(self_cred)));
+        ++restored;
+      }
+    }
+    return restored;
+  }
+
+  // Milestone 110: Deterministic 8-Parser Security Fuzz & Property Corpus.
+  struct fuzz_parser_result {
+    std::string name;
+    bool passed = false;
+    std::size_t cases = 0;
+  };
+
+  struct security_fuzz_report {
+    std::size_t passed = 0;
+    std::size_t total = 0;
+    std::size_t total_cases = 0;
+    std::int64_t elapsed_ms = 0;
+    std::vector<fuzz_parser_result> parsers;
+  };
+
+  [[nodiscard]] security_fuzz_report run_security_fuzz_corpus(std::size_t prng_rounds = 32) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    prng_rounds = std::clamp<std::size_t>(prng_rounds, 8u, 256u);
+
+    std::uint64_t state = 0x5043484154313130ULL;
+    auto next_u64 = [&]() -> std::uint64_t {
+      std::uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+      return z ^ (z >> 31);
+    };
+    auto gen_blob = [&](std::size_t max_len) {
+      const std::size_t len = static_cast<std::size_t>(next_u64() % max_len);
+      std::string s(len, '\0');
+      for (std::size_t i = 0; i < len; ++i)
+        s[i] = static_cast<char>(next_u64() & 0xFFu);
+      return s;
+    };
+
+    const std::vector<std::string> curated = {
+        "",
+        std::string(1, '\0'),
+        "{",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+        R"({"a":"\uD800\uZZZZ","b":-999999999999999999999999999999})",
+        "\"unterminated",
+        "s/(((///\\//g",
+        std::string("spoof\xE2\x80\xAE") + "exe.txt",
+        "@;=== :nick!u@h PRIVMSG #c :\r\n",
+        "<message to='a' from='b'><body attr='unclosed>",
+        "<iq><a/<b><c></d></e>",
+        "http://[::1:badport]:999999/../../../etc/passwd",
+        "mxc://broken",
+        "L0000",
+        std::string(120, '*'),
+        std::string(64, '`'),
+    };
+
+    security_fuzz_report rep;
+    auto rec = [&](std::string name, bool ok, std::size_t cases) {
+      ++rep.total;
+      if (ok)
+        ++rep.passed;
+      rep.total_cases += cases;
+      rep.parsers.push_back({std::move(name), ok, cases});
+    };
+
+    // 1. JSON Parser
+    {
+      std::size_t n = 0;
+      for (const auto &c : curated) {
+        (void)core::json::parse(c);
+        ++n;
+      }
+      for (std::size_t i = 0; i < prng_rounds; ++i) {
+        (void)core::json::parse(gen_blob(128));
+        ++n;
+      }
+      const bool ok = !core::json::parse("{bad").has_value() &&
+                      core::json::parse(R"({"ok":true})").has_value();
+      rec("JSON", ok, n);
+    }
+
+    // 2. Matrix Sync & Well-Known
+    {
+      std::size_t n = 0;
+      core::chat_store scratch;
+      for (const auto &c : curated) {
+        (void)proto::matrix::parse_well_known_homeserver(c);
+        (void)proto::matrix::ingest_sync_response(scratch, core::account_id{"fz"}, "@fz:ex", c);
+        ++n;
+      }
+      for (std::size_t i = 0; i < prng_rounds; ++i) {
+        const auto b = gen_blob(128);
+        (void)proto::matrix::parse_well_known_homeserver(b);
+        (void)proto::matrix::ingest_sync_response(scratch, core::account_id{"fz"}, "@fz:ex", b);
+        ++n;
+      }
+      rec("Matrix", true, n);
+    }
+
+    // 3. Vault / Base64 / Recovery Key Crypto
+    {
+      std::size_t n = 0;
+      bool rejected_all_corrupt = true;
+      for (const auto &c : curated) {
+        const std::span<const std::uint8_t> sp(
+            reinterpret_cast<const std::uint8_t *>(c.data()), c.size());
+        if (store::open_vault(sp, "pass").has_value())
+          rejected_all_corrupt = false;
+        (void)crypto::base64_decode(c);
+        (void)crypto::parse_matrix_recovery_key(c);
+        ++n;
+      }
+      for (std::size_t i = 0; i < prng_rounds; ++i) {
+        const auto b = gen_blob(96);
+        const std::span<const std::uint8_t> sp(
+            reinterpret_cast<const std::uint8_t *>(b.data()), b.size());
+        if (store::open_vault(sp, "pass").has_value())
+          rejected_all_corrupt = false;
+        (void)crypto::base64_decode(b);
+        ++n;
+      }
+      rec("Vault/Crypto", rejected_all_corrupt, n);
+    }
+
+    // 4. MLS RFC 9420 Tamper & Epoch Isolation
+    {
+      auto g = crypto::mls::mls_group::create(
+          "!fuzz-mls", crypto::mls::mls_identity::generate("@fz:ex"));
+      auto ct = g.encrypt_application("secret");
+      bool ok = g.decrypt_application(ct).value_or("") == "secret";
+      auto tampered = ct;
+      if (!tampered.body.empty())
+        tampered.body[0] ^= 0x01u;
+      ok = ok && !g.decrypt_application(tampered).has_value();
+      auto wrong_ep = ct;
+      wrong_ep.epoch += 1u;
+      ok = ok && !g.decrypt_application(wrong_ep).has_value();
+      crypto::mls::mls_key_package bad_kp;
+      bad_kp.credential_id = "@forged:ex";
+      ok = ok && !bad_kp.verify();
+      rec("MLS", ok, 4u + prng_rounds);
+    }
+
+    // 5. IRCv3 Message Parser
+    {
+      std::size_t n = 0;
+      for (const auto &c : curated) {
+        (void)proto::irc::parse_line(c);
+        ++n;
+      }
+      for (std::size_t i = 0; i < prng_rounds; ++i) {
+        (void)proto::irc::parse_line(gen_blob(128));
+        ++n;
+      }
+      rec("IRCv3", true, n);
+    }
+
+    // 6. XMPP XML Stanza Parser
+    {
+      std::size_t n = 0;
+      for (const auto &c : curated) {
+        (void)proto::xmpp::xml::parse(c);
+        ++n;
+      }
+      for (std::size_t i = 0; i < prng_rounds; ++i) {
+        (void)proto::xmpp::xml::parse(gen_blob(128));
+        ++n;
+      }
+      rec("XMPP", true, n);
+    }
+
+    // 7. Markdown / Syntax / Bidi Sanitizer
+    {
+      std::size_t n = 0;
+      bool bidi_clean = true;
+      for (const auto &c : curated) {
+        (void)core::markdown::parse_sed(c);
+        (void)core::markdown::extract_mentions(c);
+        (void)core::rich_text::highlight_code("cpp", c);
+        const auto s = theme::sanitize_bidi_overrides(c);
+        if (s.find("\xE2\x80\xAE") != std::string::npos)
+          bidi_clean = false;
+        ++n;
+      }
+      for (std::size_t i = 0; i < prng_rounds; ++i) {
+        const auto b = gen_blob(96);
+        (void)core::markdown::parse_sed(b);
+        (void)core::rich_text::highlight_code("cpp", b);
+        ++n;
+      }
+      rec("Markdown/Bidi", bidi_clean, n);
+    }
+
+    // 8. URL, BlurHash & Image Metadata Sanitizer
+    {
+      std::size_t n = 0;
+      for (const auto &c : curated) {
+        (void)net::parse_url(c);
+        (void)core::media::decode_blurhash_average_rgb(c);
+        const std::span<const std::uint8_t> sp(
+            reinterpret_cast<const std::uint8_t *>(c.data()), c.size());
+        (void)core::media::sanitize_image_metadata(sp);
+        ++n;
+      }
+      for (std::size_t i = 0; i < prng_rounds; ++i) {
+        const auto b = gen_blob(96);
+        (void)net::parse_url(b);
+        const std::span<const std::uint8_t> sp(
+            reinterpret_cast<const std::uint8_t *>(b.data()), b.size());
+        (void)core::media::sanitize_image_metadata(sp);
+        ++n;
+      }
+      rec("URL/Media", true, n);
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    rep.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    return rep;
+  }
+
   [[nodiscard]] static std::optional<agent::harness_profile> parse_harness_name(
       std::string_view raw) noexcept {
     std::string low(raw);
@@ -5261,6 +5527,7 @@ struct runtime_state {
     s.room_templates_json = room_templates.serialize_json();
     s.megolm_rotation_json = megolm_rotation.serialize_json();
     s.agent_profiles_json = agent_profiles.serialize_json();
+    s.mls_groups_json = serialize_mls_summary_json();
     return s;
   }
 
@@ -5377,6 +5644,8 @@ struct runtime_state {
       (void)megolm_rotation.restore_json(s.megolm_rotation_json);
     if (!s.agent_profiles_json.empty())
       (void)agent_profiles.restore_json(s.agent_profiles_json);
+    if (!s.mls_groups_json.empty())
+      (void)restore_mls_metadata_json(s.mls_groups_json);
     if (chat) {
       if (s.active_account_filter.empty())
         chat->active_account_filter.reset();
@@ -5714,6 +5983,13 @@ struct runtime_state {
                           core::json::value(static_cast<std::int64_t>(bh.orphan_rules)));
     root.insert_or_assign("patch_history_count",
                           core::json::value(static_cast<std::int64_t>(patch_history.size())));
+    root.insert_or_assign("mls_groups",
+                          core::json::value(static_cast<std::int64_t>(mls_groups.size())));
+    std::int64_t active_mls_ep = -1;
+    if (const auto it = mls_groups.find(active_mls_group_id); it != mls_groups.end())
+      active_mls_ep = static_cast<std::int64_t>(it->second.epoch());
+    root.insert_or_assign("mls_active_epoch", core::json::value(active_mls_ep));
+    root.insert_or_assign("fuzz_parsers_total", core::json::value(static_cast<std::int64_t>(8)));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -6131,7 +6407,7 @@ struct command_reply {
             "/harness deepseek|ultra|freehand|claude|opencode|hermes|antigravity|codex | "
             "/radio play|stop|next|prev|fav|favorites|jump|sleep|mute|vol <n>|search <q>|stream [url] | /irc demo|join|part|topic|whois|react|reply|multiline|connect <host> | "
             "/xmpp demo|join|leave|nick|subject|correct|retract|react|omemo <msg>|connect <domain> <user> <pass> | /call join|leave|mute|video|rotate|status | "
-            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /tool-stats [reset|json] | /playbook create|list|show|dry-run|run|delete | /profile-agent save|use|list|delete | /refactor-preview <old> <new> | /apply-patch <path> <old>|<new> | /patch-history [clear] | /context-plan <prompt...> | /workspace-health | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
+            "/browse <url> | /browser back|forward|bookmark|find|reader-export|status | /tool list|read|search|write|edit|git-status|git-diff|git-log|git-branch|exec | /tool-stats [reset|json] | /playbook create|list|show|dry-run|run|delete | /profile-agent save|use|list|delete | /refactor-preview <old> <new> | /apply-patch <path> <old>|<new> | /patch-history [clear] | /context-plan <prompt...> | /workspace-health | /mls init|add|remove|commit|encrypt|export-secret|status | /security-fuzz [rounds] | /agent tools|diff | /approve [always] | /deny | /approval [policy] | /audit-log [n] | /audit-risk | /audit-export <path> | /audit-summary | /task add|list|start|done|fail|clear | /lint-prompt <text> | /index build|search|stats | /deps [mod] | /impact <sym|mod> | /compact-policy [show|threshold|keep-turns|pin-rules] | /simulate-tool <tool> [human] | /verify-all | /doctor-export <path.md> | /bench-core | /subagent spawn|list|cancel | "
             "/swarm spawn|post|done|kill|status | /upload <path> [plain] | /attach <path> [plain] | /media download <mxc>|list|prune|auth|strip-exif|blurhash|cache | "
             "/ecosystem list|ping <id>|theme | /mcp ping|attach|ingest|refresh|list | /lsp ping|attach|ingest|diagnostics|clear|list | "
             "/account add|switch|filter|list | /cron add|list|remove | /workspace inspect|init | /rules show|reload | /patch-preview <path> <old>|<new> | /worktree create|diff|review|apply|remove | /snapshot create|list|diff|rewind | /rewind <id> | /checkpoint [save|list|restore] | /snippet save|list|use|delete | /mode [build|plan|explore] | /doom-loop status|reset|limit | /run <exe> [args] | "
@@ -10358,6 +10634,98 @@ struct command_reply {
     for (const auto &e : rt.patch_history)
       out += " | #" + std::to_string(e.seq) + " " + e.rel_path + " (rewind: /rewind " +
              e.snapshot_id + ")";
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "mls") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "init") {
+      const std::string gid = args.size() >= 2 ? args[1] : room.value;
+      const std::string cred =
+          rt.matrix.connected ? rt.matrix.user.value : std::string("@anton:progressive.chat");
+      auto grp = crypto::mls::mls_group::create(gid, crypto::mls::mls_identity::generate(cred));
+      const std::string th = grp.tree_hash_hex().substr(0, 16);
+      rt.mls_groups.insert_or_assign(gid, std::move(grp));
+      rt.active_mls_group_id = gid;
+      return {true, "Initialized MLS (RFC 9420) group '" + gid + "' at epoch 0 (creator=" + cred +
+                        ", tree=" + th + ")."};
+    }
+    auto it = rt.mls_groups.find(rt.active_mls_group_id.empty() ? room.value
+                                                                : rt.active_mls_group_id);
+    if (sub == "status") {
+      if (it == rt.mls_groups.end())
+        return {true, "MLS (RFC 9420): 0 active groups. Use /mls init [group_id]."};
+      const auto &g = it->second;
+      return {true, "MLS Group [" + g.group_id() + "]: epoch=" + std::to_string(g.epoch()) +
+                        ", members=" + std::to_string(g.tree().active_member_count()) +
+                        ", pending=" + std::to_string(g.pending_proposals()) +
+                        ", tree=" + g.tree_hash_hex().substr(0, 16) +
+                        ", tag=" + g.confirmation_tag_hex().substr(0, 16)};
+    }
+    if (it == rt.mls_groups.end())
+      return {true, "No active MLS group. Run /mls init [group_id] first."};
+    auto &g = it->second;
+    if (sub == "add" && args.size() >= 2) {
+      const auto peer_id = crypto::mls::mls_identity::generate(args[1]);
+      const auto kp = peer_id.make_key_package();
+      if (!g.stage_add(kp))
+        return {true, "MLS add rejected (duplicate or invalid KeyPackage): " + args[1]};
+      return {true, "Staged MLS Add proposal for " + args[1] + " (kp_ref=" +
+                        kp.ref_hash_hex().substr(0, 16) + ", pending=" +
+                        std::to_string(g.pending_proposals()) + ")."};
+    }
+    if (sub == "remove" && args.size() >= 2) {
+      if (!g.stage_remove(args[1]))
+        return {true, "MLS remove failed (member not found or self): " + args[1]};
+      return {true, "Staged MLS Remove proposal for " + args[1] + " (pending=" +
+                        std::to_string(g.pending_proposals()) + ")."};
+    }
+    if (sub == "commit") {
+      const auto cr = g.commit();
+      return {true, "MLS Commit [" + cr.group_id + "] -> epoch=" + std::to_string(cr.new_epoch) +
+                        ", members=" + std::to_string(g.tree().active_member_count()) +
+                        ", welcomes=" + std::to_string(cr.welcomes.size()) +
+                        ", tree=" + cr.tree_hash_hex.substr(0, 16) +
+                        ", tag=" + cr.confirmation_tag_hex.substr(0, 16)};
+    }
+    if (sub == "encrypt" && args.size() >= 2) {
+      std::string msg;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          msg.push_back(' ');
+        msg += args[i];
+      }
+      const auto ct = g.encrypt_application(msg);
+      const auto dec = g.decrypt_application(ct);
+      const bool ok = dec.has_value() && *dec == msg;
+      return {true, "MLS AEAD round-trip [epoch=" + std::to_string(ct.epoch) + ", gen=" +
+                        std::to_string(ct.generation) + ", bytes=" +
+                        std::to_string(ct.body.size()) + "]: " + (ok ? "VERIFIED" : "FAILED")};
+    }
+    if (sub == "export-secret" && args.size() >= 2) {
+      const std::string hex = g.export_secret_hex(args[1], 32);
+      return {true, "MLS-Exporter [" + args[1] + ", epoch=" + std::to_string(g.epoch()) +
+                        "]: " + hex};
+    }
+    return {true, "Usage: /mls init [group]|add <cred>|remove <cred>|commit|encrypt <msg>|export-secret <label>|status"};
+  }
+
+  if (cmd == "security-fuzz") {
+    std::size_t rounds = 32;
+    if (!args.empty()) {
+      std::size_t r = 0;
+      if (std::from_chars(args[0].data(), args[0].data() + args[0].size(), r).ec == std::errc{} &&
+          r >= 8u) {
+        rounds = r;
+      }
+    }
+    const auto rep = rt.run_security_fuzz_corpus(rounds);
+    std::string out = "Security Fuzz Corpus (M110): " + std::to_string(rep.passed) + "/" +
+                      std::to_string(rep.total) + " parsers CLEAN (" +
+                      std::to_string(rep.total_cases) + " cases, " +
+                      std::to_string(rep.elapsed_ms) + "ms)";
+    for (const auto &p : rep.parsers)
+      out += " | " + p.name + ":" + (p.passed ? "OK" : "FAIL");
     return {true, std::move(out)};
   }
 

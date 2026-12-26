@@ -579,3 +579,631 @@ struct megolm_backup_ciphertext {
 }
 
 }  // namespace pchat::crypto::e2ee
+
+// ---------------------------------------------------------------------------
+// Milestone 109: Pure C++26 MLS (RFC 9420) Group E2EE Engine (0% Rust)
+// Ciphersuite: MLS_128_DHKEMX25519_AES256CTR_HMACSHA256_Ed25519
+// Implements: KeyPackage (Ed25519-signed), Left-Balanced Binary Ratchet Tree
+// & TreeKEM update_path, RFC 9420 Section 8 HKDF-Expand-Label ("MLS 1.0 ") Key
+// Schedule, Welcome (X25519 ECDH encrypted joiner_secret), Commit with
+// confirmation_tag, MLS-Exporter, and authenticated application messages.
+// ---------------------------------------------------------------------------
+export namespace pchat::crypto::mls {
+
+[[nodiscard]] inline byte_vec hkdf_expand_label(std::span<const std::uint8_t> secret,
+                                                std::string_view label,
+                                                std::span<const std::uint8_t> context,
+                                                std::size_t length) {
+  const std::string full_label = "MLS 1.0 " + std::string(label);
+  byte_vec info;
+  info.reserve(2u + 1u + full_label.size() + 2u + context.size());
+  info.push_back(static_cast<std::uint8_t>((length >> 8) & 0xFFu));
+  info.push_back(static_cast<std::uint8_t>(length & 0xFFu));
+  info.push_back(static_cast<std::uint8_t>(full_label.size() & 0xFFu));
+  info.insert(info.end(), full_label.begin(), full_label.end());
+  info.push_back(static_cast<std::uint8_t>((context.size() >> 8) & 0xFFu));
+  info.push_back(static_cast<std::uint8_t>(context.size() & 0xFFu));
+  info.insert(info.end(), context.begin(), context.end());
+  return hkdf_sha256({}, secret, info, length);
+}
+
+[[nodiscard]] inline sha256_digest derive_secret(std::span<const std::uint8_t> secret,
+                                                 std::string_view label) {
+  const byte_vec out = hkdf_expand_label(secret, label, {}, 32);
+  sha256_digest d{};
+  std::copy_n(out.begin(), 32, d.begin());
+  return d;
+}
+
+struct mls_key_package {
+  std::string credential_id;
+  key32 init_key_pub{};
+  key32 encryption_key_pub{};
+  key32 signature_key_pub{};
+  sig64 signature{};
+
+  [[nodiscard]] byte_vec tbs_bytes() const {
+    byte_vec out;
+    out.reserve(credential_id.size() + 97u);
+    out.insert(out.end(), credential_id.begin(), credential_id.end());
+    out.push_back(0x00u);
+    out.insert(out.end(), init_key_pub.begin(), init_key_pub.end());
+    out.insert(out.end(), encryption_key_pub.begin(), encryption_key_pub.end());
+    out.insert(out.end(), signature_key_pub.begin(), signature_key_pub.end());
+    return out;
+  }
+
+  [[nodiscard]] bool verify() const noexcept {
+    if (credential_id.empty())
+      return false;
+    const byte_vec tbs = tbs_bytes();
+    return ed25519_verify(signature_key_pub, tbs, signature);
+  }
+
+  [[nodiscard]] std::string ref_hash_hex() const {
+    const byte_vec tbs = tbs_bytes();
+    const auto d = sha256(tbs);
+    return to_hex(d);
+  }
+};
+
+struct mls_identity {
+  std::string credential_id;
+  x25519_keypair init_kp{};
+  x25519_keypair enc_kp{};
+  ed25519_keypair sig_kp{};
+
+  [[nodiscard]] static mls_identity generate(std::string cred_id) {
+    mls_identity id;
+    id.credential_id = std::move(cred_id);
+    id.init_kp = generate_x25519_keypair();
+    id.enc_kp = generate_x25519_keypair();
+    id.sig_kp = generate_ed25519_keypair();
+    return id;
+  }
+
+  [[nodiscard]] mls_key_package make_key_package() const {
+    mls_key_package kp;
+    kp.credential_id = credential_id;
+    kp.init_key_pub = init_kp.public_key;
+    kp.encryption_key_pub = enc_kp.public_key;
+    kp.signature_key_pub = sig_kp.public_key;
+    const byte_vec tbs = kp.tbs_bytes();
+    kp.signature = ed25519_sign(sig_kp.seed, tbs);
+    return kp;
+  }
+};
+
+struct mls_tree_node {
+  bool blank = true;
+  bool is_leaf = false;
+  std::string credential_id;
+  key32 encryption_pub{};
+  key32 signature_pub{};
+};
+
+class mls_ratchet_tree {
+ public:
+  std::uint32_t add_leaf(const mls_key_package &kp) {
+    for (std::uint32_t i = 0; i < leaf_count_; ++i) {
+      if (nodes_[2u * i].blank) {
+        fill_leaf(2u * i, kp);
+        return i;
+      }
+    }
+    const std::uint32_t idx = leaf_count_++;
+    const std::size_t needed = (leaf_count_ == 0) ? 0u : (2u * leaf_count_ - 1u);
+    if (nodes_.size() < needed)
+      nodes_.resize(needed);
+    fill_leaf(2u * idx, kp);
+    return idx;
+  }
+
+  bool blank_leaf_by_credential(std::string_view cred) {
+    for (std::uint32_t i = 0; i < leaf_count_; ++i) {
+      auto &n = nodes_[2u * i];
+      if (!n.blank && n.credential_id == cred) {
+        n = {};
+        n.is_leaf = true;
+        // Blank parent path to force post-compromise regeneration on commit.
+        for (std::uint32_t p : direct_path(i))
+          if (p < nodes_.size())
+            nodes_[p] = {};
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> find_leaf(std::string_view cred) const noexcept {
+    for (std::uint32_t i = 0; i < leaf_count_; ++i) {
+      const auto &n = nodes_[2u * i];
+      if (!n.blank && n.credential_id == cred)
+        return i;
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] const mls_tree_node *leaf_node(std::uint32_t leaf_idx) const noexcept {
+    const std::size_t ni = 2u * leaf_idx;
+    if (leaf_idx >= leaf_count_ || ni >= nodes_.size() || nodes_[ni].blank)
+      return nullptr;
+    return &nodes_[ni];
+  }
+
+  [[nodiscard]] std::vector<std::uint32_t> direct_path(std::uint32_t leaf_idx) const {
+    std::vector<std::uint32_t> path;
+    if (leaf_count_ <= 1u || leaf_idx >= leaf_count_)
+      return path;
+    const std::uint32_t n = 2u * leaf_count_ - 1u;
+    std::uint32_t x = 2u * leaf_idx;
+    const std::uint32_t r = root_index(leaf_count_);
+    while (x != r) {
+      x = parent_index(x, n);
+      if (x < n)
+        path.push_back(x);
+      else
+        break;
+    }
+    return path;
+  }
+
+  // TreeKEM UpdatePath: generate fresh leaf secret, derive path secrets up to root, return commit_secret.
+  [[nodiscard]] sha256_digest update_path(std::uint32_t committer_leaf) {
+    sha256_digest secret{};
+    random_bytes(secret);
+    if (committer_leaf < leaf_count_) {
+      auto &ln = nodes_[2u * committer_leaf];
+      const key32 leaf_pub = x25519_public_from_secret(secret);
+      ln.encryption_pub = leaf_pub;
+    }
+    for (std::uint32_t p : direct_path(committer_leaf)) {
+      secret = derive_secret(secret, "path");
+      if (p < nodes_.size()) {
+        nodes_[p].blank = false;
+        nodes_[p].is_leaf = false;
+        nodes_[p].encryption_pub = x25519_public_from_secret(secret);
+      }
+    }
+    return derive_secret(secret, "path");
+  }
+
+  [[nodiscard]] sha256_digest tree_hash() const {
+    if (leaf_count_ == 0)
+      return sha256("empty-mls-tree");
+    return hash_subtree(root_index(leaf_count_), 2u * leaf_count_ - 1u);
+  }
+
+  [[nodiscard]] std::size_t active_member_count() const noexcept {
+    std::size_t c = 0;
+    for (std::uint32_t i = 0; i < leaf_count_; ++i)
+      if (!nodes_[2u * i].blank)
+        ++c;
+    return c;
+  }
+
+  [[nodiscard]] std::vector<std::string> active_credentials() const {
+    std::vector<std::string> out;
+    for (std::uint32_t i = 0; i < leaf_count_; ++i)
+      if (!nodes_[2u * i].blank)
+        out.push_back(nodes_[2u * i].credential_id);
+    return out;
+  }
+
+  [[nodiscard]] std::uint32_t leaf_count() const noexcept { return leaf_count_; }
+
+ private:
+  std::vector<mls_tree_node> nodes_;
+  std::uint32_t leaf_count_ = 0;
+
+  void fill_leaf(std::size_t ni, const mls_key_package &kp) {
+    nodes_[ni].blank = false;
+    nodes_[ni].is_leaf = true;
+    nodes_[ni].credential_id = kp.credential_id;
+    nodes_[ni].encryption_pub = kp.encryption_key_pub;
+    nodes_[ni].signature_pub = kp.signature_key_pub;
+  }
+
+  [[nodiscard]] static std::uint32_t level(std::uint32_t x) noexcept {
+    if ((x & 1u) == 0u)
+      return 0;
+    std::uint32_t k = 0;
+    while (((x >> k) & 1u) == 1u)
+      ++k;
+    return k;
+  }
+
+  [[nodiscard]] static std::uint32_t root_index(std::uint32_t leaves) noexcept {
+    if (leaves <= 1u)
+      return 0;
+    const std::uint32_t n = 2u * leaves - 1u;
+    std::uint32_t r = 1;
+    while ((r << 1) <= n)
+      r <<= 1;
+    return r - 1u;
+  }
+
+  [[nodiscard]] static std::uint32_t left_child(std::uint32_t x) noexcept {
+    const std::uint32_t k = level(x);
+    return k == 0 ? x : (x ^ (1u << (k - 1u)));
+  }
+
+  [[nodiscard]] static std::uint32_t right_child(std::uint32_t x, std::uint32_t n) noexcept {
+    const std::uint32_t k = level(x);
+    if (k == 0)
+      return x;
+    std::uint32_t r = x ^ (3u << (k - 1u));
+    while (r >= n)
+      r = left_child(r);
+    return r;
+  }
+
+  [[nodiscard]] static std::uint32_t parent_step(std::uint32_t x) noexcept {
+    const std::uint32_t k = level(x);
+    const std::uint32_t b = (x >> (k + 1u)) & 1u;
+    return (x | (1u << k)) ^ (b << (k + 1u));
+  }
+
+  [[nodiscard]] static std::uint32_t parent_index(std::uint32_t x, std::uint32_t n) noexcept {
+    std::uint32_t p = parent_step(x);
+    while (p >= n)
+      p = parent_step(p);
+    return p;
+  }
+
+  [[nodiscard]] sha256_digest hash_subtree(std::uint32_t x, std::uint32_t n) const {
+    if (x >= nodes_.size())
+      return sha256("blank");
+    const auto &node = nodes_[x];
+    byte_vec buf;
+    if ((x & 1u) == 0u) {
+      buf.push_back(0x01u);  // Leaf node tag
+      if (!node.blank) {
+        buf.insert(buf.end(), node.credential_id.begin(), node.credential_id.end());
+        buf.insert(buf.end(), node.encryption_pub.begin(), node.encryption_pub.end());
+        buf.insert(buf.end(), node.signature_pub.begin(), node.signature_pub.end());
+      }
+      return sha256(buf);
+    }
+    const auto lh = hash_subtree(left_child(x), n);
+    const auto rh = hash_subtree(right_child(x, n), n);
+    buf.push_back(0x02u);  // Parent node tag
+    if (!node.blank)
+      buf.insert(buf.end(), node.encryption_pub.begin(), node.encryption_pub.end());
+    buf.insert(buf.end(), lh.begin(), lh.end());
+    buf.insert(buf.end(), rh.begin(), rh.end());
+    return sha256(buf);
+  }
+};
+
+struct mls_epoch_secrets {
+  sha256_digest init_secret{};
+  sha256_digest joiner_secret{};
+  sha256_digest epoch_secret{};
+  sha256_digest encryption_secret{};
+  sha256_digest exporter_secret{};
+  sha256_digest confirmation_key{};
+  sha256_digest membership_key{};
+  sha256_digest resumption_psk{};
+  sha256_digest confirmed_transcript_hash{};
+
+  [[nodiscard]] static mls_epoch_secrets from_joiner(
+      std::span<const std::uint8_t, 32> joiner,
+      std::span<const std::uint8_t, 32> group_context_hash,
+      std::span<const std::uint8_t, 32> transcript_hash) {
+    mls_epoch_secrets s;
+    std::copy(joiner.begin(), joiner.end(), s.joiner_secret.begin());
+    std::copy(transcript_hash.begin(), transcript_hash.end(),
+              s.confirmed_transcript_hash.begin());
+    const byte_vec ep = hkdf_expand_label(s.joiner_secret, "epoch", group_context_hash, 32);
+    std::copy_n(ep.begin(), 32, s.epoch_secret.begin());
+    s.init_secret = derive_secret(s.epoch_secret, "init");
+    s.encryption_secret = derive_secret(s.epoch_secret, "encryption");
+    s.exporter_secret = derive_secret(s.epoch_secret, "exporter");
+    s.confirmation_key = derive_secret(s.epoch_secret, "confirmation");
+    s.membership_key = derive_secret(s.epoch_secret, "membership");
+    s.resumption_psk = derive_secret(s.epoch_secret, "resumption");
+    return s;
+  }
+
+  [[nodiscard]] static mls_epoch_secrets advance(
+      std::span<const std::uint8_t, 32> prev_init_secret,
+      std::span<const std::uint8_t, 32> commit_secret,
+      std::span<const std::uint8_t, 32> group_context_hash,
+      std::span<const std::uint8_t, 32> transcript_hash) {
+    const byte_vec intermediate = hkdf_sha256(prev_init_secret, commit_secret, {}, 32);
+    const byte_vec joiner_vec = hkdf_expand_label(intermediate, "joiner", group_context_hash, 32);
+    sha256_digest joiner{};
+    std::copy_n(joiner_vec.begin(), 32, joiner.begin());
+    return from_joiner(joiner, group_context_hash, transcript_hash);
+  }
+
+  [[nodiscard]] std::string confirmation_tag_hex() const {
+    const auto tag = hmac_sha256(confirmation_key, confirmed_transcript_hash);
+    return to_hex(tag);
+  }
+
+  [[nodiscard]] byte_vec export_secret(std::string_view label,
+                                       std::span<const std::uint8_t> context,
+                                       std::size_t length) const {
+    const auto derived = derive_secret(exporter_secret, label);
+    const auto ctx_hash = sha256(context);
+    return hkdf_expand_label(derived, "exported", ctx_hash, length);
+  }
+};
+
+struct mls_welcome_package {
+  std::string group_id;
+  std::uint64_t epoch = 0;
+  std::string target_credential;
+  key32 sender_ephemeral_pub{};
+  byte_vec encrypted_joiner{};
+  sha256_digest mac{};
+  sha256_digest group_context_hash{};
+  sha256_digest transcript_hash{};
+  std::string confirmation_tag_hex;
+};
+
+struct mls_commit_result {
+  bool ok = false;
+  std::string group_id;
+  std::uint64_t new_epoch = 0;
+  std::string tree_hash_hex;
+  std::string confirmation_tag_hex;
+  std::vector<mls_welcome_package> welcomes;
+  std::string error;
+};
+
+struct mls_ciphertext {
+  std::string group_id;
+  std::uint64_t epoch = 0;
+  std::uint32_t sender_leaf = 0;
+  std::uint32_t generation = 0;
+  byte_vec body;
+  sha256_digest mac{};
+  sig64 signature{};
+};
+
+class mls_group {
+ public:
+  [[nodiscard]] static mls_group create(std::string group_id, mls_identity creator) {
+    mls_group g;
+    g.group_id_ = std::move(group_id);
+    g.self_id_ = std::move(creator);
+    const auto kp = g.self_id_.make_key_package();
+    g.self_leaf_ = g.tree_.add_leaf(kp);
+    g.epoch_ = 0;
+    sha256_digest init_seed{};
+    random_bytes(init_seed);
+    const auto gch = g.compute_group_context_hash();
+    const auto th = sha256(g.group_id_ + ":epoch0");
+    g.secrets_ = mls_epoch_secrets::from_joiner(init_seed, gch, th);
+    return g;
+  }
+
+  bool stage_add(const mls_key_package &kp) {
+    if (!kp.verify())
+      return false;
+    if (tree_.find_leaf(kp.credential_id).has_value())
+      return false;
+    pending_adds_.push_back(kp);
+    return true;
+  }
+
+  bool stage_remove(std::string_view credential_id) {
+    if (credential_id == self_id_.credential_id)
+      return false;
+    if (!tree_.find_leaf(credential_id).has_value())
+      return false;
+    pending_removes_.emplace_back(credential_id);
+    return true;
+  }
+
+  [[nodiscard]] mls_commit_result commit() {
+    mls_commit_result res;
+    res.group_id = group_id_;
+    std::vector<mls_key_package> newly_added;
+    for (const auto &rem : pending_removes_)
+      (void)tree_.blank_leaf_by_credential(rem);
+    for (const auto &kp : pending_adds_) {
+      if (kp.verify() && !tree_.find_leaf(kp.credential_id).has_value()) {
+        (void)tree_.add_leaf(kp);
+        newly_added.push_back(kp);
+      }
+    }
+    pending_removes_.clear();
+    pending_adds_.clear();
+
+    const sha256_digest commit_secret = tree_.update_path(self_leaf_);
+    ++epoch_;
+    generation_ = 0;
+    const auto gch = compute_group_context_hash();
+    byte_vec t_in;
+    t_in.insert(t_in.end(), secrets_.confirmed_transcript_hash.begin(),
+                secrets_.confirmed_transcript_hash.end());
+    t_in.insert(t_in.end(), gch.begin(), gch.end());
+    const auto new_th = sha256(t_in);
+    secrets_ = mls_epoch_secrets::advance(secrets_.init_secret, commit_secret, gch, new_th);
+
+    res.ok = true;
+    res.new_epoch = epoch_;
+    res.tree_hash_hex = to_hex(tree_.tree_hash());
+    res.confirmation_tag_hex = secrets_.confirmation_tag_hex();
+
+    for (const auto &kp : newly_added) {
+      const auto eph = generate_x25519_keypair();
+      const auto shared = x25519_ecdh(eph.secret_key, kp.init_key_pub);
+      if (!shared)
+        continue;
+      const byte_vec wk = hkdf_expand_label(*shared, "welcome", gch, 80);
+      std::array<std::uint8_t, 32> aes_k{};
+      std::array<std::uint8_t, 16> iv{};
+      std::array<std::uint8_t, 32> mac_k{};
+      std::copy_n(wk.begin(), 32, aes_k.begin());
+      std::copy_n(wk.begin() + 32, 16, iv.begin());
+      std::copy_n(wk.begin() + 48, 32, mac_k.begin());
+
+      mls_welcome_package w;
+      w.group_id = group_id_;
+      w.epoch = epoch_;
+      w.target_credential = kp.credential_id;
+      w.sender_ephemeral_pub = eph.public_key;
+      w.encrypted_joiner = aes256_ctr_crypt(aes_k, iv, secrets_.joiner_secret);
+      w.mac = hmac_sha256(mac_k, w.encrypted_joiner);
+      w.group_context_hash = gch;
+      w.transcript_hash = new_th;
+      w.confirmation_tag_hex = res.confirmation_tag_hex;
+      res.welcomes.push_back(std::move(w));
+    }
+    return res;
+  }
+
+  [[nodiscard]] static std::optional<mls_group> join_from_welcome(
+      const mls_welcome_package &w, mls_identity joiner_id, const mls_ratchet_tree &tree_snapshot) {
+    const auto shared = x25519_ecdh(joiner_id.init_kp.secret_key, w.sender_ephemeral_pub);
+    if (!shared)
+      return std::nullopt;
+    const byte_vec wk = hkdf_expand_label(*shared, "welcome", w.group_context_hash, 80);
+    std::array<std::uint8_t, 32> aes_k{};
+    std::array<std::uint8_t, 16> iv{};
+    std::array<std::uint8_t, 32> mac_k{};
+    std::copy_n(wk.begin(), 32, aes_k.begin());
+    std::copy_n(wk.begin() + 32, 16, iv.begin());
+    std::copy_n(wk.begin() + 48, 32, mac_k.begin());
+    const auto expected_mac = hmac_sha256(mac_k, w.encrypted_joiner);
+    if (!constant_time_equal(expected_mac, w.mac))
+      return std::nullopt;
+    const byte_vec plain_j = aes256_ctr_crypt(aes_k, iv, w.encrypted_joiner);
+    if (plain_j.size() != 32u)
+      return std::nullopt;
+    sha256_digest joiner_sec{};
+    std::copy_n(plain_j.begin(), 32, joiner_sec.begin());
+
+    const auto leaf = tree_snapshot.find_leaf(joiner_id.credential_id);
+    if (!leaf)
+      return std::nullopt;
+    mls_group g;
+    g.group_id_ = w.group_id;
+    g.self_id_ = std::move(joiner_id);
+    g.tree_ = tree_snapshot;
+    g.self_leaf_ = *leaf;
+    g.epoch_ = w.epoch;
+    g.secrets_ =
+        mls_epoch_secrets::from_joiner(joiner_sec, w.group_context_hash, w.transcript_hash);
+    if (g.secrets_.confirmation_tag_hex() != w.confirmation_tag_hex)
+      return std::nullopt;
+    return g;
+  }
+
+  [[nodiscard]] mls_ciphertext encrypt_application(std::string_view plaintext) {
+    const std::uint32_t gen = generation_++;
+    const auto km = derive_app_keys(self_leaf_, gen);
+    mls_ciphertext ct;
+    ct.group_id = group_id_;
+    ct.epoch = epoch_;
+    ct.sender_leaf = self_leaf_;
+    ct.generation = gen;
+    const std::span<const std::uint8_t> pt(
+        reinterpret_cast<const std::uint8_t *>(plaintext.data()), plaintext.size());
+    ct.body = aes256_ctr_crypt(km.aes_key, km.iv, pt);
+    const byte_vec aad = build_aad(ct);
+    ct.mac = hmac_sha256(km.mac_key, aad);
+    ct.signature = ed25519_sign(self_id_.sig_kp.seed, aad);
+    return ct;
+  }
+
+  [[nodiscard]] std::optional<std::string> decrypt_application(const mls_ciphertext &ct) const {
+    if (ct.group_id != group_id_ || ct.epoch != epoch_)
+      return std::nullopt;
+    const auto *sender = tree_.leaf_node(ct.sender_leaf);
+    if (!sender)
+      return std::nullopt;
+    const byte_vec aad = build_aad(ct);
+    if (!ed25519_verify(sender->signature_pub, aad, ct.signature))
+      return std::nullopt;
+    const auto km = derive_app_keys(ct.sender_leaf, ct.generation);
+    const auto expected_mac = hmac_sha256(km.mac_key, aad);
+    if (!constant_time_equal(expected_mac, ct.mac))
+      return std::nullopt;
+    const byte_vec pt = aes256_ctr_crypt(km.aes_key, km.iv, ct.body);
+    return std::string(pt.begin(), pt.end());
+  }
+
+  [[nodiscard]] std::string export_secret_hex(std::string_view label,
+                                              std::size_t length = 32) const {
+    const auto bytes = secrets_.export_secret(label, {}, length);
+    return to_hex(bytes);
+  }
+
+  [[nodiscard]] const std::string &group_id() const noexcept { return group_id_; }
+  [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_; }
+  [[nodiscard]] const mls_ratchet_tree &tree() const noexcept { return tree_; }
+  [[nodiscard]] std::string tree_hash_hex() const { return to_hex(tree_.tree_hash()); }
+  [[nodiscard]] std::string confirmation_tag_hex() const { return secrets_.confirmation_tag_hex(); }
+  [[nodiscard]] std::size_t pending_proposals() const noexcept {
+    return pending_adds_.size() + pending_removes_.size();
+  }
+
+ private:
+  struct app_key_material {
+    std::array<std::uint8_t, 32> aes_key{};
+    std::array<std::uint8_t, 16> iv{};
+    std::array<std::uint8_t, 32> mac_key{};
+  };
+
+  std::string group_id_;
+  mls_identity self_id_{};
+  mls_ratchet_tree tree_{};
+  std::uint32_t self_leaf_ = 0;
+  std::uint64_t epoch_ = 0;
+  std::uint32_t generation_ = 0;
+  mls_epoch_secrets secrets_{};
+  std::vector<mls_key_package> pending_adds_;
+  std::vector<std::string> pending_removes_;
+
+  [[nodiscard]] sha256_digest compute_group_context_hash() const {
+    const auto th = tree_.tree_hash();
+    byte_vec ctx;
+    ctx.insert(ctx.end(), group_id_.begin(), group_id_.end());
+    for (int i = 7; i >= 0; --i)
+      ctx.push_back(static_cast<std::uint8_t>((epoch_ >> (i * 8)) & 0xFFu));
+    ctx.insert(ctx.end(), th.begin(), th.end());
+    return sha256(ctx);
+  }
+
+  [[nodiscard]] app_key_material derive_app_keys(std::uint32_t sender_leaf,
+                                                 std::uint32_t gen) const {
+    std::array<std::uint8_t, 16> ctx{};
+    for (int i = 0; i < 8; ++i)
+      ctx[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>((epoch_ >> (56 - i * 8)) & 0xFFu);
+    for (int i = 0; i < 4; ++i)
+      ctx[static_cast<std::size_t>(8 + i)] =
+          static_cast<std::uint8_t>((sender_leaf >> (24 - i * 8)) & 0xFFu);
+    for (int i = 0; i < 4; ++i)
+      ctx[static_cast<std::size_t>(12 + i)] =
+          static_cast<std::uint8_t>((gen >> (24 - i * 8)) & 0xFFu);
+    const byte_vec mat = hkdf_expand_label(secrets_.encryption_secret, "application", ctx, 80);
+    app_key_material out;
+    std::copy_n(mat.begin(), 32, out.aes_key.begin());
+    std::copy_n(mat.begin() + 32, 16, out.iv.begin());
+    std::copy_n(mat.begin() + 48, 32, out.mac_key.begin());
+    return out;
+  }
+
+  [[nodiscard]] static byte_vec build_aad(const mls_ciphertext &ct) {
+    byte_vec aad;
+    aad.reserve(ct.group_id.size() + 20u + ct.body.size());
+    aad.insert(aad.end(), ct.group_id.begin(), ct.group_id.end());
+    aad.push_back(0x00u);
+    for (int i = 7; i >= 0; --i)
+      aad.push_back(static_cast<std::uint8_t>((ct.epoch >> (i * 8)) & 0xFFu));
+    for (int i = 3; i >= 0; --i)
+      aad.push_back(static_cast<std::uint8_t>((ct.sender_leaf >> (i * 8)) & 0xFFu));
+    for (int i = 3; i >= 0; --i)
+      aad.push_back(static_cast<std::uint8_t>((ct.generation >> (i * 8)) & 0xFFu));
+    aad.insert(aad.end(), ct.body.begin(), ct.body.end());
+    return aad;
+  }
+};
+
+}  // namespace pchat::crypto::mls

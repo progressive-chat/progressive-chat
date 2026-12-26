@@ -223,6 +223,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/bridge-health", "Inspect cross-protocol relay bridge rules, orphans & transport status"},
     {"/context-plan", "/context-plan <prompt...> (simulate agent context budget & compaction)"},
     {"/patch-history", "/patch-history [clear] (list applied atomic patches & /rewind snapshots)"},
+    {"/mls", "/mls init|add|remove|commit|encrypt|export-secret|status (RFC 9420 E2EE)"},
+    {"/security-fuzz", "/security-fuzz [rounds] (8-parser deterministic fuzz & property corpus)"},
 };
 
 struct emoji_entry {
