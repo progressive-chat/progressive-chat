@@ -2120,3 +2120,393 @@ class push_policy_engine {
 };
 
 }  // namespace pchat::store::push
+
+// ---------------------------------------------------------------------------
+// Milestone 163: Pure C++26 Okapi BM25 Relevance Search & Rich Query DSL
+// Milestone 164: Multi-Room Local Analytics & Storage Quota LRU Cache GC
+// ---------------------------------------------------------------------------
+export namespace pchat::store::search {
+
+struct parsed_search_query {
+  std::vector<std::string> terms;
+  std::vector<std::string> excluded_terms;
+  std::vector<std::string> exact_phrases;
+  std::string from_filter;
+  std::string in_filter;
+  std::optional<core::moment> after_ts_ms;
+  std::optional<core::moment> before_ts_ms;
+  bool has_media = false;
+  bool has_e2ee = false;
+  bool has_code = false;
+  bool has_link = false;
+  bool has_voice = false;
+};
+
+[[nodiscard]] inline std::string ascii_lower(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s)
+    out.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? (c - 'A' + 'a') : c));
+  return out;
+}
+
+[[nodiscard]] inline std::vector<std::string> tokenize_lower(std::string_view text) {
+  std::vector<std::string> toks;
+  std::string cur;
+  for (unsigned char c : text) {
+    const bool is_word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9') || c == '_' || c >= 0x80u;
+    if (is_word) {
+      cur.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? (c - 'A' + 'a') : c));
+    } else if (!cur.empty()) {
+      toks.push_back(std::move(cur));
+      cur.clear();
+    }
+  }
+  if (!cur.empty())
+    toks.push_back(std::move(cur));
+  return toks;
+}
+
+[[nodiscard]] inline parsed_search_query parse_search_dsl(std::string_view raw) {
+  parsed_search_query q;
+  std::size_t i = 0;
+  while (i < raw.size()) {
+    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t'))
+      ++i;
+    if (i >= raw.size())
+      break;
+    if (raw[i] == '"') {
+      ++i;
+      const std::size_t end = raw.find('"', i);
+      const std::string_view phr =
+          end == std::string_view::npos ? raw.substr(i) : raw.substr(i, end - i);
+      if (!phr.empty())
+        q.exact_phrases.push_back(ascii_lower(phr));
+      i = (end == std::string_view::npos) ? raw.size() : (end + 1u);
+      continue;
+    }
+    const std::size_t end = raw.find_first_of(" \t", i);
+    const std::string_view tok =
+        end == std::string_view::npos ? raw.substr(i) : raw.substr(i, end - i);
+    i = (end == std::string_view::npos) ? raw.size() : end;
+
+    if (tok.starts_with("from:")) {
+      q.from_filter = ascii_lower(tok.substr(5));
+    } else if (tok.starts_with("in:")) {
+      q.in_filter = ascii_lower(tok.substr(3));
+    } else if (tok.starts_with("after:")) {
+      core::moment ts = 0;
+      const auto sv = tok.substr(6);
+      auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), ts);
+      if (ec == std::errc{})
+        q.after_ts_ms = ts;
+    } else if (tok.starts_with("before:")) {
+      core::moment ts = 0;
+      const auto sv = tok.substr(7);
+      auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), ts);
+      if (ec == std::errc{})
+        q.before_ts_ms = ts;
+    } else if (tok.starts_with("has:")) {
+      const std::string v = ascii_lower(tok.substr(4));
+      if (v == "media")
+        q.has_media = true;
+      else if (v == "e2ee")
+        q.has_e2ee = true;
+      else if (v == "code")
+        q.has_code = true;
+      else if (v == "link")
+        q.has_link = true;
+      else if (v == "voice")
+        q.has_voice = true;
+    } else if (tok.size() >= 2u && tok[0] == '-') {
+      q.excluded_terms.push_back(ascii_lower(tok.substr(1)));
+    } else {
+      for (auto &t : tokenize_lower(tok))
+        q.terms.push_back(std::move(t));
+    }
+  }
+  return q;
+}
+
+struct bm25_hit {
+  std::string room_id;
+  std::string event_id;
+  std::string sender;
+  std::string snippet;
+  core::moment ts_ms = 0;
+  double score = 0.0;
+};
+
+[[nodiscard]] inline std::vector<bm25_hit> search_store_bm25(
+    const core::chat_store &store, std::string_view raw_query, std::size_t limit = 20u,
+    double k1 = 1.5, double b = 0.75) {
+  const auto q = parse_search_dsl(raw_query);
+
+  struct doc_entry {
+    const core::timeline_event *ev = nullptr;
+    std::string room_id;
+    std::string body_low;
+    std::vector<std::string> tokens;
+  };
+
+  std::vector<doc_entry> docs;
+  std::map<std::string, std::size_t, std::less<>> df;
+  std::size_t total_len = 0;
+
+  for (const auto &[rid, events] : store.timelines) {
+    const std::string rid_low = ascii_lower(rid);
+    if (!q.in_filter.empty() && rid_low.find(q.in_filter) == std::string::npos)
+      continue;
+    for (const auto &ev : events) {
+      if (ev.kind == core::message_kind::redacted)
+        continue;
+      if (!q.from_filter.empty()) {
+        const std::string s_low = ascii_lower(ev.sender.value + " " + ev.sender_display_name);
+        if (s_low.find(q.from_filter) == std::string::npos)
+          continue;
+      }
+      if (q.after_ts_ms && ev.origin_server_ts < *q.after_ts_ms)
+        continue;
+      if (q.before_ts_ms && ev.origin_server_ts > *q.before_ts_ms)
+        continue;
+      if (q.has_e2ee && !ev.encrypted)
+        continue;
+      if (q.has_media && !ev.attachment.has_value())
+        continue;
+      if (q.has_voice && (!ev.attachment || ev.attachment->waveform.empty()))
+        continue;
+      if (q.has_code && ev.body.find("```") == std::string::npos &&
+          ev.body.find('`') == std::string::npos) {
+        continue;
+      }
+      if (q.has_link && ev.body.find("http://") == std::string::npos &&
+          ev.body.find("https://") == std::string::npos) {
+        continue;
+      }
+
+      const std::string body_low = ascii_lower(ev.body);
+      bool excluded = false;
+      for (const auto &ex : q.excluded_terms) {
+        if (!ex.empty() && body_low.find(ex) != std::string::npos) {
+          excluded = true;
+          break;
+        }
+      }
+      if (excluded)
+        continue;
+      bool phrases_ok = true;
+      for (const auto &ph : q.exact_phrases) {
+        if (body_low.find(ph) == std::string::npos) {
+          phrases_ok = false;
+          break;
+        }
+      }
+      if (!phrases_ok)
+        continue;
+
+      auto toks = tokenize_lower(ev.body);
+      total_len += toks.size();
+      std::set<std::string, std::less<>> uniq(toks.begin(), toks.end());
+      for (const auto &u : uniq)
+        ++df[u];
+      docs.push_back({&ev, rid, body_low, std::move(toks)});
+    }
+  }
+
+  if (docs.empty())
+    return {};
+
+  const double n_docs = static_cast<double>(docs.size());
+  const double avgdl = std::max(1.0, static_cast<double>(total_len) / n_docs);
+
+  std::vector<bm25_hit> hits;
+  for (const auto &d : docs) {
+    double score = 0.0;
+    if (q.terms.empty()) {
+      score = 1.0;  // Filter-only or exact-phrase query matched
+    } else {
+      const double dl = static_cast<double>(d.tokens.size());
+      for (const auto &term : q.terms) {
+        std::size_t tf_cnt = 0;
+        for (const auto &t : d.tokens) {
+          if (t == term)
+            ++tf_cnt;
+        }
+        if (tf_cnt == 0u)
+          continue;
+        const double tf = static_cast<double>(tf_cnt);
+        const double df_val = static_cast<double>(df.contains(term) ? df.at(term) : 0u);
+        const double idf = std::log(((n_docs - df_val + 0.5) / (df_val + 0.5)) + 1.0);
+        score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avgdl))));
+      }
+    }
+    if (score <= 0.0)
+      continue;
+    std::string snip = d.ev->body;
+    if (snip.size() > 120u)
+      snip = snip.substr(0, 117u) + "...";
+    hits.push_back({d.room_id, d.ev->id.value, d.ev->sender.value, std::move(snip),
+                    d.ev->origin_server_ts, score});
+  }
+
+  std::ranges::sort(hits, [](const bm25_hit &a, const bm25_hit &b_item) {
+    if (std::abs(a.score - b_item.score) > 1e-9)
+      return a.score > b_item.score;
+    return a.ts_ms > b_item.ts_ms;
+  });
+  if (hits.size() > limit)
+    hits.resize(limit);
+  return hits;
+}
+
+// Milestone 164: Multi-Room Local Analytics & Storage Quota LRU Cache GC.
+struct store_analytics {
+  std::size_t rooms = 0;
+  std::size_t events = 0;
+  std::size_t encrypted_events = 0;
+  std::size_t media_events = 0;
+  std::size_t voice_events = 0;
+  std::size_t unique_senders = 0;
+  std::uint64_t total_body_bytes = 0;
+};
+
+[[nodiscard]] inline store_analytics compute_store_analytics(const core::chat_store &store) {
+  store_analytics a;
+  a.rooms = store.rooms.size();
+  std::set<std::string, std::less<>> senders;
+  for (const auto &[_, list] : store.timelines) {
+    for (const auto &ev : list) {
+      ++a.events;
+      a.total_body_bytes += ev.body.size();
+      if (ev.encrypted)
+        ++a.encrypted_events;
+      if (ev.attachment) {
+        ++a.media_events;
+        if (!ev.attachment->waveform.empty())
+          ++a.voice_events;
+      }
+      if (!ev.sender.value.empty())
+        senders.insert(ev.sender.value);
+    }
+  }
+  a.unique_senders = senders.size();
+  return a;
+}
+
+struct cached_blob_entry {
+  std::string key;
+  std::string category = "media";  // media, wal, thumb, preview
+  std::uint64_t size_bytes = 0;
+  core::moment last_access_ms = 0;
+  bool pinned = false;
+};
+
+struct quota_eviction_report {
+  std::size_t evicted_count = 0;
+  std::uint64_t bytes_freed = 0;
+  std::uint64_t remaining_bytes = 0;
+  std::uint64_t quota_bytes = 0;
+};
+
+class storage_quota_manager {
+ public:
+  explicit storage_quota_manager(std::uint64_t quota_bytes = 512ULL * 1024ULL * 1024ULL) noexcept
+      : quota_bytes_(quota_bytes) {}
+
+  void set_quota_bytes(std::uint64_t quota_bytes) noexcept {
+    quota_bytes_ = std::max<std::uint64_t>(1024u, quota_bytes);
+  }
+
+  void put(std::string key, std::string category, std::uint64_t size_bytes, core::moment now_ms,
+           bool pinned = false) {
+    if (auto it = entries_.find(key); it != entries_.end()) {
+      total_bytes_ -= it->second.size_bytes;
+      entries_.erase(it);
+    }
+    total_bytes_ += size_bytes;
+    entries_.insert_or_assign(
+        key, cached_blob_entry{key, std::move(category), size_bytes, now_ms, pinned});
+  }
+
+  bool touch(std::string_view key, core::moment now_ms) {
+    auto it = entries_.find(key);
+    if (it == entries_.end())
+      return false;
+    it->second.last_access_ms = now_ms;
+    return true;
+  }
+
+  [[nodiscard]] quota_eviction_report evict_lru_to_quota() {
+    quota_eviction_report rep;
+    rep.quota_bytes = quota_bytes_;
+    if (total_bytes_ <= quota_bytes_) {
+      rep.remaining_bytes = total_bytes_;
+      return rep;
+    }
+    std::vector<std::string> candidates;
+    for (const auto &[k, e] : entries_) {
+      if (!e.pinned)
+        candidates.push_back(k);
+    }
+    std::ranges::sort(candidates, [&](const std::string &a, const std::string &b) {
+      const auto &ea = entries_.at(a);
+      const auto &eb = entries_.at(b);
+      if (ea.last_access_ms != eb.last_access_ms)
+        return ea.last_access_ms < eb.last_access_ms;
+      return ea.size_bytes > eb.size_bytes;
+    });
+    for (const auto &k : candidates) {
+      if (total_bytes_ <= quota_bytes_)
+        break;
+      const auto it = entries_.find(k);
+      if (it == entries_.end())
+        continue;
+      const std::uint64_t sz = it->second.size_bytes;
+      total_bytes_ -= sz;
+      entries_.erase(it);
+      ++rep.evicted_count;
+      rep.bytes_freed += sz;
+      ++total_evictions_;
+    }
+    rep.remaining_bytes = total_bytes_;
+    return rep;
+  }
+
+  [[nodiscard]] std::uint64_t quota_bytes() const noexcept { return quota_bytes_; }
+  [[nodiscard]] std::uint64_t total_bytes() const noexcept { return total_bytes_; }
+  [[nodiscard]] std::size_t entry_count() const noexcept { return entries_.size(); }
+  [[nodiscard]] std::uint64_t total_evictions() const noexcept { return total_evictions_; }
+
+  [[nodiscard]] std::string serialize_json(const core::chat_store &store) const {
+    const auto a = compute_store_analytics(store);
+    core::json::object root;
+    root.insert_or_assign("quota_bytes",
+                          core::json::value(static_cast<std::int64_t>(quota_bytes_)));
+    root.insert_or_assign("cached_bytes",
+                          core::json::value(static_cast<std::int64_t>(total_bytes_)));
+    root.insert_or_assign("cached_entries",
+                          core::json::value(static_cast<std::int64_t>(entries_.size())));
+    root.insert_or_assign("total_evictions",
+                          core::json::value(static_cast<std::int64_t>(total_evictions_)));
+    root.insert_or_assign("rooms", core::json::value(static_cast<std::int64_t>(a.rooms)));
+    root.insert_or_assign("events", core::json::value(static_cast<std::int64_t>(a.events)));
+    root.insert_or_assign("encrypted_events",
+                          core::json::value(static_cast<std::int64_t>(a.encrypted_events)));
+    root.insert_or_assign("media_events",
+                          core::json::value(static_cast<std::int64_t>(a.media_events)));
+    root.insert_or_assign("unique_senders",
+                          core::json::value(static_cast<std::int64_t>(a.unique_senders)));
+    root.insert_or_assign("total_body_bytes",
+                          core::json::value(static_cast<std::int64_t>(a.total_body_bytes)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::uint64_t quota_bytes_;
+  std::uint64_t total_bytes_ = 0;
+  std::uint64_t total_evictions_ = 0;
+  std::map<std::string, cached_blob_entry, std::less<>> entries_;
+};
+
+}  // namespace pchat::store::search

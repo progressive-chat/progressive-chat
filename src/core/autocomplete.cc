@@ -266,6 +266,8 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/sync-sched", "/sync-sched [status|register|priority|trip|reset|json] (Multi-account sync)"},
     {"/dev-notify", "/dev-notify <device_id|global> <silence|unsilence> (MSC3890+MSC4075)"},
     {"/ext-event", "/ext-event <text|emote|notice> <plain> [|html=<rich>] (MSC3954-3956)"},
+    {"/search-bm25", "/search-bm25 <query with from:/in:/has:/\"phrase\"/-exclude> (BM25 search)"},
+    {"/storage", "/storage [stats|quota <mb>|gc|json] (Local analytics & LRU cache GC)"},
 };
 
 struct emoji_entry {
