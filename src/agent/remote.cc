@@ -1600,4 +1600,414 @@ struct code_server_health {
       json::dump_canonical(json::value(std::move(body))));
 }
 
+// ---------------------------------------------------------------------------
+// 4. Milestone 118: Pure C++26 VT100/ANSI Virtual Screen & Terminal Multiplexer
+// ---------------------------------------------------------------------------
+
+struct vt_cell {
+  char ch = ' ';
+  std::uint8_t fg = 7;  // Standard ANSI 0..15
+  std::uint8_t bg = 0;
+  bool bold = false;
+  bool underline = false;
+  bool inverse = false;
+};
+
+class vt100_screen {
+ public:
+  explicit vt100_screen(std::size_t cols = 80, std::size_t rows = 24)
+      : cols_(std::clamp<std::size_t>(cols, 16u, 240u)),
+        rows_(std::clamp<std::size_t>(rows, 4u, 120u)),
+        grid_(rows_, std::vector<vt_cell>(cols_)) {}
+
+  void feed(std::string_view data) {
+    for (char c : data)
+      process_byte(static_cast<unsigned char>(c));
+  }
+
+  void clear_all() {
+    for (auto &row : grid_)
+      std::fill(row.begin(), row.end(), vt_cell{});
+    cur_row_ = 0;
+    cur_col_ = 0;
+  }
+
+  [[nodiscard]] std::string row_text(std::size_t r) const {
+    if (r >= rows_)
+      return {};
+    std::string out;
+    out.reserve(cols_);
+    for (const auto &cell : grid_[r])
+      out.push_back(cell.ch);
+    while (!out.empty() && out.back() == ' ')
+      out.pop_back();
+    return out;
+  }
+
+  [[nodiscard]] std::string render_plain_screen() const {
+    std::size_t last_nonempty = 0;
+    bool any = false;
+    for (std::size_t r = 0; r < rows_; ++r) {
+      if (!row_text(r).empty()) {
+        last_nonempty = r;
+        any = true;
+      }
+    }
+    if (!any)
+      return {};
+    std::string out;
+    for (std::size_t r = 0; r <= last_nonempty; ++r) {
+      if (r > 0)
+        out.push_back('\n');
+      out += row_text(r);
+    }
+    return out;
+  }
+
+  [[nodiscard]] vt_cell cell_at(std::size_t r, std::size_t c) const noexcept {
+    if (r >= rows_ || c >= cols_)
+      return {};
+    return grid_[r][c];
+  }
+
+  [[nodiscard]] std::size_t cols() const noexcept { return cols_; }
+  [[nodiscard]] std::size_t rows() const noexcept { return rows_; }
+  [[nodiscard]] std::size_t cursor_row() const noexcept { return cur_row_; }
+  [[nodiscard]] std::size_t cursor_col() const noexcept { return cur_col_; }
+  [[nodiscard]] std::size_t scrollback_count() const noexcept { return scrollback_.size(); }
+  [[nodiscard]] const std::vector<std::string> &scrollback() const noexcept { return scrollback_; }
+  [[nodiscard]] const std::string &title() const noexcept { return title_; }
+
+ private:
+  enum class parse_state : std::uint8_t { normal, esc, csi, osc };
+
+  void scroll_up() {
+    if (rows_ == 0)
+      return;
+    scrollback_.push_back(row_text(0));
+    if (scrollback_.size() > 256u)
+      scrollback_.erase(scrollback_.begin());
+    for (std::size_t r = 1; r < rows_; ++r)
+      grid_[r - 1] = std::move(grid_[r]);
+    grid_[rows_ - 1].assign(cols_, vt_cell{});
+  }
+
+  void newline() {
+    if (cur_row_ + 1u < rows_)
+      ++cur_row_;
+    else
+      scroll_up();
+  }
+
+  void put_char(char ch) {
+    if (cur_col_ >= cols_) {
+      cur_col_ = 0;
+      newline();
+    }
+    vt_cell cell = pen_;
+    cell.ch = ch;
+    grid_[cur_row_][cur_col_++] = cell;
+  }
+
+  void handle_csi(char cmd) {
+    std::vector<int> params;
+    if (!csi_buf_.empty()) {
+      std::size_t p = 0;
+      while (p <= csi_buf_.size()) {
+        const std::size_t semi = csi_buf_.find(';', p);
+        const std::string_view part =
+            semi == std::string::npos ? std::string_view(csi_buf_).substr(p)
+                                      : std::string_view(csi_buf_).substr(p, semi - p);
+        int val = 0;
+        if (!part.empty())
+          (void)std::from_chars(part.data(), part.data() + part.size(), val);
+        params.push_back(val);
+        if (semi == std::string::npos)
+          break;
+        p = semi + 1u;
+      }
+    }
+    auto p0 = [&](int def) { return (!params.empty() && params[0] > 0) ? params[0] : def; };
+    auto p1 = [&](int def) { return (params.size() > 1 && params[1] > 0) ? params[1] : def; };
+
+    switch (cmd) {
+      case 'A':
+        cur_row_ = (cur_row_ > static_cast<std::size_t>(p0(1)))
+                       ? (cur_row_ - static_cast<std::size_t>(p0(1)))
+                       : 0u;
+        break;
+      case 'B':
+        cur_row_ = std::min(rows_ - 1u, cur_row_ + static_cast<std::size_t>(p0(1)));
+        break;
+      case 'C':
+        cur_col_ = std::min(cols_ - 1u, cur_col_ + static_cast<std::size_t>(p0(1)));
+        break;
+      case 'D':
+        cur_col_ = (cur_col_ > static_cast<std::size_t>(p0(1)))
+                       ? (cur_col_ - static_cast<std::size_t>(p0(1)))
+                       : 0u;
+        break;
+      case 'H':
+      case 'f':
+        cur_row_ = std::min(rows_ - 1u, static_cast<std::size_t>(p0(1) - 1));
+        cur_col_ = std::min(cols_ - 1u, static_cast<std::size_t>(p1(1) - 1));
+        break;
+      case 'J': {
+        const int mode = params.empty() ? 0 : params[0];
+        if (mode == 2) {
+          clear_all();
+        } else if (mode == 0) {
+          for (std::size_t c = cur_col_; c < cols_; ++c)
+            grid_[cur_row_][c] = vt_cell{};
+          for (std::size_t r = cur_row_ + 1u; r < rows_; ++r)
+            std::fill(grid_[r].begin(), grid_[r].end(), vt_cell{});
+        }
+        break;
+      }
+      case 'K': {
+        const int mode = params.empty() ? 0 : params[0];
+        if (mode == 2) {
+          std::fill(grid_[cur_row_].begin(), grid_[cur_row_].end(), vt_cell{});
+        } else if (mode == 1) {
+          for (std::size_t c = 0; c <= std::min(cur_col_, cols_ - 1u); ++c)
+            grid_[cur_row_][c] = vt_cell{};
+        } else {
+          for (std::size_t c = cur_col_; c < cols_; ++c)
+            grid_[cur_row_][c] = vt_cell{};
+        }
+        break;
+      }
+      case 'm': {
+        if (params.empty())
+          params.push_back(0);
+        for (int code : params) {
+          if (code == 0)
+            pen_ = vt_cell{};
+          else if (code == 1)
+            pen_.bold = true;
+          else if (code == 4)
+            pen_.underline = true;
+          else if (code == 7)
+            pen_.inverse = true;
+          else if (code >= 30 && code <= 37)
+            pen_.fg = static_cast<std::uint8_t>(code - 30);
+          else if (code >= 90 && code <= 97)
+            pen_.fg = static_cast<std::uint8_t>(code - 90 + 8);
+          else if (code == 39)
+            pen_.fg = 7;
+          else if (code >= 40 && code <= 47)
+            pen_.bg = static_cast<std::uint8_t>(code - 40);
+          else if (code >= 100 && code <= 107)
+            pen_.bg = static_cast<std::uint8_t>(code - 100 + 8);
+          else if (code == 49)
+            pen_.bg = 0;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  void process_byte(unsigned char b) {
+    if (state_ == parse_state::normal) {
+      if (b == 0x1Bu) {
+        state_ = parse_state::esc;
+      } else if (b == '\r') {
+        cur_col_ = 0;
+      } else if (b == '\n') {
+        newline();
+      } else if (b == '\b') {
+        if (cur_col_ > 0)
+          --cur_col_;
+      } else if (b == '\t') {
+        const std::size_t next_tab = ((cur_col_ / 8u) + 1u) * 8u;
+        cur_col_ = std::min(cols_ - 1u, next_tab);
+      } else if (b >= 0x20u && b <= 0x7Eu) {
+        put_char(static_cast<char>(b));
+      }
+      return;
+    }
+    if (state_ == parse_state::esc) {
+      if (b == '[') {
+        csi_buf_.clear();
+        state_ = parse_state::csi;
+      } else if (b == ']') {
+        osc_buf_.clear();
+        state_ = parse_state::osc;
+      } else {
+        state_ = parse_state::normal;
+      }
+      return;
+    }
+    if (state_ == parse_state::csi) {
+      if (b >= 0x40u && b <= 0x7Eu) {
+        handle_csi(static_cast<char>(b));
+        state_ = parse_state::normal;
+      } else if (csi_buf_.size() < 64u) {
+        csi_buf_.push_back(static_cast<char>(b));
+      }
+      return;
+    }
+    if (state_ == parse_state::osc) {
+      if (b == 0x07u || b == '\\') {
+        if (osc_buf_.starts_with("0;") || osc_buf_.starts_with("2;"))
+          title_ = osc_buf_.substr(2);
+        state_ = parse_state::normal;
+      } else if (osc_buf_.size() < 128u && b != 0x1Bu) {
+        osc_buf_.push_back(static_cast<char>(b));
+      }
+    }
+  }
+
+  std::size_t cols_ = 80;
+  std::size_t rows_ = 24;
+  std::vector<std::vector<vt_cell>> grid_;
+  std::vector<std::string> scrollback_;
+  std::size_t cur_row_ = 0;
+  std::size_t cur_col_ = 0;
+  vt_cell pen_{};
+  parse_state state_ = parse_state::normal;
+  std::string csi_buf_;
+  std::string osc_buf_;
+  std::string title_;
+};
+
+enum class term_backend : std::uint8_t {
+  local = 0,
+  ssh = 1,
+  code_server = 2,
+  agyremote = 3,
+};
+
+[[nodiscard]] constexpr std::string_view term_backend_name(term_backend b) noexcept {
+  switch (b) {
+    case term_backend::local: return "local";
+    case term_backend::ssh: return "ssh";
+    case term_backend::code_server: return "code-server";
+    case term_backend::agyremote: return "agyremote";
+  }
+  return "local";
+}
+
+struct mux_session {
+  std::string name;
+  term_backend backend = term_backend::local;
+  std::string target = "local";
+  vt100_screen screen{80, 24};
+  std::uint64_t bytes_tx = 0;
+  std::uint64_t bytes_rx = 0;
+};
+
+class terminal_mux {
+ public:
+  bool create_session(std::string name, term_backend backend = term_backend::local,
+                      std::string target = "local", std::size_t cols = 80, std::size_t rows = 24) {
+    if (name.empty() || sessions_.contains(name))
+      return false;
+    mux_session s;
+    s.name = name;
+    s.backend = backend;
+    s.target = target.empty() ? std::string(term_backend_name(backend)) : std::move(target);
+    s.screen = vt100_screen(cols, rows);
+    s.screen.feed("\x1b]0;" + name + "@" + s.target + "\x07" + "[" +
+                  std::string(term_backend_name(backend)) + ":" + name + "]$ ");
+    sessions_.insert_or_assign(name, std::move(s));
+    active_name_ = std::move(name);
+    return true;
+  }
+
+  bool attach(std::string_view name) {
+    if (!sessions_.contains(name))
+      return false;
+    active_name_ = std::string(name);
+    return true;
+  }
+
+  bool close_session(std::string_view name) {
+    const auto it = sessions_.find(name);
+    if (it == sessions_.end())
+      return false;
+    const bool was_active = (active_name_ == name);
+    sessions_.erase(it);
+    if (was_active)
+      active_name_ = sessions_.empty() ? std::string{} : sessions_.begin()->first;
+    return true;
+  }
+
+  bool send_input(std::string_view line) {
+    auto *s = active_session_mut();
+    if (!s)
+      return false;
+    s->bytes_tx += line.size() + 1u;
+    const std::string echo = std::string(line) + "\r\n[" +
+                             std::string(term_backend_name(s->backend)) + ":" + s->name + "]$ ";
+    s->screen.feed(echo);
+    s->bytes_rx += echo.size();
+    return true;
+  }
+
+  bool feed_output(std::string_view name, std::string_view ansi_stream) {
+    const auto it = sessions_.find(name);
+    if (it == sessions_.end())
+      return false;
+    it->second.screen.feed(ansi_stream);
+    it->second.bytes_rx += ansi_stream.size();
+    return true;
+  }
+
+  [[nodiscard]] const mux_session *active_session() const noexcept {
+    const auto it = sessions_.find(active_name_);
+    return it == sessions_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] const mux_session *find_session(std::string_view name) const noexcept {
+    const auto it = sessions_.find(name);
+    return it == sessions_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] std::size_t session_count() const noexcept { return sessions_.size(); }
+  [[nodiscard]] const std::string &active_name() const noexcept { return active_name_; }
+
+  [[nodiscard]] std::vector<std::string> list_names() const {
+    std::vector<std::string> out;
+    out.reserve(sessions_.size());
+    for (const auto &[k, _] : sessions_)
+      out.push_back(k);
+    return out;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("count", json::value(static_cast<std::int64_t>(sessions_.size())));
+    root.insert_or_assign("active", json::value(active_name_));
+    json::array arr;
+    for (const auto &[name, s] : sessions_) {
+      json::object o;
+      o.insert_or_assign("name", json::value(name));
+      o.insert_or_assign("backend", json::value(std::string(term_backend_name(s.backend))));
+      o.insert_or_assign("target", json::value(s.target));
+      o.insert_or_assign("cols", json::value(static_cast<std::int64_t>(s.screen.cols())));
+      o.insert_or_assign("rows", json::value(static_cast<std::int64_t>(s.screen.rows())));
+      o.insert_or_assign("title", json::value(s.screen.title()));
+      o.insert_or_assign("scrollback",
+                         json::value(static_cast<std::int64_t>(s.screen.scrollback_count())));
+      o.insert_or_assign("bytes_tx", json::value(static_cast<std::int64_t>(s.bytes_tx)));
+      o.insert_or_assign("bytes_rx", json::value(static_cast<std::int64_t>(s.bytes_rx)));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("sessions", json::value(std::move(arr)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  [[nodiscard]] mux_session *active_session_mut() noexcept {
+    const auto it = sessions_.find(active_name_);
+    return it == sessions_.end() ? nullptr : &it->second;
+  }
+
+  std::map<std::string, mux_session, std::less<>> sessions_;
+  std::string active_name_;
+};
+
 }  // namespace pchat::agent::remote
