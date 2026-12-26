@@ -264,16 +264,20 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   [root addSubview:self.mainSplitView];
   [self.mainSplitView setPosition:250.0 ofDividerAtIndex:0];
 
-  // Voyage classic flat composer (bottom) with Voice Rec & Emoji Picker buttons
+  // Voyage classic flat composer (bottom) with Attach, Voice Rec & Emoji Picker buttons
+  NSButton *attachBtn = [NSButton buttonWithTitle:@"+" target:self action:@selector(onAttachStage:)];
+  attachBtn.frame = NSMakeRect(14, 10, 32, 32);
+  [root addSubview:attachBtn];
+
   self.voiceButton = [NSButton buttonWithTitle:@"Mic" target:self action:@selector(onVoiceRecord:)];
-  self.voiceButton.frame = NSMakeRect(14, 10, 52, 32);
+  self.voiceButton.frame = NSMakeRect(50, 10, 52, 32);
   [root addSubview:self.voiceButton];
 
   NSButton *emojiBtn = [NSButton buttonWithTitle:@":)" target:self action:@selector(onEmojiPicker:)];
-  emojiBtn.frame = NSMakeRect(70, 10, 42, 32);
+  emojiBtn.frame = NSMakeRect(106, 10, 42, 32);
   [root addSubview:emojiBtn];
 
-  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(118, 10, 916, 32)];
+  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(154, 10, 880, 32)];
   self.composerField.placeholderString = @"Message or /help (/login, /e2ee, /eq, /adblock, /provider, /tool, /radio)...";
   self.composerField.autoresizingMask = NSViewWidthSizable;
   self.composerField.delegate = self;
@@ -324,6 +328,16 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                                               keyEquivalent:@"t"];
   themeItem.target = self;
   [appMenu addItem:themeItem];
+  NSMenuItem *attachItem = [[NSMenuItem alloc] initWithTitle:@"Attachment Staging Tray..."
+                                                      action:@selector(onAttachStage:)
+                                               keyEquivalent:@"u"];
+  attachItem.target = self;
+  [appMenu addItem:attachItem];
+  NSMenuItem *spacesItem = [[NSMenuItem alloc] initWithTitle:@"Spaces Tree & Call Simulcast..."
+                                                      action:@selector(onSpacesAndCall:)
+                                               keyEquivalent:@"g"];
+  spacesItem.target = self;
+  [appMenu addItem:spacesItem];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Progressive Chat"
                      action:@selector(terminate:)
@@ -632,7 +646,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     [hint appendFormat:@"  * [%@] %@\n", h[@"kind"] ?: @"", h[@"title"] ?: h[@"id"] ?: @""];
   }
   NSAlert *qAlert = [[NSAlert alloc] init];
-  qAlert.messageText = @"Quick Switch (Cmd+K)";
+  qAlert.messageText = @"Command Palette v2 (6 Indexes | Cmd+K)";
   qAlert.informativeText = hint;
   NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
   qAlert.accessoryView = input;
@@ -690,6 +704,48 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   (void)sender;
   int rec = pchat_ios_voice_record_toggle();
   self.voiceButton.title = rec ? @"REC" : @"Mic";
+  [self refreshUI];
+}
+
+- (void)onAttachStage:(id)sender {
+  (void)sender;
+  const char *tray = pchat_ios_attachment_tray_json();
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"E2EE Attachment Staging Tray (Cmd+U)";
+  alert.informativeText = [NSString stringWithUTF8String:(tray && *tray) ? tray : "{}"];
+  [alert addButtonWithTitle:@"+ Stage Photo (E2EE)"];
+  [alert addButtonWithTitle:@"+ Stage Voice (E2EE)"];
+  [alert addButtonWithTitle:@"Clear Staged"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSModalResponse resp = [alert runModal];
+  if (resp == NSAlertFirstButtonReturn)
+    (void)pchat_ios_stage_attachment("photo_macos.png", 72000, 1);
+  else if (resp == NSAlertSecondButtonReturn)
+    (void)pchat_ios_stage_attachment("voice_macos.ogg", 21000, 1);
+  else if (resp == NSAlertThirdButtonReturn)
+    pchat_ios_clear_attachments();
+  [self refreshUI];
+}
+
+- (void)onSpacesAndCall:(id)sender {
+  (void)sender;
+  const char *sp = pchat_ios_space_tree_json();
+  const char *cg = pchat_ios_call_grid_json();
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Nested Spaces & MatrixRTC Call Simulcast (Cmd+G)";
+  alert.informativeText =
+      [NSString stringWithFormat:@"Spaces:\n%s\n\nCall Grid:\n%s", sp ? sp : "{}", cg ? cg : "{}"];
+  [alert addButtonWithTitle:@"Simulcast Q (180p)"];
+  [alert addButtonWithTitle:@"Simulcast H (360p)"];
+  [alert addButtonWithTitle:@"Simulcast F (720p)"];
+  [alert addButtonWithTitle:@"Close"];
+  NSModalResponse resp = [alert runModal];
+  if (resp == NSAlertFirstButtonReturn)
+    (void)pchat_ios_call_set_simulcast("q");
+  else if (resp == NSAlertSecondButtonReturn)
+    (void)pchat_ios_call_set_simulcast("h");
+  else if (resp == NSAlertThirdButtonReturn)
+    (void)pchat_ios_call_set_simulcast("f");
   [self refreshUI];
 }
 

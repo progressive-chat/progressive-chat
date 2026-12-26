@@ -206,6 +206,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 @property(strong, nonatomic) NSLayoutConstraint *autocompleteHeightConstraint;
 
 @property(strong, nonatomic) UIView *composerBar;
+@property(strong, nonatomic) UIButton *attachBtn;
 @property(strong, nonatomic) UIButton *findBtn;
 @property(strong, nonatomic) UIButton *voiceBtn;
 @property(strong, nonatomic) UIButton *emojiBtn;
@@ -343,6 +344,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.composerBar.translatesAutoresizingMaskIntoConstraints = NO;
   [self.view addSubview:self.composerBar];
 
+  self.attachBtn = [self makeChip:@"+" action:@selector(onAttachTray)];
   self.findBtn = [self makeChip:@"Find" action:@selector(onSearchTimeline)];
   self.voiceBtn = [self makeChip:@"Mic" action:@selector(onVoiceRecordToggle)];
   self.emojiBtn = [self makeChip:@":)" action:@selector(onEmojiPicker)];
@@ -359,6 +361,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                forControlEvents:UIControlEventEditingChanged];
 
   self.sendBtn = [self makeChip:@"Send" action:@selector(onSendTapped)];
+  [self.composerBar addSubview:self.attachBtn];
   [self.composerBar addSubview:self.findBtn];
   [self.composerBar addSubview:self.voiceBtn];
   [self.composerBar addSubview:self.emojiBtn];
@@ -439,7 +442,9 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     [self.composerBar.heightAnchor constraintEqualToConstant:50.0],
     self.composerBottomConstraint,
 
-    [self.findBtn.leadingAnchor constraintEqualToAnchor:self.composerBar.leadingAnchor constant:10.0],
+    [self.attachBtn.leadingAnchor constraintEqualToAnchor:self.composerBar.leadingAnchor constant:8.0],
+    [self.attachBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
+    [self.findBtn.leadingAnchor constraintEqualToAnchor:self.attachBtn.trailingAnchor constant:5.0],
     [self.findBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
     [self.voiceBtn.leadingAnchor constraintEqualToAnchor:self.findBtn.trailingAnchor constant:6.0],
     [self.voiceBtn.centerYAnchor constraintEqualToAnchor:self.composerBar.centerYAnchor],
@@ -516,7 +521,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     baseStatus = [baseStatus stringByAppendingFormat:@" | %s", outbox];
   self.statusLabel.text = baseStatus;
 
-  for (UIButton *b in @[ self.roomsBtn, self.hubBtn, self.radioToggleBtn, self.themeBtn, self.findBtn, self.voiceBtn, self.emojiBtn ]) {
+  for (UIButton *b in @[ self.roomsBtn, self.hubBtn, self.radioToggleBtn, self.themeBtn, self.attachBtn, self.findBtn, self.voiceBtn, self.emojiBtn ]) {
     b.backgroundColor = cRaised;
     [b setTitleColor:cText forState:UIControlStateNormal];
   }
@@ -901,6 +906,18 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                              input:@"t"
                      modifierFlags:UIKeyModifierCommand
                       propertyList:nil],
+    [UIKeyCommand commandWithTitle:@"Attachment Staging Tray"
+                             image:nil
+                            action:@selector(onAttachTray)
+                             input:@"u"
+                     modifierFlags:UIKeyModifierCommand
+                      propertyList:nil],
+    [UIKeyCommand commandWithTitle:@"Spaces & Call Simulcast"
+                             image:nil
+                            action:@selector(onSpacesAndCallSheet)
+                             input:@"g"
+                     modifierFlags:UIKeyModifierCommand
+                      propertyList:nil],
   ];
 }
 
@@ -1080,33 +1097,120 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   [self presentViewController:sheet animated:YES completion:nil];
 }
 
+- (void)onAttachTray {
+  pchat_ios_haptic_light();
+  const char *trayJson = pchat_ios_attachment_tray_json();
+  NSString *msg = trayJson ? [NSString stringWithUTF8String:trayJson] : @"{}";
+  if (msg.length > 260)
+    msg = [[msg substringToIndex:257] stringByAppendingString:@"..."];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"E2EE Attachment Staging Tray"
+                                          message:msg
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"+ Stage Photo (BlurHash + E2EE)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_stage_attachment("photo_ios.png", 64000, 1);
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"+ Stage Voice Note (Opus + E2EE)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_stage_attachment("voice_ios.ogg", 18400, 1);
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Nested Spaces & Call Simulcast (Q/H/F)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onSpacesAndCallSheet];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Clear Staged Attachments"
+                                            style:UIAlertActionStyleDestructive
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            pchat_ios_clear_attachments();
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  if (sheet.popoverPresentationController) {
+    sheet.popoverPresentationController.sourceView = self.attachBtn;
+    sheet.popoverPresentationController.sourceRect = self.attachBtn.bounds;
+  }
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)onSpacesAndCallSheet {
+  pchat_ios_haptic_light();
+  const char *sp = pchat_ios_space_tree_json();
+  const char *cg = pchat_ios_call_grid_json();
+  NSString *body = [NSString stringWithFormat:@"Spaces: %s\n\nCall Grid: %s",
+                                              sp ? sp : "{}", cg ? cg : "{}"];
+  if (body.length > 520)
+    body = [[body substringToIndex:517] stringByAppendingString:@"..."];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Spaces Tree & Call Simulcast"
+                                          message:body
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  for (NSString *layer in @[ @"q", @"h", @"f" ]) {
+    NSString *title = [NSString stringWithFormat:@"Simulcast %@", layer.uppercaseString];
+    [sheet addAction:[UIAlertAction actionWithTitle:title
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              (void)pchat_ios_call_set_simulcast(layer.UTF8String);
+                                              [self refreshUI];
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Close"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)onComposerChanged {
   NSString *txt = self.composerField.text ?: @"";
   for (UIView *v in [self.autocompleteStack.arrangedSubviews copy]) {
     [self.autocompleteStack removeArrangedSubview:v];
     [v removeFromSuperview];
   }
-  if (txt.length == 0 || !([txt hasPrefix:@"/"] || [txt hasPrefix:@"@"] ||
-                           [txt hasPrefix:@"#"] || [txt hasPrefix:@":"])) {
-    self.autocompleteHeightConstraint.constant = 0.0;
-    [self.view layoutIfNeeded];
-    return;
-  }
-  const char *raw = pchat_ios_autocomplete_candidates_json(txt.UTF8String);
-  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
-  NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-  NSArray *items = [doc isKindOfClass:[NSDictionary class]] ? doc[@"items"] : @[];
   pchat_ios_palette pal = pchat_ios_current_palette();
   UIColor *cRaised = PChatColorFromARGB(pal.surface_raised);
   UIColor *cAccent = PChatColorFromARGB(pal.accent);
-  for (NSDictionary *it in items) {
-    NSString *ins = it[@"insert"];
-    if (![ins isKindOfClass:[NSString class]] || ins.length == 0)
-      continue;
-    UIButton *chip = [self makeChip:ins action:@selector(onAutocompleteChipTapped:)];
-    chip.backgroundColor = cRaised;
-    [chip setTitleColor:cAccent forState:UIControlStateNormal];
-    [self.autocompleteStack addArrangedSubview:chip];
+  if (txt.length > 0 && ([txt hasPrefix:@"/"] || [txt hasPrefix:@"@"] ||
+                         [txt hasPrefix:@"#"] || [txt hasPrefix:@":"])) {
+    const char *raw = pchat_ios_autocomplete_candidates_json(txt.UTF8String);
+    NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+    NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    NSArray *items = [doc isKindOfClass:[NSDictionary class]] ? doc[@"items"] : @[];
+    for (NSDictionary *it in items) {
+      NSString *ins = it[@"insert"];
+      if (![ins isKindOfClass:[NSString class]] || ins.length == 0)
+        continue;
+      UIButton *chip = [self makeChip:ins action:@selector(onAutocompleteChipTapped:)];
+      chip.backgroundColor = cRaised;
+      [chip setTitleColor:cAccent forState:UIControlStateNormal];
+      [self.autocompleteStack addArrangedSubview:chip];
+    }
+  } else if (txt.length > 0) {
+    const char *mdRaw = pchat_ios_markdown_preview_json(txt.UTF8String);
+    NSData *mdData = mdRaw ? [NSData dataWithBytes:mdRaw length:strlen(mdRaw)] : nil;
+    NSDictionary *mdDoc =
+        mdData ? [NSJSONSerialization JSONObjectWithData:mdData options:0 error:nil] : nil;
+    NSString *badges = [mdDoc isKindOfClass:[NSDictionary class]] ? mdDoc[@"badges"] : nil;
+    BOOL secretWarn = [mdDoc isKindOfClass:[NSDictionary class]] && [mdDoc[@"secret_warning"] boolValue];
+    if ([badges isKindOfClass:[NSString class]] && badges.length > 0 &&
+        (secretWarn || [badges containsString:@"["])) {
+      UIButton *chip = [self makeChip:badges action:@selector(onAttachTray)];
+      chip.backgroundColor = secretWarn ? [UIColor systemRedColor] : cRaised;
+      [chip setTitleColor:(secretWarn ? [UIColor whiteColor] : cAccent)
+                 forState:UIControlStateNormal];
+      [self.autocompleteStack addArrangedSubview:chip];
+    }
   }
   self.autocompleteHeightConstraint.constant =
       (self.autocompleteStack.arrangedSubviews.count > 0) ? 34.0 : 0.0;

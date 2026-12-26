@@ -45,6 +45,7 @@ constexpr int kIdKeymapBtn = 1022;
 constexpr int kIdVoiceBtn = 1023;
 constexpr int kIdModeBtn = 1024;
 constexpr int kIdEmojiBtn = 1025;
+constexpr int kIdAttachBtn = 1026;
 constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
 
 HWND g_rooms = nullptr;
@@ -59,6 +60,8 @@ HWND g_keymap_btn = nullptr;
 HWND g_voice_btn = nullptr;
 HWND g_mode_btn = nullptr;
 HWND g_emoji_btn = nullptr;
+HWND g_attach_btn = nullptr;
+int g_simulcast_idx = 1;
 HFONT g_ui_font = nullptr;
 HFONT g_mono_font = nullptr;
 HBRUSH g_bg_brush = nullptr;
@@ -258,6 +261,15 @@ void submit_composer(HWND hwnd) {
   ::GetWindowTextW(g_composer, buf.data(), len + 1);
   buf.resize(static_cast<std::size_t>(len));
   const std::string utf8 = wide_to_utf8(buf);
+  const char *md_prev = pchat_ios_markdown_preview_json(utf8.c_str());
+  if (md_prev && std::strstr(md_prev, "\"secret_warning\":true") != nullptr) {
+    const int warn = ::MessageBoxW(
+        hwnd,
+        L"Secret-Leak Linter detected an API key or private key in your draft.\nSend anyway?",
+        L"Progressive Chat Secret-Leak Guard", MB_YESNO | MB_ICONWARNING);
+    if (warn != IDYES)
+      return;
+  }
   pchat_ios_submit_input(utf8.c_str());
   ::SetWindowTextW(g_composer, L"");
   refresh_ui(hwnd);
@@ -286,9 +298,10 @@ void layout_controls(HWND hwnd) {
   ::MoveWindow(g_rooms, 8, top_h, side_w, body_h, TRUE);
   ::MoveWindow(g_timeline, side_w + 16, top_h, (w - side_w - 24 > 120 ? w - side_w - 24 : 120),
                body_h, TRUE);
-  ::MoveWindow(g_voice_btn, 8, top_h + body_h + 8, 52, 30, TRUE);
-  ::MoveWindow(g_emoji_btn, 64, top_h + body_h + 8, 40, 30, TRUE);
-  ::MoveWindow(g_composer, 110, top_h + body_h + 8, (w - 210 > 120 ? w - 210 : 120), 30, TRUE);
+  ::MoveWindow(g_attach_btn, 8, top_h + body_h + 8, 30, 30, TRUE);
+  ::MoveWindow(g_voice_btn, 42, top_h + body_h + 8, 48, 30, TRUE);
+  ::MoveWindow(g_emoji_btn, 94, top_h + body_h + 8, 38, 30, TRUE);
+  ::MoveWindow(g_composer, 138, top_h + body_h + 8, (w - 238 > 120 ? w - 238 : 120), 30, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 8, 84, 30, TRUE);
   ::MoveWindow(g_mode_btn, w - 634, 6, 66, 26, TRUE);
   ::MoveWindow(g_keymap_btn, w - 562, 6, 68, 26, TRUE);
@@ -488,9 +501,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                    kIdRoomList, g_ui_font);
       g_timeline = mk(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                       266, 74, 830, 560, kIdTimeline, g_mono_font);
-      g_voice_btn = mk(L"BUTTON", L"Mic", BS_PUSHBUTTON, 8, 642, 52, 30, kIdVoiceBtn, g_ui_font);
-      g_emoji_btn = mk(L"BUTTON", L":)", BS_PUSHBUTTON, 64, 642, 40, 30, kIdEmojiBtn, g_ui_font);
-      g_composer = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 110, 642, 888, 30, kIdComposer,
+      g_attach_btn = mk(L"BUTTON", L"+", BS_PUSHBUTTON, 8, 642, 30, 30, kIdAttachBtn, g_ui_font);
+      g_voice_btn = mk(L"BUTTON", L"Mic", BS_PUSHBUTTON, 42, 642, 48, 30, kIdVoiceBtn, g_ui_font);
+      g_emoji_btn = mk(L"BUTTON", L":)", BS_PUSHBUTTON, 94, 642, 38, 30, kIdEmojiBtn, g_ui_font);
+      g_composer = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 138, 642, 860, 30, kIdComposer,
                       g_ui_font);
       mk(L"BUTTON", L"Send", BS_DEFPUSHBUTTON, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
 
@@ -641,6 +655,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == kIdEmojiBtn) {
         (void)pchat_ios_pick_emoji(":rocket:");
         refresh_ui(hwnd);
+      } else if (id == kIdAttachBtn) {
+        (void)pchat_ios_stage_attachment("capture_win32.png", 58000, 1);
+        const std::wstring tray = utf8_to_wide(pchat_ios_attachment_tray_json());
+        ::MessageBoxW(hwnd, tray.c_str(), L"E2EE Attachment Staging Tray (Ctrl+U)", MB_OK);
+        refresh_ui(hwnd);
       }
       return 0;
     }
@@ -712,6 +731,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
       }
       if (msg.wParam == 'M') {
         (void)pchat_ios_cycle_agent_mode();
+        refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'U') {
+        (void)pchat_ios_stage_attachment("capture_win32.png", 58000, 1);
+        const std::wstring tray = utf8_to_wide(pchat_ios_attachment_tray_json());
+        ::MessageBoxW(hwnd, tray.c_str(), L"E2EE Attachment Staging Tray (Ctrl+U)", MB_OK);
+        refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'G') {
+        static constexpr const char *kLayers[3] = {"q", "h", "f"};
+        g_simulcast_idx = (g_simulcast_idx + 1) % 3;
+        (void)pchat_ios_call_set_simulcast(kLayers[g_simulcast_idx]);
+        const std::string msg_s = std::string("Spaces:\n") + pchat_ios_space_tree_json() +
+                                  "\n\nCall Grid:\n" + pchat_ios_call_grid_json();
+        const std::wstring wmsg = utf8_to_wide(msg_s.c_str());
+        ::MessageBoxW(hwnd, wmsg.c_str(), L"Nested Spaces & MatrixRTC Simulcast (Ctrl+G)", MB_OK);
         refresh_ui(hwnd);
         continue;
       }
