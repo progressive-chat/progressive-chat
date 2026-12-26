@@ -153,6 +153,7 @@ class program {
   bool accounts_panel_open_ = false;
   bool search_panel_open_ = false;
   bool quick_switcher_open_ = false;
+  bool theme_studio_open_ = false;
   bool browser_adblock_enabled_ = true;
   bool browser_reader_mode_ = false;
   bool voice_recording_ = false;
@@ -1496,6 +1497,19 @@ class program {
                 if (!rep.message.empty())
                   append_system_notice(target, rep.message);
               },
+              [&](const toggle_theme_studio &) { theme_studio_open_ = !theme_studio_open_; },
+              [&](const set_surface_mode_req &r) {
+                surface_mode_ = static_cast<theme::surface_mode>(r.mode % 3u);
+                palette_ = theme::build_palette(surface_mode_, accent_preset_);
+                broadcast_ecosystem_theme();
+              },
+              [&](const set_accent_preset_req &r) {
+                const auto idx =
+                    r.preset % static_cast<std::uint8_t>(theme::voyage_accents.size());
+                accent_preset_ = static_cast<theme::accent_preset>(idx);
+                palette_ = theme::build_palette(surface_mode_, accent_preset_);
+                broadcast_ecosystem_theme();
+              },
           },
           req);
     }
@@ -1814,9 +1828,20 @@ class program {
         qs_view.hits.push_back({h.index_kind, h.id, h.title, h.detail});
     }
 
+    ui::theme_studio_view ts_view;
+    ts_view.visible = theme_studio_open_;
+    ts_view.surface_mode = static_cast<std::uint8_t>(surface_mode_);
+    ts_view.accent_preset = static_cast<std::uint8_t>(accent_preset_);
+    ts_view.accent_name =
+        std::string(theme::voyage_accents[static_cast<std::size_t>(accent_preset_) %
+                                          theme::voyage_accents.size()]
+                        .name);
+    ts_view.syntax_palette = cnv_view.syntax_palette;
+    ts_view.keymap_label = cnv_view.keymap_label;
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
                        tview, dview, aview, sview, rdir, accts_view, sbox_view, cnv_view, qs_view,
-                       media_badges, decoded_media_images_, rt_.custom_emoji_shortcodes,
+                       ts_view, media_badges, decoded_media_images_, rt_.custom_emoji_shortcodes,
                        agents_hint_text, rt_.i18n, drawer_open_, width_, height_, &requests_);
   }
 };

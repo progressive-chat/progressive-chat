@@ -223,6 +223,13 @@ struct shadow_hunk_decision {
 };
 struct shadow_hunk_commit {};
 struct voice_toggle_record {};
+struct toggle_theme_studio {};
+struct set_surface_mode_req {
+  std::uint8_t mode = 0;
+};
+struct set_accent_preset_req {
+  std::uint8_t preset = 0;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -253,7 +260,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              wm_select_tab, radio_set_eq_preset, browser_toggle_adblock,
                              browser_toggle_reader, e2ee_run_pq_test, e2ee_pq_ratchet_rekey,
                              cycle_keymap_profile, shadow_hunk_decision, shadow_hunk_commit,
-                             voice_toggle_record>;
+                             voice_toggle_record, toggle_theme_studio, set_surface_mode_req,
+                             set_accent_preset_req>;
 
 class request_queue {
  public:

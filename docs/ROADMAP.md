@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M188`, 102 CTest Suites, 110.2K+ LOC)
+## Delivered Incremental Milestones (`M0`–`M196`, 106 CTest Suites, 112K+ LOC)
 
-Continuous pure C++26 delivery has surpassed **110,200+ lines of pure C++26** across **188 incremental milestones** and **102 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **112,000+ lines of pure C++26/ObjC** across **196 incremental milestones** and **106 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M195–M196**: **Voyage Skia Interactive Theme Studio Overlay (`theme_studio_overlay`: Dark/OLED/Light surfaces, 10 direct Voyage accent swatches + 30-accent cycler, 18 syntax palettes, modal keymap cycler)** + **40-Pillar Live UI v3 Release Readiness Gate v8** (`/release-gate v8 [json]`, sandboxed `/release-report v8 <path.md>`, `/doctor`, Native 6-Tab Inspector & C ABI `pchat_ios_release_gate_v8_json`, **106th CTest**).
+
+- **M193–M194**: **Native macOS 14+ AppKit Live UI v3 (`macos/macos_app.m`: draggable `NSSplitView` + toggleable live Browser/PQ 3rd split drawer, 8-bar FFT audio spectrum meter, live EQ/AdBlock/Keymap/PQ/Voice controls & rich `Cmd+K` Quick Switcher)** + **Native Win32 Live UI v3 (`win32/win32_app.cc`: dynamic `dwmapi.dll` Windows 10/11 Immersive Dark Titlebar, live GDI FFT audio spectrum visualizer, EQ/AdBlock/Keymap/PQ/Voice controls & `Ctrl+E`/`Ctrl+H`/`Ctrl+K` shortcuts)** (105th CTest).
+
+- **M191–M192**: **Shared Live UI v3 C ABI Controls (`pchat_ios_eq_cycle_preset`, `pchat_ios_adblock_toggle`, `pchat_ios_keymap_cycle`, `pchat_ios_voice_record_toggle`, `pchat_ios_pq_run_self_test`, `pchat_ios_autocomplete_candidates_json`, `pchat_ios_spectrum_16_json`)** + **Native iOS/iPadOS 15+ UIKit Live UI v3 (`ios/ios_app.m`: live tappable composer autocomplete chip strip for `/ @ # :`, live 8-bar FFT audio spectrum meter, EQ dock button, top-bar Hub button, Voice Rec `Mic`/`REC` button & PQ Self-Test sheet)** (104th CTest).
+
+- **M189–M190**: **Pure C++26 64-Point Cooley-Tukey Radix-2 FFT Spectrum Analyzer (`compute_audio_spectrum_16`, `synthesize_eq_preview_spectrum_16`)** + **Voyage Skia Live UI v3 Interactive Panes (`src/ui/window.cc`, `src/app/program.cc`, `src/app/requests.cc`: live 16-bar FFT spectrum visualizer & clickable 5-band Biquad EQ preset bar in Radio pane, live AdBlock Shield & Markdown Reader toggle in Browser pane, Post-Quantum ML-KEM-768+XMSS+PQDR live controls in E2EE overlay, Shadow Hunk Diff Accept/Reject/Commit buttons & Top-Chrome Keymap/Voice controls)** (103rd CTest).
 
 - **M187–M188**: **Progressive Radio M3U/PLS Playlist Parser & Exporter (`parse_m3u_playlist`, `parse_pls_playlist`, `export_m3u_playlist`)** + **Multi-Platform Chat History Migration Importer (`import_external_chat_json`: Slack JSON, Discord JSON & Telegram Desktop JSON including rich-text entity arrays)** (`/radio-playlist`, `/import-chat`, C ABI `pchat_ios_import_playlist_json`, 102nd CTest).
 

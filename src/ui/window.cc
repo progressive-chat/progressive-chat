@@ -3094,6 +3094,151 @@ struct quick_switcher_overlay : scene::Node {
 };
 
 // Complete Voyage + Quasi-WM application window.
+struct theme_studio_view {
+  bool visible = false;
+  std::uint8_t surface_mode = 0;
+  std::uint8_t accent_preset = 0;
+  std::string accent_name = "Cyan";
+  std::string syntax_palette = "voyage-dark";
+  std::string keymap_label = "KEYS";
+};
+
+// M195: Interactive Voyage Skia Theme Studio Overlay (3 surfaces, 10 direct accent swatches,
+// syntax palette cycler, modal keymap cycler & full 30-accent cycle).
+struct theme_studio_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"Voyage Theme Studio (Live UI v3)", 14.0f, 0u, true};
+  nodes::Text subtitle{"", 11.5f, 0u, false};
+  nodes::Text lbl_surface{"Surface Mode", 11.5f, 0u, true};
+  std::array<label_button, 3> surface_btns{};
+  nodes::Text lbl_accents{"Voyage Accents (30 presets)", 11.5f, 0u, true};
+  std::array<label_button, 10> swatch_btns{};
+  label_button btn_next_accent{};
+  label_button btn_syntax{};
+  label_button btn_keymap{};
+  label_button btn_close{};
+
+  theme_studio_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 14.0f});
+    subtitle.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 36.0f});
+    lbl_surface.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 60.0f});
+    lbl_accents.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 116.0f});
+  }
+
+  void sync(const theme::palette &pal, const theme_studio_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float panel_w = std::min(380.0f, std::max(300.0f, win_w - 32.0f));
+    const float panel_h = 286.0f;
+    this->apply({.anchor = scene::anchor::kTopRight,
+                 .origin = scene::anchor::kTopRight,
+                 .x = -16.0f,
+                 .y = 52.0f,
+                 .width = panel_w,
+                 .height = panel_h,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.accent);
+    heading.setColour(pal.text_primary);
+    subtitle.setText("Accent: " + info.accent_name + " | Syntax: " + info.syntax_palette +
+                     " | Keys: " + info.keymap_label);
+    subtitle.setColour(pal.text_secondary);
+    lbl_surface.setColour(pal.accent);
+    lbl_accents.setColour(pal.accent);
+
+    static constexpr std::array<const char *, 3> kSurfaces = {"Dark", "OLED Black", "Light"};
+    for (std::size_t i = 0; i < 3u; ++i) {
+      const bool active = (info.surface_mode == static_cast<std::uint8_t>(i));
+      surface_btns[i].sync(
+          q, app::set_surface_mode_req{static_cast<std::uint8_t>(i)},
+          {.anchor = scene::anchor::kTopLeft,
+           .x = 16.0f + static_cast<float>(i) * 114.0f,
+           .y = 80.0f,
+           .width = 106.0f,
+           .height = 26.0f},
+          kSurfaces[i], active ? pal.accent_fill : pal.toolbar,
+          active ? pal.on_accent : pal.text_primary);
+    }
+
+    static constexpr std::array<std::uint8_t, 10> kSwatchIdx = {0, 1, 4, 9, 12, 16, 19, 22, 25, 28};
+    for (std::size_t i = 0; i < 10u; ++i) {
+      const std::uint8_t pid = kSwatchIdx[i];
+      const auto &entry = theme::voyage_accents[pid];
+      const float col = static_cast<float>(i % 5u);
+      const float row = static_cast<float>(i / 5u);
+      const bool sel = (info.accent_preset == pid);
+      const std::uint32_t fg = (pid == 22u || pid == 28u) ? 0xFF000000u : 0xFFFFFFFFu;
+      swatch_btns[i].sync(
+          q, app::set_accent_preset_req{pid},
+          {.anchor = scene::anchor::kTopLeft,
+           .x = 16.0f + col * 69.0f,
+           .y = 136.0f + row * 32.0f,
+           .width = 63.0f,
+           .height = 26.0f},
+          sel ? ("*" + std::string(entry.name.substr(0, 6)))
+              : std::string(entry.name.substr(0, 7)),
+          entry.color, fg);
+    }
+
+    btn_next_accent.sync(q, app::cycle_accent{},
+                         {.anchor = scene::anchor::kBottomLeft,
+                          .origin = scene::anchor::kBottomLeft,
+                          .x = 16.0f,
+                          .y = -48.0f,
+                          .width = 110.0f,
+                          .height = 26.0f},
+                         "Next Accent", pal.toolbar, pal.accent);
+    btn_syntax.sync(q, app::cycle_syntax_palette{},
+                    {.anchor = scene::anchor::kBottomLeft,
+                     .origin = scene::anchor::kBottomLeft,
+                     .x = 132.0f,
+                     .y = -48.0f,
+                     .width = 112.0f,
+                     .height = 26.0f},
+                    "Syntax Palette", pal.toolbar, pal.text_primary);
+    btn_keymap.sync(q, app::cycle_keymap_profile{},
+                    {.anchor = scene::anchor::kBottomLeft,
+                     .origin = scene::anchor::kBottomLeft,
+                     .x = 250.0f,
+                     .y = -48.0f,
+                     .width = 104.0f,
+                     .height = 26.0f},
+                    "Keys: " + info.keymap_label, pal.toolbar, pal.thought_green);
+    btn_close.sync(q, app::toggle_theme_studio{},
+                   {.anchor = scene::anchor::kBottomRight,
+                    .origin = scene::anchor::kBottomRight,
+                    .x = -16.0f,
+                    .y = -14.0f,
+                    .width = 80.0f,
+                    .height = 26.0f},
+                   "Close", pal.accent_fill, pal.on_accent);
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(subtitle);
+    f(lbl_surface);
+    for (auto &b : surface_btns)
+      f(b);
+    f(lbl_accents);
+    for (auto &s : swatch_btns)
+      f(s);
+    f(btn_next_accent);
+    f(btn_syntax);
+    f(btn_keymap);
+    f(btn_close);
+  }
+};
+
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
   nodes::Box<> top_chrome{0u};
@@ -3140,6 +3285,7 @@ struct voyage_window : scene::Node {
   room_directory_overlay rooms_overlay{};
   swarm_ecosystem_overlay swarm_overlay{};
   e2ee_inspector_overlay e2ee_overlay{};
+  theme_studio_overlay theme_overlay{};
   sas_modal_overlay sas_overlay{};
 
   voyage_window() {
@@ -3159,7 +3305,7 @@ struct voyage_window : scene::Node {
             const tool_approval_view &approval_info, const swarm_panel_view &swarm_info,
             const rooms_panel_view &rooms_info, const accounts_panel_view &accounts_info,
             const search_panel_view &search_info, const canvas_overlay_view &canvas_info,
-            const quick_switcher_view &qs_info,
+            const quick_switcher_view &qs_info, const theme_studio_view &theme_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             const std::map<std::string, std::string, std::less<>> &custom_emoji,
@@ -3338,14 +3484,14 @@ struct voyage_window : scene::Node {
                          .width = 104.0f,
                          .height = 28.0f},
                         i18n.tr("btn.tri_preset", "Chat+AI+Radio"), pal.surface_raised, pal.accent);
-    accent_btn.sync(q, app::cycle_accent{},
+    accent_btn.sync(q, app::toggle_theme_studio{},
                     {.anchor = scene::anchor::kTopRight,
                      .origin = scene::anchor::kTopRight,
                      .x = -48.0f,
                      .y = 8.0f,
                      .width = 64.0f,
                      .height = 28.0f},
-                    i18n.tr("btn.accent", "Accent"), pal.accent_fill, pal.on_accent);
+                    i18n.tr("btn.accent", "Studio"), pal.accent_fill, pal.on_accent);
     theme_btn.sync(q, app::cycle_surface_mode{},
                    {.anchor = scene::anchor::kTopRight,
                     .origin = scene::anchor::kTopRight,
@@ -3501,6 +3647,7 @@ struct voyage_window : scene::Node {
     rooms_overlay.sync(pal, rooms_info, w, q);
     swarm_overlay.sync(pal, swarm_info, w, q);
     e2ee_overlay.sync(pal, e2ee_info, w, q);
+    theme_overlay.sync(pal, theme_info, w, q);
     sas_overlay.sync(pal, e2ee_info, w, h, q);
   }
 
@@ -3552,6 +3699,7 @@ struct voyage_window : scene::Node {
     f(rooms_overlay);
     f(swarm_overlay);
     f(e2ee_overlay);
+    f(theme_overlay);
     f(sas_overlay);
   }
 };
