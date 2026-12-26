@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M132`, 74 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M134`, 75 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **132 incremental milestones** across **74 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **134 incremental milestones** across **75 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M133–M134**: Matrix v1.16 Project Hydra Room Version 12 (**MSC4289** privileged creators with infinite power & `m.room.power_levels` guard, **MSC4291** SHA-256 base64url hash room IDs without `:server.name`) + **MSC3946** Dynamic Predecessors (`m.room.predecessor` & cycle-safe chain resolver, `/room-v12`, `/creators`, `/predecessor`) + **MSC4133** Extensible User Profiles (`/profile-field`), **MSC4426** Standardized User Status (`m.status`/`m.call` with TTL, `/user-status`), and Matrix v1.19 **MSC2666** Mutual Rooms (`/mutual-rooms`, C ABI `pchat_ios_hydra_profiles_json`, 75th CTest).
 
 - **M131–M132**: Deterministic 8-Scenario Chaos & Crash-Recovery Harness (`/chaos-test [json]`: Matrix sync truncation/fallback, IRCv3 malformed tags, XMPP/OMEMO 2 tamper/replay/SCE spoofing, STUN/SRTP chaos, Ecosystem IPC auth/nonce replay, `PWF1` Binary WAL mid-frame power-loss crash recovery `recover_truncated_tail()` + `/wal recover`, Push `PPW1` + Outbox crash recovery, AI 429/503 failover) + **16-Pillar Release Readiness Gate v2** (`/release-gate v2 [json]` with Benchmark Baseline Diff, sandboxed `/release-report v2 <path>`, `/doctor` telemetry & Native C ABI `pchat_ios_chaos_report_json`, `pchat_ios_release_gate_v2_json`, 74th CTest).
 

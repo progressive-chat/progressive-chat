@@ -133,6 +133,8 @@ struct timeline_event {
 };
 
 struct power_levels {
+  static constexpr std::int32_t kCreatorInfinitePower = 2'147'483'647;
+
   std::int32_t users_default = 0;
   std::int32_t events_default = 0;
   std::int32_t state_default = 50;
@@ -140,9 +142,19 @@ struct power_levels {
   std::int32_t kick = 50;
   std::int32_t redact = 50;
   std::int32_t invite = 0;
+  std::int32_t tombstone = 150;  // Room v12 / MSC4289 default for m.room.tombstone
   std::map<std::string, std::int32_t, std::less<>> users;
+  // MSC4289 (Matrix v1.16 / Room v12): room creator + additional_creators hold infinite power
+  // and cannot be demoted, kicked, banned, or overridden via m.room.power_levels.
+  std::set<std::string, std::less<>> privileged_creators;
+
+  [[nodiscard]] bool is_privileged_creator(std::string_view uid) const noexcept {
+    return privileged_creators.contains(uid);
+  }
 
   [[nodiscard]] std::int32_t level_of(std::string_view uid) const noexcept {
+    if (privileged_creators.contains(uid))
+      return kCreatorInfinitePower;
     auto it = users.find(uid);
     return it == users.end() ? users_default : it->second;
   }
@@ -161,6 +173,24 @@ struct power_levels {
 
   [[nodiscard]] bool can_ban(std::string_view uid) const noexcept {
     return level_of(uid) >= ban;
+  }
+
+  [[nodiscard]] bool can_tombstone(std::string_view uid) const noexcept {
+    return is_privileged_creator(uid) || level_of(uid) >= tombstone;
+  }
+
+  // MSC4289: enforce that no finite-power admin can alter, demote, kick, or ban a creator.
+  [[nodiscard]] bool can_modify_user_power(std::string_view actor, std::string_view target,
+                                           std::int32_t new_level) const noexcept {
+    if (is_privileged_creator(target))
+      return false;  // Privileged creators are immutable in m.room.power_levels
+    const std::int32_t actor_pl = level_of(actor);
+    const std::int32_t target_pl = level_of(target);
+    if (actor_pl < state_default)
+      return false;
+    if (actor != target && actor_pl <= target_pl)
+      return false;
+    return new_level <= actor_pl;
   }
 };
 
@@ -193,6 +223,10 @@ struct room_summary {
   bool historical = false;          // Retained read-only room after kick/ban/leave/tombstone
   std::string tombstone_reason;     // Matrix m.room.tombstone body
   std::optional<room_id> replacement_room;  // Matrix m.room.tombstone replacement_room
+  std::string room_version = "11";          // Matrix m.room.create room_version ("12" = Hydra)
+  std::optional<room_id> predecessor_room;  // m.room.create / MSC3946 m.room.predecessor
+  std::optional<event_id> predecessor_event;
+  bool dynamic_predecessor = false;         // true when set via MSC3946 m.room.predecessor
   std::string join_rule = "invite";           // Matrix m.room.join_rules
   std::string history_visibility = "shared";  // Matrix m.room.history_visibility
   std::string guest_access = "forbidden";     // Matrix m.room.guest_access

@@ -239,6 +239,12 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/quiet-hours", "/quiet-hours [on <start_h> <end_h>|off|dnd on|off|status] (Push quiet hours)"},
     {"/push-decrypt", "/push-decrypt [test|<b64_envelope>] (UnifiedPush/APNs PPW1 payload decryptor)"},
     {"/chaos-test", "/chaos-test [json] (Deterministic chaos & WAL crash-recovery harness)"},
+    {"/room-v12", "/room-v12 create|verify|status (Matrix v1.16 Hydra MSC4289+MSC4291)"},
+    {"/creators", "/creators [list|check <uid>|test-guard <admin> <creator>] (MSC4289)"},
+    {"/predecessor", "/predecessor [show|set <room> [ev]|chain] (MSC3946 dynamic predecessor)"},
+    {"/profile-field", "/profile-field [get|set|del|list] (MSC4133 extensible user profiles)"},
+    {"/user-status", "/user-status [show|set <avail> <ttl_m> <text>|clear] (MSC4426 m.status)"},
+    {"/mutual-rooms", "/mutual-rooms <@user:server> (Matrix v1.19 MSC2666 mutual rooms)"},
 };
 
 struct emoji_entry {

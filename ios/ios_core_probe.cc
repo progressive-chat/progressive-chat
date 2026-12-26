@@ -151,6 +151,7 @@ struct ios_engine {
   std::string push_outbox_json_cache;
   std::string chaos_report_json_cache;
   std::string release_gate_v2_json_cache;
+  std::string hydra_profiles_json_cache;
 
   void init() {
     if (initialized)
@@ -2104,6 +2105,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Release Gate v2 (M132, 16-Pillar): ") +
              pchat_ios_release_gate_v2_json() + "\n";
       out += std::string("Chaos Harness (M131): ") + pchat_ios_chaos_report_json() + "\n";
+      out += std::string("Room v12 Hydra & Profiles (M133-M134): ") +
+             pchat_ios_hydra_profiles_json() + "\n";
       out += std::string("Verify-All: ") + pchat_ios_verify_all_json() + "\n";
       out += std::string("Provider Health: ") + pchat_ios_provider_health_json() + "\n";
       out += std::string("Doctor: ") + pchat_ios_doctor_json() + "\n";
@@ -2335,6 +2338,33 @@ const char *pchat_ios_release_gate_v2_json(void) {
   auto &e = eng();
   e.release_gate_v2_json_cache = e.rt.serialize_release_gate_v2_json(e.store);
   return e.release_gate_v2_json_cache.c_str();
+}
+
+const char *pchat_ios_hydra_profiles_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  std::size_t v12 = 0;
+  std::size_t dyn_preds = 0;
+  for (const auto &r : e.store.rooms) {
+    if (r.room_version == "12" || proto::matrix::is_room_v12_hash_id(r.id.value))
+      ++v12;
+    if (r.dynamic_predecessor)
+      ++dyn_preds;
+  }
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  root.insert_or_assign("room_v12_count", core::json::value(static_cast<std::int64_t>(v12)));
+  root.insert_or_assign("dynamic_predecessors",
+                        core::json::value(static_cast<std::int64_t>(dyn_preds)));
+  root.insert_or_assign(
+      "extensible_profiles",
+      core::json::value(static_cast<std::int64_t>(e.rt.profile_store.profile_count())));
+  root.insert_or_assign(
+      "active_user_statuses",
+      core::json::value(static_cast<std::int64_t>(e.rt.status_store.active_count(now_ms))));
+  e.hydra_profiles_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.hydra_profiles_json_cache.c_str();
 }
 
 }  // extern "C"

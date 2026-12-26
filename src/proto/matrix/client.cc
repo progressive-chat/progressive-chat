@@ -1043,7 +1043,9 @@ class sliding_sync_session {
             } else if (etype == "m.room.avatar") {
               room->avatar_mxc = std::string(content->string_at("url", ""));
             } else if (etype == "m.room.power_levels") {
+              auto saved_creators = std::move(room->powers.privileged_creators);
               room->powers = parse_power_levels(*content);
+              room->powers.privileged_creators = std::move(saved_creators);
             } else if (etype == "m.room.encryption") {
               if (room->encryption == core::encryption_state::none)
                 room->encryption = core::encryption_state::unverified;
@@ -1100,6 +1102,42 @@ class sliding_sync_session {
                 if (!replaced)
                   store.policy_rules.push_back(std::move(pr));
               }
+            } else if (etype == "m.room.create") {
+              const std::string_view rv = content->string_at("room_version", "1");
+              if (!rv.empty())
+                room->room_version = std::string(rv);
+              const std::string_view sender_uid = ev.string_at("sender", "");
+              int rv_num = 1;
+              (void)std::from_chars(rv.data(), rv.data() + rv.size(), rv_num);
+              if (rv_num >= 12) {
+                if (!sender_uid.empty())
+                  room->powers.privileged_creators.insert(std::string(sender_uid));
+                if (const json::value *ac = content->find("additional_creators");
+                    ac && ac->is_array()) {
+                  for (const auto &v : *ac->as_array())
+                    if (v.is_string() && !v.as_string().empty())
+                      room->powers.privileged_creators.insert(std::string(v.as_string()));
+                }
+              }
+              if (const json::value *pred = content->find("predecessor");
+                  pred && pred->is_object()) {
+                const std::string_view prid = pred->string_at("room_id", "");
+                if (!prid.empty())
+                  room->predecessor_room = core::room_id{std::string(prid)};
+                const std::string_view peid = pred->string_at("event_id", "");
+                if (!peid.empty())
+                  room->predecessor_event = core::event_id{std::string(peid)};
+              }
+            } else if (etype == "m.room.predecessor" ||
+                       etype == "org.matrix.msc3946.room_predecessor") {
+              const std::string_view prid = content->string_at("room_id", "");
+              if (!prid.empty()) {
+                room->predecessor_room = core::room_id{std::string(prid)};
+                room->dynamic_predecessor = true;
+              }
+              const std::string_view peid = content->string_at("last_known_event_id", "");
+              if (!peid.empty())
+                room->predecessor_event = core::event_id{std::string(peid)};
             } else if (etype == "m.room.tombstone") {
               room->historical = true;
               room->tombstone_reason =
@@ -6291,5 +6329,542 @@ class multi_list_sliding_sync_controller {
   std::map<std::string, sliding_list_spec, std::less<>> lists_;
   std::map<std::string, sliding_list_view, std::less<>> views_;
 };
+
+// ---------------------------------------------------------------------------
+// Milestone 133: Matrix v1.16 Project Hydra — Room Version 12
+//                (MSC4289 Privileged Creators, MSC4291 Hash Room IDs) +
+//                MSC3946 Dynamic Predecessors
+// ---------------------------------------------------------------------------
+
+// MSC4291: Room v12 IDs are '!' + 43 unpadded URL-safe Base64 chars of the
+// SHA-256 reference hash of `m.room.create` (no `:server.name` suffix).
+[[nodiscard]] inline bool is_room_v12_hash_id(std::string_view room_id) noexcept {
+  if (room_id.size() != 44u || room_id[0] != '!')
+    return false;
+  for (std::size_t i = 1; i < room_id.size(); ++i) {
+    const char c = room_id[i];
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_';
+    if (!ok)
+      return false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline std::string compute_room_v12_id(std::string_view canonical_create_event_json) {
+  const std::span<const std::uint8_t> sp(
+      reinterpret_cast<const std::uint8_t *>(canonical_create_event_json.data()),
+      canonical_create_event_json.size());
+  const auto digest = crypto::sha256(sp);
+  return "!" + crypto::base64url_encode(digest);
+}
+
+[[nodiscard]] inline net::http_request build_create_room_v12_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view name,
+    std::string_view topic, const std::vector<std::string> &additional_creators = {},
+    bool encrypted = true) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+
+  json::object body;
+  body.insert_or_assign("room_version", json::value(std::string("12")));
+  if (!name.empty())
+    body.insert_or_assign("name", json::value(std::string(name)));
+  if (!topic.empty())
+    body.insert_or_assign("topic", json::value(std::string(topic)));
+  if (!additional_creators.empty()) {
+    json::object cc;
+    json::array arr;
+    for (const auto &c : additional_creators)
+      if (!c.empty())
+        arr.emplace_back(c);
+    cc.insert_or_assign("additional_creators", json::value(std::move(arr)));
+    body.insert_or_assign("creation_content", json::value(std::move(cc)));
+  }
+  if (encrypted) {
+    json::array init_st;
+    json::object enc_ev;
+    enc_ev.insert_or_assign("type", json::value(std::string("m.room.encryption")));
+    enc_ev.insert_or_assign("state_key", json::value(std::string{}));
+    json::object enc_c;
+    enc_c.insert_or_assign("algorithm", json::value(std::string("m.megolm.v1.aes-sha2")));
+    enc_ev.insert_or_assign("content", json::value(std::move(enc_c)));
+    init_st.emplace_back(std::move(enc_ev));
+    body.insert_or_assign("initial_state", json::value(std::move(init_st)));
+  }
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/createRoom";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// MSC4289: Apply `m.room.create` into room_summary, populating room_version,
+// privileged_creators (creator + additional_creators for v12+), and static predecessor.
+inline bool apply_room_v12_create_event(core::room_summary &room, std::string_view event_json) {
+  const auto doc = json::parse(event_json);
+  if (!doc || !doc->is_object())
+    return false;
+  const auto *content = doc->find("content");
+  if (!content || !content->is_object())
+    return false;
+  const std::string_view rv = content->string_at("room_version", "1");
+  room.room_version = std::string(rv.empty() ? "1" : rv);
+  int rv_num = 1;
+  (void)std::from_chars(room.room_version.data(),
+                        room.room_version.data() + room.room_version.size(), rv_num);
+  if (rv_num >= 12) {
+    const std::string_view sender = doc->string_at("sender", "");
+    if (!sender.empty())
+      room.powers.privileged_creators.insert(std::string(sender));
+    if (const auto *ac = content->find("additional_creators"); ac && ac->is_array()) {
+      for (const auto &v : *ac->as_array())
+        if (v.is_string() && !v.as_string().empty())
+          room.powers.privileged_creators.insert(std::string(v.as_string()));
+    }
+  }
+  if (const auto *pred = content->find("predecessor"); pred && pred->is_object()) {
+    const std::string_view prid = pred->string_at("room_id", "");
+    if (!prid.empty())
+      room.predecessor_room = core::room_id{std::string(prid)};
+    const std::string_view peid = pred->string_at("event_id", "");
+    if (!peid.empty())
+      room.predecessor_event = core::event_id{std::string(peid)};
+  }
+  return true;
+}
+
+// MSC4289 Section: in Room v12, m.room.power_levels MUST NOT include any privileged
+// creator inside `content.users` (creators hold implicit infinite power).
+[[nodiscard]] inline bool validate_v12_power_levels_event(const core::room_summary &room,
+                                                          std::string_view power_levels_content_json,
+                                                          std::string *error_out = nullptr) {
+  const auto doc = json::parse(power_levels_content_json);
+  if (!doc || !doc->is_object()) {
+    if (error_out)
+      *error_out = "invalid m.room.power_levels JSON";
+    return false;
+  }
+  if (const auto *users = doc->find("users"); users && users->is_object()) {
+    for (const auto &[uid, _] : *users->as_object()) {
+      if (room.powers.is_privileged_creator(uid)) {
+        if (error_out)
+          *error_out = "MSC4289 violation: privileged creator " + uid +
+                       " cannot appear in m.room.power_levels.users";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// MSC3946: Dynamic Predecessors (`m.room.predecessor` / `org.matrix.msc3946.room_predecessor`)
+inline bool apply_dynamic_predecessor_event(core::room_summary &room, std::string_view content_json) {
+  const auto doc = json::parse(content_json);
+  if (!doc || !doc->is_object())
+    return false;
+  const std::string_view prid = doc->string_at("room_id", "");
+  if (prid.empty())
+    return false;
+  room.predecessor_room = core::room_id{std::string(prid)};
+  const std::string_view peid = doc->string_at("last_known_event_id", "");
+  if (!peid.empty())
+    room.predecessor_event = core::event_id{std::string(peid)};
+  room.dynamic_predecessor = true;
+  return true;
+}
+
+[[nodiscard]] inline net::http_request build_dynamic_predecessor_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view room_id,
+    std::string_view predecessor_room_id, std::string_view last_known_event_id = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign("room_id", json::value(std::string(predecessor_room_id)));
+  if (!last_known_event_id.empty())
+    body.insert_or_assign("last_known_event_id", json::value(std::string(last_known_event_id)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/rooms/" + net::url_encode(room_id) +
+            "/state/m.room.predecessor/";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::vector<std::string> resolve_predecessor_chain(
+    const core::chat_store &store, std::string_view start_room_id, std::size_t max_depth = 16) {
+  std::vector<std::string> chain;
+  std::set<std::string, std::less<>> visited;
+  std::string cur(start_room_id);
+  while (!cur.empty() && chain.size() < max_depth) {
+    if (!visited.insert(cur).second)
+      break;  // cycle protection
+    chain.push_back(cur);
+    const auto *rs = store.find_room(cur);
+    if (!rs || !rs->predecessor_room || rs->predecessor_room->value.empty())
+      break;
+    cur = rs->predecessor_room->value;
+  }
+  return chain;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 134: MSC4133 Extensible User Profiles (Matrix v1.16),
+//                MSC4426 Standardized User Status (`m.status` / `m.call`), &
+//                MSC2666 Mutual Rooms Lookup (Matrix v1.19)
+// ---------------------------------------------------------------------------
+
+struct extensible_profile {
+  std::string user_id;
+  std::string displayname;
+  std::string avatar_url;
+  std::map<std::string, std::string, std::less<>> fields;  // MSC4133 arbitrary key -> value
+};
+
+[[nodiscard]] inline net::http_request build_get_profile_field_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view field_key) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "GET";
+  req.url = base + "/_matrix/client/v3/profile/" + net::url_encode(user_id) + "/" +
+            net::url_encode(field_key);
+  if (!access_token.empty())
+    req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_set_profile_field_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view field_key, std::string_view field_value) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  body.insert_or_assign(std::string(field_key), json::value(std::string(field_value)));
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/profile/" + net::url_encode(user_id) + "/" +
+            net::url_encode(field_key);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline net::http_request build_delete_profile_field_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    std::string_view field_key) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  net::http_request req;
+  req.method = "DELETE";
+  req.url = base + "/_matrix/client/v3/profile/" + net::url_encode(user_id) + "/" +
+            net::url_encode(field_key);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+class extensible_profile_store {
+ public:
+  void set_field(std::string_view user_id, std::string_view key, std::string_view value) {
+    if (user_id.empty() || key.empty())
+      return;
+    auto &p = profiles_[std::string(user_id)];
+    p.user_id = std::string(user_id);
+    if (key == "displayname")
+      p.displayname = std::string(value);
+    else if (key == "avatar_url")
+      p.avatar_url = std::string(value);
+    else
+      p.fields.insert_or_assign(std::string(key), std::string(value));
+  }
+
+  bool delete_field(std::string_view user_id, std::string_view key) {
+    auto it = profiles_.find(user_id);
+    if (it == profiles_.end())
+      return false;
+    if (key == "displayname") {
+      it->second.displayname.clear();
+      return true;
+    }
+    if (key == "avatar_url") {
+      it->second.avatar_url.clear();
+      return true;
+    }
+    return it->second.fields.erase(std::string(key)) > 0u;
+  }
+
+  bool ingest_profile_json(std::string_view user_id, std::string_view raw_json) {
+    const auto doc = json::parse(raw_json);
+    if (!doc || !doc->is_object() || user_id.empty())
+      return false;
+    auto &p = profiles_[std::string(user_id)];
+    p.user_id = std::string(user_id);
+    for (const auto &[k, v] : *doc->as_object()) {
+      const std::string val = v.is_string() ? std::string(v.as_string()) : json::dump_canonical(v);
+      if (k == "displayname")
+        p.displayname = val;
+      else if (k == "avatar_url")
+        p.avatar_url = val;
+      else
+        p.fields.insert_or_assign(k, val);
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::optional<std::string> get_field(std::string_view user_id,
+                                                     std::string_view key) const {
+    const auto it = profiles_.find(user_id);
+    if (it == profiles_.end())
+      return std::nullopt;
+    if (key == "displayname")
+      return it->second.displayname.empty() ? std::nullopt
+                                            : std::optional<std::string>(it->second.displayname);
+    if (key == "avatar_url")
+      return it->second.avatar_url.empty() ? std::nullopt
+                                           : std::optional<std::string>(it->second.avatar_url);
+    const auto fit = it->second.fields.find(key);
+    return fit == it->second.fields.end() ? std::nullopt : std::optional<std::string>(fit->second);
+  }
+
+  [[nodiscard]] const extensible_profile *find(std::string_view user_id) const noexcept {
+    const auto it = profiles_.find(user_id);
+    return it == profiles_.end() ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] std::size_t profile_count() const noexcept { return profiles_.size(); }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    for (const auto &[uid, p] : profiles_) {
+      json::object o;
+      if (!p.displayname.empty())
+        o.insert_or_assign("displayname", json::value(p.displayname));
+      if (!p.avatar_url.empty())
+        o.insert_or_assign("avatar_url", json::value(p.avatar_url));
+      for (const auto &[k, v] : p.fields)
+        o.insert_or_assign(k, json::value(v));
+      root.insert_or_assign(uid, json::value(std::move(o)));
+    }
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, extensible_profile, std::less<>> profiles_;
+};
+
+// MSC4426: Standardized User Status (`m.status` / `m.call`) with TTL expiration.
+enum class user_availability : std::uint8_t {
+  online = 0,
+  busy = 1,
+  away = 2,
+  dnd = 3,
+  in_call = 4,
+};
+
+[[nodiscard]] constexpr std::string_view user_availability_name(user_availability a) noexcept {
+  switch (a) {
+    case user_availability::online: return "online";
+    case user_availability::busy: return "busy";
+    case user_availability::away: return "away";
+    case user_availability::dnd: return "dnd";
+    case user_availability::in_call: return "in_call";
+  }
+  return "online";
+}
+
+[[nodiscard]] inline user_availability parse_user_availability(std::string_view s) noexcept {
+  if (s == "busy")
+    return user_availability::busy;
+  if (s == "away")
+    return user_availability::away;
+  if (s == "dnd")
+    return user_availability::dnd;
+  if (s == "in_call" || s == "call")
+    return user_availability::in_call;
+  return user_availability::online;
+}
+
+struct user_status_record {
+  std::string text;
+  std::string emoji;
+  user_availability availability = user_availability::online;
+  core::moment updated_at_ms = 0;
+  core::moment expires_at_ms = 0;  // 0 = no expiration
+  std::string in_call_room_id;     // MSC4426 m.call active room indicator
+
+  [[nodiscard]] bool is_expired(core::moment now_ms) const noexcept {
+    return expires_at_ms > 0 && now_ms >= expires_at_ms;
+  }
+};
+
+[[nodiscard]] inline net::http_request build_set_user_status_request(
+    std::string_view homeserver_base, std::string_view access_token, std::string_view user_id,
+    const user_status_record &st) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object body;
+  json::object ms;
+  ms.insert_or_assign("text", json::value(st.text));
+  if (!st.emoji.empty())
+    ms.insert_or_assign("emoji", json::value(st.emoji));
+  ms.insert_or_assign("availability", json::value(std::string(user_availability_name(st.availability))));
+  if (st.expires_at_ms > 0)
+    ms.insert_or_assign("expires_at", json::value(st.expires_at_ms));
+  body.insert_or_assign("m.status", json::value(std::move(ms)));
+  if (!st.in_call_room_id.empty()) {
+    json::object mc;
+    mc.insert_or_assign("room_id", json::value(st.in_call_room_id));
+    body.insert_or_assign("m.call", json::value(std::move(mc)));
+  }
+
+  net::http_request req;
+  req.method = "PUT";
+  req.url = base + "/_matrix/client/v3/profile/" + net::url_encode(user_id) + "/m.status";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+[[nodiscard]] inline std::optional<user_status_record> parse_user_status_json(
+    std::string_view raw_json) {
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return std::nullopt;
+  const json::value *ms = doc->find("m.status");
+  const json::value &src = (ms && ms->is_object()) ? *ms : *doc;
+  user_status_record out;
+  out.text = std::string(src.string_at("text", ""));
+  out.emoji = std::string(src.string_at("emoji", ""));
+  out.availability = parse_user_availability(src.string_at("availability", "online"));
+  out.expires_at_ms = src.int_at("expires_at", 0);
+  if (const auto *mc = doc->find("m.call"); mc && mc->is_object())
+    out.in_call_room_id = std::string(mc->string_at("room_id", ""));
+  return out;
+}
+
+class user_status_store {
+ public:
+  void set(std::string_view user_id, user_status_record rec) {
+    if (user_id.empty())
+      return;
+    statuses_.insert_or_assign(std::string(user_id), std::move(rec));
+  }
+
+  void clear(std::string_view user_id) { statuses_.erase(std::string(user_id)); }
+
+  [[nodiscard]] std::optional<user_status_record> active_of(std::string_view user_id,
+                                                            core::moment now_ms) const {
+    const auto it = statuses_.find(user_id);
+    if (it == statuses_.end() || it->second.is_expired(now_ms))
+      return std::nullopt;
+    return it->second;
+  }
+
+  std::size_t prune_expired(core::moment now_ms) {
+    std::size_t removed = 0;
+    for (auto it = statuses_.begin(); it != statuses_.end();) {
+      if (it->second.is_expired(now_ms)) {
+        it = statuses_.erase(it);
+        ++removed;
+      } else {
+        ++it;
+      }
+    }
+    return removed;
+  }
+
+  [[nodiscard]] std::size_t active_count(core::moment now_ms) const noexcept {
+    std::size_t n = 0;
+    for (const auto &[_, s] : statuses_)
+      if (!s.is_expired(now_ms))
+        ++n;
+    return n;
+  }
+
+  [[nodiscard]] std::string serialize_json(core::moment now_ms) const {
+    json::object root;
+    for (const auto &[uid, s] : statuses_) {
+      if (s.is_expired(now_ms))
+        continue;
+      json::object o;
+      o.insert_or_assign("text", json::value(s.text));
+      o.insert_or_assign("availability", json::value(std::string(user_availability_name(s.availability))));
+      if (s.expires_at_ms > 0)
+        o.insert_or_assign("expires_at", json::value(s.expires_at_ms));
+      if (!s.in_call_room_id.empty())
+        o.insert_or_assign("in_call_room_id", json::value(s.in_call_room_id));
+      root.insert_or_assign(uid, json::value(std::move(o)));
+    }
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  std::map<std::string, user_status_record, std::less<>> statuses_;
+};
+
+// MSC2666 (Matrix v1.19): Mutual Rooms Lookup (`GET /_matrix/client/v1/mutual_rooms`).
+struct mutual_rooms_result {
+  std::vector<std::string> joined_rooms;
+  std::string next_batch;
+  bool ok = false;
+};
+
+[[nodiscard]] inline net::http_request build_mutual_rooms_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view target_user_id, std::string_view from_token = {}) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  std::string url =
+      base + "/_matrix/client/v1/mutual_rooms?user_id=" + net::url_encode(target_user_id);
+  if (!from_token.empty())
+    url += "&from=" + net::url_encode(from_token);
+  net::http_request req;
+  req.method = "GET";
+  req.url = std::move(url);
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  return req;
+}
+
+[[nodiscard]] inline mutual_rooms_result parse_mutual_rooms_response(std::string_view raw_json) {
+  mutual_rooms_result out;
+  const auto doc = json::parse(raw_json);
+  if (!doc || !doc->is_object())
+    return out;
+  if (const auto *j = doc->find("joined"); j && j->is_array()) {
+    for (const auto &v : *j->as_array())
+      if (v.is_string() && !v.as_string().empty())
+        out.joined_rooms.emplace_back(v.as_string());
+    out.ok = true;
+  }
+  out.next_batch = std::string(doc->string_at("next_batch", ""));
+  return out;
+}
+
+[[nodiscard]] inline std::vector<std::string> compute_local_mutual_rooms(
+    const core::chat_store &store, std::string_view target_user_id) {
+  std::vector<std::string> out;
+  if (target_user_id.empty())
+    return out;
+  for (const auto &r : store.rooms) {
+    if (r.members.contains(target_user_id))
+      out.push_back(r.id.value);
+  }
+  return out;
+}
 
 }  // namespace pchat::proto::matrix

@@ -4796,6 +4796,10 @@ struct runtime_state {
   store::push::push_policy_engine push_engine{};
   store::wal::wal_persistent_outbox persistent_outbox{};
 
+  // Milestone 134: MSC4133 Extensible User Profiles & MSC4426 Standardized User Status.
+  proto::matrix::extensible_profile_store profile_store{};
+  proto::matrix::user_status_store status_store{};
+
   // Milestone 120: 12-Pillar Release Readiness Gate & Markdown Release Report Exporter.
   struct release_gate_pillar {
     std::string name;
@@ -7035,6 +7039,21 @@ struct runtime_state {
     root.insert_or_assign("release_gate_v2_total", core::json::value(static_cast<std::int64_t>(16)));
     root.insert_or_assign("release_gate_v2_verdict",
                           core::json::value(last_release_gate_v2_verdict));
+    std::size_t v12_rooms = 0;
+    for (const auto &r : chat.rooms) {
+      if (r.room_version == "12" || proto::matrix::is_room_v12_hash_id(r.id.value))
+        ++v12_rooms;
+    }
+    const auto now_ms_doc = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+    root.insert_or_assign("room_v12_count",
+                          core::json::value(static_cast<std::int64_t>(v12_rooms)));
+    root.insert_or_assign("extensible_profiles",
+                          core::json::value(static_cast<std::int64_t>(profile_store.profile_count())));
+    root.insert_or_assign(
+        "active_user_statuses",
+        core::json::value(static_cast<std::int64_t>(status_store.active_count(now_ms_doc))));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -15757,6 +15776,190 @@ struct command_reply {
     return {true, "Decrypted push [" + dec->event_id + "] from " + dec->sender + ": " +
                       dec->preview + " (" +
                       std::string(store::push::push_decision_name(decision)) + ")"};
+  }
+
+  if (cmd == "room-v12") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "create" && args.size() >= 2) {
+      std::vector<std::string> extra;
+      for (std::size_t i = 2; i < args.size(); ++i)
+        extra.push_back(args[i]);
+      const std::string self_uid =
+          rt.matrix.user.value.empty() ? std::string("@me:progressive.chat") : rt.matrix.user.value;
+      const auto req = proto::matrix::build_create_room_v12_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, args[1], "Room v12 (Project Hydra)", extra, true);
+      const std::string hash_rid = proto::matrix::compute_room_v12_id(req.body + "|" + self_uid);
+      core::room_summary rs;
+      rs.id = core::room_id{hash_rid};
+      rs.protocol = core::protocol_kind::matrix;
+      rs.name = args[1];
+      rs.room_version = "12";
+      rs.encryption = core::encryption_state::encrypted;
+      rs.powers.privileged_creators.insert(self_uid);
+      for (const auto &c : extra)
+        rs.powers.privileged_creators.insert(c);
+      chat.rooms.push_back(std::move(rs));
+      return {true, "Created Room v12 (MSC4289+MSC4291 Hydra): id=" + hash_rid +
+                        " creators=" + std::to_string(1u + extra.size()) + " | req=" + req.url};
+    }
+    if (sub == "verify" && args.size() >= 2) {
+      const bool v12 = proto::matrix::is_room_v12_hash_id(args[1]);
+      return {true, "Room ID '" + args[1] + "' MSC4291 v12 hash check: " +
+                        std::string(v12 ? "VALID_V12_HASH" : "LEGACY_OR_INVALID")};
+    }
+    const auto *rs = chat.find_room(room.value);
+    const std::string rv = rs ? rs->room_version : std::string("11");
+    const std::size_t creators = rs ? rs->powers.privileged_creators.size() : 0u;
+    const bool h_ok = proto::matrix::is_room_v12_hash_id(room.value);
+    return {true, "Room v12 Hydra (M133): version=" + rv +
+                      " hash_id=" + std::string(h_ok ? "yes" : "no") +
+                      " privileged_creators=" + std::to_string(creators)};
+  }
+
+  if (cmd == "creators") {
+    const auto *rs = chat.find_room(room.value);
+    if (!rs)
+      return {true, "No active room."};
+    if (!args.empty() && args[0] == "check" && args.size() >= 2) {
+      const bool is_c = rs->powers.is_privileged_creator(args[1]);
+      return {true, args[1] + " -> privileged_creator=" + std::string(is_c ? "YES (PL=INF)" : "NO") +
+                        " effective_pl=" + std::to_string(rs->powers.level_of(args[1]))};
+    }
+    if (!args.empty() && args[0] == "test-guard" && args.size() >= 3) {
+      const bool allowed = rs->powers.can_modify_user_power(args[1], args[2], 0);
+      return {true, "MSC4289 creator guard (" + args[1] + " -> demote " + args[2] + "): " +
+                        std::string(allowed ? "ALLOWED" : "BLOCKED")};
+    }
+    std::string out = "Privileged Creators (MSC4289, room_version=" + rs->room_version + "):";
+    if (rs->powers.privileged_creators.empty()) {
+      out += " (none)";
+    } else {
+      for (const auto &c : rs->powers.privileged_creators)
+        out += " " + c;
+    }
+    return {true, std::move(out)};
+  }
+
+  if (cmd == "predecessor") {
+    const std::string sub = args.empty() ? "show" : args[0];
+    if (sub == "set" && args.size() >= 2) {
+      auto *rs = chat.find_room(room.value);
+      if (!rs)
+        return {true, "No active room."};
+      const std::string ev_id = args.size() >= 3 ? args[2] : std::string{};
+      rs->predecessor_room = core::room_id{args[1]};
+      if (!ev_id.empty())
+        rs->predecessor_event = core::event_id{ev_id};
+      rs->dynamic_predecessor = true;
+      const auto req = proto::matrix::build_dynamic_predecessor_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, room.value, args[1], ev_id);
+      return {true, "Updated MSC3946 dynamic predecessor -> " + args[1] + " (" + req.url + ")"};
+    }
+    if (sub == "chain") {
+      const auto ch = proto::matrix::resolve_predecessor_chain(chat, room.value);
+      std::string out = "MSC3946 Predecessor Chain (" + std::to_string(ch.size()) + "): ";
+      for (std::size_t i = 0; i < ch.size(); ++i) {
+        if (i > 0)
+          out += " -> ";
+        out += ch[i];
+      }
+      return {true, std::move(out)};
+    }
+    const auto *rs = chat.find_room(room.value);
+    if (!rs || !rs->predecessor_room)
+      return {true, "No predecessor recorded for active room."};
+    return {true, "Predecessor (MSC3946 dynamic=" + std::string(rs->dynamic_predecessor ? "yes" : "no") +
+                      "): room=" + rs->predecessor_room->value +
+                      (rs->predecessor_event ? (" event=" + rs->predecessor_event->value) : "")};
+  }
+
+  if (cmd == "profile-field") {
+    const std::string self_uid =
+        rt.matrix.user.value.empty() ? std::string("@me:progressive.chat") : rt.matrix.user.value;
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "set" && args.size() >= 3) {
+      std::string val;
+      for (std::size_t i = 2; i < args.size(); ++i) {
+        if (i > 2)
+          val.push_back(' ');
+        val += args[i];
+      }
+      rt.profile_store.set_field(self_uid, args[1], val);
+      const auto req = proto::matrix::build_set_profile_field_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, self_uid, args[1], val);
+      return {true, "MSC4133 profile field set: " + args[1] + "=" + val + " (" + req.method + " " +
+                        req.url + ")"};
+    }
+    if (sub == "get" && args.size() >= 3) {
+      const auto v = rt.profile_store.get_field(args[1], args[2]);
+      return {true, v ? ("MSC4133 " + args[1] + "[" + args[2] + "] = " + *v)
+                      : ("MSC4133 field not set: " + args[1] + "[" + args[2] + "]")};
+    }
+    if (sub == "del" && args.size() >= 2) {
+      const bool ok = rt.profile_store.delete_field(self_uid, args[1]);
+      return {true, std::string("MSC4133 profile field delete ") + args[1] + ": " +
+                        (ok ? "REMOVED" : "NOT_FOUND")};
+    }
+    return {true, "MSC4133 Extensible Profiles: " + rt.profile_store.serialize_json()};
+  }
+
+  if (cmd == "user-status") {
+    const std::string self_uid =
+        rt.matrix.user.value.empty() ? std::string("@me:progressive.chat") : rt.matrix.user.value;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::string sub = args.empty() ? "show" : args[0];
+    if (sub == "set" && args.size() >= 4) {
+      std::int64_t ttl_min = 0;
+      (void)std::from_chars(args[2].data(), args[2].data() + args[2].size(), ttl_min);
+      std::string text;
+      for (std::size_t i = 3; i < args.size(); ++i) {
+        if (i > 3)
+          text.push_back(' ');
+        text += args[i];
+      }
+      proto::matrix::user_status_record rec;
+      rec.availability = proto::matrix::parse_user_availability(args[1]);
+      rec.text = std::move(text);
+      rec.updated_at_ms = now_ms;
+      rec.expires_at_ms = ttl_min > 0 ? (now_ms + ttl_min * 60'000) : 0;
+      if (rec.availability == proto::matrix::user_availability::in_call)
+        rec.in_call_room_id = room.value;
+      rt.status_store.set(self_uid, rec);
+      return {true, "MSC4426 user status set [" +
+                        std::string(proto::matrix::user_availability_name(rec.availability)) +
+                        ", ttl=" + std::to_string(ttl_min) + "m]: " + rec.text};
+    }
+    if (sub == "clear") {
+      rt.status_store.clear(self_uid);
+      return {true, "MSC4426 user status cleared for " + self_uid};
+    }
+    const std::string target = (sub == "show" && args.size() >= 2) ? args[1] : self_uid;
+    const auto st = rt.status_store.active_of(target, now_ms);
+    if (!st)
+      return {true, "MSC4426 user status (" + target + "): (none/expired)"};
+    return {true, "MSC4426 user status (" + target + "): [" +
+                      std::string(proto::matrix::user_availability_name(st->availability)) + "] " +
+                      st->text};
+  }
+
+  if (cmd == "mutual-rooms") {
+    if (args.empty())
+      return {true, "Usage: /mutual-rooms <@user:server>"};
+    const auto local = proto::matrix::compute_local_mutual_rooms(chat, args[0]);
+    const auto req = proto::matrix::build_mutual_rooms_request(
+        rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+        rt.matrix.access_token, args[0]);
+    std::string out = "MSC2666 Mutual Rooms with " + args[0] + " (" +
+                      std::to_string(local.size()) + " local):";
+    for (const auto &r : local)
+      out += " " + r;
+    out += " | endpoint=" + req.url;
+    return {true, std::move(out)};
   }
 
   if (cmd == "chaos-test") {
