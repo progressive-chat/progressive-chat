@@ -229,6 +229,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/canvas", "/canvas [palette <name|next|list>|toggle <ev_id>|meter|status] (Voyage rich canvas)"},
     {"/ipc", "/ipc start [endpoint]|status|ping|open-widget <url>|broadcast-radio|stop (Local IPC v1)"},
     {"/agent-browse", "/agent-browse <url> [question...] (Cordis-sanitized Browser-to-Agent pipeline)"},
+    {"/wal", "/wal open|append|stats|compact|verify|search|replay (Binary CRC32+HMAC WAL + FTS)"},
 };
 
 struct emoji_entry {

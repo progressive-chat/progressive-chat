@@ -132,6 +132,10 @@ struct ios_engine {
   std::string canvas_status_json_cache;
   std::string ipc_status_json_cache;
   std::string agent_browse_status_json_cache;
+  std::string hitl_pending_json_cache;
+  std::string hitl_decide_cache;
+  std::string wal_status_json_cache;
+  std::string inspector_tab_cache;
 
   void init() {
     if (initialized)
@@ -1999,6 +2003,101 @@ const char *pchat_ios_agent_browse_status_json(void) {
   auto &e = eng();
   e.agent_browse_status_json_cache = e.rt.serialize_agent_browse_status_json();
   return e.agent_browse_status_json_cache.c_str();
+}
+
+const char *pchat_ios_hitl_pending_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("active", core::json::value(e.rt.pending_approval.active));
+  root.insert_or_assign("tool", core::json::value(e.rt.pending_approval.request.tool_name));
+  root.insert_or_assign("from_human_room",
+                        core::json::value(e.rt.pending_approval.request.originates_from_human_room));
+  root.insert_or_assign("preview", core::json::value(e.rt.pending_approval.preview_detail));
+  e.hitl_pending_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.hitl_pending_json_cache.c_str();
+}
+
+const char *pchat_ios_hitl_decide(int action) {
+  auto &e = eng();
+  if (!e.rt.pending_approval.active) {
+    e.hitl_decide_cache = "No pending HITL tool approval.";
+    return e.hitl_decide_cache.c_str();
+  }
+  const bool approve = (action > 0);
+  const bool always = (action >= 2);
+  e.hitl_decide_cache = e.rt.resolve_pending_approval(approve, always);
+  return e.hitl_decide_cache.c_str();
+}
+
+const char *pchat_ios_wal_status_json(void) {
+  auto &e = eng();
+  e.wal_status_json_cache = e.rt.timeline_wal.serialize_stats_json();
+  return e.wal_status_json_cache.c_str();
+}
+
+const char *pchat_ios_inspector_tab_text(int tab_index) {
+  auto &e = eng();
+  std::string out;
+  switch (tab_index) {
+    case 0: {  // Inbox
+      out += "=== INBOX & MESSAGES (M115) ===\n";
+      out += std::string("Inbox: ") + pchat_ios_inbox_json() + "\n";
+      out += std::string("Notifications: ") + pchat_ios_notifications_summary() + "\n";
+      out += std::string("Outbox: ") + pchat_ios_outbox_summary() + "\n";
+      out += std::string("Invites: ") + pchat_ios_invites_json() + "\n";
+      out += std::string("Direct Chats: ") + pchat_ios_dms_json() + "\n";
+      out += std::string("Folders: ") + pchat_ios_folders_json() + "\n";
+      out += std::string("Active Room: ") + pchat_ios_room_info_json() + "\n";
+      break;
+    }
+    case 1: {  // E2EE / MLS
+      out += "=== E2EE & MLS RFC 9420 (M109-M115) ===\n";
+      out += std::string("E2EE Audit: ") + pchat_ios_e2ee_audit_json() + "\n";
+      out += std::string("MLS RFC 9420: ") + pchat_ios_mls_status_json() + "\n";
+      out += std::string("Security Posture: ") + pchat_ios_security_posture_json() + "\n";
+      out += std::string("Devices: ") + pchat_ios_devices_json() + "\n";
+      out += std::string("Privacy/Media: ") + pchat_ios_privacy_media_json() + "\n";
+      out += std::string("8-Parser Security Fuzz: ") + pchat_ios_security_fuzz_json() + "\n";
+      break;
+    }
+    case 2: {  // Agent / HITL
+      out += "=== AGENT WORKSPACE & HITL (M111-M115) ===\n";
+      out += std::string("Pending HITL: ") + pchat_ios_hitl_pending_json() + "\n";
+      out += std::string("Agent Mode: ") + pchat_ios_agent_mode() + "\n";
+      out += std::string("Voyage Rich Canvas: ") + pchat_ios_canvas_status_json() + "\n";
+      out += std::string("Usage: ") + pchat_ios_usage_summary() + " | " + pchat_ios_budget_status() + "\n";
+      out += std::string("Routing/Cost: ") + pchat_ios_routing_cost_json() + "\n";
+      out += std::string("Profiles: ") + pchat_ios_agent_profiles_json() + "\n";
+      out += std::string("Tool Telemetry: ") + pchat_ios_tool_stats_json() + "\n";
+      out += std::string("Tasks: ") + pchat_ios_tasks_json() + "\n";
+      out += std::string("Snapshots: ") + pchat_ios_snapshots_json() + "\n";
+      out += std::string("Code Index: ") + pchat_ios_index_retention_json() + "\n";
+      break;
+    }
+    case 3: {  // Bridge / Sync / WAL
+      out += "=== BRIDGE, SYNC & BINARY WAL (M115-M116) ===\n";
+      out += std::string("Workspace Health: ") + pchat_ios_workspace_health_json() + "\n";
+      out += std::string("Bridge Health: ") + pchat_ios_bridge_health_json() + "\n";
+      out += std::string("Relays: ") + pchat_ios_relays_json() + "\n";
+      out += std::string("Binary WAL (PWF1): ") + pchat_ios_wal_status_json() + "\n";
+      out += std::string("Verify-All: ") + pchat_ios_verify_all_json() + "\n";
+      out += std::string("Provider Health: ") + pchat_ios_provider_health_json() + "\n";
+      out += std::string("Doctor: ") + pchat_ios_doctor_json() + "\n";
+      break;
+    }
+    default: {  // 4: Radio / Browser / Local IPC
+      out += "=== RADIO, BROWSER & LOCAL IPC (M113-M115) ===\n";
+      out += std::string("Radio Station: ") + pchat_ios_radio_station_name() + "\n";
+      out += std::string("Now Playing: ") + pchat_ios_radio_now_playing() + "\n";
+      out += std::string("Local IPC (ABI v1): ") + pchat_ios_ipc_status_json() + "\n";
+      out += std::string("Agent-Browse: ") + pchat_ios_agent_browse_status_json() + "\n";
+      out += std::string("Quick-Switcher (4 Indexes): ") + pchat_ios_quick_switch_json("") + "\n";
+      out += std::string("WM Presets: ") + pchat_ios_wm_presets_json() + "\n";
+      break;
+    }
+  }
+  e.inspector_tab_cache = std::move(out);
+  return e.inspector_tab_cache.c_str();
 }
 
 }  // extern "C"

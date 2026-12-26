@@ -4774,6 +4774,9 @@ struct runtime_state {
   std::string last_agent_browse_prompt{};
   applets::browser::opengraph_card last_opengraph_card{};
 
+  // Milestone 116: Binary Append-Only WAL Storage + Trigram FTS Index.
+  store::wal::timeline_wal timeline_wal{};
+
   [[nodiscard]] std::string serialize_ipc_status_json() const {
     core::json::object root;
     root.insert_or_assign("transport",
@@ -6241,6 +6244,14 @@ struct runtime_state {
     root.insert_or_assign(
         "agent_browse_injections_blocked",
         core::json::value(static_cast<std::int64_t>(agent_browse_injections_blocked)));
+    const auto wst = timeline_wal.stats();
+    root.insert_or_assign("wal_open", core::json::value(wst.open));
+    root.insert_or_assign("wal_frames", core::json::value(static_cast<std::int64_t>(wst.total_frames)));
+    root.insert_or_assign("wal_live_records",
+                          core::json::value(static_cast<std::int64_t>(wst.live_records)));
+    root.insert_or_assign("wal_trigrams",
+                          core::json::value(static_cast<std::int64_t>(wst.trigram_terms)));
+    root.insert_or_assign("wal_verified", core::json::value(wst.verified_ok));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -14245,6 +14256,96 @@ struct command_reply {
                       " injection + " + std::to_string(san.bidi_controls_stripped) +
                       " bidi | context=" + std::to_string(rt.last_agent_browse_prompt.size()) +
                       "B | Q: " + question};
+  }
+
+  if (cmd == "wal") {
+    const std::string sub = args.empty() ? "stats" : args[0];
+    if (sub == "open") {
+      std::filesystem::path target_path;
+      if (args.size() >= 2) {
+        const auto resolved = agent::exec::resolve_sandboxed_path(rt.executor.workspace(), args[1]);
+        if (!resolved)
+          return {true, "WAL path escapes workspace sandbox."};
+        target_path = *resolved;
+      } else {
+        target_path = std::filesystem::temp_directory_path() / "pchat_timeline.wal";
+      }
+      const std::string pass = args.size() >= 3 ? args[2] : std::string("progressive-chat-wal");
+      const bool ok = rt.timeline_wal.open(target_path, pass);
+      const auto st = rt.timeline_wal.stats();
+      return {true, std::string("WAL (M116, PWF1 CRC32+HMAC-SHA256) open ") +
+                        (ok ? "OK" : "CORRUPT") + ": " + target_path.string() +
+                        " | frames=" + std::to_string(st.total_frames) +
+                        " live=" + std::to_string(st.live_records) +
+                        " trigrams=" + std::to_string(st.trigram_terms)};
+    }
+    if (sub == "append") {
+      if (!rt.timeline_wal.stats().open) {
+        (void)rt.timeline_wal.open(std::filesystem::temp_directory_path() / "pchat_timeline.wal",
+                                   "progressive-chat-wal");
+      }
+      std::string text;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          text.push_back(' ');
+        text += args[i];
+      }
+      if (text.empty())
+        return {true, "Usage: /wal append <message_text...>"};
+      core::timeline_event ev;
+      ev.room = room;
+      ev.sender = core::user_id{"@local:progressive.chat"};
+      ev.sender_display_name = "Local";
+      ev.body = std::move(text);
+      const bool ok = rt.timeline_wal.append_event(ev);
+      const auto st = rt.timeline_wal.stats();
+      return {true, std::string("WAL append ") + (ok ? "OK" : "FAILED") +
+                        " | seq=" + std::to_string(st.last_seq) +
+                        " live=" + std::to_string(st.live_records) +
+                        " bytes=" + std::to_string(st.bytes_on_disk)};
+    }
+    if (sub == "compact") {
+      const bool ok = rt.timeline_wal.compact();
+      const auto st = rt.timeline_wal.stats();
+      return {true, std::string("WAL compact ") + (ok ? "OK" : "FAILED") +
+                        " | live=" + std::to_string(st.live_records) +
+                        " frames=" + std::to_string(st.total_frames) +
+                        " bytes=" + std::to_string(st.bytes_on_disk)};
+    }
+    if (sub == "verify") {
+      const bool ok = rt.timeline_wal.verify_integrity();
+      const auto st = rt.timeline_wal.stats();
+      return {true, std::string("WAL verify: ") + (ok ? "CLEAN" : "CORRUPT") +
+                        " | frames=" + std::to_string(st.total_frames) +
+                        " corrupted=" + std::to_string(st.corrupted_frames)};
+    }
+    if (sub == "search") {
+      if (args.size() < 2)
+        return {true, "Usage: /wal search <query...>"};
+      std::string q;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          q.push_back(' ');
+        q += args[i];
+      }
+      const auto hits = rt.timeline_wal.search_fts(q, 8);
+      std::string out = "WAL Trigram FTS '" + q + "': " + std::to_string(hits.size()) + " hit(s)";
+      for (std::size_t i = 0; i < hits.size() && i < 4u; ++i)
+        out += " | #" + std::to_string(hits[i].seq) + " " + hits[i].body;
+      return {true, std::move(out)};
+    }
+    if (sub == "replay") {
+      const std::size_t n = rt.timeline_wal.replay_into_store(chat);
+      return {true, "WAL replayed " + std::to_string(n) + " event(s) into chat store."};
+    }
+    const auto st = rt.timeline_wal.stats();
+    return {true, "WAL (M116): open=" + std::string(st.open ? "yes" : "no") +
+                      " | frames=" + std::to_string(st.total_frames) +
+                      " | live=" + std::to_string(st.live_records) +
+                      " | tombstones=" + std::to_string(st.tombstones) +
+                      " | bytes=" + std::to_string(st.bytes_on_disk) +
+                      " | trigrams=" + std::to_string(st.trigram_terms) +
+                      " | integrity=" + std::string(st.verified_ok ? "CLEAN" : "CORRUPT")};
   }
 
   if (cmd == "vault") {

@@ -21,6 +21,147 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   return [UIColor colorWithRed:r green:g blue:b alpha:a];
 }
 
+// Milestone 115: Native 5-Tab Modal Workspace Inspector (Inbox, E2EE/MLS, Agent/HITL, Bridge/WAL, Radio/Web).
+@interface PChatWorkspaceInspectorController : UIViewController
+@property(strong, nonatomic) UISegmentedControl *tabControl;
+@property(strong, nonatomic) UITextView *bodyView;
+@property(strong, nonatomic) UILabel *hitlStatusLabel;
+@property(copy, nonatomic) void (^onDidClose)(void);
+@end
+
+@implementation PChatWorkspaceInspectorController
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  pchat_ios_palette pal = pchat_ios_current_palette();
+  self.view.backgroundColor = PChatColorFromARGB(pal.canvas);
+
+  UILabel *title = [[UILabel alloc] init];
+  title.translatesAutoresizingMaskIntoConstraints = NO;
+  title.text = @"Workspace Inspector (M115-M116)";
+  title.font = [UIFont boldSystemFontOfSize:16.0];
+  title.textColor = PChatColorFromARGB(pal.text_primary);
+  [self.view addSubview:title];
+
+  UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+  closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+  [closeBtn setTitle:@"Close" forState:UIControlStateNormal];
+  [closeBtn setTitleColor:PChatColorFromARGB(pal.accent)
+                 forState:UIControlStateNormal];
+  [closeBtn addTarget:self action:@selector(onClose) forControlEvents:UIControlEventTouchUpInside];
+  [self.view addSubview:closeBtn];
+
+  self.tabControl = [[UISegmentedControl alloc]
+      initWithItems:@[@"Inbox", @"E2EE/MLS", @"Agent/HITL", @"Bridge/WAL", @"Radio/Web"]];
+  self.tabControl.translatesAutoresizingMaskIntoConstraints = NO;
+  self.tabControl.selectedSegmentIndex = 0;
+  [self.tabControl addTarget:self
+                      action:@selector(onRefreshTab)
+            forControlEvents:UIControlEventValueChanged];
+  [self.view addSubview:self.tabControl];
+
+  self.hitlStatusLabel = [[UILabel alloc] init];
+  self.hitlStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+  self.hitlStatusLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+  self.hitlStatusLabel.textColor = PChatColorFromARGB(pal.accent);
+  [self.view addSubview:self.hitlStatusLabel];
+
+  self.bodyView = [[UITextView alloc] init];
+  self.bodyView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.bodyView.editable = NO;
+  self.bodyView.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightRegular];
+  self.bodyView.backgroundColor = PChatColorFromARGB(pal.toolbar);
+  self.bodyView.textColor = PChatColorFromARGB(pal.text_primary);
+  self.bodyView.layer.cornerRadius = 8.0;
+  [self.view addSubview:self.bodyView];
+
+  UIStackView *actions = [[UIStackView alloc] init];
+  actions.translatesAutoresizingMaskIntoConstraints = NO;
+  actions.axis = UILayoutConstraintAxisHorizontal;
+  actions.spacing = 6.0;
+  actions.distribution = UIStackViewDistributionFillEqually;
+  [self.view addSubview:actions];
+
+  NSArray<NSString *> *labels = @[@"Approve", @"Always", @"Deny", @"Snapshot", @"Refresh"];
+  SEL sels[5] = {@selector(onHitlApprove), @selector(onHitlAlways), @selector(onHitlDeny),
+                 @selector(onSnapshotNow), @selector(onRefreshTab)};
+  for (NSUInteger i = 0; i < 5; ++i) {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [btn setTitle:labels[i] forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
+    btn.backgroundColor = PChatColorFromARGB(pal.toolbar);
+    [btn setTitleColor:PChatColorFromARGB(pal.text_primary)
+              forState:UIControlStateNormal];
+    btn.layer.cornerRadius = 6.0;
+    [btn addTarget:self action:sels[i] forControlEvents:UIControlEventTouchUpInside];
+    [actions addArrangedSubview:btn];
+  }
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [title.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12.0],
+    [title.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:14.0],
+    [closeBtn.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+    [closeBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-14.0],
+    [self.tabControl.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:10.0],
+    [self.tabControl.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
+    [self.tabControl.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+    [self.hitlStatusLabel.topAnchor constraintEqualToAnchor:self.tabControl.bottomAnchor constant:6.0],
+    [self.hitlStatusLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:14.0],
+    [self.hitlStatusLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-14.0],
+    [self.bodyView.topAnchor constraintEqualToAnchor:self.hitlStatusLabel.bottomAnchor constant:6.0],
+    [self.bodyView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
+    [self.bodyView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+    [self.bodyView.bottomAnchor constraintEqualToAnchor:actions.topAnchor constant:-10.0],
+    [actions.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
+    [actions.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+    [actions.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12.0],
+    [actions.heightAnchor constraintEqualToConstant:34.0],
+  ]];
+
+  [self onRefreshTab];
+}
+
+- (void)onRefreshTab {
+  int idx = (int)self.tabControl.selectedSegmentIndex;
+  const char *txt = pchat_ios_inspector_tab_text(idx);
+  self.bodyView.text = (txt && *txt) ? [NSString stringWithUTF8String:txt] : @"";
+  const char *hitl = pchat_ios_hitl_pending_json();
+  self.hitlStatusLabel.text =
+      [NSString stringWithFormat:@"HITL: %s", (hitl && *hitl) ? hitl : "{}"];
+}
+
+- (void)onHitlApprove {
+  (void)pchat_ios_hitl_decide(1);
+  [self onRefreshTab];
+}
+
+- (void)onHitlAlways {
+  (void)pchat_ios_hitl_decide(2);
+  [self onRefreshTab];
+}
+
+- (void)onHitlDeny {
+  (void)pchat_ios_hitl_decide(0);
+  [self onRefreshTab];
+}
+
+- (void)onSnapshotNow {
+  (void)pchat_ios_create_snapshot("ios-inspector");
+  [self onRefreshTab];
+}
+
+- (void)onClose {
+  void (^cb)(void) = self.onDidClose;
+  [self dismissViewControllerAnimated:YES
+                           completion:^{
+                             if (cb)
+                               cb();
+                           }];
+}
+
+@end
+
 @interface PChatViewController
     : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
 @property(strong, nonatomic) UIView *topBar;
@@ -642,202 +783,13 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 }
 
 - (void)onShowWorkspaceHub {
-  const char *notif = pchat_ios_notifications_summary();
-  const char *outbox = pchat_ios_outbox_summary();
-  const char *usage = pchat_ios_usage_summary();
-  const char *budget = pchat_ios_budget_status();
-  const char *presets = pchat_ios_presets_json();
-  const char *devices = pchat_ios_devices_json();
-  const char *roomInfo = pchat_ios_room_info_json();
-  const char *dms = pchat_ios_dms_json();
-  const char *templates = pchat_ios_templates_json();
-  const char *wsPlan = pchat_ios_workspace_plan_json();
-  const char *workflows = pchat_ios_workflows_json();
-  const char *wmPresets = pchat_ios_wm_presets_json();
-  const char *subagents = pchat_ios_subagents_json();
-  const char *skillsHooks = pchat_ios_skills_hooks_json();
-  const char *media = pchat_ios_media_summary();
-  const char *snapshots = pchat_ios_snapshots_json();
-  const char *cpSnip = pchat_ios_checkpoints_snippets_json();
-  const char *lspMcp = pchat_ios_lsp_mcp_summary();
-  const char *agentMode = pchat_ios_agent_mode();
-  const char *provHealth = pchat_ios_provider_health_json();
-  const char *privMedia = pchat_ios_privacy_media_json();
-  const char *secPosture = pchat_ios_security_posture_json();
-  const char *routingCost = pchat_ios_routing_cost_json();
-  const char *tasksJson = pchat_ios_tasks_json();
-  const char *idxRet = pchat_ios_index_retention_json();
-  const char *e2eeAudit = pchat_ios_e2ee_audit_json();
-  const char *compPol = pchat_ios_compact_policy_json();
-  const char *verifyAll = pchat_ios_verify_all_json();
-  const char *toolStats = pchat_ios_tool_stats_json();
-  const char *wsHealth = pchat_ios_workspace_health_json();
-  const char *agentProfs = pchat_ios_agent_profiles_json();
-  const char *bridgeHealth = pchat_ios_bridge_health_json();
-  const char *mlsStatus = pchat_ios_mls_status_json();
-  const char *threads = pchat_ios_threads_json();
-  const char *pins = pchat_ios_pinned_events_json();
-  const char *invites = pchat_ios_invites_json();
-  NSData *invData = invites ? [NSData dataWithBytes:invites length:strlen(invites)] : nil;
-  NSDictionary *invDoc =
-      invData ? [NSJSONSerialization JSONObjectWithData:invData options:0 error:nil] : nil;
-  NSArray *invList = [invDoc isKindOfClass:[NSDictionary class]] ? invDoc[@"invites"] : @[];
-  NSString *summary = [NSString
-      stringWithFormat:@"%s\n%s\n%s | %s\nRoom: %s\nDMs: %s\nTemplates: %s\nWorkspace: %s\nWorkflows: %s\nWM Presets: %s\nSubagents: %s\nSkills/Hooks: %s\nMedia: %s\nSnapshots: %s\nCheckpoints/Snippets: %s\nLSP/MCP & Accounts: %s\nAgent Mode: %s\nProvider Health: %s\nPrivacy/Media: %s\nSecurity Posture: %s\nRouting/Cost: %s\nTasks: %s\nCode Index/Hygiene: %s\nE2EE Audit: %s\nCompaction Policy: %s\nVerify-All (M100): %s\nTool Telemetry (M102): %s\nWorkspace Health (M104): %s\nAgent Profiles (M106): %s\nBridge Health (M108): %s\nMLS RFC 9420 (M109): %s\nPresets: %s\nDevices: %s\nThreads: %s\nPins: %s\nInvites: %lu",
-                       notif ? notif : "", outbox ? outbox : "", usage ? usage : "",
-                       budget ? budget : "", roomInfo ? roomInfo : "{}", dms ? dms : "{}",
-                       templates ? templates : "{}", wsPlan ? wsPlan : "{}",
-                       workflows ? workflows : "{}", wmPresets ? wmPresets : "{}",
-                       subagents ? subagents : "{}", skillsHooks ? skillsHooks : "{}",
-                       media ? media : "", snapshots ? snapshots : "{}",
-                       cpSnip ? cpSnip : "{}", lspMcp ? lspMcp : "{}",
-                       agentMode ? agentMode : "build", provHealth ? provHealth : "{}",
-                       privMedia ? privMedia : "{}", secPosture ? secPosture : "{}",
-                       routingCost ? routingCost : "{}", tasksJson ? tasksJson : "{}",
-                       idxRet ? idxRet : "{}", e2eeAudit ? e2eeAudit : "{}",
-                       compPol ? compPol : "{}", verifyAll ? verifyAll : "{}",
-                       toolStats ? toolStats : "{}", wsHealth ? wsHealth : "{}",
-                       agentProfs ? agentProfs : "[]", bridgeHealth ? bridgeHealth : "{}",
-                       mlsStatus ? mlsStatus : "{}", presets ? presets : "{}",
-                       devices ? devices : "{}", threads ? threads : "{}", pins ? pins : "{}",
-                       (unsigned long)invList.count];
-  if (summary.length > 1920)
-    summary = [[summary substringToIndex:1917] stringByAppendingString:@"..."];
-  UIAlertController *hub =
-      [UIAlertController alertControllerWithTitle:@"Workspace Hub (M40-M110)"
-                                          message:summary
-                                   preferredStyle:UIAlertControllerStyleAlert];
-  if (invList.count > 0 && [invList.firstObject isKindOfClass:[NSDictionary class]]) {
-    NSString *firstRid = invList.firstObject[@"room_id"];
-    if ([firstRid isKindOfClass:[NSString class]] && firstRid.length > 0) {
-      [hub addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Accept %@", firstRid]
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-                                              (void)action;
-                                              pchat_ios_accept_invite(firstRid.UTF8String);
-                                              [self refreshUI];
-                                            }]];
-      [hub addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Reject %@", firstRid]
-                                              style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *action) {
-                                              (void)action;
-                                              pchat_ios_reject_invite(firstRid.UTF8String);
-                                              [self refreshUI];
-                                            }]];
-    }
-  }
-  [hub addAction:[UIAlertAction actionWithTitle:@"Quick Switch (/go)..."
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *action) {
-                                          (void)action;
-                                          [self onQuickSwitch];
-                                        }]];
-  [hub addAction:[UIAlertAction actionWithTitle:@"Next Unread (/next-unread)"
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *action) {
-                                          (void)action;
-                                          (void)pchat_ios_jump_next_unread();
-                                          [self refreshUI];
-                                        }]];
-  [hub addAction:[UIAlertAction actionWithTitle:@"Cycle Read Receipts (/read-mode)"
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *action) {
-                                          (void)action;
-                                          (void)pchat_ios_cycle_read_mode();
-                                          [self refreshUI];
-                                        }]];
-  [hub addAction:[UIAlertAction actionWithTitle:@"Snapshot Now (/snapshot)"
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *action) {
-                                          (void)action;
-                                          const char *res = pchat_ios_create_snapshot("ios-hub");
-                                          NSString *msg = (res && *res)
-                                                              ? [NSString stringWithUTF8String:res]
-                                                              : @"Snapshot done.";
-                                          UIAlertController *sAlert = [UIAlertController
-                                              alertControllerWithTitle:@"Workspace Snapshot"
-                                                               message:msg
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-                                          [sAlert addAction:[UIAlertAction actionWithTitle:@"OK"
-                                                                                     style:UIAlertActionStyleCancel
-                                                                                   handler:nil]];
-                                          [self refreshUI];
-                                          [self presentViewController:sAlert animated:YES completion:nil];
-                                        }]];
-  [hub addAction:[UIAlertAction actionWithTitle:@"Rewind Latest (/rewind)"
-                                          style:UIAlertActionStyleDestructive
-                                        handler:^(UIAlertAction *action) {
-                                          (void)action;
-                                          const char *res = pchat_ios_rewind_snapshot(NULL);
-                                          NSString *msg = (res && *res)
-                                                              ? [NSString stringWithUTF8String:res]
-                                                              : @"Rewind done.";
-                                          UIAlertController *rAlert = [UIAlertController
-                                              alertControllerWithTitle:@"Workspace Rewind"
-                                                               message:msg
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-                                          [rAlert addAction:[UIAlertAction actionWithTitle:@"OK"
-                                                                                     style:UIAlertActionStyleCancel
-                                                                                   handler:nil]];
-                                          [self refreshUI];
-                                          [self presentViewController:rAlert animated:YES completion:nil];
-                                        }]];
-  [hub addAction:[UIAlertAction actionWithTitle:@"Edit History (/edits)"
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *action) {
-                                          (void)action;
-                                          const char *eh = pchat_ios_edit_history_json();
-                                          NSString *estr = (eh && *eh)
-                                                               ? [NSString stringWithUTF8String:eh]
-                                                               : @"{}";
-                                          if (estr.length > 900)
-                                            estr = [[estr substringToIndex:897] stringByAppendingString:@"..."];
-                                          UIAlertController *eAlert = [UIAlertController
-                                              alertControllerWithTitle:@"Room Edit History"
-                                                               message:estr
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-                                          [eAlert addAction:[UIAlertAction actionWithTitle:@"OK"
-                                                                                     style:UIAlertActionStyleCancel
-                                                                                   handler:nil]];
-                                          [self presentViewController:eAlert animated:YES completion:nil];
-                                        }]];
-  [hub addAction:[UIAlertAction actionWithTitle:@"Worktree Diff"
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *action) {
-                                          (void)action;
-                                          const char *diff = pchat_ios_worktree_diff_text();
-                                          NSString *dstr = (diff && *diff)
-                                                               ? [NSString stringWithUTF8String:diff]
-                                                               : @"No active worktree or agent diff recorded yet.";
-                                          if (dstr.length > 900)
-                                            dstr = [[dstr substringToIndex:897] stringByAppendingString:@"..."];
-                                          UIAlertController *dAlert = [UIAlertController
-                                              alertControllerWithTitle:@"Worktree / Agent Diff"
-                                                               message:dstr
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-                                          [dAlert addAction:[UIAlertAction actionWithTitle:@"OK"
-                                                                                     style:UIAlertActionStyleCancel
-                                                                                   handler:nil]];
-                                          [self presentViewController:dAlert animated:YES completion:nil];
-                                        }]];
-  [hub addAction:[UIAlertAction actionWithTitle:@"Toggle DND"
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *action) {
-                                          (void)action;
-                                          pchat_ios_submit_input("/notify dnd");
-                                          [self refreshUI];
-                                        }]];
-  [hub addAction:[UIAlertAction actionWithTitle:@"Flush Outbox"
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *action) {
-                                          (void)action;
-                                          pchat_ios_submit_input("/outbox flush");
-                                          [self refreshUI];
-                                        }]];
-  [hub addAction:[UIAlertAction actionWithTitle:@"Close"
-                                          style:UIAlertActionStyleCancel
-                                        handler:nil]];
-  [self presentViewController:hub animated:YES completion:nil];
+  PChatWorkspaceInspectorController *insp = [[PChatWorkspaceInspectorController alloc] init];
+  __weak PChatViewController *weakSelf = self;
+  insp.onDidClose = ^{
+    [weakSelf refreshUI];
+  };
+  insp.modalPresentationStyle = UIModalPresentationPageSheet;
+  [self presentViewController:insp animated:YES completion:nil];
 }
 
 - (void)onShowBrowserReader {

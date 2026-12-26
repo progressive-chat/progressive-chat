@@ -218,6 +218,142 @@ void layout_controls(HWND hwnd) {
   ::MoveWindow(::GetDlgItem(hwnd, kIdLangBtn), w - 184, 6, 76, 26, TRUE);
 }
 
+// Milestone 115: Native Win32 5-Tab Workspace Inspector (zero comctl32 dependency, pure user32/gdi32).
+HWND g_inspector_wnd = nullptr;
+HWND g_inspector_edit = nullptr;
+int g_inspector_tab = 0;
+
+constexpr int kInspTabBase = 2100;
+constexpr int kInspHitlApprove = 2110;
+constexpr int kInspHitlAlways = 2111;
+constexpr int kInspHitlDeny = 2112;
+constexpr int kInspSnapshot = 2113;
+constexpr int kInspRefresh = 2114;
+constexpr int kInspClose = 2115;
+
+void refresh_inspector_body() {
+  if (!g_inspector_edit)
+    return;
+  const char *txt = pchat_ios_inspector_tab_text(g_inspector_tab);
+  const std::wstring wide = normalize_crlf(utf8_to_wide(txt ? txt : ""));
+  ::SetWindowTextW(g_inspector_edit, wide.c_str());
+}
+
+LRESULT CALLBACK inspector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      static constexpr const wchar_t *kTabTitles[5] = {
+          L"Inbox", L"E2EE/MLS", L"Agent/HITL", L"Bridge/WAL", L"Radio/Web"};
+      for (int i = 0; i < 5; ++i) {
+        HWND tb = ::CreateWindowExW(
+            0, L"BUTTON", kTabTitles[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            10 + i * 144, 10, 138, 28, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kInspTabBase + i)), nullptr, nullptr);
+        if (g_ui_font)
+          ::SendMessageW(tb, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+      }
+      g_inspector_edit = ::CreateWindowExW(
+          WS_EX_CLIENTEDGE, L"EDIT", L"",
+          WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY |
+              ES_AUTOVSCROLL,
+          10, 46, 720, 390, hwnd, nullptr, nullptr, nullptr);
+      if (g_mono_font)
+        ::SendMessageW(g_inspector_edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_mono_font), TRUE);
+
+      struct btn_spec {
+        int id;
+        const wchar_t *label;
+      };
+      static constexpr btn_spec kBtns[6] = {
+          {kInspHitlApprove, L"Approve HITL"}, {kInspHitlAlways, L"Always"},
+          {kInspHitlDeny, L"Deny HITL"},       {kInspSnapshot, L"Snapshot"},
+          {kInspRefresh, L"Refresh"},          {kInspClose, L"Close"}};
+      for (int i = 0; i < 6; ++i) {
+        HWND b = ::CreateWindowExW(
+            0, L"BUTTON", kBtns[i].label, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            10 + i * 120, 444, 114, 28, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kBtns[i].id)), nullptr, nullptr);
+        if (g_ui_font)
+          ::SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+      }
+      refresh_inspector_body();
+      return 0;
+    }
+    case WM_SIZE: {
+      RECT rc{};
+      ::GetClientRect(hwnd, &rc);
+      const int w = rc.right - rc.left;
+      const int h = rc.bottom - rc.top;
+      if (g_inspector_edit)
+        ::MoveWindow(g_inspector_edit, 10, 46, (w > 40 ? w - 20 : 20), (h > 100 ? h - 96 : 40),
+                     TRUE);
+      const int by = (h > 44 ? h - 38 : 50);
+      static constexpr int kBtnIds[6] = {kInspHitlApprove, kInspHitlAlways, kInspHitlDeny,
+                                         kInspSnapshot,    kInspRefresh,    kInspClose};
+      for (int i = 0; i < 6; ++i)
+        ::MoveWindow(::GetDlgItem(hwnd, kBtnIds[i]), 10 + i * 120, by, 114, 28, TRUE);
+      return 0;
+    }
+    case WM_COMMAND: {
+      const int id = LOWORD(wp);
+      if (id >= kInspTabBase && id < kInspTabBase + 5) {
+        g_inspector_tab = id - kInspTabBase;
+        refresh_inspector_body();
+      } else if (id == kInspHitlApprove) {
+        (void)pchat_ios_hitl_decide(1);
+        refresh_inspector_body();
+      } else if (id == kInspHitlAlways) {
+        (void)pchat_ios_hitl_decide(2);
+        refresh_inspector_body();
+      } else if (id == kInspHitlDeny) {
+        (void)pchat_ios_hitl_decide(0);
+        refresh_inspector_body();
+      } else if (id == kInspSnapshot) {
+        (void)pchat_ios_create_snapshot("win32-inspector");
+        refresh_inspector_body();
+      } else if (id == kInspRefresh) {
+        refresh_inspector_body();
+      } else if (id == kInspClose) {
+        ::ShowWindow(hwnd, SW_HIDE);
+      }
+      return 0;
+    }
+    case WM_CLOSE:
+      ::ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    case WM_DESTROY:
+      g_inspector_wnd = nullptr;
+      g_inspector_edit = nullptr;
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+void show_workspace_inspector(HWND owner) {
+  static bool registered = false;
+  if (!registered) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = inspector_wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"ProgressiveChatInspectorWin32";
+    ::RegisterClassW(&wc);
+    registered = true;
+  }
+  if (!g_inspector_wnd) {
+    g_inspector_wnd = ::CreateWindowExW(
+        0, L"ProgressiveChatInspectorWin32",
+        L"Workspace Inspector (M115-M116 | 5 Tabs + HITL + WAL)",
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 760, 520, owner, nullptr,
+        ::GetModuleHandleW(nullptr), nullptr);
+  }
+  refresh_inspector_body();
+  ::ShowWindow(g_inspector_wnd, SW_SHOW);
+  ::SetForegroundWindow(g_inspector_wnd);
+}
+
 LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
@@ -364,71 +500,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const std::wstring wmsg = utf8_to_wide(preview.c_str());
         ::MessageBoxW(hwnd, wmsg.c_str(), L"Timeline Search & Room Export", MB_OK);
       } else if (id == kIdHubBtn) {
-        std::string info = std::string(pchat_ios_notifications_summary()) + " | " +
-                           pchat_ios_outbox_summary() + "\n" + pchat_ios_presence_summary() +
-                           "\n" + pchat_ios_usage_summary() + " | " + pchat_ios_budget_status() +
-                           "\nRoom: " + std::string(pchat_ios_room_info_json()).substr(0, 180) +
-                           "\nDMs: " + std::string(pchat_ios_dms_json()).substr(0, 140) +
-                           "\nTemplates: " + std::string(pchat_ios_templates_json()).substr(0, 140) +
-                           "\nWorkspace: " + std::string(pchat_ios_workspace_plan_json()) +
-                           "\nWorkflows: " + std::string(pchat_ios_workflows_json()).substr(0, 140) +
-                           "\nWM Presets: " + std::string(pchat_ios_wm_presets_json()).substr(0, 140) +
-                           "\nSubagents: " + std::string(pchat_ios_subagents_json()).substr(0, 140) +
-                           "\nSkills/Hooks: " + std::string(pchat_ios_skills_hooks_json()).substr(0, 140) +
-                           "\nMedia: " + std::string(pchat_ios_media_summary()) +
-                           "\nSnapshots: " + std::string(pchat_ios_snapshots_json()).substr(0, 140) +
-                           "\nCheckpoints/Snippets: " +
-                           std::string(pchat_ios_checkpoints_snippets_json()).substr(0, 140) +
-                           "\nLSP/MCP & Accounts: " +
-                           std::string(pchat_ios_lsp_mcp_summary()).substr(0, 140) +
-                           "\nAgent Mode: " + std::string(pchat_ios_agent_mode()) +
-                           "\nProvider Health: " +
-                           std::string(pchat_ios_provider_health_json()).substr(0, 140) +
-                           "\nPrivacy/Media: " +
-                           std::string(pchat_ios_privacy_media_json()).substr(0, 140) +
-                           "\nSecurity Posture: " +
-                           std::string(pchat_ios_security_posture_json()).substr(0, 140) +
-                           "\nRouting/Cost: " +
-                           std::string(pchat_ios_routing_cost_json()).substr(0, 140) +
-                           "\nTasks: " +
-                           std::string(pchat_ios_tasks_json()).substr(0, 140) +
-                           "\nCode Index/Hygiene: " +
-                           std::string(pchat_ios_index_retention_json()).substr(0, 140) +
-                           "\nE2EE Audit: " +
-                           std::string(pchat_ios_e2ee_audit_json()).substr(0, 140) +
-                           "\nCompaction Policy: " +
-                           std::string(pchat_ios_compact_policy_json()).substr(0, 140) +
-                           "\nVerify-All (M100): " +
-                           std::string(pchat_ios_verify_all_json()).substr(0, 140) +
-                           "\nTool Telemetry (M102): " +
-                           std::string(pchat_ios_tool_stats_json()).substr(0, 140) +
-                           "\nWorkspace Health (M104): " +
-                           std::string(pchat_ios_workspace_health_json()).substr(0, 140) +
-                           "\nAgent Profiles (M106): " +
-                           std::string(pchat_ios_agent_profiles_json()).substr(0, 140) +
-                           "\nBridge Health (M108): " +
-                           std::string(pchat_ios_bridge_health_json()).substr(0, 140) +
-                           "\nMLS RFC 9420 (M109): " +
-                           std::string(pchat_ios_mls_status_json()).substr(0, 140) +
-                           "\nEdits: " + std::string(pchat_ios_edit_history_json()).substr(0, 140) +
-                           "\nDiff: " + ([&] {
-                             const char *d = pchat_ios_worktree_diff_text();
-                             return (d && *d) ? std::string(d).substr(0, 140) : std::string("none");
-                           }()) +
-                           "\nShortcuts: " + std::string(pchat_ios_shortcuts_summary()) +
-                           "\nPresets: " + std::string(pchat_ios_presets_json()).substr(0, 140) +
-                           "\nDevices: " + std::string(pchat_ios_devices_json()).substr(0, 140) +
-                           "\nFolders: " + pchat_ios_folders_json() +
-                           "\n\nDoctor: " + std::string(pchat_ios_doctor_json()).substr(0, 240) +
-                           "\n\nClick Yes to create a Workspace Snapshot now, or No to close.";
-        const std::wstring wmsg = utf8_to_wide(info.c_str());
-        if (::MessageBoxW(hwnd, wmsg.c_str(),
-                          L"Workspace Hub (M40-M110 Doctor, MLS, AI & Ecosystem)",
-                          MB_YESNO | MB_ICONINFORMATION) == IDYES) {
-          const char *sres = pchat_ios_create_snapshot("win32-hub");
-          const std::wstring ws = utf8_to_wide(sres ? sres : "Snapshot created.");
-          ::MessageBoxW(hwnd, ws.c_str(), L"Workspace Snapshot", MB_OK);
-        }
+        show_workspace_inspector(hwnd);
         refresh_ui(hwnd);
       }
       return 0;

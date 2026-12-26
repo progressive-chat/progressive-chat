@@ -1118,3 +1118,503 @@ class device_trust_store {
 }
 
 }  // namespace pchat::store
+
+// ---------------------------------------------------------------------------
+// Milestone 116: Pure C++26 Binary Append-Only WAL Storage + Trigram FTS Index
+// Frame format ("PWF1"):
+//   [4B magic "PWF1"][8B big-endian seq][1B type][4B payload_len][4B IEEE CRC32]
+//   [payload_len B canonical JSON payload][32B HMAC-SHA256 over header+payload]
+// ---------------------------------------------------------------------------
+export namespace pchat::store::wal {
+
+inline constexpr std::uint8_t kRecordEvent = 1;
+inline constexpr std::uint8_t kRecordRoomMeta = 2;
+inline constexpr std::uint8_t kRecordTombstone = 3;
+inline constexpr std::uint8_t kRecordCheckpoint = 4;
+inline constexpr std::size_t kFrameHeaderBytes = 21u;
+inline constexpr std::size_t kFrameMacBytes = 32u;
+inline constexpr std::uint32_t kMaxWalPayloadBytes = 4u * 1024u * 1024u;
+
+[[nodiscard]] inline std::uint32_t crc32_ieee(std::span<const std::uint8_t> data) noexcept {
+  std::uint32_t crc = 0xFFFFFFFFu;
+  for (std::uint8_t b : data) {
+    crc ^= static_cast<std::uint32_t>(b);
+    for (int bit = 0; bit < 8; ++bit) {
+      const std::uint32_t mask = -(crc & 1u);
+      crc = (crc >> 1) ^ (0xEDB88320u & mask);
+    }
+  }
+  return ~crc;
+}
+
+struct wal_record {
+  std::uint64_t seq = 0;
+  std::uint8_t type = kRecordEvent;
+  std::string room_id;
+  std::string event_id;
+  std::string sender;
+  std::string body;
+  core::moment ts = 0;
+};
+
+struct wal_stats {
+  std::uint64_t total_frames = 0;
+  std::uint64_t live_records = 0;
+  std::uint64_t tombstones = 0;
+  std::uint64_t bytes_on_disk = 0;
+  std::uint64_t last_seq = 0;
+  std::uint64_t corrupted_frames = 0;
+  std::size_t trigram_terms = 0;
+  bool open = false;
+  bool verified_ok = true;
+};
+
+class trigram_fts_index {
+ public:
+  void clear() { postings_.clear(); }
+
+  void index_text(std::size_t doc_idx, std::string_view text) {
+    const std::string low = lower_ascii(text);
+    if (low.size() < 3u)
+      return;
+    for (std::size_t i = 0; i + 3u <= low.size(); ++i) {
+      std::string tri(low.substr(i, 3u));
+      auto &vec = postings_[tri];
+      if (vec.empty() || vec.back() != doc_idx)
+        vec.push_back(doc_idx);
+    }
+  }
+
+  [[nodiscard]] std::vector<std::size_t> search(std::string_view query,
+                                                const std::vector<wal_record> &docs,
+                                                std::size_t limit = 16) const {
+    const std::string qlow = lower_ascii(query);
+    if (qlow.empty() || docs.empty())
+      return {};
+    std::vector<std::size_t> candidates;
+    if (qlow.size() < 3u) {
+      candidates.reserve(docs.size());
+      for (std::size_t i = 0; i < docs.size(); ++i)
+        candidates.push_back(i);
+    } else {
+      bool first = true;
+      for (std::size_t i = 0; i + 3u <= qlow.size(); ++i) {
+        const auto it = postings_.find(qlow.substr(i, 3u));
+        if (it == postings_.end())
+          return {};
+        if (first) {
+          candidates = it->second;
+          first = false;
+        } else {
+          std::vector<std::size_t> next;
+          std::set_intersection(candidates.begin(), candidates.end(), it->second.begin(),
+                                it->second.end(), std::back_inserter(next));
+          candidates = std::move(next);
+          if (candidates.empty())
+            return {};
+        }
+      }
+    }
+    std::vector<std::size_t> hits;
+    for (std::size_t idx : candidates) {
+      if (idx >= docs.size())
+        continue;
+      const auto &r = docs[idx];
+      if (lower_ascii(r.body).find(qlow) != std::string::npos ||
+          lower_ascii(r.sender).find(qlow) != std::string::npos ||
+          lower_ascii(r.room_id).find(qlow) != std::string::npos) {
+        hits.push_back(idx);
+        if (hits.size() >= limit)
+          break;
+      }
+    }
+    return hits;
+  }
+
+  [[nodiscard]] std::size_t term_count() const noexcept { return postings_.size(); }
+
+ private:
+  [[nodiscard]] static std::string lower_ascii(std::string_view s) {
+    std::string out(s);
+    for (char &c : out)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+  }
+
+  std::map<std::string, std::vector<std::size_t>, std::less<>> postings_;
+};
+
+class timeline_wal {
+ public:
+  bool open(const std::filesystem::path &path, std::string_view passphrase) {
+    path_ = path;
+    mac_key_ = derive_mac_key(passphrase);
+    open_ = true;
+    live_records_.clear();
+    live_index_.clear();
+    fts_.clear();
+    total_frames_ = 0;
+    tombstones_ = 0;
+    last_seq_ = 0;
+    corrupted_frames_ = 0;
+    verified_ok_ = true;
+
+    std::error_code ec;
+    if (path_.has_parent_path())
+      std::filesystem::create_directories(path_.parent_path(), ec);
+    if (!std::filesystem::exists(path_, ec)) {
+      std::ofstream ofs(path_, std::ios::binary | std::ios::app);
+      if (!ofs) {
+        open_ = false;
+        return false;
+      }
+      return true;
+    }
+    return scan_file(true);
+  }
+
+  bool append_event(const core::timeline_event &ev) {
+    if (!open_)
+      return false;
+    wal_record rec;
+    rec.seq = ++last_seq_;
+    rec.type = kRecordEvent;
+    rec.room_id = ev.room.value;
+    rec.event_id = ev.id.value.empty() ? ("$wal-" + std::to_string(rec.seq)) : ev.id.value;
+    rec.sender = ev.sender.value.empty() ? ev.sender_display_name : ev.sender.value;
+    rec.body = ev.body;
+    rec.ts = ev.origin_server_ts;
+    if (!write_frame(rec))
+      return false;
+    ++total_frames_;
+    apply_record_in_memory(rec);
+    return true;
+  }
+
+  bool append_tombstone(std::string_view room_id, std::string_view event_id) {
+    if (!open_ || event_id.empty())
+      return false;
+    wal_record rec;
+    rec.seq = ++last_seq_;
+    rec.type = kRecordTombstone;
+    rec.room_id = std::string(room_id);
+    rec.event_id = std::string(event_id);
+    if (!write_frame(rec))
+      return false;
+    ++total_frames_;
+    ++tombstones_;
+    apply_record_in_memory(rec);
+    return true;
+  }
+
+  bool verify_integrity() {
+    if (!open_)
+      return false;
+    return scan_file(false);
+  }
+
+  bool compact() {
+    if (!open_)
+      return false;
+    std::filesystem::path tmp = path_;
+    tmp += ".compact.tmp";
+    {
+      std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+      if (!ofs)
+        return false;
+      std::uint64_t new_seq = 0;
+      for (auto &rec : live_records_) {
+        rec.seq = ++new_seq;
+        const auto frame = encode_frame(rec, mac_key_);
+        ofs.write(reinterpret_cast<const char *>(frame.data()),
+                  static_cast<std::streamsize>(frame.size()));
+      }
+      ofs.flush();
+      if (!ofs.good())
+        return false;
+      last_seq_ = new_seq;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path_, ec);
+    if (ec) {
+      std::filesystem::remove(path_, ec);
+      ec.clear();
+      std::filesystem::rename(tmp, path_, ec);
+    }
+    if (ec)
+      return false;
+    total_frames_ = live_records_.size();
+    tombstones_ = 0;
+    corrupted_frames_ = 0;
+    verified_ok_ = true;
+    rebuild_fts();
+    return true;
+  }
+
+  [[nodiscard]] std::vector<wal_record> search_fts(std::string_view query,
+                                                   std::size_t limit = 16) const {
+    const auto idxs = fts_.search(query, live_records_, limit);
+    std::vector<wal_record> out;
+    out.reserve(idxs.size());
+    for (std::size_t i : idxs)
+      out.push_back(live_records_[i]);
+    return out;
+  }
+
+  std::size_t replay_into_store(core::chat_store &store) const {
+    std::size_t added = 0;
+    for (const auto &r : live_records_) {
+      if (r.type != kRecordEvent || r.room_id.empty())
+        continue;
+      bool exists = false;
+      if (const auto *tl = store.timeline_of(r.room_id)) {
+        for (const auto &e : *tl) {
+          if (!r.event_id.empty() && e.id.value == r.event_id) {
+            exists = true;
+            break;
+          }
+        }
+      }
+      if (exists)
+        continue;
+      core::timeline_event ev;
+      ev.id = core::event_id{r.event_id};
+      ev.room = core::room_id{r.room_id};
+      ev.sender = core::user_id{r.sender};
+      ev.sender_display_name = r.sender;
+      ev.body = r.body;
+      ev.origin_server_ts = r.ts;
+      store.append_event(std::move(ev));
+      ++added;
+    }
+    return added;
+  }
+
+  [[nodiscard]] wal_stats stats() const {
+    wal_stats st;
+    st.open = open_;
+    st.total_frames = total_frames_;
+    st.live_records = live_records_.size();
+    st.tombstones = tombstones_;
+    st.last_seq = last_seq_;
+    st.corrupted_frames = corrupted_frames_;
+    st.trigram_terms = fts_.term_count();
+    st.verified_ok = verified_ok_;
+    std::error_code ec;
+    if (open_ && std::filesystem::exists(path_, ec))
+      st.bytes_on_disk = std::filesystem::file_size(path_, ec);
+    return st;
+  }
+
+  [[nodiscard]] std::string serialize_stats_json() const {
+    const auto st = stats();
+    core::json::object root;
+    root.insert_or_assign("open", core::json::value(st.open));
+    root.insert_or_assign("path", core::json::value(path_.string()));
+    root.insert_or_assign("total_frames",
+                          core::json::value(static_cast<std::int64_t>(st.total_frames)));
+    root.insert_or_assign("live_records",
+                          core::json::value(static_cast<std::int64_t>(st.live_records)));
+    root.insert_or_assign("tombstones",
+                          core::json::value(static_cast<std::int64_t>(st.tombstones)));
+    root.insert_or_assign("bytes_on_disk",
+                          core::json::value(static_cast<std::int64_t>(st.bytes_on_disk)));
+    root.insert_or_assign("last_seq", core::json::value(static_cast<std::int64_t>(st.last_seq)));
+    root.insert_or_assign("corrupted_frames",
+                          core::json::value(static_cast<std::int64_t>(st.corrupted_frames)));
+    root.insert_or_assign("trigram_terms",
+                          core::json::value(static_cast<std::int64_t>(st.trigram_terms)));
+    root.insert_or_assign("verified_ok", core::json::value(st.verified_ok));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+  [[nodiscard]] const std::filesystem::path &path() const noexcept { return path_; }
+
+ private:
+  [[nodiscard]] static std::array<std::uint8_t, 32> derive_mac_key(std::string_view pass) {
+    static constexpr std::array<std::uint8_t, 12> kSalt = {'P', 'C', 'H', 'A', 'T', '_',
+                                                           'W', 'A', 'L', '_', 'V', '1'};
+    static constexpr std::array<std::uint8_t, 8> kInfo = {'W', 'A', 'L', '_', 'H', 'M', 'A', 'C'};
+    const std::span<const std::uint8_t> p(reinterpret_cast<const std::uint8_t *>(pass.data()),
+                                          pass.size());
+    const auto mat = crypto::hkdf_sha256(kSalt, p, kInfo, 32);
+    std::array<std::uint8_t, 32> key{};
+    std::copy_n(mat.begin(), 32, key.begin());
+    return key;
+  }
+
+  [[nodiscard]] static std::string serialize_record_payload(const wal_record &rec) {
+    core::json::object o;
+    o.insert_or_assign("r", core::json::value(rec.room_id));
+    o.insert_or_assign("e", core::json::value(rec.event_id));
+    o.insert_or_assign("s", core::json::value(rec.sender));
+    o.insert_or_assign("b", core::json::value(rec.body));
+    o.insert_or_assign("t", core::json::value(rec.ts));
+    return core::json::dump_canonical(core::json::value(std::move(o)));
+  }
+
+  [[nodiscard]] static crypto::byte_vec encode_frame(
+      const wal_record &rec, const std::array<std::uint8_t, 32> &mac_key) {
+    const std::string payload = serialize_record_payload(rec);
+    const std::uint32_t plen = static_cast<std::uint32_t>(payload.size());
+    const std::span<const std::uint8_t> pbytes(
+        reinterpret_cast<const std::uint8_t *>(payload.data()), plen);
+    const std::uint32_t crc = crc32_ieee(pbytes);
+
+    crypto::byte_vec frame;
+    frame.reserve(kFrameHeaderBytes + plen + kFrameMacBytes);
+    frame.insert(frame.end(), {'P', 'W', 'F', '1'});
+    for (int i = 7; i >= 0; --i)
+      frame.push_back(static_cast<std::uint8_t>((rec.seq >> (i * 8)) & 0xFFu));
+    frame.push_back(rec.type);
+    for (int i = 3; i >= 0; --i)
+      frame.push_back(static_cast<std::uint8_t>((plen >> (i * 8)) & 0xFFu));
+    for (int i = 3; i >= 0; --i)
+      frame.push_back(static_cast<std::uint8_t>((crc >> (i * 8)) & 0xFFu));
+    frame.insert(frame.end(), pbytes.begin(), pbytes.end());
+    const auto mac = crypto::hmac_sha256(mac_key, frame);
+    frame.insert(frame.end(), mac.begin(), mac.end());
+    return frame;
+  }
+
+  bool write_frame(const wal_record &rec) {
+    const auto frame = encode_frame(rec, mac_key_);
+    std::ofstream ofs(path_, std::ios::binary | std::ios::app);
+    if (!ofs)
+      return false;
+    ofs.write(reinterpret_cast<const char *>(frame.data()),
+              static_cast<std::streamsize>(frame.size()));
+    ofs.flush();
+    return ofs.good();
+  }
+
+  void apply_record_in_memory(const wal_record &rec) {
+    const std::string key = rec.room_id + "\x1F" + rec.event_id;
+    if (rec.type == kRecordTombstone) {
+      if (const auto it = live_index_.find(key); it != live_index_.end()) {
+        live_records_.erase(live_records_.begin() + static_cast<std::ptrdiff_t>(it->second));
+        rebuild_fts();
+      }
+      return;
+    }
+    if (const auto it = live_index_.find(key); it != live_index_.end()) {
+      live_records_[it->second] = rec;
+      rebuild_fts();
+      return;
+    }
+    const std::size_t idx = live_records_.size();
+    live_records_.push_back(rec);
+    live_index_.insert_or_assign(key, idx);
+    fts_.index_text(idx, rec.body + " " + rec.sender + " " + rec.room_id);
+  }
+
+  void rebuild_fts() {
+    live_index_.clear();
+    fts_.clear();
+    for (std::size_t i = 0; i < live_records_.size(); ++i) {
+      const auto &r = live_records_[i];
+      live_index_.insert_or_assign(r.room_id + "\x1F" + r.event_id, i);
+      fts_.index_text(i, r.body + " " + r.sender + " " + r.room_id);
+    }
+  }
+
+  bool scan_file(bool load_into_memory) {
+    std::ifstream ifs(path_, std::ios::binary);
+    if (!ifs)
+      return false;
+    crypto::byte_vec bytes((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    std::size_t off = 0;
+    std::uint64_t frames = 0;
+    std::uint64_t tombs = 0;
+    std::uint64_t bad = 0;
+    std::uint64_t max_seq = 0;
+
+    while (off < bytes.size()) {
+      if (bytes.size() - off < kFrameHeaderBytes + kFrameMacBytes) {
+        ++bad;
+        break;
+      }
+      if (bytes[off] != 'P' || bytes[off + 1] != 'W' || bytes[off + 2] != 'F' ||
+          bytes[off + 3] != '1') {
+        ++bad;
+        break;
+      }
+      std::uint64_t seq = 0;
+      for (int i = 0; i < 8; ++i)
+        seq = (seq << 8) | bytes[off + 4u + static_cast<std::size_t>(i)];
+      const std::uint8_t rtype = bytes[off + 12u];
+      std::uint32_t plen = 0;
+      for (int i = 0; i < 4; ++i)
+        plen = (plen << 8) | bytes[off + 13u + static_cast<std::size_t>(i)];
+      std::uint32_t stored_crc = 0;
+      for (int i = 0; i < 4; ++i)
+        stored_crc = (stored_crc << 8) | bytes[off + 17u + static_cast<std::size_t>(i)];
+      if (plen > kMaxWalPayloadBytes ||
+          bytes.size() - off < kFrameHeaderBytes + plen + kFrameMacBytes) {
+        ++bad;
+        break;
+      }
+      const std::span<const std::uint8_t> payload_span(bytes.data() + off + kFrameHeaderBytes,
+                                                       plen);
+      if (crc32_ieee(payload_span) != stored_crc) {
+        ++bad;
+        break;
+      }
+      const std::span<const std::uint8_t> signed_span(bytes.data() + off,
+                                                      kFrameHeaderBytes + plen);
+      const std::span<const std::uint8_t> stored_mac(
+          bytes.data() + off + kFrameHeaderBytes + plen, kFrameMacBytes);
+      const auto expected_mac = crypto::hmac_sha256(mac_key_, signed_span);
+      if (!crypto::constant_time_equal(expected_mac, stored_mac)) {
+        ++bad;
+        break;
+      }
+      const std::string_view pstr(reinterpret_cast<const char *>(payload_span.data()), plen);
+      auto doc = core::json::parse(pstr);
+      if (!doc || !doc->is_object()) {
+        ++bad;
+        break;
+      }
+      ++frames;
+      max_seq = std::max(max_seq, seq);
+      if (rtype == kRecordTombstone)
+        ++tombs;
+      if (load_into_memory) {
+        wal_record rec;
+        rec.seq = seq;
+        rec.type = rtype;
+        rec.room_id = std::string(doc->string_at("r", ""));
+        rec.event_id = std::string(doc->string_at("e", ""));
+        rec.sender = std::string(doc->string_at("s", ""));
+        rec.body = std::string(doc->string_at("b", ""));
+        rec.ts = doc->int_at("t", 0);
+        apply_record_in_memory(rec);
+      }
+      off += kFrameHeaderBytes + plen + kFrameMacBytes;
+    }
+
+    corrupted_frames_ = bad;
+    verified_ok_ = (bad == 0);
+    if (load_into_memory) {
+      total_frames_ = frames;
+      tombstones_ = tombs;
+      last_seq_ = max_seq;
+    }
+    return verified_ok_;
+  }
+
+  std::filesystem::path path_;
+  std::array<std::uint8_t, 32> mac_key_{};
+  bool open_ = false;
+  std::vector<wal_record> live_records_;
+  std::map<std::string, std::size_t, std::less<>> live_index_;
+  trigram_fts_index fts_;
+  std::uint64_t total_frames_ = 0;
+  std::uint64_t tombstones_ = 0;
+  std::uint64_t last_seq_ = 0;
+  std::uint64_t corrupted_frames_ = 0;
+  bool verified_ok_ = true;
+};
+
+}  // namespace pchat::store::wal
