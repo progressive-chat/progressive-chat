@@ -154,6 +154,9 @@ class program {
   bool search_panel_open_ = false;
   bool quick_switcher_open_ = false;
   bool theme_studio_open_ = false;
+  bool emoji_picker_open_ = false;
+  std::string emoji_category_ = "Reactions";
+  wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
   bool browser_reader_mode_ = false;
   bool voice_recording_ = false;
@@ -1572,6 +1575,44 @@ class program {
                 timeline_vp_.scroll_by(r.delta_rows, total);
               },
               [&](const timeline_jump_latest &) { timeline_vp_.jump_to_latest(); },
+              [&](const toggle_emoji_picker &) { emoji_picker_open_ = !emoji_picker_open_; },
+              [&](const select_emoji_category &r) { emoji_category_ = r.category; },
+              [&](const pick_emoji_req &r) {
+                emoji_picker_.record_use(r.shortcode);
+                emoji_picker_open_ = false;
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                if (auto it = store_.timelines.find(target.value);
+                    it != store_.timelines.end() && !it->second.empty()) {
+                  auto &ev = it->second.back();
+                  const std::string me = rt_.matrix.connected
+                                             ? rt_.matrix.user.value
+                                             : std::string("@anton:progressive.chat");
+                  bool found = false;
+                  for (auto &rx : ev.reactions) {
+                    if (rx.key == r.shortcode) {
+                      rx.senders.push_back(core::user_id{me});
+                      found = true;
+                      break;
+                    }
+                  }
+                  if (!found)
+                    ev.reactions.push_back({r.shortcode, {core::user_id{me}}});
+                }
+              },
+              [&](const vote_poll_req &r) {
+                if (auto it = store_.timelines.find(r.room.value); it != store_.timelines.end()) {
+                  const std::string voter = rt_.matrix.connected
+                                                ? rt_.matrix.user.value
+                                                : std::string("@anton:progressive.chat");
+                  for (auto &ev : it->second) {
+                    if (ev.id == r.poll_event && ev.poll && !ev.poll->closed) {
+                      ev.poll->votes.insert_or_assign(voter, r.answer_id);
+                      break;
+                    }
+                  }
+                }
+              },
           },
           req);
     }
@@ -1914,10 +1955,17 @@ class program {
     ts_view.syntax_palette = std::string(rt_.rich_canvas.palette_name());
     ts_view.keymap_label = cnv_view.keymap_label;
 
+    ui::emoji_picker_view ep_view;
+    ep_view.visible = emoji_picker_open_;
+    ep_view.active_category = emoji_category_;
+    if (ep_view.visible)
+      ep_view.items = emoji_picker_.query(emoji_category_, "", 12u);
+
     scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
                        tview, dview, aview, sview, rdir, accts_view, sbox_view, cnv_view, qs_view,
-                       ts_view, media_badges, decoded_media_images_, rt_.custom_emoji_shortcodes,
-                       agents_hint_text, rt_.i18n, drawer_open_, width_, height_, &requests_);
+                       ts_view, ep_view, media_badges, decoded_media_images_,
+                       rt_.custom_emoji_shortcodes, agents_hint_text, rt_.i18n, drawer_open_,
+                       width_, height_, &requests_);
   }
 };
 

@@ -254,6 +254,18 @@ struct timeline_scroll_req {
   int delta_rows = 0;
 };
 struct timeline_jump_latest {};
+struct toggle_emoji_picker {};
+struct select_emoji_category {
+  std::string category;
+};
+struct pick_emoji_req {
+  std::string shortcode;
+};
+struct vote_poll_req {
+  core::room_id room;
+  core::event_id poll_event;
+  std::string answer_id;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -287,7 +299,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              voice_toggle_record, toggle_theme_studio, set_surface_mode_req,
                              set_accent_preset_req, begin_reply_req, begin_edit_req,
                              cancel_composer_context, open_thread_req, toggle_pin_event_req,
-                             timeline_scroll_req, timeline_jump_latest>;
+                             timeline_scroll_req, timeline_jump_latest, toggle_emoji_picker,
+                             select_emoji_category, pick_emoji_req, vote_poll_req>;
 
 class request_queue {
  public:

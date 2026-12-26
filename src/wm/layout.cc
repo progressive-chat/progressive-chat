@@ -2068,4 +2068,123 @@ struct composer_context_state {
   }
 };
 
+// ============================================================================
+// M199: Categorized Voyage Emoji & MSC2545 Custom Emote Picker Model with MRU
+// ============================================================================
+
+struct emoji_picker_item {
+  std::string shortcode;
+  std::string label;
+  std::string category;
+};
+
+class emoji_picker_model {
+ public:
+  emoji_picker_model() {
+    items_ = {
+        {":+1:", "+1", "Reactions"},         {":heart:", "Heart", "Reactions"},
+        {":fire:", "Fire", "Reactions"},     {":eyes:", "Eyes", "Reactions"},
+        {":tada:", "Tada", "Reactions"},     {":100:", "100", "Reactions"},
+        {":rocket:", "Rocket", "Dev/AI"},    {":brain:", "Brain", "Dev/AI"},
+        {":robot:", "Agent", "Dev/AI"},      {":bug:", "Bug", "Dev/AI"},
+        {":wrench:", "Tool", "Dev/AI"},      {":zap:", "Fast", "Dev/AI"},
+        {":check:", "OK", "Status"},         {":warn:", "Warn", "Status"},
+        {":lock:", "E2EE", "Status"},        {":shield:", "PQ", "Status"},
+        {":radio:", "Radio", "Matrix"},      {":globe:", "Web", "Matrix"},
+        {":star:", "Pin", "Matrix"},         {":wave:", "Wave", "Matrix"},
+    };
+  }
+
+  void add_custom_emote(std::string shortcode, std::string label) {
+    if (shortcode.empty())
+      return;
+    for (auto &it : items_) {
+      if (it.shortcode == shortcode) {
+        it.label = std::move(label);
+        return;
+      }
+    }
+    items_.push_back({std::move(shortcode), std::move(label), "Matrix"});
+  }
+
+  void record_use(std::string_view shortcode) {
+    if (shortcode.empty())
+      return;
+    std::string sc(shortcode);
+    recent_.erase(std::remove(recent_.begin(), recent_.end(), sc), recent_.end());
+    recent_.insert(recent_.begin(), std::move(sc));
+    if (recent_.size() > 8u)
+      recent_.resize(8u);
+  }
+
+  [[nodiscard]] std::vector<emoji_picker_item> query(std::string_view category = "",
+                                                     std::string_view filter_text = "",
+                                                     std::size_t limit = 12u) const {
+    auto lower = [](std::string_view sv) {
+      std::string s;
+      s.reserve(sv.size());
+      for (char c : sv)
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+      return s;
+    };
+    const std::string cat_l = lower(category);
+    const std::string q_l = lower(filter_text);
+    std::vector<emoji_picker_item> out;
+    if (cat_l == "recent") {
+      for (const auto &rc : recent_) {
+        for (const auto &it : items_) {
+          if (it.shortcode == rc) {
+            if (q_l.empty() || lower(it.shortcode).find(q_l) != std::string::npos ||
+                lower(it.label).find(q_l) != std::string::npos) {
+              out.push_back(it);
+            }
+            break;
+          }
+        }
+        if (out.size() >= limit)
+          break;
+      }
+      return out;
+    }
+    for (const auto &it : items_) {
+      if (!cat_l.empty() && cat_l != "all" && lower(it.category) != cat_l)
+        continue;
+      if (!q_l.empty() && lower(it.shortcode).find(q_l) == std::string::npos &&
+          lower(it.label).find(q_l) == std::string::npos) {
+        continue;
+      }
+      out.push_back(it);
+      if (out.size() >= limit)
+        break;
+    }
+    return out;
+  }
+
+  [[nodiscard]] const std::vector<std::string> &recent() const noexcept { return recent_; }
+
+  [[nodiscard]] std::string serialize_json(std::string_view category = "",
+                                           std::string_view filter_text = "") const {
+    const auto matched = query(category, filter_text, 16u);
+    core::json::object root;
+    root.insert_or_assign("category", core::json::value(std::string(category)));
+    root.insert_or_assign("recent_count",
+                          core::json::value(static_cast<std::int64_t>(recent_.size())));
+    root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(matched.size())));
+    core::json::array arr;
+    for (const auto &it : matched) {
+      core::json::object o;
+      o.insert_or_assign("shortcode", core::json::value(it.shortcode));
+      o.insert_or_assign("label", core::json::value(it.label));
+      o.insert_or_assign("category", core::json::value(it.category));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("items", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::vector<emoji_picker_item> items_;
+  std::vector<std::string> recent_;
+};
+
 }  // namespace pchat::wm::rich_canvas

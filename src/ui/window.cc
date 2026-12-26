@@ -296,6 +296,8 @@ struct message_row_node : scene::Node {
   label_button thread_btn{};
   label_button pin_btn{};
   label_button spoiler_btn{};
+  std::array<nodes::Box<>, 3> poll_bars = {nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}};
+  std::array<label_button, 3> poll_btns{};
 
   message_row_node() {
     media_thumb.keepBox(true);
@@ -323,9 +325,11 @@ struct message_row_node : scene::Node {
     const std::size_t fence = ev.body.find("```");
     const bool has_code = (fence != std::string::npos);
     const bool has_media = ev.attachment.has_value();
+    const bool has_poll = ev.poll.has_value() && !ev.poll->choices.empty();
+    const float poll_extra = has_poll ? 76.0f : 0.0f;
     const float trace_extra = (trace_expanded ? 18.0f : 0.0f) + (inline_hitl ? 26.0f : 0.0f);
     const float row_h = (has_trace ? 76.0f : 56.0f) + trace_extra + (has_code ? 26.0f : 0.0f) +
-                        (has_media ? 48.0f : 0.0f) + (has_footer ? 16.0f : 0.0f);
+                        (has_media ? 48.0f : 0.0f) + poll_extra + (has_footer ? 16.0f : 0.0f);
     const float margin = 12.0f;
     const float box_w = std::max(width - 2.0f * margin, 120.0f);
 
@@ -693,6 +697,55 @@ struct message_row_node : scene::Node {
       media_btn.setVisible(false);
     }
 
+    // M199: Interactive MSC3381 Poll Option Bars & One-Click Vote Buttons.
+    const float poll_y = media_y + (has_media ? 48.0f : 0.0f);
+    if (has_poll) {
+      const auto counts = ev.poll->tally();
+      const std::size_t total_votes = ev.poll->votes.size();
+      const float max_bar_w = std::max(box_w - 28.0f, 80.0f);
+      for (std::size_t pi = 0; pi < 3u; ++pi) {
+        if (pi < ev.poll->choices.size()) {
+          const auto &[aid, alabel] = ev.poll->choices[pi];
+          const auto cit = counts.find(aid);
+          const std::size_t vc = (cit != counts.end()) ? cit->second : 0u;
+          const int pct =
+              total_votes > 0u ? static_cast<int>((vc * 100u) / total_votes) : 0;
+          const float py = poll_y + static_cast<float>(pi) * 24.0f;
+          const float fill_w =
+              std::max(6.0f, max_bar_w * (static_cast<float>(pct) / 100.0f));
+          poll_bars[pi].apply({.anchor = scene::anchor::kTopLeft,
+                               .x = 12.0f,
+                               .y = py,
+                               .width = fill_w,
+                               .height = 20.0f,
+                               .relativeSize = scene::axes::kNone,
+                               .cornerRadius = 4.0f,
+                               .background = pal.surface_raised,
+                               .visible = true});
+          std::string lbl = alabel;
+          if (lbl.size() > 34u)
+            lbl = lbl.substr(0, 31u) + "...";
+          lbl += " (" + std::to_string(vc) + " / " + std::to_string(pct) + "%)";
+          poll_btns[pi].sync(q, app::vote_poll_req{ev.room, ev.id, aid},
+                             {.anchor = scene::anchor::kTopLeft,
+                              .x = 12.0f,
+                              .y = py,
+                              .width = max_bar_w,
+                              .height = 20.0f},
+                             lbl, 0x00000000u,
+                             ev.poll->closed ? pal.text_tertiary : pal.accent, 4.0f);
+        } else {
+          poll_bars[pi].setVisible(false);
+          poll_btns[pi].setVisible(false);
+        }
+      }
+    } else {
+      for (auto &pb : poll_bars)
+        pb.setVisible(false);
+      for (auto &pb : poll_btns)
+        pb.setVisible(false);
+    }
+
     if (has_footer) {
       std::string foot;
       if (ev.reply_to)
@@ -705,7 +758,7 @@ struct message_row_node : scene::Node {
       meta_footer.apply({.anchor = scene::anchor::kTopLeft,
                          .x = 12.0f,
                          .y = (has_trace ? 60.0f : 46.0f) + trace_extra + (has_code ? 26.0f : 0.0f) +
-                              (has_media ? 48.0f : 0.0f)});
+                              (has_media ? 48.0f : 0.0f) + poll_extra});
       meta_footer.setText(foot);
       meta_footer.setColour(pal.accent);
       meta_footer.setVisible(true);
@@ -744,6 +797,10 @@ struct message_row_node : scene::Node {
     f(thread_btn);
     f(pin_btn);
     f(spoiler_btn);
+    for (auto &pb : poll_bars)
+      f(pb);
+    for (auto &pb : poll_btns)
+      f(pb);
   }
 };
 
@@ -851,6 +908,7 @@ struct classic_composer : scene::Node {
                                            composer_submit{sink}};
   nodes::Icon meter_ring{icons::context_ring(0.0f, 0u, 0u), 0u};
   nodes::Text context_strip{"", 10.5f, 0u, false};
+  label_button emoji_btn{};
   composer_send_button send_btn{};
   std::array<autocomplete_pill, 4> ac_pills{};
   // M198: Voyage Compact Reply / Edit Context Strip above composer.
@@ -916,7 +974,7 @@ struct classic_composer : scene::Node {
     input.apply({.anchor = scene::anchor::kCentreLeft,
                  .origin = scene::anchor::kCentreLeft,
                  .x = 46.0f,
-                 .width = std::max(w - 122.0f, 60.0f),
+                 .width = std::max(w - 154.0f, 60.0f),
                  .height = 36.0f});
 
     const bool is_agent = room && room->protocol == core::protocol_kind::agent;
@@ -936,6 +994,13 @@ struct classic_composer : scene::Node {
     }
 
     const std::string cur_txt(input.plainText());
+    emoji_btn.sync(q, app::toggle_emoji_picker{},
+                   {.anchor = scene::anchor::kCentreRight,
+                    .origin = scene::anchor::kCentreRight,
+                    .x = -46.0f,
+                    .width = 28.0f,
+                    .height = 28.0f},
+                   ":)", pal.surface_raised, pal.accent, 6.0f);
     send_btn.sync(sink, cur_txt,
                   {.anchor = scene::anchor::kCentreRight,
                    .origin = scene::anchor::kCentreRight,
@@ -1013,6 +1078,7 @@ struct classic_composer : scene::Node {
     f(input);
     f(meter_ring);
     f(context_strip);
+    f(emoji_btn);
     f(send_btn);
     for (auto &p : ac_pills)
       f(p);
@@ -1488,9 +1554,11 @@ struct wm_pane_node : scene::Node {
             const bool has_foot = ev.reply_to.has_value() || !ev.reactions.empty();
             const bool has_code = ev.body.find("```") != std::string::npos;
             const bool has_media = ev.attachment.has_value();
+            const bool has_poll = ev.poll.has_value() && !ev.poll->choices.empty();
             const float step = (ev.agent_meta ? 82.0f : 62.0f) + (trace_exp ? 18.0f : 0.0f) +
                                (inline_hitl ? 26.0f : 0.0f) + (has_code ? 26.0f : 0.0f) +
-                               (has_media ? 48.0f : 0.0f) + (has_foot ? 16.0f : 0.0f);
+                               (has_media ? 48.0f : 0.0f) + (has_poll ? 76.0f : 0.0f) +
+                               (has_foot ? 16.0f : 0.0f);
             if (y + step > top_y + usable_h)
               break;
             messages[slot].sync(pal, ev, canvas, is_last_ev, media_badges, decoded_images, y,
@@ -3397,6 +3465,98 @@ struct theme_studio_overlay : scene::Node {
   }
 };
 
+struct emoji_picker_view {
+  bool visible = false;
+  std::string active_category = "Reactions";
+  std::vector<wm::rich_canvas::emoji_picker_item> items;
+};
+
+// M199: Interactive Voyage Emoji & MSC2545 Custom Emote Picker Popover.
+struct emoji_picker_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"Voyage Emoji & Emotes", 13.0f, 0u, true};
+  std::array<label_button, 4> cat_btns{};
+  std::array<label_button, 12> item_btns{};
+  label_button close_btn{};
+
+  emoji_picker_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 14.0f, .y = 10.0f});
+  }
+
+  void sync(const theme::palette &pal, const emoji_picker_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float pw = std::min(340.0f, std::max(280.0f, win_w - 32.0f));
+    const float ph = 210.0f;
+    this->apply({.anchor = scene::anchor::kBottomRight,
+                 .origin = scene::anchor::kBottomRight,
+                 .x = -16.0f,
+                 .y = -62.0f,
+                 .width = pw,
+                 .height = ph,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.accent);
+    heading.setColour(pal.text_primary);
+    close_btn.sync(q, app::toggle_emoji_picker{},
+                   {.anchor = scene::anchor::kTopRight,
+                    .origin = scene::anchor::kTopRight,
+                    .x = -10.0f,
+                    .y = 8.0f,
+                    .width = 48.0f,
+                    .height = 20.0f},
+                   "Close", pal.toolbar, pal.text_secondary, 4.0f);
+
+    static constexpr std::array<const char *, 4> kCats = {"Recent", "Reactions", "Dev/AI", "Status"};
+    for (std::size_t i = 0; i < 4u; ++i) {
+      const bool active = (info.active_category == kCats[i]);
+      cat_btns[i].sync(q, app::select_emoji_category{kCats[i]},
+                       {.anchor = scene::anchor::kTopLeft,
+                        .x = 12.0f + static_cast<float>(i) * 78.0f,
+                        .y = 36.0f,
+                        .width = 72.0f,
+                        .height = 22.0f},
+                       kCats[i], active ? pal.accent_fill : pal.toolbar,
+                       active ? pal.on_accent : pal.text_secondary, 4.0f);
+    }
+
+    for (std::size_t i = 0; i < 12u; ++i) {
+      if (i < info.items.size()) {
+        const float col = static_cast<float>(i % 3u);
+        const float row = static_cast<float>(i / 3u);
+        item_btns[i].sync(q, app::pick_emoji_req{info.items[i].shortcode},
+                          {.anchor = scene::anchor::kTopLeft,
+                           .x = 12.0f + col * 104.0f,
+                           .y = 68.0f + row * 32.0f,
+                           .width = 98.0f,
+                           .height = 26.0f},
+                          info.items[i].label + " " + info.items[i].shortcode.substr(0, 6),
+                          pal.toolbar, pal.text_primary, 5.0f);
+      } else {
+        item_btns[i].setVisible(false);
+      }
+    }
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    f(close_btn);
+    for (auto &c : cat_btns)
+      f(c);
+    for (auto &b : item_btns)
+      f(b);
+  }
+};
+
 struct voyage_window : scene::Node {
   nodes::Box<> backdrop{0u};
   nodes::Box<> top_chrome{0u};
@@ -3444,6 +3604,7 @@ struct voyage_window : scene::Node {
   swarm_ecosystem_overlay swarm_overlay{};
   e2ee_inspector_overlay e2ee_overlay{};
   theme_studio_overlay theme_overlay{};
+  emoji_picker_overlay emoji_overlay{};
   sas_modal_overlay sas_overlay{};
 
   voyage_window() {
@@ -3464,6 +3625,7 @@ struct voyage_window : scene::Node {
             const rooms_panel_view &rooms_info, const accounts_panel_view &accounts_info,
             const search_panel_view &search_info, const canvas_overlay_view &canvas_info,
             const quick_switcher_view &qs_info, const theme_studio_view &theme_info,
+            const emoji_picker_view &emoji_info,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
             const std::map<std::string, std::string, std::less<>> &custom_emoji,
@@ -3806,6 +3968,7 @@ struct voyage_window : scene::Node {
     swarm_overlay.sync(pal, swarm_info, w, q);
     e2ee_overlay.sync(pal, e2ee_info, w, q);
     theme_overlay.sync(pal, theme_info, w, q);
+    emoji_overlay.sync(pal, emoji_info, w, q);
     sas_overlay.sync(pal, e2ee_info, w, h, q);
   }
 
@@ -3858,6 +4021,7 @@ struct voyage_window : scene::Node {
     f(swarm_overlay);
     f(e2ee_overlay);
     f(theme_overlay);
+    f(emoji_overlay);
     f(sas_overlay);
   }
 };
