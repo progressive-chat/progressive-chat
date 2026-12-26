@@ -951,4 +951,311 @@ struct pq_hybrid_encaps_result {
   return combine_pq_hybrid_ss(ss_pq, *ss_x, x25519_ct, kp.x25519.public_key);
 }
 
+// ============================================================================
+// M169: Pure C++26 Post-Quantum Hash-Based Signatures (WOTS+ & XMSS-SHAKE-128)
+//       + Hybrid Ed25519+XMSS-SHAKE-128 Cross-Signing & Device Attestation
+// Built strictly atop FIPS 202 SHAKE256 (n=16B = 128-bit PQ security, w=16,
+// len1=32, len2=3, len=35 WOTS+ chains, configurable Merkle tree height 1..8).
+// ============================================================================
+inline constexpr std::size_t kXmssN = 16u;
+inline constexpr std::uint32_t kWotsW = 16u;
+inline constexpr std::size_t kWotsLen1 = 32u;
+inline constexpr std::size_t kWotsLen2 = 3u;
+inline constexpr std::size_t kWotsLen = kWotsLen1 + kWotsLen2;  // 35 chains
+
+using xmss_node = std::array<std::uint8_t, kXmssN>;
+
+namespace xmss_detail {
+
+inline void append_be32(byte_vec &dst, std::uint32_t v) {
+  dst.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+  dst.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+  dst.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+  dst.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+}
+
+inline void append_adrs(byte_vec &dst, std::uint32_t tag, std::uint32_t a, std::uint32_t b,
+                        std::uint32_t c) {
+  append_be32(dst, tag);
+  append_be32(dst, a);
+  append_be32(dst, b);
+  append_be32(dst, c);
+}
+
+[[nodiscard]] inline xmss_node shake_n(std::span<const std::uint8_t> in) {
+  const auto out = shake256(in, kXmssN);
+  xmss_node n{};
+  std::copy_n(out.begin(), kXmssN, n.begin());
+  return n;
+}
+
+[[nodiscard]] inline xmss_node prf_sk(const xmss_node &sk_seed, const xmss_node &pub_seed,
+                                      std::uint32_t leaf, std::uint32_t chain) {
+  byte_vec buf;
+  buf.reserve(16u + 32u);
+  append_adrs(buf, 1u, leaf, chain, 0u);
+  buf.insert(buf.end(), sk_seed.begin(), sk_seed.end());
+  buf.insert(buf.end(), pub_seed.begin(), pub_seed.end());
+  return shake_n(buf);
+}
+
+[[nodiscard]] inline xmss_node chain_step(const xmss_node &pub_seed, std::uint32_t leaf,
+                                          std::uint32_t chain, std::uint32_t step,
+                                          const xmss_node &x) {
+  byte_vec buf;
+  buf.reserve(16u + 32u);
+  append_adrs(buf, 2u, leaf, chain, step);
+  buf.insert(buf.end(), pub_seed.begin(), pub_seed.end());
+  buf.insert(buf.end(), x.begin(), x.end());
+  return shake_n(buf);
+}
+
+[[nodiscard]] inline xmss_node chain_eval(const xmss_node &pub_seed, std::uint32_t leaf,
+                                          std::uint32_t chain, std::uint32_t start,
+                                          std::uint32_t steps, const xmss_node &x) {
+  xmss_node cur = x;
+  for (std::uint32_t s = start; s < start + steps; ++s)
+    cur = chain_step(pub_seed, leaf, chain, s, cur);
+  return cur;
+}
+
+[[nodiscard]] inline xmss_node wots_pk_compress(const xmss_node &pub_seed, std::uint32_t leaf,
+                                                const std::array<xmss_node, kWotsLen> &pks) {
+  byte_vec buf;
+  buf.reserve(16u + kXmssN + kWotsLen * kXmssN);
+  append_adrs(buf, 3u, leaf, 0u, 0u);
+  buf.insert(buf.end(), pub_seed.begin(), pub_seed.end());
+  for (const auto &pk : pks)
+    buf.insert(buf.end(), pk.begin(), pk.end());
+  return shake_n(buf);
+}
+
+[[nodiscard]] inline xmss_node tree_hash_node(const xmss_node &pub_seed, std::uint32_t height,
+                                              std::uint32_t idx, const xmss_node &left,
+                                              const xmss_node &right) {
+  byte_vec buf;
+  buf.reserve(16u + 3u * kXmssN);
+  append_adrs(buf, 4u, height, idx, 0u);
+  buf.insert(buf.end(), pub_seed.begin(), pub_seed.end());
+  buf.insert(buf.end(), left.begin(), left.end());
+  buf.insert(buf.end(), right.begin(), right.end());
+  return shake_n(buf);
+}
+
+[[nodiscard]] inline std::array<std::uint8_t, kWotsLen> msg_digest_nibbles(
+    const xmss_node &r, const xmss_node &root, std::uint32_t leaf,
+    std::span<const std::uint8_t> msg) {
+  byte_vec buf;
+  buf.reserve(16u + 2u * kXmssN + msg.size());
+  append_adrs(buf, 5u, leaf, 0u, 0u);
+  buf.insert(buf.end(), r.begin(), r.end());
+  buf.insert(buf.end(), root.begin(), root.end());
+  buf.insert(buf.end(), msg.begin(), msg.end());
+  const xmss_node dig = shake_n(buf);
+
+  std::array<std::uint8_t, kWotsLen> nib{};
+  std::uint32_t csum = 0;
+  for (std::size_t i = 0; i < kXmssN; ++i) {
+    nib[2u * i] = static_cast<std::uint8_t>((dig[i] >> 4) & 0x0Fu);
+    nib[2u * i + 1u] = static_cast<std::uint8_t>(dig[i] & 0x0Fu);
+    csum += (15u - nib[2u * i]) + (15u - nib[2u * i + 1u]);
+  }
+  nib[32] = static_cast<std::uint8_t>((csum >> 8) & 0x0Fu);
+  nib[33] = static_cast<std::uint8_t>((csum >> 4) & 0x0Fu);
+  nib[34] = static_cast<std::uint8_t>(csum & 0x0Fu);
+  return nib;
+}
+
+[[nodiscard]] inline xmss_node prf_msg(const xmss_node &sk_prf, std::uint32_t leaf,
+                                       std::span<const std::uint8_t> msg) {
+  byte_vec buf;
+  buf.reserve(16u + kXmssN + msg.size());
+  append_adrs(buf, 6u, leaf, 0u, 0u);
+  buf.insert(buf.end(), sk_prf.begin(), sk_prf.end());
+  buf.insert(buf.end(), msg.begin(), msg.end());
+  return shake_n(buf);
+}
+
+[[nodiscard]] inline byte_vec domain_bind_hybrid(std::span<const std::uint8_t> msg) {
+  static constexpr char kDomain[] = "pchat-hybrid-ed25519-xmss-v1";
+  byte_vec out;
+  out.reserve(sizeof(kDomain) + msg.size());
+  for (std::size_t i = 0; i < sizeof(kDomain); ++i)  // includes trailing NUL separator
+    out.push_back(static_cast<std::uint8_t>(kDomain[i]));
+  out.insert(out.end(), msg.begin(), msg.end());
+  return out;
+}
+
+}  // namespace xmss_detail
+
+struct xmss_public_key {
+  xmss_node root{};
+  xmss_node pub_seed{};
+  std::uint8_t height = 4;
+};
+
+struct xmss_signature {
+  std::uint32_t leaf_index = 0;
+  xmss_node r{};
+  std::array<xmss_node, kWotsLen> wots_sig{};
+  std::vector<xmss_node> auth_path{};
+};
+
+struct xmss_keypair {
+  xmss_node sk_seed{};
+  xmss_node sk_prf{};
+  xmss_public_key pk{};
+  std::uint32_t next_leaf_index = 0;
+  std::vector<std::vector<xmss_node>> tree_levels{};
+
+  [[nodiscard]] std::uint32_t max_signatures() const noexcept {
+    return static_cast<std::uint32_t>(1u) << pk.height;
+  }
+
+  [[nodiscard]] std::uint32_t remaining_signatures() const noexcept {
+    const std::uint32_t cap = max_signatures();
+    return next_leaf_index >= cap ? 0u : (cap - next_leaf_index);
+  }
+};
+
+[[nodiscard]] inline xmss_keypair xmss_keygen(std::span<const std::uint8_t, 32> seed,
+                                              std::uint8_t height = 4) {
+  const std::uint8_t h = std::clamp<std::uint8_t>(height, 1u, 8u);
+  const auto exp = shake256(seed, 3u * kXmssN);
+  xmss_keypair kp;
+  std::copy_n(exp.begin(), kXmssN, kp.sk_seed.begin());
+  std::copy_n(exp.begin() + static_cast<std::ptrdiff_t>(kXmssN), kXmssN, kp.sk_prf.begin());
+  std::copy_n(exp.begin() + static_cast<std::ptrdiff_t>(2u * kXmssN), kXmssN,
+              kp.pk.pub_seed.begin());
+  kp.pk.height = h;
+  kp.next_leaf_index = 0;
+
+  const std::uint32_t leaf_count = static_cast<std::uint32_t>(1u) << h;
+  std::vector<xmss_node> leaves;
+  leaves.reserve(leaf_count);
+  for (std::uint32_t lf = 0; lf < leaf_count; ++lf) {
+    std::array<xmss_node, kWotsLen> pks{};
+    for (std::uint32_t ch = 0; ch < kWotsLen; ++ch) {
+      const auto sk_el = xmss_detail::prf_sk(kp.sk_seed, kp.pk.pub_seed, lf, ch);
+      pks[ch] = xmss_detail::chain_eval(kp.pk.pub_seed, lf, ch, 0u, kWotsW - 1u, sk_el);
+    }
+    leaves.push_back(xmss_detail::wots_pk_compress(kp.pk.pub_seed, lf, pks));
+  }
+
+  kp.tree_levels.clear();
+  kp.tree_levels.reserve(static_cast<std::size_t>(h) + 1u);
+  kp.tree_levels.push_back(std::move(leaves));
+  for (std::uint32_t lvl = 1; lvl <= h; ++lvl) {
+    const auto &prev = kp.tree_levels.back();
+    std::vector<xmss_node> cur;
+    cur.reserve(prev.size() / 2u);
+    for (std::size_t i = 0; i < prev.size() / 2u; ++i) {
+      cur.push_back(xmss_detail::tree_hash_node(kp.pk.pub_seed, lvl, static_cast<std::uint32_t>(i),
+                                                prev[2u * i], prev[2u * i + 1u]));
+    }
+    kp.tree_levels.push_back(std::move(cur));
+  }
+  kp.pk.root = kp.tree_levels.back()[0];
+  return kp;
+}
+
+[[nodiscard]] inline std::optional<xmss_signature> xmss_sign(xmss_keypair &kp,
+                                                             std::span<const std::uint8_t> msg) {
+  if (kp.next_leaf_index >= kp.max_signatures())
+    return std::nullopt;
+  if (kp.tree_levels.size() < static_cast<std::size_t>(kp.pk.height) + 1u)
+    return std::nullopt;
+
+  const std::uint32_t lf = kp.next_leaf_index++;
+  xmss_signature sig;
+  sig.leaf_index = lf;
+  sig.r = xmss_detail::prf_msg(kp.sk_prf, lf, msg);
+  const auto nib = xmss_detail::msg_digest_nibbles(sig.r, kp.pk.root, lf, msg);
+  for (std::uint32_t ch = 0; ch < kWotsLen; ++ch) {
+    const auto sk_el = xmss_detail::prf_sk(kp.sk_seed, kp.pk.pub_seed, lf, ch);
+    sig.wots_sig[ch] = xmss_detail::chain_eval(kp.pk.pub_seed, lf, ch, 0u, nib[ch], sk_el);
+  }
+  sig.auth_path.reserve(kp.pk.height);
+  for (std::uint32_t lvl = 0; lvl < kp.pk.height; ++lvl) {
+    const std::uint32_t sib = (lf >> lvl) ^ 1u;
+    sig.auth_path.push_back(kp.tree_levels[lvl][sib]);
+  }
+  return sig;
+}
+
+[[nodiscard]] inline bool xmss_verify(const xmss_public_key &pk, std::span<const std::uint8_t> msg,
+                                      const xmss_signature &sig) {
+  if (pk.height < 1u || pk.height > 8u)
+    return false;
+  if (sig.auth_path.size() != pk.height)
+    return false;
+  const std::uint32_t cap = static_cast<std::uint32_t>(1u) << pk.height;
+  if (sig.leaf_index >= cap)
+    return false;
+
+  const auto nib = xmss_detail::msg_digest_nibbles(sig.r, pk.root, sig.leaf_index, msg);
+  std::array<xmss_node, kWotsLen> pks{};
+  for (std::uint32_t ch = 0; ch < kWotsLen; ++ch) {
+    pks[ch] = xmss_detail::chain_eval(pk.pub_seed, sig.leaf_index, ch, nib[ch],
+                                      (kWotsW - 1u) - nib[ch], sig.wots_sig[ch]);
+  }
+  xmss_node node = xmss_detail::wots_pk_compress(pk.pub_seed, sig.leaf_index, pks);
+  for (std::uint32_t lvl = 0; lvl < pk.height; ++lvl) {
+    const std::uint32_t parent_idx = sig.leaf_index >> (lvl + 1u);
+    if (((sig.leaf_index >> lvl) & 1u) == 0u)
+      node = xmss_detail::tree_hash_node(pk.pub_seed, lvl + 1u, parent_idx, node, sig.auth_path[lvl]);
+    else
+      node = xmss_detail::tree_hash_node(pk.pub_seed, lvl + 1u, parent_idx, sig.auth_path[lvl], node);
+  }
+  return constant_time_equal(node, pk.root);
+}
+
+// Hybrid Post-Quantum Cross-Signing: RFC 8032 Ed25519 + XMSS-SHAKE-128.
+struct pq_hybrid_sig_keypair {
+  ed25519_keypair ed25519{};
+  xmss_keypair xmss{};
+};
+
+struct pq_hybrid_signature {
+  sig64 ed25519_sig{};
+  xmss_signature xmss_sig{};
+};
+
+[[nodiscard]] inline pq_hybrid_sig_keypair pq_hybrid_sig_keygen(
+    std::span<const std::uint8_t, 32> seed, std::uint8_t xmss_height = 4) {
+  const auto exp = shake256(seed, 64u);
+  key32 ed_seed{};
+  key32 xmss_seed{};
+  std::copy_n(exp.begin(), 32u, ed_seed.begin());
+  std::copy_n(exp.begin() + 32, 32u, xmss_seed.begin());
+
+  pq_hybrid_sig_keypair kp;
+  kp.ed25519.seed = ed_seed;
+  kp.ed25519.public_key = ed25519_public_from_seed(kp.ed25519.seed);
+  kp.xmss = xmss_keygen(xmss_seed, xmss_height);
+  return kp;
+}
+
+[[nodiscard]] inline std::optional<pq_hybrid_signature> pq_hybrid_sign(
+    pq_hybrid_sig_keypair &kp, std::span<const std::uint8_t> msg) {
+  const auto bound = xmss_detail::domain_bind_hybrid(msg);
+  auto xsig = xmss_sign(kp.xmss, bound);
+  if (!xsig)
+    return std::nullopt;
+  pq_hybrid_signature out;
+  out.ed25519_sig = ed25519_sign(kp.ed25519.seed, bound);
+  out.xmss_sig = std::move(*xsig);
+  return out;
+}
+
+[[nodiscard]] inline bool pq_hybrid_verify(std::span<const std::uint8_t, 32> ed25519_pk,
+                                           const xmss_public_key &xmss_pk,
+                                           std::span<const std::uint8_t> msg,
+                                           const pq_hybrid_signature &sig) {
+  const auto bound = xmss_detail::domain_bind_hybrid(msg);
+  const bool ed_ok = ed25519_verify(ed25519_pk, bound, sig.ed25519_sig);
+  const bool pq_ok = xmss_verify(xmss_pk, bound, sig.xmss_sig);
+  return ed_ok && pq_ok;
+}
+
 }  // namespace pchat::crypto
