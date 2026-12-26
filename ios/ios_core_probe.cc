@@ -161,6 +161,7 @@ struct ios_engine {
   std::string msc80_catalog_json_cache;
   std::string irc_v3_json_cache;
   std::string xmpp_parity_json_cache;
+  std::string audio_io_json_cache;
 
   void init() {
     if (initialized)
@@ -2505,6 +2506,12 @@ const char *pchat_ios_xmpp_parity_json(void) {
   auto &e = eng();
   e.xmpp_parity_json_cache = proto::xmpp::serialize_xmpp_parity_json(&e.rt.xmpp_sess, &e.rt.omemo2);
   return e.xmpp_parity_json_cache.c_str();
+}
+
+const char *pchat_ios_audio_io_json(void) {
+  auto &e = eng();
+  e.audio_io_json_cache = e.rt.audio_io.serialize_json();
+  return e.audio_io_json_cache.c_str();
 }
 
 }  // extern "C"

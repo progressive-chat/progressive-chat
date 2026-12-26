@@ -1803,4 +1803,545 @@ class rtc_call_session {
   std::uint32_t rtt_ms_ = 18;
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 151: Pure C++26 Real-Time Audio DSP, PCM Ring Buffer, Resampler,
+//                Energy+ZCR VAD, Soft-Knee Noise Gate & MSC3246 Waveform Codec
+// Milestone 152: Cross-Platform Audio I/O Device Engine, Live Voice Recorder
+//                & Direct SRTP Audio Media Plane Bridge
+// ---------------------------------------------------------------------------
+
+enum class audio_backend_kind : std::uint8_t {
+  loopback_sim = 0,
+  sdl3_audio = 1,
+  coreaudio_avf = 2,
+  aaudio_oboe = 3,
+  wasapi = 4,
+  webaudio_worklet = 5,
+};
+
+[[nodiscard]] constexpr std::string_view audio_backend_name(audio_backend_kind k) noexcept {
+  switch (k) {
+    case audio_backend_kind::loopback_sim:
+      return "loopback-sim";
+    case audio_backend_kind::sdl3_audio:
+      return "sdl3-audio";
+    case audio_backend_kind::coreaudio_avf:
+      return "coreaudio-avfoundation";
+    case audio_backend_kind::aaudio_oboe:
+      return "android-aaudio";
+    case audio_backend_kind::wasapi:
+      return "win32-wasapi";
+    case audio_backend_kind::webaudio_worklet:
+      return "webaudio-worklet";
+  }
+  return "loopback-sim";
+}
+
+[[nodiscard]] constexpr audio_backend_kind default_platform_audio_backend() noexcept {
+#if defined(__APPLE__)
+  return audio_backend_kind::coreaudio_avf;
+#elif defined(__ANDROID__)
+  return audio_backend_kind::aaudio_oboe;
+#elif defined(_WIN32)
+  return audio_backend_kind::wasapi;
+#elif defined(__EMSCRIPTEN__)
+  return audio_backend_kind::webaudio_worklet;
+#else
+  return audio_backend_kind::sdl3_audio;
+#endif
+}
+
+// Single-producer/single-consumer style circular PCM16 sample ring buffer.
+class pcm_ring_buffer {
+ public:
+  explicit pcm_ring_buffer(std::size_t capacity_samples = 96000)
+      : buf_(std::max<std::size_t>(1, capacity_samples), 0) {}
+
+  std::size_t write(std::span<const std::int16_t> in) noexcept {
+    const std::size_t cap = buf_.size();
+    const std::size_t avail = free_space();
+    const std::size_t to_write = std::min(in.size(), avail);
+    if (to_write < in.size())
+      overflows_ += (in.size() - to_write);
+    for (std::size_t i = 0; i < to_write; ++i) {
+      buf_[write_pos_] = in[i];
+      write_pos_ = (write_pos_ + 1u) % cap;
+    }
+    count_ += to_write;
+    return to_write;
+  }
+
+  std::size_t read(std::span<std::int16_t> out) noexcept {
+    const std::size_t cap = buf_.size();
+    const std::size_t to_read = std::min(out.size(), count_);
+    if (to_read < out.size())
+      underflows_ += (out.size() - to_read);
+    for (std::size_t i = 0; i < to_read; ++i) {
+      out[i] = buf_[read_pos_];
+      read_pos_ = (read_pos_ + 1u) % cap;
+    }
+    count_ -= to_read;
+    return to_read;
+  }
+
+  void clear() noexcept {
+    read_pos_ = 0;
+    write_pos_ = 0;
+    count_ = 0;
+  }
+
+  [[nodiscard]] std::size_t capacity() const noexcept { return buf_.size(); }
+  [[nodiscard]] std::size_t available() const noexcept { return count_; }
+  [[nodiscard]] std::size_t free_space() const noexcept { return buf_.size() - count_; }
+  [[nodiscard]] std::uint64_t overflow_count() const noexcept { return overflows_; }
+  [[nodiscard]] std::uint64_t underflow_count() const noexcept { return underflows_; }
+
+ private:
+  std::vector<std::int16_t> buf_;
+  std::size_t read_pos_ = 0;
+  std::size_t write_pos_ = 0;
+  std::size_t count_ = 0;
+  std::uint64_t overflows_ = 0;
+  std::uint64_t underflows_ = 0;
+};
+
+// Pure C++26 linear PCM16 mono sample-rate converter (e.g., 48kHz <-> 16kHz / 44.1kHz -> 48kHz).
+[[nodiscard]] inline std::vector<std::int16_t> resample_pcm16(
+    std::span<const std::int16_t> input, std::uint32_t src_rate_hz, std::uint32_t dst_rate_hz) {
+  if (input.empty() || src_rate_hz == 0 || dst_rate_hz == 0)
+    return {};
+  if (src_rate_hz == dst_rate_hz)
+    return std::vector<std::int16_t>(input.begin(), input.end());
+
+  const std::size_t out_len = std::max<std::size_t>(
+      1u, static_cast<std::size_t>((static_cast<std::uint64_t>(input.size()) * dst_rate_hz) /
+                                   src_rate_hz));
+  std::vector<std::int16_t> out(out_len);
+  const double ratio = static_cast<double>(src_rate_hz) / static_cast<double>(dst_rate_hz);
+  for (std::size_t i = 0; i < out_len; ++i) {
+    const double src_pos = static_cast<double>(i) * ratio;
+    const std::size_t idx0 = std::min<std::size_t>(static_cast<std::size_t>(src_pos), input.size() - 1u);
+    const std::size_t idx1 = std::min<std::size_t>(idx0 + 1u, input.size() - 1u);
+    const double frac = src_pos - static_cast<double>(idx0);
+    const double val = static_cast<double>(input[idx0]) * (1.0 - frac) +
+                       static_cast<double>(input[idx1]) * frac;
+    out[i] = static_cast<std::int16_t>(std::clamp(std::lround(val), -32768l, 32767l));
+  }
+  return out;
+}
+
+[[nodiscard]] inline float compute_rms_dbfs(std::span<const std::int16_t> frame) noexcept {
+  if (frame.empty())
+    return -96.0f;
+  double sum_sq = 0.0;
+  for (const std::int16_t s : frame) {
+    const double norm = static_cast<double>(s) / 32768.0;
+    sum_sq += norm * norm;
+  }
+  const double rms = std::sqrt(sum_sq / static_cast<double>(frame.size()));
+  if (rms <= 1e-5)
+    return -96.0f;
+  return static_cast<float>(20.0 * std::log10(rms));
+}
+
+[[nodiscard]] inline float compute_zcr(std::span<const std::int16_t> frame) noexcept {
+  if (frame.size() < 2u)
+    return 0.0f;
+  std::size_t crossings = 0;
+  for (std::size_t i = 1; i < frame.size(); ++i) {
+    if ((frame[i - 1] >= 0 && frame[i] < 0) || (frame[i - 1] < 0 && frame[i] >= 0))
+      ++crossings;
+  }
+  return static_cast<float>(crossings) / static_cast<float>(frame.size() - 1u);
+}
+
+struct vad_config {
+  float speech_threshold_dbfs = -38.0f;
+  float min_zcr = 0.004f;
+  float max_zcr = 0.45f;
+  std::uint32_t hangover_frames = 4;
+};
+
+struct vad_frame_result {
+  bool speech = false;
+  float rms_dbfs = -96.0f;
+  float zcr = 0.0f;
+  float noise_floor_dbfs = -65.0f;
+  std::uint16_t peak_norm_1024 = 0;
+};
+
+class voice_activity_detector {
+ public:
+  explicit voice_activity_detector(vad_config cfg = {}) noexcept : cfg_(cfg) {}
+
+  [[nodiscard]] vad_frame_result process_frame(std::span<const std::int16_t> frame) noexcept {
+    vad_frame_result r;
+    r.rms_dbfs = compute_rms_dbfs(frame);
+    r.zcr = compute_zcr(frame);
+    std::int32_t max_abs = 0;
+    for (const std::int16_t s : frame)
+      max_abs = std::max<std::int32_t>(max_abs, std::abs(static_cast<std::int32_t>(s)));
+    r.peak_norm_1024 = static_cast<std::uint16_t>(std::min<std::int32_t>(
+        1024, (max_abs * 1024) / 32767));
+
+    const float dynamic_thresh = std::max(cfg_.speech_threshold_dbfs, noise_floor_dbfs_ + 8.0f);
+    const bool raw_speech =
+        (r.rms_dbfs >= dynamic_thresh) && (r.zcr >= cfg_.min_zcr) && (r.zcr <= cfg_.max_zcr);
+    if (raw_speech) {
+      hangover_left_ = cfg_.hangover_frames;
+      r.speech = true;
+    } else {
+      if (hangover_left_ > 0) {
+        --hangover_left_;
+        r.speech = true;
+      } else {
+        r.speech = false;
+        // Slowly adapt background noise floor on silence frames.
+        noise_floor_dbfs_ = 0.92f * noise_floor_dbfs_ + 0.08f * std::min(r.rms_dbfs, -40.0f);
+      }
+    }
+    r.noise_floor_dbfs = noise_floor_dbfs_;
+    ++frames_processed_;
+    if (r.speech)
+      ++speech_frames_;
+    return r;
+  }
+
+  void set_threshold_dbfs(float db) noexcept { cfg_.speech_threshold_dbfs = db; }
+  [[nodiscard]] const vad_config &config() const noexcept { return cfg_; }
+  [[nodiscard]] std::uint64_t frames_processed() const noexcept { return frames_processed_; }
+  [[nodiscard]] std::uint64_t speech_frames() const noexcept { return speech_frames_; }
+  void reset() noexcept {
+    noise_floor_dbfs_ = -65.0f;
+    hangover_left_ = 0;
+  }
+
+ private:
+  vad_config cfg_{};
+  float noise_floor_dbfs_ = -65.0f;
+  std::uint32_t hangover_left_ = 0;
+  std::uint64_t frames_processed_ = 0;
+  std::uint64_t speech_frames_ = 0;
+};
+
+// Soft-knee noise gate + peak limiter operating in-place on a PCM16 frame.
+inline void apply_noise_gate_and_limiter(std::span<std::int16_t> frame, float gate_dbfs = -45.0f,
+                                         float makeup_gain = 1.0f) noexcept {
+  const float rms = compute_rms_dbfs(frame);
+  float gain = makeup_gain;
+  if (rms < gate_dbfs) {
+    const float deficit = gate_dbfs - rms;
+    gain *= std::clamp(1.0f - (deficit / 24.0f), 0.05f, 1.0f);
+  }
+  for (auto &s : frame) {
+    const double scaled = static_cast<double>(s) * static_cast<double>(gain);
+    s = static_cast<std::int16_t>(std::clamp(std::lround(scaled), -32767l, 32767l));
+  }
+}
+
+// Extract MSC3246 normalized amplitude bars [0..1024] from PCM16 audio.
+[[nodiscard]] inline std::vector<std::uint16_t> extract_msc3246_waveform(
+    std::span<const std::int16_t> samples, std::size_t bars = 48) {
+  if (bars == 0)
+    return {};
+  if (samples.empty())
+    return std::vector<std::uint16_t>(bars, 0u);
+  std::vector<std::uint16_t> out(bars, 0u);
+  const std::size_t bucket = std::max<std::size_t>(1u, samples.size() / bars);
+  for (std::size_t b = 0; b < bars; ++b) {
+    const std::size_t start = b * bucket;
+    if (start >= samples.size())
+      break;
+    const std::size_t end = std::min<std::size_t>(samples.size(), start + bucket);
+    double sum_sq = 0.0;
+    for (std::size_t i = start; i < end; ++i) {
+      const double n = static_cast<double>(samples[i]) / 32768.0;
+      sum_sq += n * n;
+    }
+    const double rms = std::sqrt(sum_sq / static_cast<double>(end - start));
+    out[b] = static_cast<std::uint16_t>(
+        std::clamp<long>(std::lround(rms * 1448.0), 0l, 1024l));
+  }
+  return out;
+}
+
+// Encode mono/stereo PCM16 samples into a standard 44-byte header RIFF/WAVE binary blob.
+[[nodiscard]] inline std::vector<std::uint8_t> encode_wav_pcm16(
+    std::span<const std::int16_t> samples, std::uint32_t sample_rate_hz = 48000,
+    std::uint16_t channels = 1) {
+  const std::uint32_t data_bytes = static_cast<std::uint32_t>(samples.size() * 2u);
+  const std::uint32_t riff_size = 36u + data_bytes;
+  const std::uint32_t byte_rate = sample_rate_hz * channels * 2u;
+  const std::uint16_t block_align = static_cast<std::uint16_t>(channels * 2u);
+
+  std::vector<std::uint8_t> wav;
+  wav.reserve(44u + data_bytes);
+  auto put4 = [&](const char *tag) {
+    for (int i = 0; i < 4; ++i)
+      wav.push_back(static_cast<std::uint8_t>(tag[i]));
+  };
+  auto put_le16 = [&](std::uint16_t v) {
+    wav.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+  };
+  auto put_le32 = [&](std::uint32_t v) {
+    wav.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+  };
+
+  put4("RIFF");
+  put_le32(riff_size);
+  put4("WAVE");
+  put4("fmt ");
+  put_le32(16u);
+  put_le16(1u);  // PCM
+  put_le16(channels);
+  put_le32(sample_rate_hz);
+  put_le32(byte_rate);
+  put_le16(block_align);
+  put_le16(16u);
+  put4("data");
+  put_le32(data_bytes);
+  for (const std::int16_t s : samples)
+    put_le16(static_cast<std::uint16_t>(s));
+  return wav;
+}
+
+// Deterministic voiced sine-burst synthesizer for headless audio I/O & VAD verification.
+[[nodiscard]] inline std::vector<std::int16_t> synthesize_test_voice_pcm16(
+    std::uint32_t sample_rate_hz, std::uint32_t duration_ms, float freq_hz = 440.0f,
+    float amplitude = 0.45f) {
+  const std::size_t count =
+      static_cast<std::size_t>((static_cast<std::uint64_t>(sample_rate_hz) * duration_ms) / 1000u);
+  std::vector<std::int16_t> out(count, 0);
+  constexpr double kTwoPi = 6.28318530717958647692;
+  for (std::size_t i = 0; i < count; ++i) {
+    const double t = static_cast<double>(i) / static_cast<double>(sample_rate_hz);
+    const double wave = std::sin(kTwoPi * static_cast<double>(freq_hz) * t) * 0.7 +
+                        std::sin(kTwoPi * static_cast<double>(freq_hz * 2.0f) * t) * 0.3;
+    out[i] = static_cast<std::int16_t>(
+        std::clamp(std::lround(wave * static_cast<double>(amplitude) * 32767.0), -32767l, 32767l));
+  }
+  return out;
+}
+
+struct audio_device_info {
+  std::string id;
+  std::string name;
+  bool is_input = true;
+  bool is_default = false;
+  std::uint32_t sample_rate_hz = 48000;
+  std::uint16_t channels = 1;
+  audio_backend_kind backend = audio_backend_kind::sdl3_audio;
+};
+
+struct recorded_voice_note {
+  std::vector<std::uint8_t> wav_bytes;
+  std::vector<std::uint16_t> waveform;
+  std::uint32_t duration_ms = 0;
+  std::uint32_t sample_rate_hz = 48000;
+  float speech_ratio = 0.0f;
+  bool valid = false;
+};
+
+struct audio_srtp_bridge_report {
+  std::size_t frames_captured = 0;
+  std::size_t speech_frames = 0;
+  std::size_t srtp_packets_sent = 0;
+  std::size_t srtp_packets_decrypted = 0;
+  std::size_t playback_samples_queued = 0;
+  float avg_rms_dbfs = -96.0f;
+  bool ok = false;
+};
+
+class audio_io_engine {
+ public:
+  audio_io_engine() : backend_(default_platform_audio_backend()) { populate_default_devices(); }
+
+  void populate_default_devices() {
+    devices_.clear();
+    devices_.push_back(
+        {"mic-default", "System Default Microphone", true, true, 48000, 1, backend_});
+    devices_.push_back(
+        {"spk-default", "System Default Speaker", false, true, 48000, 2, backend_});
+    devices_.push_back(
+        {"loopback-mic", "Progressive Chat Headless Loopback Mic", true, false, 48000, 1,
+         audio_backend_kind::loopback_sim});
+    devices_.push_back(
+        {"loopback-spk", "Progressive Chat Headless Loopback Sink", false, false, 48000, 1,
+         audio_backend_kind::loopback_sim});
+    active_input_id_ = "mic-default";
+    active_output_id_ = "spk-default";
+  }
+
+  bool start_recording(std::uint32_t sample_rate_hz = 48000) {
+    sample_rate_hz_ = sample_rate_hz == 0 ? 48000u : sample_rate_hz;
+    recorded_pcm_.clear();
+    capture_ring_.clear();
+    vad_.reset();
+    rec_frames_ = 0;
+    rec_speech_frames_ = 0;
+    recording_ = true;
+    return true;
+  }
+
+  // Feed captured PCM16 audio into ring buffer, noise gate, VAD, and voice note buffer.
+  vad_frame_result push_capture_pcm(std::span<const std::int16_t> samples) {
+    std::vector<std::int16_t> processed(samples.begin(), samples.end());
+    apply_noise_gate_and_limiter(processed, -48.0f, 1.0f);
+    (void)capture_ring_.write(processed);
+    const auto vr = vad_.process_frame(processed);
+    if (recording_) {
+      recorded_pcm_.insert(recorded_pcm_.end(), processed.begin(), processed.end());
+      ++rec_frames_;
+      if (vr.speech)
+        ++rec_speech_frames_;
+    }
+    return vr;
+  }
+
+  [[nodiscard]] recorded_voice_note stop_recording() {
+    recording_ = false;
+    recorded_voice_note note;
+    if (recorded_pcm_.empty())
+      return note;
+    note.sample_rate_hz = sample_rate_hz_;
+    note.duration_ms = static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(recorded_pcm_.size()) * 1000u) / sample_rate_hz_);
+    note.waveform = extract_msc3246_waveform(recorded_pcm_, 48);
+    note.wav_bytes = encode_wav_pcm16(recorded_pcm_, sample_rate_hz_, 1);
+    note.speech_ratio =
+        rec_frames_ > 0 ? (static_cast<float>(rec_speech_frames_) / static_cast<float>(rec_frames_))
+                        : 0.0f;
+    note.valid = !note.wav_bytes.empty();
+    last_voice_note_ = note;
+    return note;
+  }
+
+  // Direct bridge: capture 20ms PCM16 frames -> VAD -> SRTP AEAD protect -> jitter buffer ->
+  // SRTP unprotect + replay check -> playback ring buffer.
+  [[nodiscard]] audio_srtp_bridge_report pump_audio_over_srtp_loopback(
+      const media_encryption_key &key, std::span<const std::int16_t> pcm_source,
+      std::uint32_t sample_rate_hz = 16000) {
+    audio_srtp_bridge_report rep;
+    const std::size_t frame_samples = std::max<std::size_t>(160u, sample_rate_hz / 50u);  // 20ms
+    playback_ring_.clear();
+    srtp_replay_window replay;
+    rtp_jitter_buffer jitter;
+    std::uint16_t seq = 1;
+    std::uint32_t ts = 0;
+    double rms_sum = 0.0;
+
+    for (std::size_t off = 0; off + frame_samples <= pcm_source.size(); off += frame_samples) {
+      const auto chunk = pcm_source.subspan(off, frame_samples);
+      const auto vr = vad_.process_frame(chunk);
+      ++rep.frames_captured;
+      rms_sum += static_cast<double>(vr.rms_dbfs);
+      if (vr.speech)
+        ++rep.speech_frames;
+
+      std::vector<std::uint8_t> raw_bytes(chunk.size() * 2u);
+      for (std::size_t i = 0; i < chunk.size(); ++i) {
+        const auto u = static_cast<std::uint16_t>(chunk[i]);
+        raw_bytes[i * 2u] = static_cast<std::uint8_t>(u & 0xFFu);
+        raw_bytes[i * 2u + 1u] = static_cast<std::uint8_t>((u >> 8) & 0xFFu);
+      }
+
+      rtp_header hdr{};
+      hdr.payload_type = 111u;
+      hdr.seq = seq++;
+      hdr.timestamp = ts;
+      hdr.ssrc = 0x50434841u;
+      hdr.marker = (rep.frames_captured == 1u);
+      ts += static_cast<std::uint32_t>(frame_samples);
+
+      const auto wire = srtp_protect(hdr, raw_bytes, key);
+      ++rep.srtp_packets_sent;
+      ++total_srtp_audio_packets_;
+
+      const auto dec = srtp_unprotect(wire, key);
+      if (dec && replay.check_and_accept(dec->header.seq)) {
+        jitter.push(*dec);
+      }
+    }
+
+    for (const auto &pkt : jitter.drain_ordered()) {
+      ++rep.srtp_packets_decrypted;
+      const std::size_t n_samples = pkt.payload.size() / 2u;
+      std::vector<std::int16_t> out_pcm(n_samples);
+      for (std::size_t i = 0; i < n_samples; ++i) {
+        const std::uint16_t u = static_cast<std::uint16_t>(pkt.payload[i * 2u]) |
+                                (static_cast<std::uint16_t>(pkt.payload[i * 2u + 1u]) << 8);
+        out_pcm[i] = static_cast<std::int16_t>(u);
+      }
+      rep.playback_samples_queued += playback_ring_.write(out_pcm);
+    }
+
+    if (rep.frames_captured > 0)
+      rep.avg_rms_dbfs = static_cast<float>(rms_sum / static_cast<double>(rep.frames_captured));
+    rep.ok = (rep.frames_captured > 0) &&
+             (rep.srtp_packets_decrypted == rep.srtp_packets_sent) &&
+             (rep.playback_samples_queued > 0);
+    last_bridge_report_ = rep;
+    return rep;
+  }
+
+  [[nodiscard]] audio_backend_kind backend() const noexcept { return backend_; }
+  [[nodiscard]] bool is_recording() const noexcept { return recording_; }
+  [[nodiscard]] const std::vector<audio_device_info> &devices() const noexcept { return devices_; }
+  [[nodiscard]] voice_activity_detector &vad() noexcept { return vad_; }
+  [[nodiscard]] const voice_activity_detector &vad() const noexcept { return vad_; }
+  [[nodiscard]] pcm_ring_buffer &capture_ring() noexcept { return capture_ring_; }
+  [[nodiscard]] pcm_ring_buffer &playback_ring() noexcept { return playback_ring_; }
+  [[nodiscard]] const std::optional<recorded_voice_note> &last_voice_note() const noexcept {
+    return last_voice_note_;
+  }
+  [[nodiscard]] std::uint64_t total_srtp_audio_packets() const noexcept {
+    return total_srtp_audio_packets_;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    json::object root;
+    root.insert_or_assign("backend", json::value(std::string(audio_backend_name(backend_))));
+    root.insert_or_assign("recording", json::value(recording_));
+    root.insert_or_assign("sample_rate_hz",
+                          json::value(static_cast<std::int64_t>(sample_rate_hz_)));
+    root.insert_or_assign("devices_count",
+                          json::value(static_cast<std::int64_t>(devices_.size())));
+    root.insert_or_assign("active_input", json::value(active_input_id_));
+    root.insert_or_assign("active_output", json::value(active_output_id_));
+    root.insert_or_assign("vad_threshold_dbfs",
+                          json::value(static_cast<double>(vad_.config().speech_threshold_dbfs)));
+    root.insert_or_assign("vad_frames_processed",
+                          json::value(static_cast<std::int64_t>(vad_.frames_processed())));
+    root.insert_or_assign("vad_speech_frames",
+                          json::value(static_cast<std::int64_t>(vad_.speech_frames())));
+    root.insert_or_assign("srtp_audio_packets",
+                          json::value(static_cast<std::int64_t>(total_srtp_audio_packets_)));
+    root.insert_or_assign("last_voice_note_ms",
+                          json::value(static_cast<std::int64_t>(
+                              last_voice_note_ ? last_voice_note_->duration_ms : 0u)));
+    return json::dump_canonical(json::value(std::move(root)));
+  }
+
+ private:
+  audio_backend_kind backend_;
+  std::vector<audio_device_info> devices_;
+  std::string active_input_id_;
+  std::string active_output_id_;
+  std::uint32_t sample_rate_hz_ = 48000;
+  bool recording_ = false;
+  pcm_ring_buffer capture_ring_{96000};
+  pcm_ring_buffer playback_ring_{96000};
+  voice_activity_detector vad_{};
+  std::vector<std::int16_t> recorded_pcm_;
+  std::size_t rec_frames_ = 0;
+  std::size_t rec_speech_frames_ = 0;
+  std::uint64_t total_srtp_audio_packets_ = 0;
+  std::optional<recorded_voice_note> last_voice_note_;
+  std::optional<audio_srtp_bridge_report> last_bridge_report_;
+};
+
 }  // namespace pchat::proto::matrix::rtc
