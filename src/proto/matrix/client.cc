@@ -10650,6 +10650,7 @@ class e2ee_auto_manager {
   [[nodiscard]] std::optional<net::http_request> build_pending_keys_query() const {
     if (dirty_users_.empty())
       return std::nullopt;
+    last_queried_users_ = dirty_users_;
     std::vector<std::string> users(dirty_users_.begin(), dirty_users_.end());
     return build_keys_query_request(homeserver_, access_token_, users);
   }
@@ -10658,6 +10659,17 @@ class e2ee_auto_manager {
     const auto parsed = parse_keys_query_response(raw_json);
     std::size_t accepted = 0;
     std::set<std::string, std::less<>> seen_users;
+    std::set<std::string, std::less<>> failed_servers;
+    if (auto doc = json::parse(raw_json); doc && doc->is_object()) {
+      if (const auto *dk_obj = doc->find("device_keys"); dk_obj && dk_obj->is_object()) {
+        for (const auto &[uid, _] : *dk_obj->as_object())
+          seen_users.insert(uid);
+      }
+      if (const auto *fails = doc->find("failures"); fails && fails->is_object()) {
+        for (const auto &[srv, _] : *fails->as_object())
+          failed_servers.insert(srv);
+      }
+    }
     for (const auto &dk : parsed) {
       seen_users.insert(dk.user_id);
       if (!dk.signature_valid)
@@ -10677,6 +10689,15 @@ class e2ee_auto_manager {
       }
       ++accepted;
     }
+    // Mark queried users with zero uploaded devices (e.g. bots, bridges, or unpopulated self)
+    // as queried unless their homeserver failed in `failures`, preventing infinite query loops.
+    for (const auto &u : last_queried_users_) {
+      const auto colon = u.find(':');
+      const std::string srv = (colon != std::string::npos) ? u.substr(colon + 1u) : std::string{};
+      if (srv.empty() || !failed_servers.contains(srv))
+        seen_users.insert(u);
+    }
+    last_queried_users_.clear();
     for (const auto &u : seen_users) {
       dirty_users_.erase(u);
       queried_users_.insert(u);
@@ -10735,6 +10756,9 @@ class e2ee_auto_manager {
       }
       if (!missing_users.empty()) {
         res.needs_keys_query = true;
+        last_queried_users_.clear();
+        for (const auto &u : missing_users)
+          last_queried_users_.insert(u);
         res.keys_query_req = build_keys_query_request(homeserver_, access_token_, missing_users);
         return res;
       }
@@ -10999,6 +11023,7 @@ class e2ee_auto_manager {
   std::size_t rotation_max_msgs_ = 100u;
   std::set<std::string, std::less<>> dirty_users_;
   std::set<std::string, std::less<>> queried_users_;
+  mutable std::set<std::string, std::less<>> last_queried_users_;
   std::set<std::string, std::less<>> rooms_pending_rotation_;
   std::map<std::string, std::set<std::string, std::less<>>, std::less<>> room_members_;
   std::map<std::string, managed_device_entry, std::less<>> devices_;

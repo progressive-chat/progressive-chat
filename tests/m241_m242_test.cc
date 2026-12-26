@@ -321,7 +321,10 @@ extern "C++" int main() {
                  kreqs[0].url.find("/sendToDevice/m.room_key_request/") != std::string::npos);
 
     // Forward key arrives -> UTD recovers in-place inside `bob_store`!
-    const std::string skey2 = alice_kr.ensure_outbound("!e2ee:loop").session_key_b64();
+    const auto kit = alice_kr.exported_inbound_keys().find("!e2ee:loop|" + sid2);
+    PCHAT_EXPECT(kit != alice_kr.exported_inbound_keys().end());
+    const std::string skey2 =
+        (kit != alice_kr.exported_inbound_keys().end()) ? kit->second : std::string{};
     const auto fwd_req = alice_mgr.build_forwarded_room_key_request(
         "fwd1", "@bob:loop", "BOB_DEV", "!e2ee:loop", sid2, skey2, alice_olm.curve25519_b64());
     const auto fwd_doc = core::json::parse(fwd_req.body);
