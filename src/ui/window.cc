@@ -257,6 +257,8 @@ struct canvas_overlay_view {
   bool attach_tray_open = false;
   bool attach_e2ee = true;
   std::string staged_attach_summary;
+  bool agent_run_active = false;
+  std::string agent_run_hud;
 };
 
 struct quick_switcher_hit_view {
@@ -2361,6 +2363,60 @@ struct invites_banner_bar : scene::Node {
     f(summary);
     f(accept_btn);
     f(reject_btn);
+  }
+};
+
+// M228: Live Agentic Run Stepper HUD Bar (Phase, Tokens, Cost, IDE Diff jump & Stop button).
+struct agent_run_stepper_bar : scene::Node {
+  nodes::Box<> bg{0u};
+  nodes::Text hud_lbl{"", 12.0f, 0u, true};
+  label_button ide_btn{};
+  label_button stop_btn{};
+
+  agent_run_stepper_bar() {
+    bg.apply({.fill = true});
+    hud_lbl.apply({.anchor = scene::anchor::kCentreLeft,
+                   .origin = scene::anchor::kCentreLeft,
+                   .x = 14.0f});
+  }
+
+  void sync(const theme::palette &pal, const canvas_overlay_view &cnv, float x, float y, float w,
+            app::request_queue *q) {
+    if (!cnv.agent_run_active) {
+      this->setVisible(false);
+      return;
+    }
+    this->apply({.anchor = scene::anchor::kTopLeft,
+                 .x = x,
+                 .y = y,
+                 .width = w,
+                 .height = 32.0f,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    bg.setColour(pal.surface_raised);
+    hud_lbl.setText(cnv.agent_run_hud);
+    hud_lbl.setColour(pal.accent);
+    ide_btn.sync(q, app::wm_apply_preset{2},
+                 {.anchor = scene::anchor::kCentreRight,
+                  .origin = scene::anchor::kCentreRight,
+                  .x = -74.0f,
+                  .width = 62.0f,
+                  .height = 22.0f},
+                 "IDE Diff", pal.toolbar, pal.thought_green, 4.0f);
+    stop_btn.sync(q, app::agent_run_cancel_req{},
+                  {.anchor = scene::anchor::kCentreRight,
+                   .origin = scene::anchor::kCentreRight,
+                   .x = -10.0f,
+                   .width = 56.0f,
+                   .height = 22.0f},
+                  "Stop", pal.highlight_bg, 0xFFFFFFFFu, 4.0f);
+  }
+
+  void forEachChild(auto &&f) {
+    f(bg);
+    f(hud_lbl);
+    f(ide_btn);
+    f(stop_btn);
   }
 };
 
@@ -4508,6 +4564,7 @@ struct voyage_window : scene::Node {
   call_status_bar call_bar{};
   agents_hint_bar agents_hint{};
   invites_banner_bar invites_bar{};
+  agent_run_stepper_bar agent_stepper_bar{};
   floating_pip_card pip_card{};
   call_pip_card call_pip{};
   tool_approval_overlay approval_overlay{};
@@ -4865,8 +4922,10 @@ struct voyage_window : scene::Node {
     agents_hint.sync(pal, agents_hint_text, wm_x, top_h + call_h, wm_w, q);
     const float inv_h = store.pending_invites.empty() ? 0.0f : 34.0f;
     invites_bar.sync(pal, store, wm_x, top_h + call_h + hint_h, wm_w, q);
-    const wm::rect wm_viewport{wm_x, top_h + call_h + hint_h + inv_h, wm_w,
-                               std::max(h - top_h - call_h - hint_h - inv_h, 80.0f)};
+    const float run_h = canvas_info.agent_run_active ? 32.0f : 0.0f;
+    agent_stepper_bar.sync(pal, canvas_info, wm_x, top_h + call_h + hint_h + inv_h, wm_w, q);
+    const wm::rect wm_viewport{wm_x, top_h + call_h + hint_h + inv_h + run_h, wm_w,
+                               std::max(h - top_h - call_h - hint_h - inv_h - run_h, 80.0f)};
     const wm::computed_layout layout = wm_mgr.compute(wm_viewport, 3.0f, 520.0f);
     const core::room_summary *active_room =
         store.active_room ? store.find_room(store.active_room->value) : nullptr;
@@ -4931,6 +4990,7 @@ struct voyage_window : scene::Node {
     f(call_bar);
     f(agents_hint);
     f(invites_bar);
+    f(agent_stepper_bar);
     f(spaces_rail);
     for (auto &sb : space_buttons)
       f(sb);

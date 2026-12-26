@@ -163,6 +163,7 @@ class program {
   bool call_grid_open_ = false;
   bool connect_wizard_open_ = false;
   wm::rich_canvas::connect_wizard_model connect_wizard_{};
+  wm::rich_canvas::agent_run_stepper_model agent_stepper_{};
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -356,6 +357,15 @@ class program {
                 rt_.refresh_banner();
               },
               [this](const runtime::ev_agent_delta &d) {
+                if (!agent_stepper_.active()) {
+                  agent_stepper_.begin_run(
+                      std::string(agent::harness_name(rt_.agent_cfg.profile)),
+                      rt_.agent_cfg.model_id, "Streaming turn");
+                }
+                if (!d.thinking_delta.empty()) {
+                  agent_stepper_.advance(wm::rich_canvas::agent_run_phase::thinking,
+                                         "Streaming reasoning tokens");
+                }
                 auto it = store_.timelines.find(d.room.value);
                 if (it == store_.timelines.end())
                   return;
@@ -371,8 +381,14 @@ class program {
                 }
               },
               [this](const runtime::ev_agent_done &done) {
-                if (done.error.empty())
+                if (done.error.empty()) {
                   rt_.usage.record(done.input_tokens, done.output_tokens, done.cached_tokens);
+                  agent_stepper_.record_usage(done.input_tokens, done.output_tokens,
+                                              done.cached_tokens, done.elapsed_ms);
+                  agent_stepper_.complete("Turn completed");
+                } else {
+                  agent_stepper_.cancel(done.error);
+                }
                 auto it = store_.timelines.find(done.room.value);
                 if (it == store_.timelines.end())
                   return;
@@ -1763,6 +1779,13 @@ class program {
                   append_system_notice(target, "Connect Wizard [" + p->label + "]: " + msg);
                 }
               },
+              [&](const agent_run_cancel_req &) {
+                worker_.cancel_active_run();
+                agent_stepper_.cancel("Stopped from Live Stepper HUD");
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"agent:pchat-core"};
+                append_system_notice(target, "Cancelled active agent run.");
+              },
               [&](const jump_to_event_req &r) {
                 if (store_.active_room) {
                   if (const auto *tl = store_.timeline_of(store_.active_room->value)) {
@@ -2138,6 +2161,8 @@ class program {
       cnv_view.attach_tray_open = attach_tray_open_;
       cnv_view.attach_e2ee = attach_tray_.default_e2ee();
       cnv_view.staged_attach_summary = attach_tray_.compact_summary();
+      cnv_view.agent_run_active = agent_stepper_.active();
+      cnv_view.agent_run_hud = agent_stepper_.compact_hud();
     }
 
     ui::quick_switcher_view qs_view;

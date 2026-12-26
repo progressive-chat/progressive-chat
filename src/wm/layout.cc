@@ -3527,4 +3527,174 @@ class connect_wizard_model {
   std::string last_status_ = "Choose a protocol tab and click a preset to connect.";
 };
 
+// ============================================================================
+// M227-M228: Live Agentic Run Stepper & Token/Cost/Latency Live HUD Model
+// ============================================================================
+
+enum class agent_run_phase : std::uint8_t {
+  idle = 0,
+  thinking = 1,
+  tool_call = 2,
+  shadow_diff = 3,
+  verifying = 4,
+  completed = 5,
+  cancelled = 6,
+};
+
+[[nodiscard]] constexpr std::string_view agent_run_phase_name(agent_run_phase ph) noexcept {
+  switch (ph) {
+    case agent_run_phase::idle: return "Idle";
+    case agent_run_phase::thinking: return "Thinking";
+    case agent_run_phase::tool_call: return "Tool Call";
+    case agent_run_phase::shadow_diff: return "Shadow Diff";
+    case agent_run_phase::verifying: return "Verifying";
+    case agent_run_phase::completed: return "Done";
+    case agent_run_phase::cancelled: return "Cancelled";
+  }
+  return "Idle";
+}
+
+struct agent_run_step {
+  agent_run_phase phase = agent_run_phase::thinking;
+  std::string detail;
+  std::int64_t elapsed_ms = 0;
+};
+
+class agent_run_stepper_model {
+ public:
+  void begin_run(std::string harness, std::string model, std::string goal) {
+    harness_ = std::move(harness);
+    model_ = std::move(model);
+    goal_ = std::move(goal);
+    phase_ = agent_run_phase::thinking;
+    in_tokens_ = 0u;
+    out_tokens_ = 0u;
+    cached_tokens_ = 0u;
+    cost_usd_milli_ = 0;
+    elapsed_ms_ = 0;
+    steps_.clear();
+    steps_.push_back({agent_run_phase::thinking, "Analyzing prompt & workspace context", 0});
+  }
+
+  void advance(agent_run_phase phase, std::string detail, std::int64_t elapsed_ms = 0) {
+    phase_ = phase;
+    elapsed_ms_ = std::max(elapsed_ms_, elapsed_ms);
+    steps_.push_back({phase, std::move(detail), elapsed_ms_});
+  }
+
+  bool advance_by_name(std::string_view phase_name, std::string detail,
+                       std::int64_t elapsed_ms = 0) {
+    if (phase_name == "thinking") {
+      advance(agent_run_phase::thinking, std::move(detail), elapsed_ms);
+      return true;
+    }
+    if (phase_name == "tool_call" || phase_name == "tool") {
+      advance(agent_run_phase::tool_call, std::move(detail), elapsed_ms);
+      return true;
+    }
+    if (phase_name == "shadow_diff" || phase_name == "diff") {
+      advance(agent_run_phase::shadow_diff, std::move(detail), elapsed_ms);
+      return true;
+    }
+    if (phase_name == "verifying" || phase_name == "verify") {
+      advance(agent_run_phase::verifying, std::move(detail), elapsed_ms);
+      return true;
+    }
+    if (phase_name == "completed" || phase_name == "done") {
+      complete(std::move(detail));
+      return true;
+    }
+    if (phase_name == "cancelled" || phase_name == "cancel" || phase_name == "stop") {
+      cancel(std::move(detail));
+      return true;
+    }
+    return false;
+  }
+
+  void record_usage(std::uint32_t in_tok, std::uint32_t out_tok, std::uint32_t cached_tok = 0u,
+                    std::int64_t elapsed_ms = 0) noexcept {
+    in_tokens_ += in_tok;
+    out_tokens_ += out_tok;
+    cached_tokens_ += cached_tok;
+    if (elapsed_ms > elapsed_ms_)
+      elapsed_ms_ = elapsed_ms;
+    // Deterministic conservative micro-cost estimate (in milli-USD = $0.001 units).
+    const std::uint64_t billable_in = (in_tokens_ > cached_tokens_) ? (in_tokens_ - cached_tokens_) : 0u;
+    cost_usd_milli_ = static_cast<std::int64_t>((billable_in * 3u + cached_tokens_ + out_tokens_ * 15u) / 1000u);
+  }
+
+  void complete(std::string summary = "Verified") {
+    phase_ = agent_run_phase::completed;
+    steps_.push_back({agent_run_phase::completed, std::move(summary), elapsed_ms_});
+  }
+
+  void cancel(std::string reason = "Cancelled by user") {
+    phase_ = agent_run_phase::cancelled;
+    steps_.push_back({agent_run_phase::cancelled, std::move(reason), elapsed_ms_});
+  }
+
+  [[nodiscard]] bool active() const noexcept {
+    return phase_ == agent_run_phase::thinking || phase_ == agent_run_phase::tool_call ||
+           phase_ == agent_run_phase::shadow_diff || phase_ == agent_run_phase::verifying;
+  }
+
+  [[nodiscard]] agent_run_phase phase() const noexcept { return phase_; }
+  [[nodiscard]] const std::vector<agent_run_step> &steps() const noexcept { return steps_; }
+
+  [[nodiscard]] std::string compact_hud() const {
+    const std::uint32_t total_tok = in_tokens_ + out_tokens_;
+    const std::int64_t cents = cost_usd_milli_ / 10;
+    std::string out = "[" + std::string(agent_run_phase_name(phase_)) + " #" +
+                      std::to_string(steps_.size()) + "] " +
+                      (model_.empty() ? std::string("agent") : model_) + " | " +
+                      std::to_string(total_tok) + " tok | $" + std::to_string(cents / 100) + "." +
+                      (cents % 100 < 10 ? "0" : "") + std::to_string(cents % 100);
+    if (elapsed_ms_ > 0)
+      out += " | " + std::to_string(elapsed_ms_) + "ms";
+    return out;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("active", core::json::value(active()));
+    root.insert_or_assign("phase", core::json::value(static_cast<std::int64_t>(phase_)));
+    root.insert_or_assign("phase_name",
+                          core::json::value(std::string(agent_run_phase_name(phase_))));
+    root.insert_or_assign("harness", core::json::value(harness_));
+    root.insert_or_assign("model", core::json::value(model_));
+    root.insert_or_assign("goal", core::json::value(goal_));
+    root.insert_or_assign("in_tokens", core::json::value(static_cast<std::int64_t>(in_tokens_)));
+    root.insert_or_assign("out_tokens", core::json::value(static_cast<std::int64_t>(out_tokens_)));
+    root.insert_or_assign("cached_tokens",
+                          core::json::value(static_cast<std::int64_t>(cached_tokens_)));
+    root.insert_or_assign("cost_usd_milli", core::json::value(cost_usd_milli_));
+    root.insert_or_assign("elapsed_ms", core::json::value(elapsed_ms_));
+    root.insert_or_assign("steps_count",
+                          core::json::value(static_cast<std::int64_t>(steps_.size())));
+    root.insert_or_assign("hud", core::json::value(compact_hud()));
+    core::json::array arr;
+    for (const auto &s : steps_) {
+      core::json::object o;
+      o.insert_or_assign("phase", core::json::value(std::string(agent_run_phase_name(s.phase))));
+      o.insert_or_assign("detail", core::json::value(s.detail));
+      o.insert_or_assign("elapsed_ms", core::json::value(s.elapsed_ms));
+      arr.emplace_back(std::move(o));
+    }
+    root.insert_or_assign("steps", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  agent_run_phase phase_ = agent_run_phase::idle;
+  std::string harness_;
+  std::string model_;
+  std::string goal_;
+  std::uint32_t in_tokens_ = 0;
+  std::uint32_t out_tokens_ = 0;
+  std::uint32_t cached_tokens_ = 0;
+  std::int64_t cost_usd_milli_ = 0;
+  std::int64_t elapsed_ms_ = 0;
+  std::vector<agent_run_step> steps_;
+};
+
 }  // namespace pchat::wm::rich_canvas

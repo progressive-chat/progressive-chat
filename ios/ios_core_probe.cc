@@ -187,7 +187,9 @@ struct ios_engine {
   std::string release_gate_v12_json_cache;
   std::string sbs_diff_json_cache;
   std::string connect_wizard_json_cache;
+  std::string agent_stepper_json_cache;
   wm::rich_canvas::connect_wizard_model connect_wizard{};
+  wm::rich_canvas::agent_run_stepper_model agent_stepper{};
   std::string room_roster_json_cache;
   std::string attachment_tray_json_cache;
   std::string md_preview_json_cache;
@@ -3262,6 +3264,25 @@ const char *pchat_ios_connect_wizard_apply(const char *preset_id) {
   }
   e.connect_wizard_json_cache = e.connect_wizard.serialize_json();
   return e.connect_wizard_json_cache.c_str();
+}
+
+const char *pchat_ios_agent_stepper_json(void) {
+  auto &e = eng();
+  e.agent_stepper_json_cache = e.agent_stepper.serialize_json();
+  return e.agent_stepper_json_cache.c_str();
+}
+
+const char *pchat_ios_agent_stepper_step(const char *phase, const char *detail) {
+  auto &e = eng();
+  if (!e.agent_stepper.active() && phase && std::string_view(phase) == "thinking") {
+    e.agent_stepper.begin_run(
+        std::string(agent::harness_name(e.rt.agent_cfg.profile)), e.rt.agent_cfg.model_id,
+        detail ? std::string(detail) : std::string("Interactive task"));
+  } else if (phase && *phase) {
+    (void)e.agent_stepper.advance_by_name(phase, detail ? std::string(detail) : std::string{}, 250);
+  }
+  e.agent_stepper_json_cache = e.agent_stepper.serialize_json();
+  return e.agent_stepper_json_cache.c_str();
 }
 
 }  // extern "C"
