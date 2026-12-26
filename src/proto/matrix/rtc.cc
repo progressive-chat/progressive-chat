@@ -2344,4 +2344,476 @@ class audio_io_engine {
   std::optional<audio_srtp_bridge_report> last_bridge_report_;
 };
 
+// ---------------------------------------------------------------------------
+// Milestone 161: Pure C++26 RFC 4960 SCTP Chunk Codec + RFC 8832 WebRTC DCEP
+//                DataChannels (`DATA_CHANNEL_OPEN`/`ACK`, CRC-32C Castagnoli)
+// Milestone 162: Real-Time Video RTP Packetizer (VP8/AV1 Descriptor),
+//                Simulcast Layer Selector (q/h/f), TWCC Bandwidth Estimator &
+//                Screen-Share Tile Diff Codec
+// ---------------------------------------------------------------------------
+
+// RFC 4960 / RFC 3309 Castagnoli CRC-32C (0x82F63B78 reflected; "123456789" -> 0xE3069283).
+[[nodiscard]] inline std::uint32_t crc32c_castagnoli(std::span<const std::uint8_t> data) noexcept {
+  std::uint32_t crc = 0xFFFFFFFFu;
+  for (const std::uint8_t b : data) {
+    crc ^= static_cast<std::uint32_t>(b);
+    for (int i = 0; i < 8; ++i)
+      crc = (crc & 1u) ? ((crc >> 1) ^ 0x82F63B78u) : (crc >> 1);
+  }
+  return ~crc;
+}
+
+inline constexpr std::uint32_t kSctpPpidDcep = 50u;
+inline constexpr std::uint32_t kSctpPpidString = 51u;
+inline constexpr std::uint32_t kSctpPpidBinary = 53u;
+
+struct sctp_data_packet {
+  std::uint16_t src_port = 5000;
+  std::uint16_t dst_port = 5000;
+  std::uint32_t verification_tag = 0x50434854u;
+  std::uint32_t tsn = 1;
+  std::uint16_t stream_id = 0;
+  std::uint16_t stream_seq = 0;
+  std::uint32_t ppid = kSctpPpidString;
+  bool unordered = false;
+  bool begin = true;
+  bool end = true;
+  std::vector<std::uint8_t> payload;
+};
+
+[[nodiscard]] inline std::vector<std::uint8_t> encode_sctp_data_packet(const sctp_data_packet &p) {
+  const std::uint16_t chunk_len = static_cast<std::uint16_t>(16u + p.payload.size());
+  const std::size_t pad = (4u - (chunk_len % 4u)) % 4u;
+  std::vector<std::uint8_t> out(12u + chunk_len + pad, 0u);
+
+  auto put16 = [&](std::size_t off, std::uint16_t v) {
+    out[off] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+    out[off + 1u] = static_cast<std::uint8_t>(v & 0xFFu);
+  };
+  auto put32 = [&](std::size_t off, std::uint32_t v) {
+    out[off] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+    out[off + 1u] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+    out[off + 2u] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+    out[off + 3u] = static_cast<std::uint8_t>(v & 0xFFu);
+  };
+  auto put32_le = [&](std::size_t off, std::uint32_t v) {
+    out[off] = static_cast<std::uint8_t>(v & 0xFFu);
+    out[off + 1u] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+    out[off + 2u] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+    out[off + 3u] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+  };
+
+  put16(0, p.src_port);
+  put16(2, p.dst_port);
+  put32(4, p.verification_tag);
+  // Checksum bytes [8..11] stay 0 while computing CRC-32C
+  out[12] = 0x00u;  // DATA chunk type
+  out[13] = static_cast<std::uint8_t>((p.unordered ? 0x04u : 0u) | (p.begin ? 0x02u : 0u) |
+                                      (p.end ? 0x01u : 0u));
+  put16(14, chunk_len);
+  put32(16, p.tsn);
+  put16(20, p.stream_id);
+  put16(22, p.stream_seq);
+  put32(24, p.ppid);
+  std::copy(p.payload.begin(), p.payload.end(), out.begin() + 28);
+
+  const std::uint32_t crc = crc32c_castagnoli(out);
+  put32_le(8, crc);  // RFC 4960 Appendix B stores CRC-32C in little-endian wire order
+  return out;
+}
+
+[[nodiscard]] inline std::optional<sctp_data_packet> decode_sctp_data_packet(
+    std::span<const std::uint8_t> raw) {
+  if (raw.size() < 28u)
+    return std::nullopt;
+  auto get16 = [&](std::size_t off) -> std::uint16_t {
+    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(raw[off]) << 8) | raw[off + 1u]);
+  };
+  auto get32 = [&](std::size_t off) -> std::uint32_t {
+    return (static_cast<std::uint32_t>(raw[off]) << 24) |
+           (static_cast<std::uint32_t>(raw[off + 1u]) << 16) |
+           (static_cast<std::uint32_t>(raw[off + 2u]) << 8) | static_cast<std::uint32_t>(raw[off + 3u]);
+  };
+  const std::uint32_t wire_crc =
+      static_cast<std::uint32_t>(raw[8]) | (static_cast<std::uint32_t>(raw[9]) << 8) |
+      (static_cast<std::uint32_t>(raw[10]) << 16) | (static_cast<std::uint32_t>(raw[11]) << 24);
+  std::vector<std::uint8_t> copy(raw.begin(), raw.end());
+  copy[8] = copy[9] = copy[10] = copy[11] = 0u;
+  if (crc32c_castagnoli(copy) != wire_crc)
+    return std::nullopt;
+
+  if (raw[12] != 0x00u)
+    return std::nullopt;
+  const std::uint16_t chunk_len = get16(14);
+  if (chunk_len < 16u || 12u + chunk_len > raw.size())
+    return std::nullopt;
+
+  sctp_data_packet p;
+  p.src_port = get16(0);
+  p.dst_port = get16(2);
+  p.verification_tag = get32(4);
+  p.unordered = (raw[13] & 0x04u) != 0u;
+  p.begin = (raw[13] & 0x02u) != 0u;
+  p.end = (raw[13] & 0x01u) != 0u;
+  p.tsn = get32(16);
+  p.stream_id = get16(20);
+  p.stream_seq = get16(22);
+  p.ppid = get32(24);
+  p.payload.assign(raw.begin() + 28, raw.begin() + static_cast<std::ptrdiff_t>(12u + chunk_len));
+  return p;
+}
+
+// RFC 8832 WebRTC DataChannel Establishment Protocol (DCEP).
+enum class dcep_channel_type : std::uint8_t {
+  reliable = 0x00u,
+  reliable_unordered = 0x80u,
+  partial_rexmit = 0x01u,
+  partial_timed = 0x02u,
+};
+
+struct dcep_open_message {
+  dcep_channel_type channel_type = dcep_channel_type::reliable;
+  std::uint16_t priority = 256;
+  std::uint32_t reliability_param = 0;
+  std::string label;
+  std::string protocol;
+};
+
+[[nodiscard]] inline std::vector<std::uint8_t> encode_dcep_open(const dcep_open_message &m) {
+  std::vector<std::uint8_t> out(12u + m.label.size() + m.protocol.size(), 0u);
+  out[0] = 0x03u;  // DATA_CHANNEL_OPEN
+  out[1] = static_cast<std::uint8_t>(m.channel_type);
+  out[2] = static_cast<std::uint8_t>((m.priority >> 8) & 0xFFu);
+  out[3] = static_cast<std::uint8_t>(m.priority & 0xFFu);
+  out[4] = static_cast<std::uint8_t>((m.reliability_param >> 24) & 0xFFu);
+  out[5] = static_cast<std::uint8_t>((m.reliability_param >> 16) & 0xFFu);
+  out[6] = static_cast<std::uint8_t>((m.reliability_param >> 8) & 0xFFu);
+  out[7] = static_cast<std::uint8_t>(m.reliability_param & 0xFFu);
+  const auto ll = static_cast<std::uint16_t>(m.label.size());
+  const auto pl = static_cast<std::uint16_t>(m.protocol.size());
+  out[8] = static_cast<std::uint8_t>((ll >> 8) & 0xFFu);
+  out[9] = static_cast<std::uint8_t>(ll & 0xFFu);
+  out[10] = static_cast<std::uint8_t>((pl >> 8) & 0xFFu);
+  out[11] = static_cast<std::uint8_t>(pl & 0xFFu);
+  std::copy(m.label.begin(), m.label.end(), out.begin() + 12);
+  std::copy(m.protocol.begin(), m.protocol.end(), out.begin() + 12 + ll);
+  return out;
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> encode_dcep_ack() { return {0x02u}; }
+
+[[nodiscard]] inline std::optional<dcep_open_message> parse_dcep_open(
+    std::span<const std::uint8_t> raw) {
+  if (raw.size() < 12u || raw[0] != 0x03u)
+    return std::nullopt;
+  dcep_open_message m;
+  m.channel_type = static_cast<dcep_channel_type>(raw[1]);
+  m.priority = static_cast<std::uint16_t>((static_cast<std::uint16_t>(raw[2]) << 8) | raw[3]);
+  m.reliability_param = (static_cast<std::uint32_t>(raw[4]) << 24) |
+                        (static_cast<std::uint32_t>(raw[5]) << 16) |
+                        (static_cast<std::uint32_t>(raw[6]) << 8) | static_cast<std::uint32_t>(raw[7]);
+  const std::uint16_t ll =
+      static_cast<std::uint16_t>((static_cast<std::uint16_t>(raw[8]) << 8) | raw[9]);
+  const std::uint16_t pl =
+      static_cast<std::uint16_t>((static_cast<std::uint16_t>(raw[10]) << 8) | raw[11]);
+  if (12u + ll + pl > raw.size())
+    return std::nullopt;
+  m.label.assign(reinterpret_cast<const char *>(raw.data() + 12u), ll);
+  m.protocol.assign(reinterpret_cast<const char *>(raw.data() + 12u + ll), pl);
+  return m;
+}
+
+struct webrtc_channel_info {
+  std::uint16_t stream_id = 0;
+  std::string label;
+  std::string protocol;
+  dcep_channel_type type = dcep_channel_type::reliable;
+  bool open_acked = false;
+  std::uint16_t next_seq = 0;
+  std::uint64_t messages_rx = 0;
+  std::uint64_t messages_tx = 0;
+};
+
+class webrtc_datachannel_mux {
+ public:
+  [[nodiscard]] std::vector<std::uint8_t> open_channel(
+      std::string label, std::string protocol = "pchat/v1",
+      dcep_channel_type type = dcep_channel_type::reliable) {
+    const std::uint16_t sid = next_stream_id_;
+    next_stream_id_ = static_cast<std::uint16_t>(next_stream_id_ + 2u);
+    webrtc_channel_info ch;
+    ch.stream_id = sid;
+    ch.label = label;
+    ch.protocol = protocol;
+    ch.type = type;
+    channels_.insert_or_assign(sid, ch);
+
+    sctp_data_packet pkt;
+    pkt.tsn = next_tsn_++;
+    pkt.stream_id = sid;
+    pkt.stream_seq = 0;
+    pkt.ppid = kSctpPpidDcep;
+    pkt.payload = encode_dcep_open({type, 256, 0, std::move(label), std::move(protocol)});
+    return encode_sctp_data_packet(pkt);
+  }
+
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> send_text(std::uint16_t stream_id,
+                                                                   std::string_view text) {
+    auto it = channels_.find(stream_id);
+    if (it == channels_.end())
+      return std::nullopt;
+    sctp_data_packet pkt;
+    pkt.tsn = next_tsn_++;
+    pkt.stream_id = stream_id;
+    pkt.stream_seq = it->second.next_seq++;
+    pkt.unordered = (it->second.type == dcep_channel_type::reliable_unordered);
+    pkt.ppid = kSctpPpidString;
+    pkt.payload.assign(text.begin(), text.end());
+    ++it->second.messages_tx;
+    return encode_sctp_data_packet(pkt);
+  }
+
+  // Ingest an incoming SCTP DATA packet; returns optional DCEP ACK wire packet + decoded text.
+  struct rx_outcome {
+    bool valid = false;
+    bool is_dcep_open = false;
+    bool is_dcep_ack = false;
+    std::uint16_t stream_id = 0;
+    std::string label;
+    std::string text;
+    std::optional<std::vector<std::uint8_t>> reply_wire;
+  };
+
+  [[nodiscard]] rx_outcome on_sctp_packet(std::span<const std::uint8_t> raw) {
+    rx_outcome res;
+    const auto pkt = decode_sctp_data_packet(raw);
+    if (!pkt)
+      return res;
+    res.valid = true;
+    res.stream_id = pkt->stream_id;
+
+    if (pkt->ppid == kSctpPpidDcep) {
+      if (const auto open = parse_dcep_open(pkt->payload)) {
+        webrtc_channel_info ch;
+        ch.stream_id = pkt->stream_id;
+        ch.label = open->label;
+        ch.protocol = open->protocol;
+        ch.type = open->channel_type;
+        ch.open_acked = true;
+        channels_.insert_or_assign(pkt->stream_id, ch);
+        res.is_dcep_open = true;
+        res.label = open->label;
+
+        sctp_data_packet ack;
+        ack.tsn = next_tsn_++;
+        ack.stream_id = pkt->stream_id;
+        ack.ppid = kSctpPpidDcep;
+        ack.payload = encode_dcep_ack();
+        res.reply_wire = encode_sctp_data_packet(ack);
+        return res;
+      }
+      if (!pkt->payload.empty() && pkt->payload[0] == 0x02u) {
+        if (auto it = channels_.find(pkt->stream_id); it != channels_.end()) {
+          it->second.open_acked = true;
+          res.label = it->second.label;
+        }
+        res.is_dcep_ack = true;
+        return res;
+      }
+    }
+
+    if (auto it = channels_.find(pkt->stream_id); it != channels_.end()) {
+      ++it->second.messages_rx;
+      res.label = it->second.label;
+    }
+    res.text.assign(reinterpret_cast<const char *>(pkt->payload.data()), pkt->payload.size());
+    return res;
+  }
+
+  [[nodiscard]] std::size_t channel_count() const noexcept { return channels_.size(); }
+  [[nodiscard]] const webrtc_channel_info *find_channel(std::uint16_t sid) const noexcept {
+    auto it = channels_.find(sid);
+    return it == channels_.end() ? nullptr : &it->second;
+  }
+
+ private:
+  std::uint16_t next_stream_id_ = 0;
+  std::uint32_t next_tsn_ = 1;
+  std::map<std::uint16_t, webrtc_channel_info> channels_;
+};
+
+// Milestone 162: Simulcast Layer Selector, TWCC Bandwidth Estimator, Video RTP Packetizer
+//                & Screen-Share Tile Diff Codec.
+enum class simulcast_layer : std::uint8_t {
+  low_q = 0,   // 320x180 @ 150 kbps
+  mid_h = 1,   // 640x360 @ 500 kbps
+  high_f = 2,  // 1280x720 @ 1800 kbps
+};
+
+[[nodiscard]] constexpr std::string_view simulcast_layer_name(simulcast_layer l) noexcept {
+  switch (l) {
+    case simulcast_layer::low_q:
+      return "q (320x180)";
+    case simulcast_layer::mid_h:
+      return "h (640x360)";
+    case simulcast_layer::high_f:
+      return "f (1280x720)";
+  }
+  return "q (320x180)";
+}
+
+[[nodiscard]] constexpr simulcast_layer select_simulcast_layer(std::uint32_t estimated_bps,
+                                                               float loss_ratio) noexcept {
+  if (loss_ratio > 0.12f || estimated_bps < 400'000u)
+    return simulcast_layer::low_q;
+  if (loss_ratio > 0.05f || estimated_bps < 1'400'000u)
+    return simulcast_layer::mid_h;
+  return simulcast_layer::high_f;
+}
+
+class twcc_bandwidth_estimator {
+ public:
+  void on_feedback(std::int64_t tx_delta_ms, std::int64_t rx_delta_ms, std::uint32_t bytes_sent,
+                   bool packet_lost) noexcept {
+    ++samples_;
+    if (packet_lost)
+      ++lost_;
+    const std::int64_t delay_grad = rx_delta_ms - tx_delta_ms;
+    ewma_delay_grad_ms_ = 0.85 * ewma_delay_grad_ms_ + 0.15 * static_cast<double>(delay_grad);
+    (void)bytes_sent;
+
+    if (packet_lost || ewma_delay_grad_ms_ > 15.0) {
+      // Multiplicative decrease on congestion / loss
+      estimated_bps_ = std::max<std::uint32_t>(120'000u, (estimated_bps_ * 85u) / 100u);
+    } else if (ewma_delay_grad_ms_ < 4.0) {
+      // Additive probe increase on clean network
+      estimated_bps_ = std::min<std::uint32_t>(4'000'000u, estimated_bps_ + 45'000u);
+    }
+  }
+
+  [[nodiscard]] std::uint32_t estimated_bps() const noexcept { return estimated_bps_; }
+  [[nodiscard]] float loss_ratio() const noexcept {
+    return samples_ == 0u ? 0.0f : static_cast<float>(lost_) / static_cast<float>(samples_);
+  }
+  [[nodiscard]] simulcast_layer recommended_layer() const noexcept {
+    return select_simulcast_layer(estimated_bps_, loss_ratio());
+  }
+
+ private:
+  std::uint32_t estimated_bps_ = 1'200'000u;
+  double ewma_delay_grad_ms_ = 0.0;
+  std::uint64_t samples_ = 0;
+  std::uint64_t lost_ = 0;
+};
+
+// Packetize a compressed video frame into MTU-bounded RTP packets with 1-byte VP8-style descriptor.
+[[nodiscard]] inline std::vector<rtp_packet> packetize_video_frame_rtp(
+    std::span<const std::uint8_t> frame, std::uint16_t &seq, std::uint32_t timestamp,
+    std::uint32_t ssrc, std::size_t max_payload_bytes = 1100u, bool keyframe = false) {
+  std::vector<rtp_packet> out;
+  if (frame.empty() || max_payload_bytes < 16u)
+    return out;
+  const std::size_t chunk_cap = max_payload_bytes - 1u;  // 1-byte descriptor
+  for (std::size_t off = 0; off < frame.size(); off += chunk_cap) {
+    const std::size_t take = std::min(chunk_cap, frame.size() - off);
+    const bool is_first = (off == 0u);
+    const bool is_last = (off + take >= frame.size());
+    rtp_packet p;
+    p.header.version = 2u;
+    p.header.payload_type = 96u;  // Dynamic VP8/AV1 video PT
+    p.header.marker = is_last;
+    p.header.seq = seq++;
+    p.header.timestamp = timestamp;
+    p.header.ssrc = ssrc;
+    const std::uint8_t desc = static_cast<std::uint8_t>((is_first ? 0x10u : 0x00u) |
+                                                        (keyframe ? 0x01u : 0x00u));
+    p.payload.reserve(1u + take);
+    p.payload.push_back(desc);
+    p.payload.insert(p.payload.end(), frame.begin() + static_cast<std::ptrdiff_t>(off),
+                     frame.begin() + static_cast<std::ptrdiff_t>(off + take));
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::optional<std::vector<std::uint8_t>> reassemble_video_frame_rtp(
+    std::span<const rtp_packet> packets) {
+  if (packets.empty() || !packets.back().header.marker)
+    return std::nullopt;
+  if (packets.front().payload.empty() || (packets.front().payload[0] & 0x10u) == 0u)
+    return std::nullopt;
+  std::vector<std::uint8_t> frame;
+  for (const auto &p : packets) {
+    if (p.payload.size() < 2u)
+      return std::nullopt;
+    frame.insert(frame.end(), p.payload.begin() + 1, p.payload.end());
+  }
+  return frame;
+}
+
+// Screen-share tile diff codec: transmits only modified `tile_sz x tile_sz` blocks.
+struct dirty_screen_tile {
+  std::uint16_t tx = 0;
+  std::uint16_t ty = 0;
+  std::vector<std::uint8_t> pixels;
+};
+
+[[nodiscard]] inline std::vector<dirty_screen_tile> encode_screen_tile_diff(
+    std::span<const std::uint8_t> prev_frame, std::span<const std::uint8_t> cur_frame,
+    std::uint16_t width, std::uint16_t height, std::uint16_t tile_sz = 16u) {
+  std::vector<dirty_screen_tile> out;
+  const std::size_t expected = static_cast<std::size_t>(width) * height;
+  if (cur_frame.size() != expected || prev_frame.size() != expected || tile_sz == 0u)
+    return out;
+  for (std::uint16_t y = 0; y < height; y = static_cast<std::uint16_t>(y + tile_sz)) {
+    for (std::uint16_t x = 0; x < width; x = static_cast<std::uint16_t>(x + tile_sz)) {
+      const std::uint16_t tw = std::min<std::uint16_t>(tile_sz, static_cast<std::uint16_t>(width - x));
+      const std::uint16_t th = std::min<std::uint16_t>(tile_sz, static_cast<std::uint16_t>(height - y));
+      bool changed = false;
+      for (std::uint16_t row = 0; row < th && !changed; ++row) {
+        const std::size_t off = static_cast<std::size_t>(y + row) * width + x;
+        if (!std::equal(prev_frame.begin() + static_cast<std::ptrdiff_t>(off),
+                        prev_frame.begin() + static_cast<std::ptrdiff_t>(off + tw),
+                        cur_frame.begin() + static_cast<std::ptrdiff_t>(off))) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        dirty_screen_tile dt;
+        dt.tx = x;
+        dt.ty = y;
+        dt.pixels.reserve(static_cast<std::size_t>(tw) * th);
+        for (std::uint16_t row = 0; row < th; ++row) {
+          const std::size_t off = static_cast<std::size_t>(y + row) * width + x;
+          dt.pixels.insert(dt.pixels.end(), cur_frame.begin() + static_cast<std::ptrdiff_t>(off),
+                           cur_frame.begin() + static_cast<std::ptrdiff_t>(off + tw));
+        }
+        out.push_back(std::move(dt));
+      }
+    }
+  }
+  return out;
+}
+
+inline void apply_screen_tile_diff(std::vector<std::uint8_t> &frame,
+                                   std::span<const dirty_screen_tile> tiles, std::uint16_t width,
+                                   std::uint16_t height, std::uint16_t tile_sz = 16u) {
+  if (frame.size() != static_cast<std::size_t>(width) * height || tile_sz == 0u)
+    return;
+  for (const auto &dt : tiles) {
+    if (dt.tx >= width || dt.ty >= height)
+      continue;
+    const std::uint16_t tw = std::min<std::uint16_t>(tile_sz, static_cast<std::uint16_t>(width - dt.tx));
+    const std::uint16_t th = std::min<std::uint16_t>(tile_sz, static_cast<std::uint16_t>(height - dt.ty));
+    if (dt.pixels.size() != static_cast<std::size_t>(tw) * th)
+      continue;
+    for (std::uint16_t row = 0; row < th; ++row) {
+      const std::size_t dst_off = static_cast<std::size_t>(dt.ty + row) * width + dt.tx;
+      const std::size_t src_off = static_cast<std::size_t>(row) * tw;
+      std::copy_n(dt.pixels.begin() + static_cast<std::ptrdiff_t>(src_off), tw,
+                  frame.begin() + static_cast<std::ptrdiff_t>(dst_off));
+    }
+  }
+}
+
 }  // namespace pchat::proto::matrix::rtc
