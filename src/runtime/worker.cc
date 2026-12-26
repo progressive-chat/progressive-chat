@@ -4777,6 +4777,9 @@ struct runtime_state {
   // Milestone 116: Binary Append-Only WAL Storage + Trigram FTS Index.
   store::wal::timeline_wal timeline_wal{};
 
+  // Milestone 118: Named VT100/ANSI Terminal Multiplexer across Local/SSH/code-server/AgyRemote.
+  agent::remote::terminal_mux term_mux{};
+
   [[nodiscard]] std::string serialize_ipc_status_json() const {
     core::json::object root;
     root.insert_or_assign("transport",
@@ -6252,6 +6255,13 @@ struct runtime_state {
     root.insert_or_assign("wal_trigrams",
                           core::json::value(static_cast<std::int64_t>(wst.trigram_terms)));
     root.insert_or_assign("wal_verified", core::json::value(wst.verified_ok));
+    root.insert_or_assign("rtc_has_sdp", core::json::value(rtc_call.local_sdp().has_value()));
+    root.insert_or_assign("rtc_ice_candidates",
+                          core::json::value(static_cast<std::int64_t>(rtc_call.ice_candidate_count())));
+    root.insert_or_assign("rtc_pip_active", core::json::value(rtc_call.pip_overlay_active()));
+    root.insert_or_assign("term_mux_sessions",
+                          core::json::value(static_cast<std::int64_t>(term_mux.session_count())));
+    root.insert_or_assign("term_mux_active", core::json::value(term_mux.active_name()));
     const auto vrep = run_full_self_verification(chat);
     root.insert_or_assign("verify_all_passed",
                           core::json::value(static_cast<std::int64_t>(vrep.passed)));
@@ -12315,12 +12325,147 @@ struct command_reply {
       return {true, "MatrixRTC MSC3898 E2EE media key ratcheted to epoch #" +
                         std::to_string(rt.rtc_call.media_key().index)};
     }
+    if (sub == "offer") {
+      const bool audio_only = (args.size() >= 2 && args[1] == "audio");
+      const bool as_jingle = (args.size() >= 2 && args[1] == "jingle");
+      const std::string peer = (as_jingle && args.size() >= 3) ? args[2] : std::string("peer@xmpp");
+      if (rt.rtc_call.phase() == proto::matrix::rtc::call_phase::idle ||
+          rt.rtc_call.phase() == proto::matrix::rtc::call_phase::ended) {
+        rt.rtc_call.begin_join(room, "@local:progressive.chat", "PCHAT_CPP26", 1'735'000'000'000LL);
+      }
+      const std::string sdp = rt.rtc_call.create_offer(!audio_only);
+      if (wm_mgr) {
+        (void)wm_mgr->open_floating(wm::applet_kind::chat_timeline, "Call PiP",
+                                    "rtc://" + room.value, {24.0f, 64.0f, 320.0f, 180.0f}, true);
+      }
+      if (as_jingle && rt.rtc_call.local_sdp()) {
+        const std::string xml = proto::matrix::rtc::build_jingle_session_xml(
+            "session-initiate", rt.rtc_call.call_id(), peer, "anton@progressive.chat",
+            *rt.rtc_call.local_sdp());
+        return {true, "Jingle A/V (XEP-0166/0167) offer created (" + std::to_string(xml.size()) +
+                          "B XML, peer=" + peer + ", ICE=" +
+                          std::to_string(rt.rtc_call.ice_candidate_count()) + ", PiP=ON)"};
+      }
+      return {true, "MatrixRTC/SDP offer created (" + std::to_string(sdp.size()) + "B SDP, video=" +
+                        std::string(audio_only ? "off" : "on") + ", ICE=" +
+                        std::to_string(rt.rtc_call.ice_candidate_count()) + ", PiP=ON)"};
+    }
+    if (sub == "answer") {
+      const std::string offer_sdp =
+          rt.rtc_call.local_sdp()
+              ? proto::matrix::rtc::serialize_sdp(*rt.rtc_call.local_sdp())
+              : proto::matrix::rtc::serialize_sdp(proto::matrix::rtc::build_local_sdp("offer"));
+      const auto ans = rt.rtc_call.apply_remote_offer_and_create_answer(offer_sdp);
+      if (!ans)
+        return {true, "Call answer negotiation failed (invalid SDP offer)."};
+      if (args.size() >= 2 && args[1] == "jingle" && rt.rtc_call.local_sdp()) {
+        const std::string peer = args.size() >= 3 ? args[2] : std::string("peer@xmpp");
+        const std::string xml = proto::matrix::rtc::build_jingle_session_xml(
+            "session-accept", rt.rtc_call.call_id(), peer, "anton@progressive.chat",
+            *rt.rtc_call.local_sdp());
+        return {true, "Jingle A/V session-accept negotiated (" + std::to_string(xml.size()) +
+                          "B XML, phase=Connected)"};
+      }
+      return {true, "MatrixRTC/SDP answer negotiated (" + std::to_string(ans->size()) +
+                        "B SDP, DTLS=active, phase=Connected)"};
+    }
+    if (sub == "ice" && args.size() >= 3) {
+      proto::matrix::rtc::ice_candidate c;
+      c.address = args[1];
+      std::uint16_t port = 0;
+      (void)std::from_chars(args[2].data(), args[2].data() + args[2].size(), port);
+      if (port == 0)
+        return {true, "Usage: /call ice <ip> <port> [udp|tcp] [host|srflx|relay]"};
+      c.port = port;
+      if (args.size() >= 4)
+        c.protocol = args[3];
+      if (args.size() >= 5)
+        c.type = args[4];
+      rt.rtc_call.add_ice_candidate(c);
+      return {true, "Added ICE candidate " + proto::matrix::rtc::format_ice_candidate_line(c) +
+                        " (total=" + std::to_string(rt.rtc_call.ice_candidate_count()) + ")"};
+    }
+    if (sub == "participants") {
+      std::string out = "Call participants (" +
+                        std::to_string(rt.rtc_call.participants().size()) + ", E2EE epoch #" +
+                        std::to_string(rt.rtc_call.media_key().index) + "):";
+      for (const auto &p : rt.rtc_call.participants())
+        out += " " + p.user_id + "/" + p.device_id;
+      return {true, std::move(out)};
+    }
+    if (sub == "pip") {
+      rt.rtc_call.set_pip_overlay(!rt.rtc_call.pip_overlay_active());
+      return {true, std::string("Call PiP overlay: ") +
+                        (rt.rtc_call.pip_overlay_active() ? "ON" : "OFF")};
+    }
+    if (sub == "stats") {
+      return {true, "Call Signaling Stats (M117): " + rt.rtc_call.serialize_stats_json()};
+    }
     return {true, "MatrixRTC [" +
                       std::string(proto::matrix::rtc::call_phase_name(rt.rtc_call.phase())) +
                       "] participants=" + std::to_string(rt.rtc_call.participants().size()) +
                       " mic=" + (rt.rtc_call.muted() ? "muted" : "live") +
                       " cam=" + (rt.rtc_call.video_enabled() ? "on" : "off") +
+                      " pip=" + (rt.rtc_call.pip_overlay_active() ? "on" : "off") +
+                      " ice=" + std::to_string(rt.rtc_call.ice_candidate_count()) +
                       " e2ee_epoch=" + std::to_string(rt.rtc_call.media_key().index)};
+  }
+
+  if (cmd == "term") {
+    const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "new" && args.size() >= 2) {
+      agent::remote::term_backend bk = agent::remote::term_backend::local;
+      if (args.size() >= 3) {
+        if (args[2] == "ssh")
+          bk = agent::remote::term_backend::ssh;
+        else if (args[2] == "code-server")
+          bk = agent::remote::term_backend::code_server;
+        else if (args[2] == "agyremote")
+          bk = agent::remote::term_backend::agyremote;
+      }
+      const std::string target = args.size() >= 4 ? args[3] : std::string("local");
+      if (!rt.term_mux.create_session(args[1], bk, target))
+        return {true, "Terminal session already exists or invalid name: " + args[1]};
+      if (wm_mgr)
+        (void)wm_mgr->add_tab(wm_mgr->focused_pane(), wm::applet_kind::terminal_pty,
+                              "Term:" + args[1], "term://" + args[1]);
+      return {true, "Created VT100 terminal session '" + args[1] + "' (backend=" +
+                        std::string(agent::remote::term_backend_name(bk)) + ", target=" + target +
+                        ", 80x24)"};
+    }
+    if (sub == "attach" && args.size() >= 2) {
+      if (!rt.term_mux.attach(args[1]))
+        return {true, "Terminal session not found: " + args[1]};
+      return {true, "Attached to VT100 terminal session '" + args[1] + "'"};
+    }
+    if (sub == "send" && args.size() >= 2) {
+      std::string line;
+      for (std::size_t i = 1; i < args.size(); ++i) {
+        if (i > 1)
+          line.push_back(' ');
+        line += args[i];
+      }
+      if (!rt.term_mux.send_input(line))
+        return {true, "No active VT100 terminal session (run /term new <name>)."};
+      return {true, "Sent to VT100 '" + rt.term_mux.active_name() + "': " + line};
+    }
+    if (sub == "screen") {
+      const auto *s = rt.term_mux.active_session();
+      if (!s)
+        return {true, "No active VT100 terminal session."};
+      return {true, "VT100 [" + s->name + " | " + s->screen.title() + "]:\n" +
+                        s->screen.render_plain_screen()};
+    }
+    if (sub == "close" && args.size() >= 2) {
+      return {true, rt.term_mux.close_session(args[1])
+                        ? ("Closed VT100 terminal session '" + args[1] + "'")
+                        : ("Terminal session not found: " + args[1])};
+    }
+    const auto names = rt.term_mux.list_names();
+    std::string out = "VT100 Terminal Mux (M118, " + std::to_string(names.size()) + " session(s)):";
+    for (const auto &n : names)
+      out += (n == rt.term_mux.active_name() ? " [*" : " [") + n + "]";
+    return {true, std::move(out)};
   }
 
   if (cmd == "wm") {

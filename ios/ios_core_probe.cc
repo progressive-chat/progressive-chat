@@ -136,6 +136,8 @@ struct ios_engine {
   std::string hitl_decide_cache;
   std::string wal_status_json_cache;
   std::string inspector_tab_cache;
+  std::string call_signaling_json_cache;
+  std::string term_mux_json_cache;
 
   void init() {
     if (initialized)
@@ -2098,6 +2100,18 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
   }
   e.inspector_tab_cache = std::move(out);
   return e.inspector_tab_cache.c_str();
+}
+
+const char *pchat_ios_call_signaling_json(void) {
+  auto &e = eng();
+  e.call_signaling_json_cache = e.rt.rtc_call.serialize_stats_json();
+  return e.call_signaling_json_cache.c_str();
+}
+
+const char *pchat_ios_term_mux_json(void) {
+  auto &e = eng();
+  e.term_mux_json_cache = e.rt.term_mux.serialize_json();
+  return e.term_mux_json_cache.c_str();
 }
 
 }  // extern "C"
