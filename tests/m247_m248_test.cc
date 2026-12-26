@@ -214,6 +214,124 @@ void run_live_homeserver_interop(std::string_view raw_hs) {
         proto::matrix::parse_and_decrypt_room_keys_backup(get_http.body, *dec_rec, &recovered_kr);
     PCHAT_EXPECT(res.ok && res.keys_restored >= 1u && res.keys_failed == 0u);
   }
+
+  // 9. M263 Wave 3 Live Interop: Edit (m.replace), Reaction (m.annotation), Reply, Typing,
+  //    Read Markers & Room v11 Redaction verified end-to-end on real Tuwunel!
+  {
+    const auto m1 = net::perform_http(proto::matrix::build_send_message_request(
+        hs, alice_auth->first, rid, "w3_m1", "Tuwunel original text"));
+    const auto eid1 = proto::matrix::parse_send_event_id(m1);
+    PCHAT_EXPECT(eid1.has_value());
+
+    PCHAT_EXPECT(net::perform_http(proto::matrix::build_edit_message_request(
+                                       hs, alice_auth->first, rid, "w3_ed1", *eid1,
+                                       "Tuwunel edited text"))
+                     .ok());
+    PCHAT_EXPECT(net::perform_http(proto::matrix::build_reaction_request(
+                                       hs, bob_auth->first, rid, "w3_rx1", *eid1, "+1"))
+                     .ok());
+    const auto rep = net::perform_http(proto::matrix::build_reply_message_request(
+        hs, bob_auth->first, rid, "w3_rep1", *eid1, "Tuwunel reply ok", alice_uid,
+        "Tuwunel edited text"));
+    const auto eid_rep = proto::matrix::parse_send_event_id(rep);
+    PCHAT_EXPECT(eid_rep.has_value());
+    PCHAT_EXPECT(net::perform_http(proto::matrix::build_typing_request(
+                                       hs, alice_auth->first, rid, alice_uid, true, 5000))
+                     .ok());
+    PCHAT_EXPECT(net::perform_http(proto::matrix::build_read_markers_request(
+                                       hs, bob_auth->first, rid, *eid_rep, *eid_rep))
+                     .ok());
+
+    const auto m_del = net::perform_http(proto::matrix::build_send_message_request(
+        hs, alice_auth->first, rid, "w3_del1", "To be redacted on Tuwunel"));
+    const auto eid_del = proto::matrix::parse_send_event_id(m_del);
+    PCHAT_EXPECT(eid_del.has_value());
+    PCHAT_EXPECT(net::perform_http(proto::matrix::build_redact_request(
+                                       hs, alice_auth->first, rid, *eid_del, "w3_red1",
+                                       "interop cleanup"))
+                     .ok());
+
+    // Bob syncs fresh from real Tuwunel and verifies edit, reaction & Room v11 redaction!
+    core::chat_store w3_store;
+    const auto w3_sync = net::perform_http(
+        proto::matrix::build_sync_request(hs, bob_auth->first, "", 2000));
+    PCHAT_EXPECT(w3_sync.ok());
+    const auto w3_out = proto::matrix::ingest_sync_response(
+        w3_store, core::account_id{"interop"}, bob_uid, w3_sync.body);
+    PCHAT_EXPECT(w3_out.ok);
+    const auto *tl = w3_store.timeline_of(rid);
+    PCHAT_EXPECT(tl != nullptr);
+    bool found_edited_with_rx = false;
+    bool found_redacted = false;
+    if (tl) {
+      for (const auto &ev : *tl) {
+        if (ev.id.value == *eid1 && ev.body == "Tuwunel edited text" && !ev.reactions.empty())
+          found_edited_with_rx = true;
+        if (ev.id.value == *eid_del && ev.kind == core::message_kind::redacted)
+          found_redacted = true;
+      }
+    }
+    PCHAT_EXPECT(found_edited_with_rx && found_redacted);
+  }
+
+  // 10. M263 Wave 3 Live Interop: Cross-Signing Upload (with UIA fallback) + SSK Device Signature!
+  {
+    const auto xs = crypto::e2ee::cross_signing_bundle::create(alice_uid);
+    auto up_req = proto::matrix::build_device_signing_upload_request(
+        hs, alice_auth->first, alice_uid, xs, &alice_olm, alice_auth->second, true);
+    auto up_resp = net::perform_http(up_req);
+    if (up_resp.status == 401) {
+      // Standard Matrix UIA challenge: satisfy m.login.password stage with returned session ID.
+      const auto udoc = core::json::parse(up_resp.body);
+      const std::string sess = udoc ? std::string(udoc->string_at("session", "")) : std::string{};
+      auto bdoc = core::json::parse(up_req.body);
+      if (bdoc && bdoc->is_object()) {
+        core::json::object ident;
+        ident.insert_or_assign("type", core::json::value("m.id.user"));
+        ident.insert_or_assign("user", core::json::value(alice_uid));
+        core::json::object auth;
+        auth.insert_or_assign("type", core::json::value("m.login.password"));
+        auth.insert_or_assign("identifier", core::json::value(std::move(ident)));
+        auth.insert_or_assign("password", core::json::value("pchat_pw_1"));
+        if (!sess.empty())
+          auth.insert_or_assign("session", core::json::value(sess));
+        bdoc->as_object()->insert_or_assign("auth", core::json::value(std::move(auth)));
+        up_req.body = core::json::dump_canonical(*bdoc);
+        up_resp = net::perform_http(up_req);
+      }
+    }
+    PCHAT_EXPECT(up_resp.ok());
+
+    const auto sig_req = proto::matrix::build_signatures_upload_request(
+        hs, alice_auth->first, alice_uid, alice_auth->second, alice_olm, xs);
+    PCHAT_EXPECT(net::perform_http(sig_req).ok());
+  }
+
+  // 11. M263 Wave 3 Live Interop: Autonomous `runtime::live_matrix_sync_driver` on real Tuwunel!
+  {
+    core::chat_store drv_chat;
+    runtime::runtime_state drv_rt;
+    drv_rt.e2ee_auto.configure(hs, alice_auth->first, alice_uid, alice_auth->second);
+    drv_rt.e2ee_auto.set_room_members(rid, members);
+    runtime::live_sync_driver_config dcfg;
+    dcfg.homeserver = hs;
+    dcfg.access_token = alice_auth->first;
+    dcfg.user_id = alice_uid;
+    dcfg.device_id = alice_auth->second;
+    dcfg.sync_timeout_ms = 2000;
+    drv_rt.sync_driver.configure(dcfg);
+
+    const auto sent = drv_rt.sync_driver.send_message_live(
+        rid, "Live Tuwunel Sync Driver E2EE!", true, drv_chat, drv_rt.e2ee_auto, drv_rt.megolm,
+        drv_rt.echo_reconciler, nullptr, &alice_olm);
+    PCHAT_EXPECT(sent.ok && !sent.server_event_id.empty());
+
+    const auto tick = drv_rt.sync_driver.tick_once(
+        drv_chat, drv_rt.e2ee_auto, drv_rt.megolm, drv_rt.echo_reconciler, nullptr,
+        &drv_rt.sync_stats, &alice_olm);
+    PCHAT_EXPECT(tick.ok && drv_rt.sync_driver.sync_cycles() == 1u &&
+                 drv_rt.sync_driver.e2ee_sends_completed() == 1u);
+  }
 }
 
 }  // namespace

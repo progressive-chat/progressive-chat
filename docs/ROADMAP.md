@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M256`, 136 CTest Suites, 125.2K+ LOC, SOTA Matrix Wave 2)
+## Delivered Incremental Milestones (`M0`–`M264`, 140 CTest Suites, 127.8K+ LOC, SOTA Matrix Wave 3)
 
-Continuous pure C++26 delivery has surpassed **125,222 lines of pure C++26/ObjC** across **256 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **136 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and live Docker Tuwunel Matrix Homeserver E2EE interop:
+Continuous pure C++26 delivery has surpassed **127,841 lines of pure C++26/ObjC** across **264 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **140 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and live Docker Tuwunel Matrix Homeserver full daily-driver E2EE interop:
+
+- **M263–M264 (SOTA Matrix Wave 3 Gate v17 & Upgraded Live Tuwunel Daily-Driver Interop)**: **Upgraded Live Docker Tuwunel Interop CI covering live edits (`m.replace`), reactions (`m.annotation`), replies, typing, read markers, Room v11 `content.redacts` & `unsigned.redacted_because`, Cross-Signing MSK/SSK/USK UIA upload + SSK device signatures, and autonomous `live_matrix_sync_driver` E2EE cycles** + **76-Pillar SOTA Matrix Gate v17** (`/release-gate v17 [json]`, `/release-report v17 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v17_json`, **140th CTest**).
+
+- **M261–M262**: **Multi-Device Cross-Signing SSK/USK Upload (`POST /keys/device_signing/upload` + `POST /keys/signatures/upload` for own devices & peer master keys) & Olm-3DH Encrypted SSSS Secret Gossip (`secret_gossip_orchestrator`: `m.secret.request` / `m.secret.send` with strict untrusted-device rejection, `request_cancellation`, and zero-recovery-key Server Key Backup v1 restore with 0 UTDs + `/secret-gossip` & C ABI `pchat_ios_cross_signing_status_json`, 139th CTest)**.
+
+- **M259–M260**: **Live Interactive Matrix Timeline Wire Engine (`m.replace` edit, `m.annotation` reaction, `m.in_reply_to` reply, `PUT /typing`, `POST /read_markers`, Room v10 + Room v11 `content.redacts` + `unsigned.redacted_because` redaction, ephemeral `m.typing`/`m.receipt` sync) & Live Push/MSC2313 Notification Dispatcher (`matrix_push_notification_dispatcher`: `m.ignored_user_list` & MSC2313 moderation enforcement + UnifiedPush/APNs/WNS Toast XML/D-Bus payload generation + `/push-dispatch` & C ABI `pchat_ios_push_rules_json`, 138th CTest)**.
+
+- **M257–M258**: **Live Asynchronous Matrix Sync Driver (`live_matrix_sync_driver`: HTTP 429 `M_LIMIT_EXCEEDED` `retry_after_ms`/`Retry-After` automatic backoff, single-call autonomous 3-phase E2EE send `/keys/query` -> `/keys/claim` -> Olm -> Megolm, resilient `wal_persistent_outbox` drain on reconnect, background thread sync loop, `/sync-driver`, `/doctor` telemetry & C ABI `pchat_ios_sync_driver_json`, 137th CTest)**.
 
 - **M255–M256 (SOTA Matrix Wave 2 Gate v16 & RFC 9605 SFrame)**: **Pure C++26 RFC 9605 SFrame E2EE Media Frame Cipher (`sframe_cipher`: AES-256-GCM AEAD + compact KID/CTR header AAD, 1-bit tamper detection, anti-replay, forward-secret epoch ratchet) + Live Loopback TCP MSC4143 LiveKit SFU `.well-known` & `/sfu/get` JWT Exchange + Live Tuwunel Server Key Backup Interop** + **72-Pillar SOTA Matrix Gate v16** (`/release-gate v16 [json]`, `/release-report v16 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v16_json`, **136th CTest**).
 

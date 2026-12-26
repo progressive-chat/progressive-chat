@@ -267,7 +267,9 @@ struct formatted_spoiler_message {
   }
 
   const json::value *content = ev.find("content");
-  if (!content || !content->is_object()) {
+  const json::value *uns = ev.find("unsigned");
+  const bool server_redacted = (uns && uns->is_object() && uns->find("redacted_because") != nullptr);
+  if (!content || !content->is_object() || content->as_object()->empty() || server_redacted) {
     out.kind = core::message_kind::redacted;
     out.body = "Message redacted";
     return out;
