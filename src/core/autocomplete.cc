@@ -261,6 +261,7 @@ inline constexpr slash_entry kSlashCommands[] = {
     {"/transcribe", "/transcribe <lang> <text...> (MSC4178 m.transcription)"},
     {"/as-device", "/as-device create|delete <@user:server> <dev> (MSC4190+MSC4326)"},
     {"/msc-all", "/msc-all [json] (Full 80-MSC Matrix v1.20 pure C++26 catalog)"},
+    {"/ui-rich", "/ui-rich [json] (Voyage Skia Rich Message Cards, SAS 7-Emoji Modal & WM Drag)"},
 };
 
 struct emoji_entry {

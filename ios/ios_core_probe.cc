@@ -162,6 +162,7 @@ struct ios_engine {
   std::string irc_v3_json_cache;
   std::string xmpp_parity_json_cache;
   std::string audio_io_json_cache;
+  std::string rich_ui_v2_json_cache;
 
   void init() {
     if (initialized)
@@ -2512,6 +2513,29 @@ const char *pchat_ios_audio_io_json(void) {
   auto &e = eng();
   e.audio_io_json_cache = e.rt.audio_io.serialize_json();
   return e.audio_io_json_cache.c_str();
+}
+
+const char *pchat_ios_rich_ui_v2_json(void) {
+  auto &e = eng();
+  core::timeline_event ev;
+  ev.id = core::event_id{"$ios_rich"};
+  ev.sender = core::user_id{"@anton:progressive.chat"};
+  ev.encrypted = true;
+  ev.spoiler = true;
+  ev.spoiler_revealed = true;
+  ev.body = "# Voyage\n$$a^2+b^2=c^2$$";
+  core::media_attachment att;
+  att.duration_ms = 1200;
+  att.waveform = {100, 500, 900};
+  ev.attachment = std::move(att);
+  const auto card = wm::rich_canvas::build_rich_message_card(ev, 420.0f, 0.0f, true, true);
+  const std::vector<std::string> syms = {"Dog", "Cat", "Star", "Lock", "Key", "Sun", "Moon"};
+  const auto sas = wm::rich_canvas::build_sas_modal_view(
+      {0.0f, 0.0f, 1024.0f, 768.0f}, true, "@peer:ex", "D1", syms);
+  const auto lay = e.wm.compute({0.0f, 0.0f, 1024.0f, 768.0f});
+  const auto drag = wm::rich_canvas::compute_wm_drag_visual(lay, 40.0f, 300.0f, true);
+  e.rich_ui_v2_json_cache = wm::rich_canvas::serialize_rich_ui_v2_json(card, sas, drag);
+  return e.rich_ui_v2_json_cache.c_str();
 }
 
 }  // extern "C"

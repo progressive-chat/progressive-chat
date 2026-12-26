@@ -63,9 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M152`, 84 CTest Suites)
+## Delivered Incremental Milestones (`M0`–`M154`, 85 CTest Suites)
 
-Continuous pure C++26 delivery has shipped **152 incremental milestones** across **84 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has shipped **154 incremental milestones** across **85 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+
+- **M153–M154**: **Voyage Skia Rich UI v2** — `rich_message_card_model` (Markdown headings/quotes/tables/code fences, MSC2191 LaTeX math blocks, clickable spoiler shields, reply quote preview strip, per-pill reaction hit-testing, MSC3246 waveform scrubber, MSC4289 creator crown & MSC3489 live beacon badges), interactive **E2EE SAS 7-Emoji Verification Overlay** (`sas_modal_view_model` + live Skia `sas_modal_overlay` in `src/ui/window.cc` with 4+3 emoji tiles & Match/Mismatch actions), and `pchat.wm` split-divider drag cursor (`resize-ew`/`resize-ns`) & live 5-quadrant drop-zone highlight (`/ui-rich`, `/doctor`, C ABI `pchat_ios_rich_ui_v2_json`, 85th CTest).
 
 - **M151–M152**: **Live Cross-Platform Audio I/O, VAD & Voice Notes** — pure C++26 `pcm_ring_buffer` (overflow/underflow tracking), 48kHz/16kHz linear `resample_pcm16`, Energy+ZCR `voice_activity_detector` with adaptive noise floor & hangover, soft-knee noise gate & limiter, MSC3246 normalized waveform `[0..1024]` extractor, RIFF/WAVE PCM16 encoder, cross-platform `audio_io_engine` (`SDL3`/`CoreAudio`/`AAudio`/`WASAPI`/`WebAudio`/`loopback`), live voice note recorder, and direct SRTP AEAD audio media plane bridge (`/voice record|stop|send|vad|devices|loopback|status`, `/doctor`, C ABI `pchat_ios_audio_io_json`, 84th CTest).
 
