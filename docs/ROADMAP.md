@@ -63,11 +63,19 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`–`M248`, 132 CTest Suites, 123.4K+ LOC, SOTA Matrix Wave)
+## Delivered Incremental Milestones (`M0`–`M256`, 136 CTest Suites, 125.2K+ LOC, SOTA Matrix Wave 2)
 
-Continuous pure C++26 delivery has surpassed **123,451 lines of pure C++26/ObjC** across **248 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **132 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), and WebAssembly:
+Continuous pure C++26 delivery has surpassed **125,222 lines of pure C++26/ObjC** across **256 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **136 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and live Docker Tuwunel Matrix Homeserver E2EE interop:
 
-- **M247–M248 (SOTA Matrix Gate v15 & Live Homeserver Interop CI)**: **Real Live Matrix Homeserver Interop GitHub Actions Workflow (`.github/workflows/matrix-interop.yml` spinning up real Docker Tuwunel homeserver against pure C++26 two-user E2EE + MSC3916 media runner `PCHAT_MATRIX_INTEROP_URL`)** + **68-Pillar SOTA Matrix Release Readiness Gate v15** (`/release-gate v15 [json]`, `/release-report v15 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v15_json`, **132nd CTest**).
+- **M255–M256 (SOTA Matrix Wave 2 Gate v16 & RFC 9605 SFrame)**: **Pure C++26 RFC 9605 SFrame E2EE Media Frame Cipher (`sframe_cipher`: AES-256-GCM AEAD + compact KID/CTR header AAD, 1-bit tamper detection, anti-replay, forward-secret epoch ratchet) + Live Loopback TCP MSC4143 LiveKit SFU `.well-known` & `/sfu/get` JWT Exchange + Live Tuwunel Server Key Backup Interop** + **72-Pillar SOTA Matrix Gate v16** (`/release-gate v16 [json]`, `/release-report v16 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v16_json`, **136th CTest**).
+
+- **M253–M254**: **Real Loopback TCP RFC 8252 OIDC/MAS PKCE Flow (`oidc_loopback_listener`: CSRF state mismatch rejection, browser callback capture, `/oauth2/token` + `/account/whoami` exchange & refresh-token rotation)** + **Interactive Room Settings & E2EE Shield Drawer (`room_settings_drawer_model`: MSC3414/4362 encrypted state toggle, join rules, history visibility, retention days, per-room device trust shields + Shared C ABI `pchat_ios_room_settings_json`, `pchat_ios_room_settings_action`, 135th CTest)**.
+
+- **M251–M252**: **Live 6-Step Matrix SAS 7-Emoji To-Device Verification Orchestrator (`sas_to_device_orchestrator`: `request -> ready -> start -> accept -> key -> mac -> done` over REAL Loopback TCP with automatic `e2ee_auto_manager` trust promotion)** + **Official Matrix 4S Base58 Recovery Key Codec (`Es...` with XOR parity) & Full Device-Loss Server Key Backup Disaster Recovery (`m.megolm_backup.v1.curve25519-aes-sha2` over REAL TCP, 0 UTDs, 134th CTest)**.
+
+- **M249–M250**: **Live SOTA Matrix Sync Pipeline Integration inside `runtime::runtime_state` (`ingest_sync_sota` uniting `e2ee_auto_manager`, `local_echo_reconciler`, `disk_room_index_store` & `disk_authenticated_media_cache` + `/sota-sync-status`, `/disk-store`, `/media-cache`, `/echo`, `/doctor` telemetry & C ABI `pchat_ios_sota_pipeline_json`, 133rd CTest)**.
+
+- **M247–M248 (SOTA Matrix Gate v15 & Live Homeserver Interop CI)**: **Real Live Matrix Homeserver Interop GitHub Actions Workflow (`.github/workflows/matrix-interop.yml` spinning up real Docker Tuwunel homeserver against pure C++26 two-user E2EE + MSC3916 media + Key Backup runner `PCHAT_MATRIX_INTEROP_URL`)** + **68-Pillar SOTA Matrix Release Readiness Gate v15** (`/release-gate v15 [json]`, `/release-report v15 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v15_json`, **132nd CTest**).
 
 - **M245–M246**: **Real Disk-Backed LRU Authenticated Media Cache (`disk_authenticated_media_cache`: SHA-256 blob store, persistent LRU index across restarts, byte-quota disk eviction, real TCP `MSC3916` download + 404 `/v3/` fallback + constant-time SHA-256 & AES-256-CTR decrypt BEFORE disk write)** + **Live MSC3440/MSC4180 Thread Drawer Model (`thread_drawer_model`) & Room Typing/Read-Receipt/Delivery Status Chips in Voyage Skia `message_row_node` + Shared C ABI (`pchat_ios_thread_drawer_json`, `pchat_ios_open_thread`, `pchat_ios_e2ee_auto_status_json`, 131st CTest)**.
 

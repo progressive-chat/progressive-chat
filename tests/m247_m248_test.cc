@@ -20,7 +20,9 @@ import std;
 import pchat.core.types;
 import pchat.core.json;
 import pchat.core.model;
+import pchat.crypto.primitives;
 import pchat.crypto.olm;
+import pchat.crypto.verification;
 import pchat.net.url;
 import pchat.net.http;
 import pchat.net.transport;
@@ -180,6 +182,37 @@ void run_live_homeserver_interop(std::string_view raw_hs) {
   PCHAT_EXPECT(plain.has_value() &&
                std::string(reinterpret_cast<const char *>(plain->data()), plain->size()) ==
                    payload);
+
+  // 8. Live Server Key Backup v1 (`m.megolm_backup.v1.curve25519-aes-sha2` + 4S Base58 Recovery Key) on real homeserver!
+  {
+    crypto::key32 rec_secret{};
+    crypto::random_bytes(rec_secret);
+    const std::string rec_b58 = crypto::e2ee::encode_matrix_recovery_key(rec_secret);
+    const auto backup_kp = crypto::e2ee::megolm_backup_keypair_from_secret(rec_secret);
+    const std::string bpub = crypto::base64_encode(backup_kp.public_key, false);
+
+    const auto ver_http = net::perform_http(proto::matrix::build_room_keys_version_create_request(
+        hs, alice_auth->first, bpub));
+    PCHAT_EXPECT(ver_http.ok());
+    const auto ver_doc = core::json::parse(ver_http.body);
+    const std::string ver = ver_doc ? std::string(ver_doc->string_at("version", "")) : std::string{};
+    PCHAT_EXPECT(!ver.empty());
+
+    const auto put_http = net::perform_http(proto::matrix::build_room_keys_put_request(
+        hs, alice_auth->first, ver, backup_kp.public_key, akr.exported_inbound_keys(),
+        alice_olm.curve25519_b64()));
+    PCHAT_EXPECT(put_http.ok());
+
+    const auto dec_rec = crypto::e2ee::decode_matrix_recovery_key(rec_b58);
+    PCHAT_EXPECT(dec_rec.has_value());
+    const auto get_http =
+        net::perform_http(proto::matrix::build_room_keys_get_request(hs, alice_auth->first, ver));
+    PCHAT_EXPECT(get_http.ok());
+    proto::matrix::megolm_keyring recovered_kr;
+    const auto res =
+        proto::matrix::parse_and_decrypt_room_keys_backup(get_http.body, *dec_rec, &recovered_kr);
+    PCHAT_EXPECT(res.ok && res.keys_restored >= 1u && res.keys_failed == 0u);
+  }
 }
 
 }  // namespace

@@ -192,6 +192,7 @@ const char *pchat_ios_release_gate_v12_json(void);
 const char *pchat_ios_release_gate_v13_json(void);
 const char *pchat_ios_release_gate_v14_json(void);
 const char *pchat_ios_release_gate_v15_json(void);
+const char *pchat_ios_release_gate_v16_json(void);
 const char *pchat_ios_release_manifest_json(void);
 const char *pchat_ios_dissector_media_json(void);
 const char *pchat_ios_import_playlist_json(void);

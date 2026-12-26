@@ -3088,4 +3088,148 @@ class five_band_eq {
   return compute_audio_spectrum_16(pcm);
 }
 
+// ============================================================================
+// M255: Pure C++26 RFC 9605 SFrame E2EE Media Frame Cipher (`sframe_cipher`)
+//       (AES-256-GCM AEAD + RFC 9605 Compact KID/CTR Header AAD + Strict
+//        Monotonic Anti-Replay + Forward-Secret Epoch Ratchet for MatrixRTC /
+//        LiveKit SFU E2EE Voice & Video Calls, 0% Rust)
+// ============================================================================
+
+class sframe_cipher {
+ public:
+  void set_base_key(std::uint8_t kid, std::span<const std::uint8_t, 32> base_key) {
+    kid_ = static_cast<std::uint8_t>(kid & 0x07u);
+    std::copy(base_key.begin(), base_key.end(), base_key_.begin());
+    derive_subkeys();
+    tx_ctr_ = 0u;
+    rx_max_ctr_ = 0u;
+    rx_seen_any_ = false;
+    initialized_ = true;
+  }
+
+  // Forward-secret epoch ratchet (used when a call participant leaves the SFU room).
+  void ratchet_epoch() {
+    if (!initialized_)
+      return;
+    static constexpr std::string_view kRatchetInfo = "SFrame 1.0 Ratchet";
+    const auto next = crypto::hkdf_sha256(
+        {}, base_key_,
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(kRatchetInfo.data()),
+                                      kRatchetInfo.size()),
+        32u);
+    std::copy_n(next.begin(), 32u, base_key_.begin());
+    ++epoch_;
+    kid_ = static_cast<std::uint8_t>((kid_ + 1u) & 0x07u);
+    derive_subkeys();
+    tx_ctr_ = 0u;
+    rx_max_ctr_ = 0u;
+    rx_seen_any_ = false;
+  }
+
+  [[nodiscard]] std::optional<crypto::byte_vec> encrypt_frame(
+      std::span<const std::uint8_t> plaintext) {
+    if (!initialized_)
+      return std::nullopt;
+    const std::uint64_t ctr = ++tx_ctr_;
+    const auto hdr = encode_header(kid_, ctr);
+    const auto iv = make_nonce(ctr);
+    const auto ct_tag = crypto::aes256_gcm_encrypt(enc_key_, iv, hdr, plaintext);
+    crypto::byte_vec wire;
+    wire.reserve(hdr.size() + ct_tag.size());
+    wire.insert(wire.end(), hdr.begin(), hdr.end());
+    wire.insert(wire.end(), ct_tag.begin(), ct_tag.end());
+    ++frames_encrypted_;
+    return wire;
+  }
+
+  [[nodiscard]] std::optional<crypto::byte_vec> decrypt_frame(
+      std::span<const std::uint8_t> wire_frame) {
+    if (!initialized_ || wire_frame.size() < 2u + 16u)
+      return std::nullopt;
+    const std::uint8_t cfg = wire_frame[0];
+    if ((cfg & 0x80u) != 0u || (cfg & 0x08u) != 0u)
+      return std::nullopt;  // Compact 3-bit KID header mode
+    const std::uint8_t kid = static_cast<std::uint8_t>(cfg & 0x07u);
+    const std::size_t ctr_len = static_cast<std::size_t>(((cfg >> 4) & 0x07u) + 1u);
+    const std::size_t hdr_len = 1u + ctr_len;
+    if (kid != kid_ || wire_frame.size() < hdr_len + 16u)
+      return std::nullopt;
+
+    std::uint64_t ctr = 0u;
+    for (std::size_t i = 0; i < ctr_len; ++i)
+      ctr = (ctr << 8) | static_cast<std::uint64_t>(wire_frame[1u + i]);
+    if (rx_seen_any_ && ctr <= rx_max_ctr_) {
+      ++replays_blocked_;
+      return std::nullopt;
+    }
+
+    const auto hdr = wire_frame.subspan(0, hdr_len);
+    const auto ct_tag = wire_frame.subspan(hdr_len);
+    const auto iv = make_nonce(ctr);
+    auto plain = crypto::aes256_gcm_decrypt(enc_key_, iv, hdr, ct_tag);
+    if (!plain)
+      return std::nullopt;
+    rx_max_ctr_ = ctr;
+    rx_seen_any_ = true;
+    ++frames_decrypted_;
+    return plain;
+  }
+
+  [[nodiscard]] std::uint8_t kid() const noexcept { return kid_; }
+  [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_; }
+  [[nodiscard]] std::uint64_t frames_encrypted() const noexcept { return frames_encrypted_; }
+  [[nodiscard]] std::uint64_t frames_decrypted() const noexcept { return frames_decrypted_; }
+  [[nodiscard]] std::uint64_t replays_blocked() const noexcept { return replays_blocked_; }
+
+ private:
+  void derive_subkeys() {
+    const std::string k_lbl = "SFrame 1.0 Secret key " + std::to_string(kid_);
+    const std::string s_lbl = "SFrame 1.0 Secret salt " + std::to_string(kid_);
+    const auto k = crypto::hkdf_sha256(
+        {}, base_key_,
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(k_lbl.data()),
+                                      k_lbl.size()),
+        32u);
+    const auto s = crypto::hkdf_sha256(
+        {}, base_key_,
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(s_lbl.data()),
+                                      s_lbl.size()),
+        12u);
+    std::copy_n(k.begin(), 32u, enc_key_.begin());
+    std::copy_n(s.begin(), 12u, salt_.begin());
+  }
+
+  [[nodiscard]] static crypto::byte_vec encode_header(std::uint8_t kid, std::uint64_t ctr) {
+    std::size_t len = 1u;
+    for (std::uint64_t tmp = ctr >> 8; tmp > 0u; tmp >>= 8)
+      ++len;
+    crypto::byte_vec hdr;
+    hdr.reserve(1u + len);
+    hdr.push_back(static_cast<std::uint8_t>((((len - 1u) & 0x07u) << 4) | (kid & 0x07u)));
+    for (std::size_t i = len; i > 0u; --i)
+      hdr.push_back(static_cast<std::uint8_t>((ctr >> ((i - 1u) * 8u)) & 0xFFu));
+    return hdr;
+  }
+
+  [[nodiscard]] std::array<std::uint8_t, 12> make_nonce(std::uint64_t ctr) const noexcept {
+    std::array<std::uint8_t, 12> iv = salt_;
+    for (std::size_t i = 0; i < 8u; ++i)
+      iv[11u - i] ^= static_cast<std::uint8_t>((ctr >> (i * 8u)) & 0xFFu);
+    return iv;
+  }
+
+  bool initialized_ = false;
+  std::uint8_t kid_ = 0u;
+  std::uint64_t epoch_ = 0u;
+  std::array<std::uint8_t, 32> base_key_{};
+  std::array<std::uint8_t, 32> enc_key_{};
+  std::array<std::uint8_t, 12> salt_{};
+  std::uint64_t tx_ctr_ = 0u;
+  std::uint64_t rx_max_ctr_ = 0u;
+  bool rx_seen_any_ = false;
+  std::uint64_t frames_encrypted_ = 0u;
+  std::uint64_t frames_decrypted_ = 0u;
+  std::uint64_t replays_blocked_ = 0u;
+};
+
 }  // namespace pchat::proto::matrix::rtc
