@@ -747,4 +747,313 @@ class browser_controller {
   }
 };
 
+// ============================================================================
+// M177: Progressive Browser Ad/Tracker Filter Engine (EasyList / uBlock rules)
+//       & Structured HTML Table + Fenced Code Reader Extractor
+// ============================================================================
+
+struct adblock_rule {
+  std::string raw;
+  std::string pattern;
+  bool is_exception = false;
+  bool domain_anchor = false;
+  bool third_party_only = false;
+  std::string resource_filter;  // "", "script", "image", "tracker"
+};
+
+struct adblock_decision {
+  bool blocked = false;
+  bool matched_exception = false;
+  std::string matched_rule;
+};
+
+namespace adblock_detail {
+
+[[nodiscard]] inline std::string lower_str(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (char c : sv)
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  return out;
+}
+
+[[nodiscard]] inline std::string extract_host_lower(std::string_view url) {
+  std::string s = lower_str(url);
+  if (const auto pos = s.find("://"); pos != std::string::npos)
+    s.erase(0, pos + 3u);
+  if (const auto slash = s.find_first_of("/?#"); slash != std::string::npos)
+    s.resize(slash);
+  if (const auto colon = s.find(':'); colon != std::string::npos)
+    s.resize(colon);
+  return s;
+}
+
+[[nodiscard]] inline bool host_matches_domain(std::string_view host, std::string_view domain) noexcept {
+  if (host == domain)
+    return true;
+  if (host.size() > domain.size() && host.ends_with(domain) &&
+      host[host.size() - domain.size() - 1u] == '.') {
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline std::string strip_html_tags(std::string_view html) {
+  std::string out;
+  bool in_tag = false;
+  for (char c : html) {
+    if (c == '<') {
+      in_tag = true;
+      continue;
+    }
+    if (c == '>') {
+      in_tag = false;
+      continue;
+    }
+    if (!in_tag)
+      out.push_back(c);
+  }
+  while (!out.empty() && std::isspace(static_cast<unsigned char>(out.front())))
+    out.erase(out.begin());
+  while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back())))
+    out.pop_back();
+  return out;
+}
+
+}  // namespace adblock_detail
+
+class adblock_filter_engine {
+ public:
+  void load_default_privacy_list() {
+    static constexpr std::string_view kDefaults =
+        "! Progressive Browser Built-in Privacy List\n"
+        "||doubleclick.net^\n"
+        "||googlesyndication.com^\n"
+        "||google-analytics.com^$script\n"
+        "||connect.facebook.net^$third-party\n"
+        "||adservice.google.com^\n"
+        "||metrics.example-tracker.org^$tracker\n"
+        "@@||safe-analytics.progressive.chat^\n"
+        "##.ad-banner\n"
+        "##.sponsored-card\n";
+    add_rules_text(kDefaults);
+  }
+
+  std::size_t add_rules_text(std::string_view text) {
+    std::size_t added = 0;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+      const auto nl = text.find('\n', start);
+      const auto line = (nl == std::string_view::npos) ? text.substr(start)
+                                                       : text.substr(start, nl - start);
+      if (add_rule(line))
+        ++added;
+      if (nl == std::string_view::npos)
+        break;
+      start = nl + 1u;
+    }
+    return added;
+  }
+
+  bool add_rule(std::string_view raw_line) {
+    std::string line(raw_line);
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+      line.pop_back();
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+      line.erase(line.begin());
+    if (line.empty() || line.front() == '!')
+      return false;
+
+    if (const auto cos = line.find("##"); cos != std::string::npos) {
+      std::string sel = line.substr(cos + 2u);
+      if (!sel.empty()) {
+        cosmetic_selectors_.push_back(std::move(sel));
+        return true;
+      }
+      return false;
+    }
+
+    adblock_rule r;
+    r.raw = line;
+    std::string body = line;
+    if (body.starts_with("@@")) {
+      r.is_exception = true;
+      body.erase(0, 2u);
+    }
+    if (const auto dol = body.find('$'); dol != std::string::npos) {
+      const std::string opts = adblock_detail::lower_str(body.substr(dol + 1u));
+      body.resize(dol);
+      if (opts.find("third-party") != std::string::npos)
+        r.third_party_only = true;
+      if (opts.find("script") != std::string::npos)
+        r.resource_filter = "script";
+      else if (opts.find("image") != std::string::npos)
+        r.resource_filter = "image";
+      else if (opts.find("tracker") != std::string::npos)
+        r.resource_filter = "tracker";
+    }
+    if (body.starts_with("||")) {
+      r.domain_anchor = true;
+      body.erase(0, 2u);
+    }
+    while (!body.empty() && body.back() == '^')
+      body.pop_back();
+    r.pattern = adblock_detail::lower_str(body);
+    if (r.pattern.empty())
+      return false;
+    rules_.push_back(std::move(r));
+    return true;
+  }
+
+  [[nodiscard]] adblock_decision evaluate(std::string_view url,
+                                          std::string_view page_host = {},
+                                          std::string_view resource_type = {}) {
+    ++requests_checked_;
+    const std::string low_url = adblock_detail::lower_str(url);
+    const std::string req_host = adblock_detail::extract_host_lower(low_url);
+    const std::string pg_host = adblock_detail::extract_host_lower(page_host);
+    const std::string rtype = adblock_detail::lower_str(resource_type);
+    const bool is_third_party = !pg_host.empty() && !req_host.empty() &&
+                                !adblock_detail::host_matches_domain(req_host, pg_host) &&
+                                !adblock_detail::host_matches_domain(pg_host, req_host);
+
+    auto matches_rule = [&](const adblock_rule &r) {
+      if (r.third_party_only && !is_third_party)
+        return false;
+      if (!r.resource_filter.empty() && r.resource_filter != rtype)
+        return false;
+      if (r.domain_anchor)
+        return adblock_detail::host_matches_domain(req_host, r.pattern);
+      return low_url.find(r.pattern) != std::string::npos;
+    };
+
+    // Exceptions (@@) always take precedence over blocking rules.
+    for (const auto &r : rules_) {
+      if (r.is_exception && matches_rule(r)) {
+        ++requests_allowed_;
+        return {false, true, r.raw};
+      }
+    }
+    for (const auto &r : rules_) {
+      if (!r.is_exception && matches_rule(r)) {
+        ++requests_blocked_;
+        return {true, false, r.raw};
+      }
+    }
+    ++requests_allowed_;
+    return {false, false, {}};
+  }
+
+  [[nodiscard]] std::size_t rule_count() const noexcept { return rules_.size(); }
+  [[nodiscard]] std::size_t cosmetic_count() const noexcept { return cosmetic_selectors_.size(); }
+  [[nodiscard]] const std::vector<std::string> &cosmetic_selectors() const noexcept {
+    return cosmetic_selectors_;
+  }
+  [[nodiscard]] std::uint64_t requests_checked() const noexcept { return requests_checked_; }
+  [[nodiscard]] std::uint64_t requests_blocked() const noexcept { return requests_blocked_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("network_rules",
+                          core::json::value(static_cast<std::int64_t>(rules_.size())));
+    root.insert_or_assign("cosmetic_rules",
+                          core::json::value(static_cast<std::int64_t>(cosmetic_selectors_.size())));
+    root.insert_or_assign("requests_checked",
+                          core::json::value(static_cast<std::int64_t>(requests_checked_)));
+    root.insert_or_assign("requests_blocked",
+                          core::json::value(static_cast<std::int64_t>(requests_blocked_)));
+    root.insert_or_assign("requests_allowed",
+                          core::json::value(static_cast<std::int64_t>(requests_allowed_)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::vector<adblock_rule> rules_;
+  std::vector<std::string> cosmetic_selectors_;
+  std::uint64_t requests_checked_ = 0;
+  std::uint64_t requests_blocked_ = 0;
+  std::uint64_t requests_allowed_ = 0;
+};
+
+struct reader_structured_blocks {
+  std::vector<std::string> markdown_tables;
+  std::vector<std::string> fenced_code_blocks;
+};
+
+[[nodiscard]] inline reader_structured_blocks extract_reader_tables_and_code(std::string_view html) {
+  reader_structured_blocks out;
+  const std::string low = adblock_detail::lower_str(html);
+
+  // Extract <table>...</table> -> GFM Markdown table.
+  std::size_t pos = 0;
+  while ((pos = low.find("<table", pos)) != std::string::npos) {
+    const auto end = low.find("</table>", pos);
+    if (end == std::string::npos)
+      break;
+    const std::string_view tbl = html.substr(pos, end - pos);
+    const std::string_view tbl_low = std::string_view(low).substr(pos, end - pos);
+    std::vector<std::vector<std::string>> rows;
+    std::size_t rpos = 0;
+    while ((rpos = tbl_low.find("<tr", rpos)) != std::string::npos) {
+      const auto rend = tbl_low.find("</tr>", rpos);
+      if (rend == std::string::npos)
+        break;
+      std::vector<std::string> cells;
+      std::size_t cpos = rpos;
+      while (cpos < rend) {
+        const auto th = tbl_low.find("<th", cpos);
+        const auto td = tbl_low.find("<td", cpos);
+        std::size_t cell_s = std::min(th, td);
+        if (cell_s == std::string::npos || cell_s >= rend)
+          break;
+        const bool is_th = (cell_s == th);
+        const auto gt = tbl_low.find('>', cell_s);
+        if (gt == std::string::npos || gt >= rend)
+          break;
+        const auto cend = tbl_low.find(is_th ? "</th>" : "</td>", gt + 1u);
+        if (cend == std::string::npos || cend > rend)
+          break;
+        cells.push_back(adblock_detail::strip_html_tags(tbl.substr(gt + 1u, cend - (gt + 1u))));
+        cpos = cend + 5u;
+      }
+      if (!cells.empty())
+        rows.push_back(std::move(cells));
+      rpos = rend + 5u;
+    }
+    if (!rows.empty()) {
+      std::string md;
+      for (std::size_t ri = 0; ri < rows.size(); ++ri) {
+        md += "|";
+        for (const auto &c : rows[ri])
+          md += " " + c + " |";
+        md += "\n";
+        if (ri == 0u) {
+          md += "|";
+          for (std::size_t ci = 0; ci < rows[0].size(); ++ci)
+            md += " --- |";
+          md += "\n";
+        }
+      }
+      out.markdown_tables.push_back(std::move(md));
+    }
+    pos = end + 8u;
+  }
+
+  // Extract <pre><code>...</code></pre> -> fenced Markdown code block.
+  pos = 0;
+  while ((pos = low.find("<pre", pos)) != std::string::npos) {
+    const auto end = low.find("</pre>", pos);
+    if (end == std::string::npos)
+      break;
+    const auto gt = low.find('>', pos);
+    if (gt != std::string::npos && gt < end) {
+      const std::string body = adblock_detail::strip_html_tags(html.substr(gt + 1u, end - (gt + 1u)));
+      if (!body.empty())
+        out.fenced_code_blocks.push_back("```\n" + body + "\n```");
+    }
+    pos = end + 6u;
+  }
+  return out;
+}
+
 }  // namespace pchat::applets::browser

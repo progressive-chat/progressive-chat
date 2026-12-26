@@ -6926,6 +6926,8 @@ struct runtime_state {
   std::uint64_t crdt_merges = 0;
   agent::workspace::memory_knowledge_graph mem_graph{};
   agent::tool_replay_sandbox replay_sandbox{};
+  applets::browser::adblock_filter_engine adblock{};
+  proto::matrix::rtc::five_band_eq audio_eq{};
   std::uint32_t current_round = 1;
   bool cordis_initialized = false;
   bool session_autosave = false;
@@ -7748,6 +7750,14 @@ struct runtime_state {
     root.insert_or_assign(
         "replay_drifts",
         core::json::value(static_cast<std::int64_t>(replay_sandbox.drift_mismatches())));
+    root.insert_or_assign("adblock_rules",
+                          core::json::value(static_cast<std::int64_t>(adblock.rule_count())));
+    root.insert_or_assign("adblock_blocked",
+                          core::json::value(static_cast<std::int64_t>(adblock.requests_blocked())));
+    root.insert_or_assign("audio_eq_preset", core::json::value(audio_eq.preset()));
+    root.insert_or_assign(
+        "audio_eq_samples",
+        core::json::value(static_cast<std::int64_t>(audio_eq.samples_processed())));
     root.insert_or_assign(
         "sync_sched_accounts",
         core::json::value(static_cast<std::int64_t>(sync_scheduler.account_count())));
@@ -18277,6 +18287,62 @@ struct command_reply {
                       "): frames=" + std::to_string(rt.replay_sandbox.frame_count()) +
                       " hits=" + std::to_string(rt.replay_sandbox.replay_hits()) +
                       " drifts=" + std::to_string(rt.replay_sandbox.drift_mismatches())};
+  }
+
+  if (cmd == "adblock") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "defaults") {
+      rt.adblock.load_default_privacy_list();
+      return {true, "AdBlock Privacy List loaded (rules=" +
+                        std::to_string(rt.adblock.rule_count()) +
+                        ", cosmetic=" + std::to_string(rt.adblock.cosmetic_count()) + ")"};
+    }
+    if (sub == "add" && args.size() >= 2) {
+      const bool ok = rt.adblock.add_rule(args[1]);
+      return {true, std::string("AdBlock rule ") + (ok ? "added: " : "ignored: ") + args[1]};
+    }
+    if (sub == "check" && args.size() >= 2) {
+      if (rt.adblock.rule_count() == 0u)
+        rt.adblock.load_default_privacy_list();
+      const std::string host = args.size() >= 3 ? args[2] : "progressive.chat";
+      const std::string rtype = args.size() >= 4 ? args[3] : "script";
+      const auto dec = rt.adblock.evaluate(args[1], host, rtype);
+      return {true, std::string("AdBlock [") + (dec.blocked ? "BLOCKED" : "ALLOWED") + "] " +
+                        args[1] +
+                        (dec.matched_rule.empty() ? "" : (" (rule=" + dec.matched_rule + ")"))};
+    }
+    if (sub == "json")
+      return {true, rt.adblock.serialize_json()};
+    return {true, "AdBlock Engine: rules=" + std::to_string(rt.adblock.rule_count()) +
+                      " cosmetic=" + std::to_string(rt.adblock.cosmetic_count()) +
+                      " checked=" + std::to_string(rt.adblock.requests_checked()) +
+                      " blocked=" + std::to_string(rt.adblock.requests_blocked())};
+  }
+
+  if (cmd == "eq") {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "preset" && args.size() >= 2) {
+      if (!rt.audio_eq.apply_preset(args[1]))
+        return {true, "Unknown EQ preset. Valid: flat|voice_clarity|bass_boost|radio_warm|podcast"};
+      return {true, "5-Band Biquad EQ preset -> " + rt.audio_eq.preset()};
+    }
+    if (sub == "band" && args.size() >= 3) {
+      std::size_t idx = 0;
+      double db = 0.0;
+      const auto [p1, e1] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), idx);
+      try {
+        db = std::stod(args[2]);
+      } catch (...) {
+        return {true, "Invalid dB value."};
+      }
+      if (e1 != std::errc{} || !rt.audio_eq.set_band_gain_db(idx, db))
+        return {true, "Band index must be 0..4"};
+      return {true, "5-Band Biquad EQ band " + std::to_string(idx) + " -> " + args[2] + " dB"};
+    }
+    if (sub == "json")
+      return {true, rt.audio_eq.serialize_json()};
+    return {true, "5-Band Biquad EQ: preset=" + rt.audio_eq.preset() +
+                      " samples_processed=" + std::to_string(rt.audio_eq.samples_processed())};
   }
 
   if (cmd == "release-report") {

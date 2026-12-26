@@ -2816,4 +2816,182 @@ inline void apply_screen_tile_diff(std::vector<std::uint8_t> &frame,
   }
 }
 
+// ============================================================================
+// M178: Pure C++26 5-Band Parametric Biquad Audio Equalizer DSP
+//       (Robert Bristow-Johnson Audio EQ Cookbook, Transposed Direct Form II,
+//        for Progressive Radio live playback & MatrixRTC / Voice Calls)
+// ============================================================================
+
+enum class biquad_kind : std::uint8_t { peaking = 0, low_shelf = 1, high_shelf = 2 };
+
+class biquad_filter {
+ public:
+  void configure(biquad_kind kind, double sample_rate_hz, double freq_hz, double q,
+                 double gain_db) noexcept {
+    static constexpr double kPi = 3.14159265358979323846;
+    const double fs = std::max(8000.0, sample_rate_hz);
+    const double f0 = std::clamp(freq_hz, 20.0, fs * 0.45);
+    const double clamped_q = std::clamp(q, 0.25, 12.0);
+    const double gdb = std::clamp(gain_db, -18.0, 18.0);
+    const double w0 = 2.0 * kPi * f0 / fs;
+    const double cw = std::cos(w0);
+    const double sw = std::sin(w0);
+    const double A = std::pow(10.0, gdb / 40.0);
+
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a0 = 1.0, a1 = 0.0, a2 = 0.0;
+    if (kind == biquad_kind::peaking) {
+      const double alpha = sw / (2.0 * clamped_q);
+      b0 = 1.0 + alpha * A;
+      b1 = -2.0 * cw;
+      b2 = 1.0 - alpha * A;
+      a0 = 1.0 + alpha / A;
+      a1 = -2.0 * cw;
+      a2 = 1.0 - alpha / A;
+    } else if (kind == biquad_kind::low_shelf) {
+      const double alpha = (sw / 2.0) * std::sqrt(2.0);
+      const double sa = 2.0 * std::sqrt(A) * alpha;
+      b0 = A * ((A + 1.0) - (A - 1.0) * cw + sa);
+      b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw);
+      b2 = A * ((A + 1.0) - (A - 1.0) * cw - sa);
+      a0 = (A + 1.0) + (A - 1.0) * cw + sa;
+      a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cw);
+      a2 = (A + 1.0) + (A - 1.0) * cw - sa;
+    } else {
+      const double alpha = (sw / 2.0) * std::sqrt(2.0);
+      const double sa = 2.0 * std::sqrt(A) * alpha;
+      b0 = A * ((A + 1.0) + (A - 1.0) * cw + sa);
+      b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw);
+      b2 = A * ((A + 1.0) + (A - 1.0) * cw - sa);
+      a0 = (A + 1.0) - (A - 1.0) * cw + sa;
+      a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw);
+      a2 = (A + 1.0) - (A - 1.0) * cw - sa;
+    }
+
+    b0_ = b0 / a0;
+    b1_ = b1 / a0;
+    b2_ = b2 / a0;
+    a1_ = a1 / a0;
+    a2_ = a2 / a0;
+  }
+
+  void reset_state() noexcept {
+    z1_ = 0.0;
+    z2_ = 0.0;
+  }
+
+  [[nodiscard]] double process(double x) noexcept {
+    const double y = b0_ * x + z1_;
+    z1_ = b1_ * x - a1_ * y + z2_;
+    z2_ = b2_ * x - a2_ * y;
+    return y;
+  }
+
+ private:
+  double b0_ = 1.0, b1_ = 0.0, b2_ = 0.0, a1_ = 0.0, a2_ = 0.0;
+  double z1_ = 0.0, z2_ = 0.0;
+};
+
+class five_band_eq {
+ public:
+  static constexpr std::array<double, 5> kCenterFreqsHz = {60.0, 230.0, 910.0, 3600.0, 14000.0};
+
+  explicit five_band_eq(double sample_rate_hz = 48000.0) : sample_rate_(sample_rate_hz) {
+    apply_preset("flat");
+  }
+
+  bool apply_preset(std::string_view name) {
+    if (name == "flat") {
+      gains_db_ = {0.0, 0.0, 0.0, 0.0, 0.0};
+    } else if (name == "voice_clarity") {
+      gains_db_ = {-6.0, -1.0, 2.5, 5.0, 1.0};
+    } else if (name == "bass_boost") {
+      gains_db_ = {8.0, 4.0, 0.0, -1.0, 0.0};
+    } else if (name == "radio_warm") {
+      gains_db_ = {3.5, 2.0, 0.5, -1.0, -2.5};
+    } else if (name == "podcast") {
+      gains_db_ = {-7.0, 0.0, 3.0, 4.5, 0.0};
+    } else {
+      return false;
+    }
+    preset_ = std::string(name);
+    rebuild_filters();
+    return true;
+  }
+
+  bool set_band_gain_db(std::size_t band_index, double gain_db) {
+    if (band_index >= 5u)
+      return false;
+    gains_db_[band_index] = std::clamp(gain_db, -18.0, 18.0);
+    preset_ = "custom";
+    rebuild_filters();
+    return true;
+  }
+
+  void reset_state() noexcept {
+    for (auto &f : filters_)
+      f.reset_state();
+  }
+
+  void process_pcm16_inplace(std::span<std::int16_t> samples) noexcept {
+    for (std::int16_t &s : samples) {
+      double x = static_cast<double>(s) / 32768.0;
+      for (auto &f : filters_)
+        x = f.process(x);
+      const double clamped = std::clamp(x * 32768.0, -32768.0, 32767.0);
+      s = static_cast<std::int16_t>(std::llround(clamped));
+    }
+    samples_processed_ += samples.size();
+  }
+
+  [[nodiscard]] static double compute_rms_dbfs(std::span<const std::int16_t> samples) noexcept {
+    if (samples.empty())
+      return -120.0;
+    double sum_sq = 0.0;
+    for (std::int16_t s : samples) {
+      const double v = static_cast<double>(s) / 32768.0;
+      sum_sq += v * v;
+    }
+    const double rms = std::sqrt(sum_sq / static_cast<double>(samples.size()));
+    return rms < 1e-6 ? -120.0 : (20.0 * std::log10(rms));
+  }
+
+  [[nodiscard]] const std::string &preset() const noexcept { return preset_; }
+  [[nodiscard]] const std::array<double, 5> &gains_db() const noexcept { return gains_db_; }
+  [[nodiscard]] std::uint64_t samples_processed() const noexcept { return samples_processed_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("preset", core::json::value(preset_));
+    root.insert_or_assign("sample_rate_hz",
+                          core::json::value(static_cast<std::int64_t>(sample_rate_)));
+    root.insert_or_assign("samples_processed",
+                          core::json::value(static_cast<std::int64_t>(samples_processed_)));
+    core::json::array bands;
+    for (std::size_t i = 0; i < 5u; ++i) {
+      core::json::object b;
+      b.insert_or_assign("freq_hz", core::json::value(static_cast<std::int64_t>(kCenterFreqsHz[i])));
+      b.insert_or_assign("gain_db", core::json::value(gains_db_[i]));
+      bands.emplace_back(std::move(b));
+    }
+    root.insert_or_assign("bands", core::json::value(std::move(bands)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  void rebuild_filters() noexcept {
+    filters_[0].configure(biquad_kind::low_shelf, sample_rate_, kCenterFreqsHz[0], 0.707, gains_db_[0]);
+    filters_[1].configure(biquad_kind::peaking, sample_rate_, kCenterFreqsHz[1], 1.1, gains_db_[1]);
+    filters_[2].configure(biquad_kind::peaking, sample_rate_, kCenterFreqsHz[2], 1.1, gains_db_[2]);
+    filters_[3].configure(biquad_kind::peaking, sample_rate_, kCenterFreqsHz[3], 1.1, gains_db_[3]);
+    filters_[4].configure(biquad_kind::high_shelf, sample_rate_, kCenterFreqsHz[4], 0.707, gains_db_[4]);
+    reset_state();
+  }
+
+  double sample_rate_ = 48000.0;
+  std::string preset_ = "flat";
+  std::array<double, 5> gains_db_{0.0, 0.0, 0.0, 0.0, 0.0};
+  std::array<biquad_filter, 5> filters_{};
+  std::uint64_t samples_processed_ = 0;
+};
+
 }  // namespace pchat::proto::matrix::rtc
