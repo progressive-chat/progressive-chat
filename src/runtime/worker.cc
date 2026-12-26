@@ -3924,11 +3924,10 @@ class live_matrix_sync_driver {
     // 4. Ingest sync payload into `e2ee_auto`, `chat_store`, `echo_rec`, and `disk_idx`.
     (void)e2ee_auto.on_sync_device_lists(sresp.body);
     if (cfg_.use_sliding_sync && sliding_ctrl) {
-      const auto sout = sliding_ctrl->ingest_multi_list(
-          chat, cfg_.account, cfg_.user_id, sresp.body, metrics, &megolm, self_olm);
+      const auto sout =
+          sliding_ctrl->ingest_multi_list(chat, cfg_.account, cfg_.user_id, sresp.body);
       res.sync_ok = sout.ok;
       res.events_added = sout.events_added;
-      res.decrypted_events = sout.decrypted_events;
       res.next_batch = sliding_ctrl->pos();
       if (!sout.ok)
         res.error = sout.error;
@@ -4236,7 +4235,7 @@ class matrix_push_notification_dispatcher {
     native_push_dispatch_result out;
 
     // 1. Suppress events from locally ignored users (`m.ignored_user_list`).
-    if (store.is_user_ignored(ev.sender.value)) {
+    if (store.is_ignored(ev.sender.value)) {
       ++suppressed_ignored_;
       out.suppressed_reason = "ignored_user";
       return out;

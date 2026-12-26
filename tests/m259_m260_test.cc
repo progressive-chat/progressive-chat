@@ -232,7 +232,7 @@ extern "C++" int main() {
   PCHAT_EXPECT(rm != nullptr && rm->name == "Interactive Matrix Room");
   PCHAT_EXPECT(rm->typing_users.size() == 1u && rm->typing_users[0] == "@bob:loop");
   PCHAT_EXPECT(rm->unread_count == 0u && rm->highlight_count == 0u);  // Cleared by self m.read receipt!
-  PCHAT_EXPECT(chat.is_user_ignored("@troll:bad.example"));
+  PCHAT_EXPECT(chat.is_ignored("@troll:bad.example"));
   PCHAT_EXPECT(proto::matrix::match_policy_rule(chat, "user", "@spammer99:evil.org") != nullptr);
 
   const auto *tl = chat.timeline_of("!int:loop");
