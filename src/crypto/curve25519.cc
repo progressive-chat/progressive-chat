@@ -454,6 +454,20 @@ struct ed25519_keypair {
   if (!unpackneg(A_neg, public_key.data()))
     return false;
 
+  // Reject all 8 small-order torsion public keys (e.g., all-zero order-4 point):
+  // A lies in the order-8 torsion subgroup iff 8 * A == identity (0, 1).
+  {
+    point4 torsion = A_neg;
+    ed_add(torsion, torsion);
+    ed_add(torsion, torsion);
+    ed_add(torsion, torsion);
+    std::uint8_t packed8[32]{};
+    pack_point(packed8, torsion);
+    static constexpr std::uint8_t kIdentity[32] = {1};
+    if (constant_time_equal(packed8, kIdentity))
+      return false;
+  }
+
   sha512_hasher hh;
   hh.update(sig.subspan<0, 32>());
   hh.update(public_key);
