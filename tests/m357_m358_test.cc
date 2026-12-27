@@ -121,6 +121,8 @@ extern "C++" int main() {
       PCHAT_EXPECT(win.find("BS_OWNERDRAW") != std::string::npos);
       PCHAT_EXPECT(win.find("themed_btn") != std::string::npos);
       PCHAT_EXPECT(win.find("FlashWindowEx") != std::string::npos);
+      PCHAT_EXPECT(win.find("Draft: ") != std::string::npos);
+      PCHAT_EXPECT(win.find("has_draft") != std::string::npos);
       const std::string apple_wf = read_all(cand / ".github" / "workflows" / "apple.yml");
       PCHAT_EXPECT(apple_wf.find("-framework PhotosUI") != std::string::npos);
       PCHAT_EXPECT(apple_wf.find("-framework UniformTypeIdentifiers") != std::string::npos);

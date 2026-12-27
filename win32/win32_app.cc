@@ -177,6 +177,8 @@ struct win_room_row {
   std::string time_hhmm;
   int unread_count = 0;
   bool encrypted = false;
+  // M375: draft indicator parity with macOS and Voyage Skia room lists.
+  bool has_draft = false;
 };
 std::vector<win_room_row> g_room_rows;
 std::vector<uint8_t> g_active_wav_buf;
@@ -727,6 +729,7 @@ void refresh_ui(HWND hwnd) {
     rr.time_hhmm = json_extract_string(rj, "time_hhmm");
     rr.unread_count = static_cast<int>(json_extract_int(rj, "unread_count", 0));
     rr.encrypted = json_extract_bool(rj, "encrypted");
+    rr.has_draft = json_extract_bool(rj, "has_draft");
     g_room_rows.push_back(rr);
     const std::wstring lbl = utf8_to_wide(rr.name.c_str());
     ::SendMessageW(g_rooms, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
@@ -2308,7 +2311,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_ui_font) ::SelectObject(hdc, g_ui_font);
         RECT prc{rc.left + 48, rc.top + 26, rc.right - (r.unread_count > 0 ? 40 : 8), rc.bottom - 4};
         const std::wstring wprev =
-            utf8_to_wide(r.last_preview.empty() ? "No messages yet" : r.last_preview.c_str());
+            utf8_to_wide(r.has_draft
+                             ? (r.last_preview.empty() ? std::string("Draft in progress")
+                                                       : ("Draft: " + r.last_preview))
+                             : (r.last_preview.empty() ? std::string("No messages yet")
+                                                       : r.last_preview));
         ::DrawTextW(hdc, wprev.c_str(), -1, &prc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         if (r.unread_count > 0) {
