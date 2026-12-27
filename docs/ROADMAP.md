@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M296`, 156 CTest Suites, 136.4K+ LOC, Live Native GUI Wave 3)
+## Delivered Incremental Milestones (`M0`--`M304`, 160 CTest Suites, 138.3K+ LOC, Milestone 300+ Live Native GUI Wave 4)
 
-Continuous pure C++26 delivery has surpassed **136,400 lines of pure C++26/ObjC** across **296 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **156 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **138,300 lines of pure C++26/ObjC** across **304 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **160 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M303--M304 (Milestone 300+ Live Native GUI Wave 4 Parity & 96-Pillar Gate v22)**: **96-Pillar Milestone 300+ Live Native GUI Wave 4 Release Gate v22** (`/release-gate v22 [json]`, `/release-report v22 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v22_json`, **160th CTest**).
+
+- **M301--M302 (Live Sync Auto-Restore Loop, Sync Pill, Jump-to-Latest & Encrypted Voice Note Waveform Bubbles)**: **Added `auto_bootstrap_sync_driver_from_state`, `run_live_sync_tick_for_gui`, `sync_status_pill`, and `send_voice_note_live` (AES-256-CTR + MSC3245/MSC3246 24-bar waveform) in `pchat.runtime.worker`, 4 C ABI endpoints (`pchat_ios_sync_pill_label`, `pchat_ios_trigger_live_sync_tick`, `pchat_ios_auto_restore_session`, `pchat_ios_jump_to_latest`), and native Voice Note waveform rendering + Play/Pause + Sync Pill + Vault Auto-Restore across `macos/macos_app.m`, `ios/ios_app.m`, and `win32/win32_app.cc` (GDI Cyan vertical waveform bars)** (**159th CTest**).
+
+- **M299--M300 (Milestone 300: Live Multi-Room Ranked Search, Pinned Messages Bar & MSC4289 Room Members UI)**: **Implemented `live_search_model` (keywords, `sender:`, `has:media|e2ee|poll|code`, jump-to-bubble index), `pinned_messages_bar_model` (cycle/unpin/banner), and `apply_room_member_action` (with MSC4289 privileged creator immutability enforcement) in `pchat.wm.layout`, 4 C ABI endpoints (`pchat_ios_search_global_json`, `pchat_ios_pinned_bar_*`, `pchat_ios_member_action`), and native Search & Jump / Pinned / Moderation UI (`Cmd+F`/`Cmd+I`, iOS Search & Jump, Win32 `Ctrl+F`/`Ctrl+P`)** (**158th CTest**).
+
+- **M297--M298 (Real Disk EXIF/GPS/tEXt Stripping Upload, Native OS File Pickers, Clickable MSC3381 Polls & Inline Code/Agent Bubbles)**: **Integrated `core::media::sanitize_image_metadata` directly into `upload_staged_attachment_live`, upgraded `native_bubble_cell` with MSC3381 Poll options/percentages, Agent Thinking, Fenced Code Block extraction (`copy_code`), and Voice Note metadata, added `pchat_ios_create_poll` + `vote:<id>`/`toggle_thinking`/`copy_code` C ABI actions, and wired real native OS file pickers (`NSOpenPanel` on macOS, dynamic `comdlg32.dll` `GetOpenFileNameW` on Win32) & clickable poll bubbles across Apple & Windows shells** (**157th CTest**).
 
 - **M295--M296 (Live Native GUI Wave 3 Parity & 92-Pillar Gate v21)**: **92-Pillar Live Native GUI Wave 3 Release Gate v21** (`/release-gate v21 [json]`, `/release-report v21 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v21_json`, **156th CTest**).
 
