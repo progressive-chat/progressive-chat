@@ -10,7 +10,7 @@ export module pchat.test.m319_m320;
 import std;
 
 extern "C++" int main() {
-  pchat_ios_init();
+  pchat_ios_engine_init();
 
   // 1. Direct C ABI 104-Pillar Daily-Driver UX Gate v24 verification.
   {

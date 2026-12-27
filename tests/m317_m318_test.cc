@@ -36,7 +36,7 @@ extern "C++" int main() {
 
   // 2. M317-M318: Zero Raw JSON in human-readable native panel summaries.
   {
-    pchat_ios_init();
+    pchat_ios_engine_init();
     (void)pchat_ios_multi_connect_apply("irc", "irc.libera.chat", "voyager", "s3cr3t",
                                         "#progressive");
     (void)pchat_ios_preferences_set("strip_exif", "true");
