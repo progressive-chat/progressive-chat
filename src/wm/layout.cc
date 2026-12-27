@@ -5208,8 +5208,45 @@ class drag_drop_staging_model {
   }
 
   void clear() { items_.clear(); }
+  bool remove_at(std::size_t idx) {
+    if (idx >= items_.size())
+      return false;
+    items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(idx));
+    return true;
+  }
   [[nodiscard]] std::size_t count() const noexcept { return items_.size(); }
   [[nodiscard]] const std::vector<dropped_file_item> &items() const noexcept { return items_; }
+
+  [[nodiscard]] std::string serialize_preview_strip_json(bool strip_exif) const {
+    core::json::object root;
+    root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(items_.size())));
+    root.insert_or_assign("strip_exif", core::json::value(strip_exif));
+    core::json::array arr;
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+      const auto &it = items_[i];
+      core::json::object o;
+      o.insert_or_assign("index", core::json::value(static_cast<std::int64_t>(i)));
+      o.insert_or_assign("filename", core::json::value(it.filename));
+      o.insert_or_assign("clean_path", core::json::value(it.clean_path));
+      o.insert_or_assign("mimetype", core::json::value(it.mimetype));
+      o.insert_or_assign("size_bytes", core::json::value(static_cast<std::int64_t>(it.size_bytes)));
+      const std::string sz_lbl =
+          it.size_bytes >= 1024u * 1024u
+              ? (std::to_string((it.size_bytes + 512u * 1024u) / (1024u * 1024u)) + " MiB")
+              : (std::to_string(std::max<std::uint64_t>(1u, (it.size_bytes + 1023u) / 1024u)) +
+                 " KiB");
+      o.insert_or_assign("size_label", core::json::value(sz_lbl));
+      o.insert_or_assign("is_image", core::json::value(it.is_image));
+      o.insert_or_assign("encrypted", core::json::value(it.encrypted));
+      o.insert_or_assign("badge",
+                         core::json::value(std::string(it.is_image && strip_exif
+                                                           ? "EXIF Stripped | E2EE"
+                                                           : (it.encrypted ? "E2EE" : "Plain"))));
+      arr.push_back(core::json::value(std::move(o)));
+    }
+    root.insert_or_assign("cards", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
 
   [[nodiscard]] std::string compact_summary() const {
     if (items_.empty())
@@ -5751,8 +5788,44 @@ struct room_member_action_result {
   return wav;
 }
 
-// ============================================================================
-// M307: Unified Secret-Redacted Multi-Protocol Live Connect Form (IRC/XMPP/AI/Proxy)
+// M329: Wrap raw 16-bit mono PCM microphone samples (e.g. Win32 waveIn / SDL3 Audio) into RIFF/WAVE.
+[[nodiscard]] inline std::vector<std::uint8_t> encode_pcm16_samples_to_wav(
+    std::span<const std::int16_t> samples, std::uint32_t sample_rate = 16000u) {
+  if (samples.empty())
+    return {};
+  const std::uint32_t sr = std::clamp<std::uint32_t>(sample_rate, 8000u, 96000u);
+  const std::size_t max_samples = 16000u * 300u;
+  const std::size_t n = std::min(samples.size(), max_samples);
+  const std::uint32_t data_bytes = static_cast<std::uint32_t>(n * 2u);
+  const std::uint32_t riff_size = 36u + data_bytes;
+  std::vector<std::uint8_t> wav;
+  wav.reserve(44u + data_bytes);
+  auto put_u32 = [&](std::uint32_t v) {
+    wav.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+  };
+  auto put_u16 = [&](std::uint16_t v) {
+    wav.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+  };
+  wav.insert(wav.end(), {'R', 'I', 'F', 'F'});
+  put_u32(riff_size);
+  wav.insert(wav.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+  put_u32(16u);
+  put_u16(1u);
+  put_u16(1u);
+  put_u32(sr);
+  put_u32(sr * 2u);
+  put_u16(2u);
+  put_u16(16u);
+  wav.insert(wav.end(), {'d', 'a', 't', 'a'});
+  put_u32(data_bytes);
+  for (std::size_t i = 0; i < n; ++i)
+    put_u16(static_cast<std::uint16_t>(samples[i]));
+  return wav;
+}
 // ============================================================================
 
 class multi_protocol_connect_form {

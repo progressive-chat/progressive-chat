@@ -154,6 +154,8 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 @property(nonatomic, strong) NSSegmentedControl *spaceControl;
 @property(nonatomic, strong) NSView *composerCtxBar;
 @property(nonatomic, strong) NSTextField *composerCtxLabel;
+@property(nonatomic, strong) NSImageView *composerThumbView;
+@property(nonatomic, strong) NSButton *removeStagedBtn;
 @property(nonatomic, strong) NSButton *sendStagedBtn;
 @property(nonatomic, strong) NSButton *cancelCtxBtn;
 @property(nonatomic, strong) NSPanel *lightboxPanel;
@@ -441,11 +443,22 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   self.composerCtxBar.wantsLayer = YES;
   [root addSubview:self.composerCtxBar];
 
+  self.composerThumbView = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 2, 24, 24)];
+  self.composerThumbView.imageScaling = NSImageScaleProportionallyUpOrDown;
+  self.composerThumbView.hidden = YES;
+  [self.composerCtxBar addSubview:self.composerThumbView];
+
   self.composerCtxLabel = [NSTextField labelWithString:@""];
   self.composerCtxLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-  self.composerCtxLabel.frame = NSMakeRect(14, 5, 900, 18);
+  self.composerCtxLabel.frame = NSMakeRect(40, 5, 810, 18);
   self.composerCtxLabel.autoresizingMask = NSViewWidthSizable;
   [self.composerCtxBar addSubview:self.composerCtxLabel];
+
+  self.removeStagedBtn = [NSButton buttonWithTitle:@"Remove" target:self action:@selector(onRemoveFirstStaged:)];
+  self.removeStagedBtn.frame = NSMakeRect(860, 3, 74, 22);
+  self.removeStagedBtn.autoresizingMask = NSViewMinXMargin;
+  self.removeStagedBtn.hidden = YES;
+  [self.composerCtxBar addSubview:self.removeStagedBtn];
 
   self.sendStagedBtn = [NSButton buttonWithTitle:@"Send Files" target:self action:@selector(onSendStagedFiles:)];
   self.sendStagedBtn.frame = NSMakeRect(940, 3, 96, 22);
@@ -676,12 +689,39 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     self.cancelCtxBtn.hidden = NO;
     self.sendStagedBtn.hidden = !hasDrop;
   } else if (hasDrop) {
-    self.composerCtxLabel.stringValue = dropSum;
+    NSString *badgeTxt = dropSum;
+    const char *prevRaw = pchat_ios_attachment_preview_strip_json();
+    NSData *pd = prevRaw ? [NSData dataWithBytes:prevRaw length:strlen(prevRaw)] : nil;
+    id pobj = pd ? [NSJSONSerialization JSONObjectWithData:pd options:0 error:nil] : nil;
+    NSArray *cards =
+        [pobj isKindOfClass:[NSDictionary class]] && [pobj[@"cards"] isKindOfClass:[NSArray class]]
+            ? pobj[@"cards"]
+            : @[];
+    NSImage *thumb = nil;
+    if (cards.count > 0 && [cards[0] isKindOfClass:[NSDictionary class]]) {
+      NSDictionary *c0 = cards[0];
+      NSString *b64 = [c0[@"thumb_b64"] isKindOfClass:[NSString class]] ? c0[@"thumb_b64"] : @"";
+      NSString *bdg = [c0[@"badge"] isKindOfClass:[NSString class]] ? c0[@"badge"] : @"E2EE";
+      badgeTxt = [NSString stringWithFormat:@"%@  [%@]", dropSum, bdg];
+      if (b64.length > 0) {
+        NSData *td =
+            [[NSData alloc] initWithBase64EncodedString:b64
+                                                options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        if (td)
+          thumb = [[NSImage alloc] initWithData:td];
+      }
+    }
+    self.composerThumbView.image = thumb;
+    self.composerThumbView.hidden = (thumb == nil);
+    self.composerCtxLabel.stringValue = badgeTxt;
     self.composerCtxLabel.textColor = pchat_mac_color(pal.thought_green);
+    self.removeStagedBtn.hidden = NO;
     self.cancelCtxBtn.hidden = NO;
     self.sendStagedBtn.hidden = NO;
   } else {
     const char *tb = pchat_ios_typing_receipts_bar();
+    self.composerThumbView.hidden = YES;
+    self.removeStagedBtn.hidden = YES;
     self.composerCtxLabel.stringValue = tb ? [NSString stringWithUTF8String:tb] : @"";
     self.composerCtxLabel.textColor = pchat_mac_color(pal.text_secondary);
     self.cancelCtxBtn.hidden = YES;
@@ -1621,6 +1661,12 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   NSString *cap = self.composerField.stringValue ?: @"";
   (void)pchat_ios_send_staged_files(cap.UTF8String);
   self.composerField.stringValue = @"";
+  [self refreshUI];
+}
+
+- (void)onRemoveFirstStaged:(id)sender {
+  (void)sender;
+  (void)pchat_ios_remove_dropped_file(0);
   [self refreshUI];
 }
 

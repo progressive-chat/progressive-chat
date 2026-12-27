@@ -684,6 +684,89 @@ void play_win32_wav_base64(const char *b64) {
   ::FreeLibrary(hmod);
 }
 
+// M330: Dynamic winmm.dll waveIn live 16kHz mono PCM16 microphone capture (zero extra link libs).
+#pragma pack(push, 1)
+struct win_wave_format_ex {
+  WORD wFormatTag;
+  WORD nChannels;
+  DWORD nSamplesPerSec;
+  DWORD nAvgBytesPerSec;
+  WORD nBlockAlign;
+  WORD wBitsPerSample;
+  WORD cbSize;
+};
+#pragma pack(pop)
+
+struct win_wave_hdr {
+  LPSTR lpData;
+  DWORD dwBufferLength;
+  DWORD dwBytesRecorded;
+  DWORD_PTR dwUser;
+  DWORD dwFlags;
+  DWORD dwLoops;
+  void *lpNext;
+  DWORD_PTR reserved;
+};
+
+HMODULE g_winmm_rec_mod = nullptr;
+HANDLE g_wave_in = nullptr;
+win_wave_hdr g_wave_hdr{};
+std::vector<int16_t> g_wave_pcm;
+
+bool start_win32_mic_capture() {
+  if (g_wave_in)
+    return true;
+  g_winmm_rec_mod = ::LoadLibraryW(L"winmm.dll");
+  if (!g_winmm_rec_mod)
+    return false;
+  using open_fn = UINT(WINAPI *)(HANDLE *, UINT, const void *, DWORD_PTR, DWORD_PTR, DWORD);
+  using prep_fn = UINT(WINAPI *)(HANDLE, void *, UINT);
+  using add_fn = UINT(WINAPI *)(HANDLE, void *, UINT);
+  using start_fn = UINT(WINAPI *)(HANDLE);
+  auto fn_open = reinterpret_cast<open_fn>(::GetProcAddress(g_winmm_rec_mod, "waveInOpen"));
+  auto fn_prep = reinterpret_cast<prep_fn>(::GetProcAddress(g_winmm_rec_mod, "waveInPrepareHeader"));
+  auto fn_add = reinterpret_cast<add_fn>(::GetProcAddress(g_winmm_rec_mod, "waveInAddBuffer"));
+  auto fn_start = reinterpret_cast<start_fn>(::GetProcAddress(g_winmm_rec_mod, "waveInStart"));
+  if (!fn_open || !fn_prep || !fn_add || !fn_start)
+    return false;
+  win_wave_format_ex wfx{1u, 1u, 16000u, 32000u, 2u, 16u, 0u};
+  if (fn_open(&g_wave_in, static_cast<UINT>(-1), &wfx, 0, 0, 0) != 0 || !g_wave_in)
+    return false;
+  g_wave_pcm.assign(16000u * 10u, 0);
+  g_wave_hdr = {};
+  g_wave_hdr.lpData = reinterpret_cast<LPSTR>(g_wave_pcm.data());
+  g_wave_hdr.dwBufferLength = static_cast<DWORD>(g_wave_pcm.size() * sizeof(int16_t));
+  if (fn_prep(g_wave_in, &g_wave_hdr, sizeof(g_wave_hdr)) != 0 ||
+      fn_add(g_wave_in, &g_wave_hdr, sizeof(g_wave_hdr)) != 0 || fn_start(g_wave_in) != 0) {
+    g_wave_in = nullptr;
+    return false;
+  }
+  return true;
+}
+
+bool stop_win32_mic_capture_and_send() {
+  if (!g_wave_in || !g_winmm_rec_mod)
+    return false;
+  using simple_fn = UINT(WINAPI *)(HANDLE);
+  using unprep_fn = UINT(WINAPI *)(HANDLE, void *, UINT);
+  auto fn_stop = reinterpret_cast<simple_fn>(::GetProcAddress(g_winmm_rec_mod, "waveInStop"));
+  auto fn_reset = reinterpret_cast<simple_fn>(::GetProcAddress(g_winmm_rec_mod, "waveInReset"));
+  auto fn_unprep = reinterpret_cast<unprep_fn>(::GetProcAddress(g_winmm_rec_mod, "waveInUnprepareHeader"));
+  auto fn_close = reinterpret_cast<simple_fn>(::GetProcAddress(g_winmm_rec_mod, "waveInClose"));
+  if (fn_stop) fn_stop(g_wave_in);
+  if (fn_reset) fn_reset(g_wave_in);
+  const DWORD recorded_bytes = g_wave_hdr.dwBytesRecorded;
+  if (fn_unprep) fn_unprep(g_wave_in, &g_wave_hdr, sizeof(g_wave_hdr));
+  if (fn_close) fn_close(g_wave_in);
+  g_wave_in = nullptr;
+  ::FreeLibrary(g_winmm_rec_mod);
+  g_winmm_rec_mod = nullptr;
+  const size_t sample_n = std::min<size_t>(recorded_bytes / sizeof(int16_t), g_wave_pcm.size());
+  if (sample_n >= 160u)
+    return pchat_ios_send_recorded_pcm16_samples(g_wave_pcm.data(), sample_n, 16000u) != 0;
+  return false;
+}
+
 void submit_composer(HWND hwnd) {
   const int len = ::GetWindowTextLengthW(g_composer);
   if (len <= 0)
@@ -1688,6 +1771,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         refresh_ui(hwnd);
       } else if (id == kIdVoiceBtn) {
         const int rec = pchat_ios_voice_record_toggle();
+        if (rec) {
+          (void)start_win32_mic_capture();
+        } else {
+          (void)stop_win32_mic_capture_and_send();
+        }
         ::SetWindowTextW(g_voice_btn, rec ? L"REC" : L"Mic");
         refresh_ui(hwnd);
       } else if (id == kIdPqBtn) {

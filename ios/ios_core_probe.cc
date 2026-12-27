@@ -222,6 +222,7 @@ struct ios_engine {
   wm::rich_canvas::native_preferences_model prefs{};
   wm::rich_canvas::async_gui_sync_scheduler async_sync{};
   std::string async_sync_json_cache;
+  std::string attach_preview_strip_cache;
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
@@ -4569,6 +4570,74 @@ const char *pchat_ios_async_sync_status_json(void) {
   auto &e = eng();
   e.async_sync_json_cache = e.async_sync.serialize_json();
   return e.async_sync_json_cache.c_str();
+}
+
+const char *pchat_ios_attachment_preview_strip_json(void) {
+  auto &e = eng();
+  core::json::object root;
+  root.insert_or_assign("count",
+                        core::json::value(static_cast<std::int64_t>(e.drag_drop.count())));
+  root.insert_or_assign("strip_exif", core::json::value(e.rt.strip_media_exif));
+  core::json::array cards;
+  const auto &items = e.drag_drop.items();
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const auto &it = items[i];
+    core::json::object o;
+    o.insert_or_assign("index", core::json::value(static_cast<std::int64_t>(i)));
+    o.insert_or_assign("filename", core::json::value(it.filename));
+    o.insert_or_assign("mimetype", core::json::value(it.mimetype));
+    o.insert_or_assign("size_bytes", core::json::value(static_cast<std::int64_t>(it.size_bytes)));
+    o.insert_or_assign("is_image", core::json::value(it.is_image));
+    o.insert_or_assign("encrypted", core::json::value(it.encrypted));
+    o.insert_or_assign("badge",
+                       core::json::value(std::string(it.is_image && e.rt.strip_media_exif
+                                                         ? "EXIF Stripped | E2EE"
+                                                         : (it.encrypted ? "E2EE" : "Plain"))));
+    std::string thumb_b64;
+    if (it.is_image && !it.clean_path.empty()) {
+      std::error_code ec;
+      const auto fsz = std::filesystem::file_size(it.clean_path, ec);
+      if (!ec && fsz >= 24u && fsz <= 256u * 1024u) {
+        std::ifstream ifs(it.clean_path, std::ios::binary);
+        if (ifs.is_open()) {
+          std::vector<std::uint8_t> raw(static_cast<std::size_t>(fsz));
+          ifs.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(fsz));
+          if (ifs)
+            thumb_b64 = crypto::base64_encode(raw, true);
+        }
+      }
+    }
+    o.insert_or_assign("thumb_b64", core::json::value(thumb_b64));
+    cards.push_back(core::json::value(std::move(o)));
+  }
+  root.insert_or_assign("cards", core::json::value(std::move(cards)));
+  e.attach_preview_strip_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.attach_preview_strip_cache.c_str();
+}
+
+int pchat_ios_remove_dropped_file(size_t index) {
+  return eng().drag_drop.remove_at(index) ? 1 : 0;
+}
+
+int pchat_ios_send_recorded_pcm16_samples(const int16_t *samples, size_t sample_count,
+                                          uint32_t sample_rate) {
+  if (!samples || sample_count == 0u)
+    return 0;
+  auto &e = eng();
+  const auto wav = wm::rich_canvas::encode_pcm16_samples_to_wav(
+      std::span<const std::int16_t>(samples, sample_count), sample_rate);
+  if (wav.size() < 44u)
+    return 0;
+  std::uint32_t dur_ms = 0u;
+  auto wf = wm::rich_canvas::extract_pcm16_wav_waveform_24(wav, dur_ms);
+  if (wf.size() != 24u)
+    wf.assign(24u, 380u);
+  if (dur_ms == 0u)
+    dur_ms = 500u;
+  const core::room_id rid =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const auto res = e.rt.send_voice_note_live(e.store, rid, dur_ms, wf, wav, true);
+  return res.ok ? 1 : 0;
 }
 
 }  // extern "C"

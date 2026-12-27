@@ -302,6 +302,10 @@ int pchat_ios_stage_clipboard_png_base64(const char *png_b64, const char *filena
 int pchat_ios_send_recorded_voice_wav(const char *wav_path);
 int pchat_ios_enqueue_async_sync(void);
 const char *pchat_ios_async_sync_status_json(void);
+const char *pchat_ios_attachment_preview_strip_json(void);
+int pchat_ios_remove_dropped_file(size_t index);
+int pchat_ios_send_recorded_pcm16_samples(const int16_t *samples, size_t sample_count,
+                                          uint32_t sample_rate);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
