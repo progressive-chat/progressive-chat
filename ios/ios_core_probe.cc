@@ -2276,57 +2276,67 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Relays: ") + pchat_ios_relays_json() + "\n";
       out += std::string("Binary WAL (PWF1): ") + pchat_ios_wal_status_json() + "\n";
       out += std::string("MSC4186 Sliding Sync: ") + pchat_ios_sliding_sync_json() + "\n";
-      out += std::string("Release Gate (M120): ") + pchat_ios_release_gate_json() + "\n";
-      out += std::string("Release Gate v2 (M132, 16-Pillar): ") +
-             pchat_ios_release_gate_v2_json() + "\n";
-      out += std::string("Release Gate v3 (M144, 20-Pillar): ") +
-             pchat_ios_release_gate_v3_json() + "\n";
-      out += std::string("Release Gate v4 (M156, 24-Pillar, 100K+ LOC): ") +
-             pchat_ios_release_gate_v4_json() + "\n";
-      out += std::string("Release Gate v5 (M168, 28-Pillar + PQ ML-KEM-768): ") +
-             pchat_ios_release_gate_v5_json() + "\n";
-      out += std::string("Release Gate v6 (M180, 32-Pillar + 143 Specs + PQ Sig/CRDT): ") +
-             pchat_ios_release_gate_v6_json() + "\n";
-      out += std::string("Release Gate v7 (M184 Centennial, 100 CTests, 36-Pillar): ") +
-             pchat_ios_release_gate_v7_json() + "\n";
-      out += std::string("Release Gate v8 (M196 Live UI v3, 106 CTests, 40-Pillar): ") +
-             pchat_ios_release_gate_v8_json() + "\n";
-      out += std::string("Release Gate v9 (M200 Bicentennial Live UI v4, 44-Pillar): ") +
-             pchat_ios_release_gate_v9_json() + "\n";
-      out += std::string("Release Gate v10 (M208 Live UI v5, 112 CTests, 48-Pillar): ") +
-             pchat_ios_release_gate_v10_json() + "\n";
-      out += std::string("Release Gate v11 (M216 Live UI v6, 116 CTests, 52-Pillar): ") +
-             pchat_ios_release_gate_v11_json() + "\n";
-      out += std::string("Release Gate v12 (M224 Live UI v7, 120 CTests, 56-Pillar): ") +
-             pchat_ios_release_gate_v12_json() + "\n";
-      out += std::string("Release Gate v13 (M232 Live UI v8, 124 CTests, 60-Pillar): ") +
-             pchat_ios_release_gate_v13_json() + "\n";
-      out += std::string("Release Gate v14 (M240 Centennial 100 MSCs, 128 CTests, 64-Pillar): ") +
-             pchat_ios_release_gate_v14_json() + "\n";
-      out += std::string("Release Gate v15 (M248 SOTA Matrix, 132 CTests, 68-Pillar): ") +
-             pchat_ios_release_gate_v15_json() + "\n";
-      out += std::string("Release Gate v16 (M256 SOTA Matrix Wave 2, 136 CTests, 72-Pillar): ") +
-             pchat_ios_release_gate_v16_json() + "\n";
-      out += std::string("Release Gate v17 (M264 SOTA Matrix Wave 3, 140 CTests, 76-Pillar): ") +
-             pchat_ios_release_gate_v17_json() + "\n";
-      out += std::string("Release Gate v18 (M272 SOTA Matrix Wave 4, 144 CTests, 80-Pillar): ") +
-             pchat_ios_release_gate_v18_json() + "\n";
-      out += std::string("Release Gate v19 (M280 Live Native GUI Wave, 148 CTests, 84-Pillar): ") +
-             pchat_ios_release_gate_v19_json() + "\n";
-      out += std::string("Release Gate v20 (M288 Live Native GUI Wave 2, 152 CTests, 88-Pillar): ") +
-             pchat_ios_release_gate_v20_json() + "\n";
-      out += std::string("Release Gate v21 (M296 Live Native GUI Wave 3, 156 CTests, 92-Pillar): ") +
-             pchat_ios_release_gate_v21_json() + "\n";
-      out += std::string("Release Gate v22 (M304 Milestone 300+ Wave 4, 160 CTests, 96-Pillar): ") +
-             pchat_ios_release_gate_v22_json() + "\n";
-      out += std::string("Release Gate v23 (M312 Centennial 100-Pillar Wave 5, 164 CTests, 100-Pillar): ") +
-             pchat_ios_release_gate_v23_json() + "\n";
-      out += std::string("Release Gate v24 (M320 Daily-Driver UI Polish Wave 6, 168 CTests, 104-Pillar): ") +
-             pchat_ios_release_gate_v24_json() + "\n";
-      out += std::string("Release Gate v25 (M328 Native UX Overhaul Wave 7, 172 CTests, 108-Pillar): ") +
-             pchat_ios_release_gate_v25_json() + "\n";
-      out += std::string("Release Gate v26 (M336 Daily-Driver Final Wave 8, 176 CTests, 112-Pillar): ") +
-             pchat_ios_release_gate_v26_json() + "\n";
+      // Single-pass O(N) evaluation of all 112 pillars (eliminates O(N^2) 351x re-execution).
+      const auto rep26 = e.rt.run_release_gate_v26(e.store);
+      auto slice_json = [&](std::size_t gv, std::size_t total_k) -> std::string {
+        const std::size_t lim = std::min(total_k, rep26.pillars.size());
+        std::size_t pass_k = 0;
+        for (std::size_t i = 0; i < lim; ++i) {
+          if (rep26.pillars[i].passed)
+            ++pass_k;
+        }
+        const bool ok = (pass_k == total_k) && rep26.benchmark_ok;
+        return "{\"gate_version\":" + std::to_string(gv) + ",\"passed\":" +
+               std::to_string(pass_k) + ",\"total\":" + std::to_string(total_k) +
+               ",\"verdict\":\"" + (ok ? "READY" : "BLOCKED") + "\"}";
+      };
+      out += "Release Gate (M120): " + slice_json(1u, 12u) + "\n";
+      out += "Release Gate v2 (M132, 16-Pillar): " + slice_json(2u, 16u) + "\n";
+      out += "Release Gate v3 (M144, 20-Pillar): " + slice_json(3u, 20u) + "\n";
+      out += "Release Gate v4 (M156, 24-Pillar, 100K+ LOC): " + slice_json(4u, 24u) + "\n";
+      out += "Release Gate v5 (M168, 28-Pillar + PQ ML-KEM-768): " + slice_json(5u, 28u) + "\n";
+      out += "Release Gate v6 (M180, 32-Pillar + 143 Specs + PQ Sig/CRDT): " + slice_json(6u, 32u) +
+             "\n";
+      out += "Release Gate v7 (M184 Centennial, 100 CTests, 36-Pillar): " + slice_json(7u, 36u) +
+             "\n";
+      out += "Release Gate v8 (M196 Live UI v3, 106 CTests, 40-Pillar): " + slice_json(8u, 40u) +
+             "\n";
+      out += "Release Gate v9 (M200 Bicentennial Live UI v4, 44-Pillar): " + slice_json(9u, 44u) +
+             "\n";
+      out += "Release Gate v10 (M208 Live UI v5, 112 CTests, 48-Pillar): " + slice_json(10u, 48u) +
+             "\n";
+      out += "Release Gate v11 (M216 Live UI v6, 116 CTests, 52-Pillar): " + slice_json(11u, 52u) +
+             "\n";
+      out += "Release Gate v12 (M224 Live UI v7, 120 CTests, 56-Pillar): " + slice_json(12u, 56u) +
+             "\n";
+      out += "Release Gate v13 (M232 Live UI v8, 124 CTests, 60-Pillar): " + slice_json(13u, 60u) +
+             "\n";
+      out += "Release Gate v14 (M240 Centennial 100 MSCs, 128 CTests, 64-Pillar): " +
+             slice_json(14u, 64u) + "\n";
+      out += "Release Gate v15 (M248 SOTA Matrix, 132 CTests, 68-Pillar): " +
+             slice_json(15u, 68u) + "\n";
+      out += "Release Gate v16 (M256 SOTA Matrix Wave 2, 136 CTests, 72-Pillar): " +
+             slice_json(16u, 72u) + "\n";
+      out += "Release Gate v17 (M264 SOTA Matrix Wave 3, 140 CTests, 76-Pillar): " +
+             slice_json(17u, 76u) + "\n";
+      out += "Release Gate v18 (M272 SOTA Matrix Wave 4, 144 CTests, 80-Pillar): " +
+             slice_json(18u, 80u) + "\n";
+      out += "Release Gate v19 (M280 Live Native GUI Wave, 148 CTests, 84-Pillar): " +
+             slice_json(19u, 84u) + "\n";
+      out += "Release Gate v20 (M288 Live Native GUI Wave 2, 152 CTests, 88-Pillar): " +
+             slice_json(20u, 88u) + "\n";
+      out += "Release Gate v21 (M296 Live Native GUI Wave 3, 156 CTests, 92-Pillar): " +
+             slice_json(21u, 92u) + "\n";
+      out += "Release Gate v22 (M304 Milestone 300+ Wave 4, 160 CTests, 96-Pillar): " +
+             slice_json(22u, 96u) + "\n";
+      out += "Release Gate v23 (M312 Centennial 100-Pillar Wave 5, 164 CTests, 100-Pillar): " +
+             slice_json(23u, 100u) + "\n";
+      out += "Release Gate v24 (M320 Daily-Driver UI Polish Wave 6, 168 CTests, 104-Pillar): " +
+             slice_json(24u, 104u) + "\n";
+      out += "Release Gate v25 (M328 Native UX Overhaul Wave 7, 172 CTests, 108-Pillar): " +
+             slice_json(25u, 108u) + "\n";
+      out += "Release Gate v26 (M336 Daily-Driver Final Wave 8, 176 CTests, 112-Pillar): " +
+             slice_json(26u, 112u) + "\n";
       out += std::string("Reproducible Release Manifest (M239, 8 Targets): ") +
              pchat_ios_release_manifest_json() + "\n";
       out += std::string("PQ Hybrid E2EE (M159-M160, FIPS 203): ") +
