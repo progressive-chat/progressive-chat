@@ -87,7 +87,29 @@ sock_t bind_loopback(std::uint16_t &port) {
 }  // namespace
 
 extern "C++" int main() {
-  // 1. M301: Save Matrix session into PCV1 Vault v4 -> Auto-Restore -> Live Loopback TCP `/sync`!
+  // 1. M302: Encrypted MSC3245/MSC3246 Voice Note Waveform Bubble + Play/Pause + Jump to Latest!
+  //    (Run before connecting the singleton engine to the temporary loopback server below.)
+  {
+    pchat_ios_engine_init();
+    PCHAT_EXPECT(pchat_ios_voice_record_toggle() == 1);  // Start recording
+    PCHAT_EXPECT(pchat_ios_voice_record_toggle() == 0);  // Stop -> emits encrypted Voice Note!
+
+    const std::size_t idx = pchat_ios_bubble_count() - 1u;
+    const std::string bj = pchat_ios_bubble_json(idx);
+    PCHAT_EXPECT(bj.find("\"is_voice_note\":true") != std::string::npos);
+    PCHAT_EXPECT(bj.find("\"voice_duration_ms\":3200") != std::string::npos);
+    PCHAT_EXPECT(bj.find("\"voice_waveform\":[") != std::string::npos);
+
+    const std::string p1 = pchat_ios_bubble_action(idx, "play_voice");
+    PCHAT_EXPECT(p1.starts_with("playing:mxc://"));
+    const std::string p2 = pchat_ios_bubble_action(idx, "play_voice");
+    PCHAT_EXPECT(p2.starts_with("paused:mxc://"));
+
+    const int latest = pchat_ios_jump_to_latest();
+    PCHAT_EXPECT(latest == static_cast<int>(idx));
+  }
+
+  // 2. M301: Save Matrix session into PCV1 Vault v4 -> Auto-Restore -> Live Loopback TCP `/sync`!
   {
     std::uint16_t port = 0;
     sock_t ls = bind_loopback(port);
@@ -127,7 +149,6 @@ extern "C++" int main() {
       PCHAT_EXPECT(store::save_encrypted_vault_file(tmp_vault.string(), snap, "m301-key"));
     }
 
-    pchat_ios_engine_init();
     PCHAT_EXPECT(pchat_ios_auto_restore_session(tmp_vault.string().c_str(), "m301-key") == 1);
     PCHAT_EXPECT(pchat_ios_trigger_live_sync_tick() == 1);
     srv.join();
@@ -139,26 +160,6 @@ extern "C++" int main() {
     std::error_code ec;
     std::filesystem::remove(tmp_vault, ec);
     std::filesystem::remove(tmp_vault.string() + ".tl", ec);
-  }
-
-  // 2. M302: Encrypted MSC3245/MSC3246 Voice Note Waveform Bubble + Play/Pause + Jump to Latest!
-  {
-    PCHAT_EXPECT(pchat_ios_voice_record_toggle() == 1);  // Start recording
-    PCHAT_EXPECT(pchat_ios_voice_record_toggle() == 0);  // Stop -> emits encrypted Voice Note!
-
-    const std::size_t idx = pchat_ios_bubble_count() - 1u;
-    const std::string bj = pchat_ios_bubble_json(idx);
-    PCHAT_EXPECT(bj.find("\"is_voice_note\":true") != std::string::npos);
-    PCHAT_EXPECT(bj.find("\"voice_duration_ms\":3200") != std::string::npos);
-    PCHAT_EXPECT(bj.find("\"voice_waveform\":[") != std::string::npos);
-
-    const std::string p1 = pchat_ios_bubble_action(idx, "play_voice");
-    PCHAT_EXPECT(p1.starts_with("playing:mxc://"));
-    const std::string p2 = pchat_ios_bubble_action(idx, "play_voice");
-    PCHAT_EXPECT(p2.starts_with("paused:mxc://"));
-
-    const int latest = pchat_ios_jump_to_latest();
-    PCHAT_EXPECT(latest == static_cast<int>(idx));
   }
 
   return pchat::test::finish("m301_m302");

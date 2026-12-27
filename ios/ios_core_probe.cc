@@ -4297,18 +4297,22 @@ const char *pchat_ios_preferences_set(const char *key, const char *value) {
 size_t pchat_ios_space_count(void) {
   auto &e = eng();
   e.space_tree.rebuild(e.store);
-  return e.space_tree.visible_items().size();
+  return 1u + e.space_tree.visible_items().size();
 }
 
 const char *pchat_ios_space_label(size_t idx) {
   auto &e = eng();
+  if (idx == 0u) {
+    e.space_label_cache = "All";
+    return e.space_label_cache.c_str();
+  }
   e.space_tree.rebuild(e.store);
   const auto &items = e.space_tree.visible_items();
-  if (idx >= items.size()) {
+  if (idx - 1u >= items.size()) {
     e.space_label_cache.clear();
     return "";
   }
-  const auto &sp = items[idx];
+  const auto &sp = items[idx - 1u];
   e.space_label_cache = sp.name;
   if (sp.total_unread > 0u)
     e.space_label_cache += " (" + std::to_string(sp.total_unread) + ")";
@@ -4319,10 +4323,10 @@ void pchat_ios_select_space(size_t idx) {
   auto &e = eng();
   e.space_tree.rebuild(e.store);
   const auto &items = e.space_tree.visible_items();
-  if (idx == 0u || idx >= items.size()) {
+  if (idx == 0u || idx - 1u >= items.size()) {
     e.store.active_space.reset();
   } else {
-    e.store.active_space = core::space_id{items[idx].id};
+    e.store.active_space = core::space_id{items[idx - 1u].id};
   }
 }
 

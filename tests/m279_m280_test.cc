@@ -157,9 +157,11 @@ extern "C++" int main() {
 
     const auto *tl = chat.timeline_of("!livegui:loop");
     PCHAT_EXPECT(tl != nullptr && !tl->empty());
-    PCHAT_EXPECT(tl->back().body == "Hello from live loopback homeserver!");
-    const auto grouped = wm::rich_canvas::build_grouped_timeline(*tl, {"@alice:loop"}, {});
-    PCHAT_EXPECT(grouped.size() == tl->size());
+    if (tl != nullptr && !tl->empty()) {
+      PCHAT_EXPECT(tl->back().body == "Hello from live loopback homeserver!");
+      const auto grouped = wm::rich_canvas::build_grouped_timeline(*tl, {"@alice:loop"}, {});
+      PCHAT_EXPECT(grouped.size() == tl->size());
+    }
     std::filesystem::remove_all(tmp_dir, ec);
   }
 

@@ -4348,11 +4348,13 @@ enum class login_phase : std::uint8_t {
 
 class matrix_login_modal_model {
  public:
-  void open(std::string default_homeserver = "https://matrix.org") {
+  void open(std::string default_homeserver = {}) {
     open_ = true;
     phase_ = login_phase::editing;
-    if (homeserver_url_.empty())
+    if (!default_homeserver.empty())
       homeserver_url_ = std::move(default_homeserver);
+    else if (homeserver_url_.empty())
+      homeserver_url_ = "https://matrix.org";
     status_text_ = "Enter Matrix homeserver and credentials or launch OIDC PKCE";
   }
 
