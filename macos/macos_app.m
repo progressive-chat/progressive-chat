@@ -351,6 +351,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   self.radioToggleButton =
       [NSButton buttonWithTitle:@"Radio" target:self action:@selector(onToggleRadioBar:)];
   self.radioToggleButton.frame = NSMakeRect(932, 8, 60, 28);
+  self.radioToggleButton.accessibilityLabel = @"Progressive Radio";
   self.radioToggleButton.autoresizingMask = NSViewMinXMargin;
   [self.topBar addSubview:self.radioToggleButton];
 
@@ -435,6 +436,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   // Sidebar container with Live Room Filter + Space Filter strip + 2-Line Room list (left pane)
   NSView *sidePane = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 260, 618)];
   self.roomFilterField = [[NSSearchField alloc] initWithFrame:NSMakeRect(8, 586, 244, 24)];
+  self.roomFilterField.accessibilityLabel = @"Filter chats";
   self.roomFilterField.placeholderString = @"Filter chats, unread, agent...";
   self.roomFilterField.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
   self.roomFilterField.delegate = self;
@@ -451,6 +453,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   sideScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   sideScroll.hasVerticalScroller = YES;
   self.roomTable = [[NSTableView alloc] initWithFrame:sideScroll.bounds];
+  self.roomTable.accessibilityLabel = @"Chat list";
   NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"room"];
   col.title = @"Chats & Coding Agents";
   col.width = 242;
@@ -559,6 +562,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   tlScroll.hasVerticalScroller = YES;
   tlScroll.drawsBackground = YES;
   self.timelineTable = [[NSTableView alloc] initWithFrame:tlScroll.bounds];
+  self.timelineTable.accessibilityLabel = @"Message timeline";
   NSTableColumn *tlCol = [[NSTableColumn alloc] initWithIdentifier:@"bubble"];
   tlCol.width = 850;
   tlCol.resizingMask = NSTableColumnAutoresizingMask;
@@ -710,9 +714,11 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   self.composerField.placeholderString = @"Message or /help (/login, /e2ee, /eq, /adblock, /provider, /tool, /radio)...";
   self.composerField.autoresizingMask = NSViewWidthSizable;
   self.composerField.delegate = self;
+  self.composerField.accessibilityLabel = @"Message composer";
   [root addSubview:self.composerField];
 
   NSButton *sendBtn = [NSButton buttonWithTitle:@"Send" target:self action:@selector(onSend:)];
+  sendBtn.accessibilityLabel = @"Send message";
   sendBtn.frame = NSMakeRect(1042, 10, 84, 32);
   sendBtn.autoresizingMask = NSViewMinXMargin;
   [root addSubview:sendBtn];
@@ -883,6 +889,17 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   self.agentModeButton.hidden = isClean;
   self.workbenchBtn.hidden = isClean;
   self.spaceControl.hidden = isClean;
+
+  // M358: keep the Agent-mode prompt chips populated for an empty draft.
+  if (self.autocompleteBar) {
+    const BOOL emptyDraft = (self.composerField.stringValue.length == 0);
+    if (isAgent && emptyDraft) {
+      if (self.autocompleteChips.count == 0)
+        [self refreshAutocompleteBar];
+    } else if (!isAgent) {
+      self.autocompleteBar.hidden = YES;
+    }
+  }
 
   BOOL showRadio = self.radioBarVisible || (pchat_ios_radio_is_playing() != 0);
   self.radioBar.hidden = !showRadio;
@@ -1173,6 +1190,15 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   }
 }
 
+- (void)onQuickPromptChip:(NSButton *)sender {
+  NSString *txt = sender.identifier ?: @"";
+  if (txt.length == 0)
+    return;
+  self.composerField.stringValue = txt;
+  self.autocompleteBar.hidden = YES;
+  [self refreshUI];
+}
+
 - (void)onAutocompleteChipClicked:(NSButton *)sender {
   NSString *ins = sender.identifier ?: @"";
   if (ins.length == 0)
@@ -1193,7 +1219,73 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [self.autocompleteChips removeAllObjects];
   NSString *cur = self.composerField.stringValue ?: @"";
   if (cur.length == 0) {
-    self.autocompleteBar.hidden = YES;
+    // M358: Agent mode empty composer -> one-tap coding prompts and @file chips.
+    const char *uimNow = pchat_ios_ui_mode();
+    const BOOL agentMode = (uimNow && strcmp(uimNow, "agent") == 0);
+    if (!agentMode) {
+      self.autocompleteBar.hidden = YES;
+      return;
+    }
+    pchat_ios_palette pal = pchat_ios_current_palette();
+    self.autocompleteBar.layer.backgroundColor = pchat_mac_color(pal.sidebar).CGColor;
+    const CGFloat maxX = MAX(260.0, self.window.contentView.bounds.size.width - 20.0);
+    CGFloat ax = 10.0;
+    const char *promptRaw = pchat_ios_quick_prompts_json();
+    NSData *pdata =
+        promptRaw ? [NSData dataWithBytes:promptRaw length:strlen(promptRaw)] : nil;
+    NSDictionary *pdoc =
+        pdata ? [NSJSONSerialization JSONObjectWithData:pdata options:0 error:nil] : nil;
+    NSArray *prompts =
+        [pdoc isKindOfClass:[NSDictionary class]] && [pdoc[@"items"] isKindOfClass:[NSArray class]]
+            ? pdoc[@"items"]
+            : @[];
+    for (NSDictionary *it in prompts) {
+      if (![it isKindOfClass:[NSDictionary class]])
+        continue;
+      NSString *lbl = [it[@"label"] isKindOfClass:[NSString class]] ? it[@"label"] : @"";
+      NSString *txt = [it[@"text"] isKindOfClass:[NSString class]] ? it[@"text"] : @"";
+      if (lbl.length == 0 || txt.length == 0)
+        continue;
+      CGFloat cw = MIN(148.0, MAX(58.0, (CGFloat)lbl.length * 7.5 + 18.0));
+      if (ax + cw > maxX)
+        break;
+      NSButton *chip = [NSButton buttonWithTitle:lbl
+                                         target:self
+                                         action:@selector(onQuickPromptChip:)];
+      chip.identifier = txt;
+      chip.bezelStyle = NSBezelStyleInline;
+      chip.frame = NSMakeRect(ax, 3.0, cw, 20.0);
+      [self.autocompleteBar addSubview:chip];
+      [self.autocompleteChips addObject:chip];
+      ax += cw + 6.0;
+    }
+    const char *filesRaw = pchat_ios_workspace_quick_files_json();
+    NSData *fdata = filesRaw ? [NSData dataWithBytes:filesRaw length:strlen(filesRaw)] : nil;
+    NSDictionary *fdoc =
+        fdata ? [NSJSONSerialization JSONObjectWithData:fdata options:0 error:nil] : nil;
+    NSArray *files =
+        [fdoc isKindOfClass:[NSDictionary class]] && [fdoc[@"items"] isKindOfClass:[NSArray class]]
+            ? fdoc[@"items"]
+            : @[];
+    for (id f in files) {
+      if (![f isKindOfClass:[NSString class]])
+        continue;
+      NSString *rel = (NSString *)f;
+      NSString *lbl = [@"@" stringByAppendingString:rel.lastPathComponent];
+      CGFloat cw = MIN(148.0, MAX(58.0, (CGFloat)lbl.length * 7.5 + 18.0));
+      if (ax + cw > maxX)
+        break;
+      NSButton *chip = [NSButton buttonWithTitle:lbl
+                                         target:self
+                                         action:@selector(onAutocompleteChipClicked:)];
+      chip.identifier = [NSString stringWithFormat:@"@%@ ", rel];
+      chip.bezelStyle = NSBezelStyleInline;
+      chip.frame = NSMakeRect(ax, 3.0, cw, 20.0);
+      [self.autocompleteBar addSubview:chip];
+      [self.autocompleteChips addObject:chip];
+      ax += cw + 6.0;
+    }
+    self.autocompleteBar.hidden = (self.autocompleteChips.count == 0);
     return;
   }
   const char *raw = pchat_ios_autocomplete_json(cur.UTF8String);

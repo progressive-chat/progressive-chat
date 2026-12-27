@@ -237,6 +237,9 @@ struct ios_engine {
   std::string ui_mode_cache;
   std::string room_filter_query;
   std::string room_header_json_cache;
+  std::string quick_prompts_json_cache;
+  std::string release_gate_v29_json_cache;
+  std::string quick_files_json_cache;
   std::string workbench_text_cache;
 
   [[nodiscard]] std::vector<const core::room_summary *> visible_rooms_filtered() const {
@@ -2303,7 +2306,7 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Binary WAL (PWF1): ") + pchat_ios_wal_status_json() + "\n";
       out += std::string("MSC4186 Sliding Sync: ") + pchat_ios_sliding_sync_json() + "\n";
       // Single-pass O(N) evaluation of all 120 pillars (eliminates O(N^2) 406x re-execution).
-      const auto rep28 = e.rt.run_release_gate_v28(e.store);
+      const auto rep28 = e.rt.run_release_gate_v29(e.store);
       auto slice_json = [&](std::size_t gv, std::size_t total_k) -> std::string {
         const std::size_t lim = std::min(total_k, rep28.pillars.size());
         std::size_t pass_k = 0;
@@ -2367,6 +2370,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              slice_json(27u, 116u) + "\n";
       out += "Release Gate v28 (M352 10/10 Universal UX Wave 10, 184 CTests, 120-Pillar): " +
              slice_json(28u, 120u) + "\n";
+      out += "Release Gate v29 (M358 10/10 UX Polish Wave 11, 187 CTests, 124-Pillar): " +
+             slice_json(29u, 124u) + "\n";
       out += std::string("Reproducible Release Manifest (M239, 8 Targets): ") +
              pchat_ios_release_manifest_json() + "\n";
       out += std::string("PQ Hybrid E2EE (M159-M160, FIPS 203): ") +
@@ -3181,6 +3186,12 @@ const char *pchat_ios_release_gate_v28_json(void) {
   auto &e = eng();
   e.release_gate_v28_json_cache = e.rt.serialize_release_gate_v28_json(e.store);
   return e.release_gate_v28_json_cache.c_str();
+}
+
+const char *pchat_ios_release_gate_v29_json(void) {
+  auto &e = eng();
+  e.release_gate_v29_json_cache = e.rt.serialize_release_gate_v29_json(e.store);
+  return e.release_gate_v29_json_cache.c_str();
 }
 
 const char *pchat_ios_release_manifest_json(void) {
@@ -4894,6 +4905,64 @@ const char *pchat_ios_active_room_header_json(void) {
       ws_name);
   e.room_header_json_cache = wm::rich_canvas::serialize_active_room_header_json(hdr);
   return e.room_header_json_cache.c_str();
+}
+
+
+const char *pchat_ios_quick_prompts_json(void) {
+  auto &e = eng();
+  struct quick_prompt {
+    const char *id;
+    const char *label;
+    const char *text;
+  };
+  static constexpr quick_prompt kPrompts[5] = {
+      {"fix", "Fix Bug",
+       "Find and fix the bug in this workspace. Explain the root cause first, then apply the minimal "
+       "patch as a unified diff."},
+      {"tests", "Write Tests",
+       "Write focused unit tests for the module I describe next, then run them and report the "
+       "result."},
+      {"explain", "Explain Diff",
+       "Explain this diff line by line: what changed, why it matters, and what could break."},
+      {"review", "Review PR",
+       "Review my changes like a senior reviewer: correctness, edge cases, security, and style. Be "
+       "blunt about risks."},
+      {"refactor", "Refactor",
+       "Refactor this code for clarity without changing behavior, then show the unified diff."},
+  };
+  core::json::array items;
+  for (const auto &p : kPrompts) {
+    core::json::object o;
+    o.insert_or_assign("id", core::json::value(std::string(p.id)));
+    o.insert_or_assign("label", core::json::value(std::string(p.label)));
+    o.insert_or_assign("text", core::json::value(std::string(p.text)));
+    items.emplace_back(core::json::value(std::move(o)));
+  }
+  core::json::object root;
+  root.insert_or_assign("items", core::json::value(std::move(items)));
+  e.quick_prompts_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.quick_prompts_json_cache.c_str();
+}
+
+const char *pchat_ios_workspace_quick_files_json(void) {
+  auto &e = eng();
+  const auto ws = e.rt.executor.workspace();
+  core::json::array items;
+  if (!ws.empty()) {
+    e.file_tree.scan(ws);
+    const auto entries = e.file_tree.visible_entries("");
+    for (const auto &en : entries) {
+      if (en.is_dir)
+        continue;
+      items.emplace_back(core::json::value(en.rel_path));
+      if (items.size() >= 4u)
+        break;
+    }
+  }
+  core::json::object root;
+  root.insert_or_assign("items", core::json::value(std::move(items)));
+  e.quick_files_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.quick_files_json_cache.c_str();
 }
 
 const char *pchat_ios_agent_workbench_text(const char *tab) {

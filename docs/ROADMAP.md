@@ -63,10 +63,11 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M352`, 184 CTest Suites, 147.6K+ LOC, 10/10 Universal UX Wave 10)
+## Delivered Incremental Milestones (`M0`--`M358`, 187 CTest Suites, 149K+ LOC, 10/10 UX Polish Wave 11)
 
-Continuous pure C++26 delivery has surpassed **147,600 lines of pure C++26/ObjC** across **352 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **184 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 16-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **149,000 lines of pure C++26/ObjC** across **358 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **187 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 16-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
 
+- **M353--M358 (10/10 UX Polish Wave 11 & 124-Pillar Gate v29)**: Zero-Raw-JSON lightbox digest, sidebar filter ABI split, Voyage Skia pane-header overlap fix + Clean-mode tiling diet + live quick filters, macOS hover-reveal pills & any-key reactions & drag-over border, Win32 autocomplete strip & wheel-aware jump pill, iOS inline bubble actions & long-press context menu & accessibility labels, Coding Agent quick prompts and `@file` chips. **124-Pillar UX Polish Release Gate v29** (`/release-gate v29 [json]`, `/release-report v29 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v29_json`, **187th CTest**).
 - **M351--M352 (10/10 Universal UX Wave 10 Parity & 120-Pillar Gate v28)**: **120-Pillar 10/10 Universal UX Wave 10 Release Gate v28** (`/release-gate v28 [json]`, `/release-report v28 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v28_json`, single-pass O(N) inspector slicing, **184th CTest**).
 
 - **M349--M350 (10/10 Mobile iOS/iPadOS UIKit & Voyage SDL3+Skia Clean/Pro/Agent UX)**: **Upgraded `ios/ios_app.m` (collapsed Radio by default, calm 3-action top bar with live room header, `UIRefreshControl` pull-to-refresh older messages, smart non-jumping auto-scroll + `Jump Latest` pill, live sidebar `UISearchBar`, 4-tab `PChatAgentWorkbenchController`, separate date/unread dividers, reply quote bars & color diff cards inside `PChatBubbleCell`, 0 raw JSON) and `src/ui/window.cc` + `src/app/program.cc` (Clean/Pro/Agent mode switcher, mode-aware Top-Bar Diet, calm bubbles in Clean mode, interactive color-coded Agent Diff Card with live Apply/Revert, 24-slot room/message pool)** (**183rd CTest**).

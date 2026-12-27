@@ -113,6 +113,7 @@ HWND g_room_filter = nullptr;
 // M356: live autocomplete suggestion strip above the Win32 composer.
 HWND g_ac_chips[4] = {nullptr, nullptr, nullptr, nullptr};
 std::string g_ac_chip_inserts[4];
+bool g_ac_chip_replace[4] = {false, false, false, false};
 HWND g_room_hdr_lbl = nullptr;
 HWND g_hdr_older_btn = nullptr;
 HWND g_hdr_search_btn = nullptr;
@@ -941,6 +942,7 @@ void refresh_ac_chips(HWND hwnd) {
   (void)hwnd;
   for (int i = 0; i < 4; ++i) {
     g_ac_chip_inserts[i].clear();
+    g_ac_chip_replace[i] = false;
     if (g_ac_chips[i]) {
       ::SetWindowTextW(g_ac_chips[i], L"");
       ::ShowWindow(g_ac_chips[i], SW_HIDE);
@@ -949,8 +951,38 @@ void refresh_ac_chips(HWND hwnd) {
   if (!g_ac_chips[0])
     return;
   const int len = ::GetWindowTextLengthW(g_composer);
-  if (len <= 0)
+  if (len <= 0) {
+    // M358: empty composer in Agent mode offers one-tap coding prompts.
+    const char *mode = pchat_ios_ui_mode();
+    if (!mode || std::strcmp(mode, "agent") != 0)
+      return;
+    const char *prompt_raw = pchat_ios_quick_prompts_json();
+    if (!prompt_raw || !*prompt_raw)
+      return;
+    const std::string prompts_json(prompt_raw);
+    std::size_t ppos = 0;
+    int pslot = 0;
+    while (pslot < 4) {
+      const std::size_t obj = prompts_json.find("{\"id\":\"", ppos);
+      if (obj == std::string::npos)
+        break;
+      const std::size_t obj_end = prompts_json.find('}', obj);
+      if (obj_end == std::string::npos)
+        break;
+      const std::string sub = prompts_json.substr(obj, obj_end - obj + 1u);
+      const std::string lbl = json_extract_string(sub, "label");
+      const std::string txt = json_extract_string(sub, "text");
+      ppos = obj_end + 1u;
+      if (lbl.empty() || txt.empty())
+        continue;
+      g_ac_chip_inserts[pslot] = txt;
+      g_ac_chip_replace[pslot] = true;
+      ::SetWindowTextW(g_ac_chips[pslot], utf8_to_wide(lbl.c_str()).c_str());
+      ::ShowWindow(g_ac_chips[pslot], SW_SHOW);
+      ++pslot;
+    }
     return;
+  }
   std::wstring buf(static_cast<std::size_t>(len) + 1u, L'\0');
   ::GetWindowTextW(g_composer, buf.data(), len + 1);
   buf.resize(static_cast<std::size_t>(len));
@@ -989,6 +1021,13 @@ void apply_ac_chip(HWND hwnd, int slot) {
   (void)hwnd;
   if (slot < 0 || slot >= 4 || g_ac_chip_inserts[slot].empty())
     return;
+  if (g_ac_chip_replace[slot]) {
+    const std::wstring full = utf8_to_wide(g_ac_chip_inserts[slot].c_str());
+    ::SetWindowTextW(g_composer, full.c_str());
+    ::SendMessageW(g_composer, EM_SETSEL, full.size(), full.size());
+    refresh_ac_chips(nullptr);
+    return;
+  }
   std::string utf8;
   const int len = ::GetWindowTextLengthW(g_composer);
   if (len > 0) {

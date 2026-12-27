@@ -205,6 +205,8 @@ const char *pchat_ios_release_gate_v25_json(void);
 const char *pchat_ios_release_gate_v26_json(void);
 const char *pchat_ios_release_gate_v27_json(void);
 const char *pchat_ios_release_gate_v28_json(void);
+// M358: 10/10 UX Polish Wave 11 Gate v29 (124 pillars, 187 CTests).
+const char *pchat_ios_release_gate_v29_json(void);
 const char *pchat_ios_release_manifest_json(void);
 const char *pchat_ios_dissector_media_json(void);
 const char *pchat_ios_import_playlist_json(void);
@@ -317,6 +319,9 @@ void pchat_ios_set_sidebar_filter(const char *query);
 const char *pchat_ios_sidebar_filter(void);
 const char *pchat_ios_active_room_header_json(void);
 const char *pchat_ios_agent_workbench_text(const char *tab);
+// M358: Coding Agent Studio quick prompts & workspace file chips.
+const char *pchat_ios_quick_prompts_json(void);
+const char *pchat_ios_workspace_quick_files_json(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

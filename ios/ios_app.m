@@ -1149,6 +1149,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
 
   self.uiModeBtn = [self makeChip:@"Clean" action:@selector(onCycleUiMode)];
+  self.uiModeBtn.accessibilityLabel = @"UI mode";
   self.searchTopBtn = [self makeChip:@"Find" action:@selector(onOpenSearchSheet)];
   self.menuTopBtn = [self makeChip:@"Menu" action:@selector(onShowMoreMenu)];
 
@@ -1164,6 +1165,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   self.roomTable.translatesAutoresizingMaskIntoConstraints = NO;
   self.roomTable.dataSource = self;
   self.roomTable.delegate = self;
+  self.roomTable.accessibilityLabel = @"Chat list";
   self.roomTable.separatorStyle = UITableViewCellSeparatorStyleNone;
   self.roomFilterBar = [[UISearchBar alloc] initWithFrame:CGRectMake(0.0, 0.0, 240.0, 40.0)];
   self.roomFilterBar.placeholder = @"Filter chats...";
@@ -1186,6 +1188,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   self.timelineTable.translatesAutoresizingMaskIntoConstraints = NO;
   self.timelineTable.dataSource = self;
   self.timelineTable.delegate = self;
+  self.timelineTable.accessibilityLabel = @"Message timeline";
   self.timelineTable.separatorStyle = UITableViewCellSeparatorStyleNone;
   self.timelineTable.rowHeight = UITableViewAutomaticDimension;
   self.timelineTable.estimatedRowHeight = 82.0;
@@ -1276,9 +1279,12 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   [self.view addSubview:self.composerBar];
 
   self.attachBtn = [self makeChip:@"+" action:@selector(onAttachTray)];
+  self.attachBtn.accessibilityLabel = @"Attach file";
   self.findBtn = [self makeChip:@"Find" action:@selector(onSearchTimeline)];
   self.voiceBtn = [self makeChip:@"Mic" action:@selector(onVoiceRecordToggle)];
+  self.voiceBtn.accessibilityLabel = @"Record voice note";
   self.emojiBtn = [self makeChip:@":)" action:@selector(onEmojiPicker)];
+  self.emojiBtn.accessibilityLabel = @"Emoji picker";
   self.composerField = [[UITextField alloc] init];
   self.composerField.translatesAutoresizingMaskIntoConstraints = NO;
   self.composerField.placeholder = @"Message or /help, /login, /e2ee, /eq, /adblock, /agent...";
@@ -1287,11 +1293,13 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   self.composerField.autocorrectionType = UITextAutocorrectionTypeNo;
   self.composerField.autocapitalizationType = UITextAutocapitalizationTypeNone;
   self.composerField.delegate = self;
+  self.composerField.accessibilityLabel = @"Message composer";
   [self.composerField addTarget:self
                          action:@selector(onComposerChanged)
                forControlEvents:UIControlEventEditingChanged];
 
   self.sendBtn = [self makeChip:@"Send" action:@selector(onSendTapped)];
+  self.sendBtn.accessibilityLabel = @"Send message";
   [self.composerBar addSubview:self.attachBtn];
   [self.composerBar addSubview:self.findBtn];
   [self.composerBar addSubview:self.voiceBtn];

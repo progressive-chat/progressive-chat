@@ -1449,6 +1449,42 @@ struct classic_composer : scene::Node {
       draft_preview_lbl.setVisible(false);
     }
     const float ac_y = has_ctx ? -58.0f : -30.0f;
+    if (is_agent && cur_txt.empty()) {
+      // M358: one-tap coding prompt pills for an empty Agent draft.
+      struct agent_prompt {
+        std::string_view label;
+        std::string_view text;
+      };
+      static constexpr agent_prompt kAgentPrompts[4] = {
+          {"Fix", "Find and fix the bug in this workspace. Explain the root cause first, then apply "
+                  "the minimal patch as a unified diff."},
+          {"Tests", "Write focused unit tests for the module I describe next, then run them and "
+                    "report the result."},
+          {"Review", "Review my changes like a senior reviewer: correctness, edge cases, security, "
+                     "and style."},
+          {"Explain", "Explain this diff line by line: what changed, why it matters, and what "
+                      "could break."},
+      };
+      float ppx = 46.0f;
+      for (std::size_t i = 0; i < ac_pills.size(); ++i) {
+        if (i < 4u && ppx + 90.0f < w) {
+          const float pw =
+              std::clamp(static_cast<float>(kAgentPrompts[i].label.size()) * 8.0f + 20.0f, 54.0f,
+                         110.0f);
+          ac_pills[i].sync(sink, std::string(kAgentPrompts[i].label),
+                           std::string(kAgentPrompts[i].text),
+                           {.anchor = scene::anchor::kTopLeft,
+                            .x = ppx,
+                            .y = ac_y,
+                            .width = pw,
+                            .height = 24.0f},
+                           pal.surface_raised, pal.accent);
+          ppx += pw + 6.0f;
+        } else {
+          ac_pills[i].setVisible(false);
+        }
+      }
+    } else {
     float px = 46.0f;
     for (std::size_t i = 0; i < ac_pills.size(); ++i) {
       if (i < ac.items.size() && px + 110.0f < w) {
@@ -1468,6 +1504,7 @@ struct classic_composer : scene::Node {
       } else {
         ac_pills[i].setVisible(false);
       }
+    }
     }
   }
 
