@@ -4930,7 +4930,7 @@ void pchat_ios_store_draft(const char *room_id, const char *text) {
   auto &e = eng();
   if (!room_id || !*room_id)
     return;
-  e.store.set_draft(std::string_view(room_id), text ? std::string_view(text) : std::string_view{});
+  e.store.set_draft(std::string_view(room_id), text ? std::string(text) : std::string{});
 }
 
 const char *pchat_ios_context_meter_json(void) {
