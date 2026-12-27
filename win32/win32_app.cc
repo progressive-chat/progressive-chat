@@ -53,6 +53,18 @@ constexpr int kIdCtxLbl = 1027;
 constexpr int kIdCtxSendFiles = 1028;
 constexpr int kIdCtxCancel = 1029;
 constexpr int kIdSpaceBtn = 1030;
+constexpr int kIdUiModeBtn = 1031;
+constexpr int kIdPalTopBtn = 1032;
+constexpr int kIdConnectTopBtn = 1033;
+constexpr int kIdRadioToggleBtn = 1034;
+constexpr int kIdPrefsTopBtn = 1035;
+constexpr int kIdRoomFilterEdit = 1036;
+constexpr int kIdRoomHdrLbl = 1037;
+constexpr int kIdHdrOlderBtn = 1038;
+constexpr int kIdHdrSearchBtn = 1039;
+constexpr int kIdHdrRoomBtn = 1040;
+constexpr int kIdHdrWorkbenchBtn = 1041;
+constexpr int kIdJumpLatestBtn = 1042;
 constexpr int kCtxMenuReact = 3101;
 constexpr int kCtxMenuReply = 3102;
 constexpr int kCtxMenuEdit = 3103;
@@ -93,6 +105,19 @@ HWND g_ctx_lbl = nullptr;
 HWND g_ctx_send_files = nullptr;
 HWND g_ctx_cancel = nullptr;
 HWND g_space_btn = nullptr;
+HWND g_ui_mode_btn = nullptr;
+HWND g_radio_toggle_btn = nullptr;
+HWND g_radio_next_btn = nullptr;
+HWND g_room_filter = nullptr;
+HWND g_room_hdr_lbl = nullptr;
+HWND g_hdr_older_btn = nullptr;
+HWND g_hdr_search_btn = nullptr;
+HWND g_hdr_room_btn = nullptr;
+HWND g_hdr_wb_btn = nullptr;
+HWND g_jump_latest_btn = nullptr;
+bool g_radio_visible = false;
+size_t g_last_bubble_count = 0;
+bool g_force_scroll_bottom = true;
 size_t g_space_cycle_idx = 0;
 int g_simulcast_idx = 1;
 HFONT g_ui_font = nullptr;
@@ -125,6 +150,13 @@ struct win_bubble_row {
   bool unread_divider = false;
   bool is_voice_note = false;
   int shield_level = 3;
+  std::string reply_preview_sender;
+  std::string reply_preview_snippet;
+  bool has_diff_card = false;
+  std::string diff_header;
+  bool diff_blocked = false;
+  std::vector<std::string> diff_lines;
+  std::vector<int> voice_bars;
 };
 
 std::vector<win_bubble_row> g_bubbles;
@@ -177,6 +209,32 @@ constexpr int kRtVerifySasBtn = 2603;
 constexpr int kRtEncStateBtn = 2604;
 constexpr int kRtJoinRuleBtn = 2605;
 constexpr int kRtCallBtn = 2606;
+HWND g_srch_wnd = nullptr;
+HWND g_srch_edit = nullptr;
+HWND g_srch_all_chk = nullptr;
+HWND g_srch_list = nullptr;
+std::vector<int> g_srch_bubble_idxs;
+constexpr int kSrchEdit = 2701;
+constexpr int kSrchAllChk = 2702;
+constexpr int kSrchList = 2703;
+constexpr int kSrchJumpBtn = 2704;
+HWND g_conn_wnd = nullptr;
+HWND g_conn_ep = nullptr;
+HWND g_conn_id = nullptr;
+HWND g_conn_sec = nullptr;
+HWND g_conn_ext = nullptr;
+HWND g_conn_lbl = nullptr;
+std::string g_conn_proto = "matrix";
+constexpr int kConnProtoBase = 2800;
+constexpr int kConnApplyBtn = 2810;
+HWND g_wb_wnd = nullptr;
+HWND g_wb_edit = nullptr;
+int g_wb_tab = 2;
+constexpr int kWbTabBase = 2900;
+constexpr int kWbApproveBtn = 2910;
+constexpr int kWbAlwaysBtn = 2911;
+constexpr int kWbDenyBtn = 2912;
+constexpr int kWbRefreshBtn = 2913;
 
 std::string json_extract_string(const std::string &json, const std::string &key) {
   const std::string pat = "\"" + key + "\":\"";
@@ -473,8 +531,26 @@ void refresh_ui(HWND hwnd) {
   if (g_mode_btn) {
     ::SetWindowTextW(g_mode_btn, utf8_to_wide(pchat_ios_agent_mode()).c_str());
   }
+  if (g_ui_mode_btn) {
+    const char *um = pchat_ios_ui_mode();
+    const std::string ul = std::string("Mode: ") + (um && *um ? um : "clean");
+    ::SetWindowTextW(g_ui_mode_btn, utf8_to_wide(ul.c_str()).c_str());
+  }
+  if (g_room_hdr_lbl) {
+    const std::string hj = pchat_ios_active_room_header_json();
+    const std::string ht = json_extract_string(hj, "title");
+    const std::string hs = json_extract_string(hj, "subtitle");
+    const std::string full = (ht.empty() ? std::string("Progressive Chat") : ht) +
+                             (hs.empty() ? std::string{} : ("  --  " + hs));
+    ::SetWindowTextW(g_room_hdr_lbl, utf8_to_wide(full.c_str()).c_str());
+  }
 
-  // M285: Rebuild Owner-Draw Native Message Bubble rows from shared C ABI.
+  // Smart non-jumping auto-scroll: preserve scroll position if user is reading older history!
+  const LRESULT prev_top = ::SendMessageW(g_timeline, LB_GETTOPINDEX, 0, 0);
+  const LRESULT prev_cnt = ::SendMessageW(g_timeline, LB_GETCOUNT, 0, 0);
+  const bool was_near_bottom = (prev_cnt <= 4) || (prev_top >= prev_cnt - 5);
+
+  // M285/M348: Rebuild Owner-Draw Native Message Bubble rows from shared C ABI.
   g_bubbles.clear();
   ::SendMessageW(g_timeline, LB_RESETCONTENT, 0, 0);
   const size_t bn = pchat_ios_bubble_count();
@@ -498,6 +574,54 @@ void refresh_ui(HWND hwnd) {
     r.unread_divider = json_extract_bool(bj, "unread_divider_before");
     r.is_voice_note = json_extract_bool(bj, "is_voice_note");
     r.shield_level = static_cast<int>(json_extract_int(bj, "shield_level", 3));
+    r.reply_preview_sender = json_extract_string(bj, "reply_preview_sender");
+    r.reply_preview_snippet = json_extract_string(bj, "reply_preview_snippet");
+    r.has_diff_card = json_extract_bool(bj, "has_diff_card");
+    if (r.has_diff_card) {
+      const std::string dst = json_extract_string(bj, "diff_status");
+      r.diff_blocked = (dst == "blocked");
+      r.diff_header = json_extract_string(bj, "diff_file_path") + "  +" +
+                      std::to_string(json_extract_int(bj, "diff_added_lines", 0)) + "/-" +
+                      std::to_string(json_extract_int(bj, "diff_removed_lines", 0)) + "  [" +
+                      dst + "]";
+      if (const std::size_t dp = bj.find("\"diff_lines\":["); dp != std::string::npos) {
+        std::size_t cur = dp + 14u;
+        while (cur < bj.size() && bj[cur] != ']' && r.diff_lines.size() < 6u) {
+          if (bj[cur] == '"') {
+            ++cur;
+            std::string line;
+            while (cur < bj.size() && bj[cur] != '"') {
+              if (bj[cur] == '\\' && cur + 1u < bj.size())
+                line.push_back(bj[++cur]);
+              else
+                line.push_back(bj[cur]);
+              ++cur;
+            }
+            if (!line.empty())
+              r.diff_lines.push_back(std::move(line));
+          }
+          ++cur;
+        }
+      }
+    }
+    if (r.is_voice_note) {
+      if (const std::size_t wp = bj.find("\"voice_waveform\":["); wp != std::string::npos) {
+        std::size_t cur = wp + 18u;
+        while (cur < bj.size() && bj[cur] != ']' && r.voice_bars.size() < 16u) {
+          while (cur < bj.size() && (bj[cur] == ',' || bj[cur] == ' '))
+            ++cur;
+          char *ep = nullptr;
+          const long v = std::strtol(bj.c_str() + cur, &ep, 10);
+          if (ep == bj.c_str() + cur)
+            break;
+          int bh = static_cast<int>((v * 16) / 1024);
+          if (bh < 3) bh = 3;
+          if (bh > 18) bh = 18;
+          r.voice_bars.push_back(bh);
+          cur = static_cast<std::size_t>(ep - bj.c_str());
+        }
+      }
+    }
     const long long thr = json_extract_int(bj, "thread_reply_count", 0);
     const std::string mfn = json_extract_string(bj, "media_filename");
     if (const std::size_t rp = bj.find("\"reaction_pills\":["); rp != std::string::npos) {
@@ -539,20 +663,21 @@ void refresh_ui(HWND hwnd) {
       r.footer += "[HITL PENDING: " + json_extract_string(bj, "hitl_tool_name") +
                   " - Right-click Approve/Deny]";
     }
-    if (json_extract_bool(bj, "has_diff_card")) {
-      if (!r.footer.empty())
-        r.footer += " | ";
-      r.footer += "[Patch " + json_extract_string(bj, "diff_file_path") + " +" +
-                  std::to_string(json_extract_int(bj, "diff_added_lines", 0)) + "/-" +
-                  std::to_string(json_extract_int(bj, "diff_removed_lines", 0)) + " (" +
-                  json_extract_string(bj, "diff_status") + ") - Right-click Apply/Discard]";
-    }
     g_bubbles.push_back(r);
     const std::wstring wbody = utf8_to_wide(r.body.c_str());
     ::SendMessageW(g_timeline, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wbody.c_str()));
   }
-  if (bn > 0)
-    ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(bn - 1u), 0);
+  if (bn > 0) {
+    if (g_force_scroll_bottom || (was_near_bottom && bn != g_last_bubble_count)) {
+      ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(bn - 1u), 0);
+      if (g_jump_latest_btn) ::ShowWindow(g_jump_latest_btn, SW_HIDE);
+    } else if (prev_top >= 0 && static_cast<size_t>(prev_top) < bn) {
+      ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(prev_top), 0);
+      if (g_jump_latest_btn) ::ShowWindow(g_jump_latest_btn, was_near_bottom ? SW_HIDE : SW_SHOW);
+    }
+  }
+  g_force_scroll_bottom = false;
+  g_last_bubble_count = bn;
 
   g_room_rows.clear();
   ::SendMessageW(g_rooms, LB_RESETCONTENT, 0, 0);
@@ -804,6 +929,7 @@ void submit_composer(HWND hwnd) {
   }
   pchat_ios_submit_input(utf8.c_str());
   ::SetWindowTextW(g_composer, L"");
+  g_force_scroll_bottom = true;
   refresh_ui(hwnd);
 }
 
@@ -812,26 +938,72 @@ void layout_controls(HWND hwnd) {
   ::GetClientRect(hwnd, &rc);
   const int w = rc.right - rc.left;
   const int h = rc.bottom - rc.top;
-  const int side_w = 250;
-  const int top_h = 74;
+  const int side_w = 258;
+  const bool show_radio = g_radio_visible || (pchat_ios_radio_is_playing() != 0);
+  const char *um = pchat_ios_ui_mode();
+  const bool is_clean = (!um || std::strcmp(um, "clean") == 0);
+  const int top_h = show_radio ? 74 : 40;
+  const int hdr_h = 34;
   const int bottom_h = 74;
   const int body_h = (h - top_h - bottom_h > 100) ? (h - top_h - bottom_h) : 100;
 
-  ::MoveWindow(g_status, 12, 8, (w > 670 ? w - 658 : 120), 24, TRUE);
-  ::MoveWindow(g_radio_lbl, 316, 42, (w > 860 ? w - 850 : 100), 24, TRUE);
-  ::MoveWindow(g_eq_btn, 152, 38, 76, 26, TRUE);
-  ::MoveWindow(g_adblock_btn, w - 526, 38, 68, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdHubBtn), w - 452, 38, 54, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdAcctsBtn), w - 392, 38, 62, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdFindBtn), w - 324, 38, 62, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdProxyBtn), w - 256, 38, 64, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdSasBtn), w - 186, 38, 54, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdAgentsBtn), w - 126, 38, 114, 26, TRUE);
-  ::MoveWindow(g_rooms, 8, top_h + 28, side_w, (body_h > 28 ? body_h - 28 : 40), TRUE);
-  if (g_space_btn)
-    ::MoveWindow(g_space_btn, 8, top_h, side_w, 24, TRUE);
-  ::MoveWindow(g_timeline, side_w + 16, top_h, (w - side_w - 24 > 120 ? w - side_w - 24 : 120),
-               body_h, TRUE);
+  // M348: Clean single-row top bar (Mode + Palette + Connect + Radio + Prefs + Theme).
+  ::MoveWindow(g_status, 12, 8, (w > 540 ? w - 532 : 120), 22, TRUE);
+  if (g_ui_mode_btn) ::MoveWindow(g_ui_mode_btn, w - 512, 6, 94, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdPalTopBtn), w - 412, 6, 86, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdConnectTopBtn), w - 320, 6, 74, 26, TRUE);
+  if (g_radio_toggle_btn) ::MoveWindow(g_radio_toggle_btn, w - 240, 6, 62, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdPrefsTopBtn), w - 172, 6, 60, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdThemeBtn), w - 106, 6, 64, 26, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdLangBtn), w - 36, 6, 28, 26, TRUE);
+
+  // On-demand Radio Bar (hidden until opened or playing).
+  const int r_vis = show_radio ? SW_SHOW : SW_HIDE;
+  ::ShowWindow(g_radio_play, r_vis);
+  if (g_radio_next_btn) ::ShowWindow(g_radio_next_btn, r_vis);
+  ::ShowWindow(g_eq_btn, r_vis);
+  ::ShowWindow(g_radio_lbl, r_vis);
+  ::ShowWindow(g_adblock_btn, r_vis);
+  ::ShowWindow(::GetDlgItem(hwnd, kIdHubBtn), r_vis);
+  if (show_radio) {
+    ::MoveWindow(g_radio_play, 12, 38, 60, 26, TRUE);
+    if (g_radio_next_btn) ::MoveWindow(g_radio_next_btn, 78, 38, 60, 26, TRUE);
+    ::MoveWindow(g_eq_btn, 144, 38, 74, 26, TRUE);
+    ::MoveWindow(g_radio_lbl, 312, 42, (w > 540 ? w - 524 : 100), 22, TRUE);
+    ::MoveWindow(g_adblock_btn, w - 200, 38, 78, 26, TRUE);
+    ::MoveWindow(::GetDlgItem(hwnd, kIdHubBtn), w - 116, 38, 104, 26, TRUE);
+  }
+
+  // Left Sidebar: Filter chats + optional Space button (Pro/Agent) + 2-Line Rooms.
+  int side_y = top_h;
+  if (g_room_filter) {
+    ::MoveWindow(g_room_filter, 8, side_y, side_w, 24, TRUE);
+    side_y += 28;
+  }
+  if (g_space_btn) {
+    ::ShowWindow(g_space_btn, is_clean ? SW_HIDE : SW_SHOW);
+    if (!is_clean) {
+      ::MoveWindow(g_space_btn, 8, side_y, side_w, 24, TRUE);
+      side_y += 28;
+    }
+  }
+  const int side_list_h = (top_h + body_h - side_y > 40) ? (top_h + body_h - side_y) : 40;
+  ::MoveWindow(g_rooms, 8, side_y, side_w, side_list_h, TRUE);
+
+  // Center Pane: Dedicated 34px Room Header + Bubble Timeline + Jump-to-Latest button.
+  const int chat_x = side_w + 16;
+  const int chat_w = (w - side_w - 24 > 160) ? (w - side_w - 24) : 160;
+  if (g_room_hdr_lbl)
+    ::MoveWindow(g_room_hdr_lbl, chat_x, top_h + 6, (chat_w > 320 ? chat_w - 314 : 80), 22, TRUE);
+  if (g_hdr_older_btn) ::MoveWindow(g_hdr_older_btn, w - 310, top_h + 4, 62, 26, TRUE);
+  if (g_hdr_search_btn) ::MoveWindow(g_hdr_search_btn, w - 242, top_h + 4, 68, 26, TRUE);
+  if (g_hdr_room_btn) ::MoveWindow(g_hdr_room_btn, w - 168, top_h + 4, 62, 26, TRUE);
+  if (g_hdr_wb_btn) ::MoveWindow(g_hdr_wb_btn, w - 100, top_h + 4, 90, 26, TRUE);
+  ::MoveWindow(g_timeline, chat_x, top_h + hdr_h, chat_w,
+               (body_h > hdr_h + 40 ? body_h - hdr_h : 40), TRUE);
+  if (g_jump_latest_btn)
+    ::MoveWindow(g_jump_latest_btn, w - 134, top_h + body_h - 32, 114, 26, TRUE);
+
   if (g_ctx_lbl)
     ::MoveWindow(g_ctx_lbl, 8, top_h + body_h + 6, (w > 220 ? w - 208 : 100), 20, TRUE);
   if (g_ctx_send_files)
@@ -843,13 +1015,6 @@ void layout_controls(HWND hwnd) {
   ::MoveWindow(g_emoji_btn, 94, top_h + body_h + 36, 38, 30, TRUE);
   ::MoveWindow(g_composer, 138, top_h + body_h + 36, (w - 238 > 120 ? w - 238 : 120), 30, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 36, 84, 30, TRUE);
-  ::MoveWindow(g_mode_btn, w - 634, 6, 66, 26, TRUE);
-  ::MoveWindow(g_keymap_btn, w - 562, 6, 68, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdPqBtn), w - 488, 6, 62, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdE2eeBtn), w - 420, 6, 66, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdThemeBtn), w - 348, 6, 74, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdAccentBtn), w - 268, 6, 78, 26, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdLangBtn), w - 184, 6, 76, 26, TRUE);
 }
 
 // Milestone 115: Native Win32 5-Tab Workspace Inspector (zero comctl32 dependency, pure user32/gdi32).
@@ -1379,6 +1544,300 @@ void show_room_tools_dialog(HWND owner) {
   ::SetForegroundWindow(g_rtools_wnd);
 }
 
+// M348: Real non-blocking Win32 Live Search & Jump window (replaces raw JSON MessageBox!).
+void reload_search_dialog_hits() {
+  if (!g_srch_list || !g_srch_edit)
+    return;
+  const int len = ::GetWindowTextLengthW(g_srch_edit);
+  std::string q;
+  if (len > 0) {
+    std::wstring buf(static_cast<size_t>(len) + 1u, L'\0');
+    ::GetWindowTextW(g_srch_edit, buf.data(), len + 1);
+    buf.resize(static_cast<size_t>(len));
+    q = wide_to_utf8(buf);
+  }
+  const int all_r = (g_srch_all_chk && ::SendMessageW(g_srch_all_chk, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+  const std::string raw = pchat_ios_search_global_json(q.c_str(), all_r);
+  g_srch_bubble_idxs.clear();
+  ::SendMessageW(g_srch_list, LB_RESETCONTENT, 0, 0);
+  size_t pos = 0;
+  while (g_srch_bubble_idxs.size() < 25u) {
+    const size_t ob = raw.find("{\"bubble_index\":", pos);
+    if (ob == std::string::npos)
+      break;
+    const size_t ce = raw.find('}', ob);
+    if (ce == std::string::npos)
+      break;
+    const std::string item = raw.substr(ob, ce - ob + 1u);
+    const int bidx = static_cast<int>(json_extract_int(item, "bubble_index", 0));
+    const std::string snd = json_extract_string(item, "sender");
+    const std::string snp = json_extract_string(item, "snippet");
+    g_srch_bubble_idxs.push_back(bidx);
+    const std::string line = "[#" + std::to_string(bidx) + "] " + snd + ": " + snp;
+    ::SendMessageW(g_srch_list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8_to_wide(line.c_str()).c_str()));
+    pos = ce + 1u;
+  }
+}
+
+LRESULT CALLBACK search_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      auto mk = [&](const wchar_t *cls, const wchar_t *txt, DWORD st, int x, int y, int w, int h, int id) {
+        HWND c = ::CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | st, x, y, w, h, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+        if (g_ui_font) ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+        return c;
+      };
+      g_srch_edit = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 12, 12, 340, 24, kSrchEdit);
+      g_srch_all_chk = mk(L"BUTTON", L"All Rooms", BS_AUTOCHECKBOX, 360, 14, 100, 20, kSrchAllChk);
+      g_srch_list = mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 12, 44, 448, 210, kSrchList);
+      mk(L"BUTTON", L"Jump to Message", BS_DEFPUSHBUTTON, 12, 260, 140, 28, kSrchJumpBtn);
+      reload_search_dialog_hits();
+      return 0;
+    }
+    case WM_COMMAND: {
+      const int id = LOWORD(wp);
+      const int code = HIWORD(wp);
+      if ((id == kSrchEdit && code == EN_CHANGE) || id == kSrchAllChk) {
+        reload_search_dialog_hits();
+      } else if (id == kSrchJumpBtn || (id == kSrchList && code == LBN_DBLCLK)) {
+        const LRESULT sel = ::SendMessageW(g_srch_list, LB_GETCURSEL, 0, 0);
+        if (sel >= 0 && static_cast<size_t>(sel) < g_srch_bubble_idxs.size()) {
+          const int bidx = g_srch_bubble_idxs[static_cast<size_t>(sel)];
+          if (bidx >= 0 && static_cast<size_t>(bidx) < g_bubbles.size()) {
+            ::SendMessageW(g_timeline, LB_SETCURSEL, static_cast<WPARAM>(bidx), 0);
+            ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(bidx), 0);
+          }
+          ::ShowWindow(hwnd, SW_HIDE);
+        }
+      }
+      return 0;
+    }
+    case WM_CLOSE:
+      ::ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+void show_search_dialog(HWND owner) {
+  static bool reg = false;
+  if (!reg) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = search_wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"ProgressiveChatSearchWin32";
+    ::RegisterClassW(&wc);
+    reg = true;
+  }
+  if (!g_srch_wnd) {
+    g_srch_wnd = ::CreateWindowExW(0, L"ProgressiveChatSearchWin32",
+                                   L"Live Search & Jump (Ctrl+F)",
+                                   WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT,
+                                   CW_USEDEFAULT, 486, 336, owner, nullptr,
+                                   ::GetModuleHandleW(nullptr), nullptr);
+  }
+  reload_search_dialog_hits();
+  ::ShowWindow(g_srch_wnd, SW_SHOW);
+  ::SetForegroundWindow(g_srch_wnd);
+  ::SetFocus(g_srch_edit);
+}
+
+// M348: Real non-blocking Win32 Multi-Protocol Live Connect window (Matrix/IRC/XMPP/AI/Proxy).
+void sync_connect_dialog_status() {
+  if (g_conn_lbl)
+    ::SetWindowTextW(g_conn_lbl, utf8_to_wide(pchat_ios_human_summary("connect")).c_str());
+}
+
+LRESULT CALLBACK connect_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      auto mk = [&](const wchar_t *cls, const wchar_t *txt, DWORD st, int x, int y, int w, int h, int id) {
+        HWND c = ::CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | st, x, y, w, h, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+        if (g_ui_font) ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+        return c;
+      };
+      static constexpr const wchar_t *kProtos[5] = {L"Matrix", L"IRCv3", L"XMPP", L"AI Agent", L"Proxy"};
+      for (int i = 0; i < 5; ++i)
+        mk(L"BUTTON", kProtos[i], BS_PUSHBUTTON, 12 + i * 88, 10, 82, 26, kConnProtoBase + i);
+      mk(L"STATIC", L"Endpoint / URL:", SS_LEFT, 12, 48, 110, 20, 0);
+      g_conn_ep = mk(L"EDIT", L"https://matrix.org", WS_BORDER | ES_AUTOHSCROLL, 128, 46, 316, 24, 0);
+      mk(L"STATIC", L"User / Nick / Prov:", SS_LEFT, 12, 80, 110, 20, 0);
+      g_conn_id = mk(L"EDIT", L"@user:matrix.org", WS_BORDER | ES_AUTOHSCROLL, 128, 78, 316, 24, 0);
+      mk(L"STATIC", L"Password / Key:", SS_LEFT, 12, 112, 110, 20, 0);
+      g_conn_sec = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, 128, 110, 316, 24, 0);
+      mk(L"STATIC", L"Channel / Model:", SS_LEFT, 12, 144, 110, 20, 0);
+      g_conn_ext = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 128, 142, 316, 24, 0);
+      mk(L"BUTTON", L"Connect Live", BS_DEFPUSHBUTTON, 12, 178, 130, 28, kConnApplyBtn);
+      g_conn_lbl = mk(L"STATIC", L"", SS_LEFT, 12, 214, 432, 72, 0);
+      sync_connect_dialog_status();
+      return 0;
+    }
+    case WM_COMMAND: {
+      const int id = LOWORD(wp);
+      if (id >= kConnProtoBase && id < kConnProtoBase + 5) {
+        const int idx = id - kConnProtoBase;
+        static constexpr const char *kP[5] = {"matrix", "irc", "xmpp", "ai", "proxy"};
+        static constexpr const wchar_t *kDefEp[5] = {L"https://matrix.org", L"irc.libera.chat",
+                                                     L"conversations.im", L"https://api.openai.com/v1",
+                                                     L"127.0.0.1"};
+        static constexpr const wchar_t *kDefId[5] = {L"@user:matrix.org", L"pchat_win",
+                                                     L"user@conversations.im", L"openai", L"tor"};
+        static constexpr const wchar_t *kDefEx[5] = {L"", L"#progressive",
+                                                     L"dev@conference.conversations.im", L"gpt-5",
+                                                     L"9050"};
+        g_conn_proto = kP[idx];
+        ::SetWindowTextW(g_conn_ep, kDefEp[idx]);
+        ::SetWindowTextW(g_conn_id, kDefId[idx]);
+        ::SetWindowTextW(g_conn_ext, kDefEx[idx]);
+      } else if (id == kConnApplyBtn) {
+        auto rd = [](HWND h) {
+          const int l = ::GetWindowTextLengthW(h);
+          if (l <= 0) return std::string{};
+          std::wstring b(static_cast<size_t>(l) + 1u, L'\0');
+          ::GetWindowTextW(h, b.data(), l + 1);
+          b.resize(static_cast<size_t>(l));
+          return wide_to_utf8(b);
+        };
+        const std::string ep = rd(g_conn_ep), uid = rd(g_conn_id), sec = rd(g_conn_sec), ext = rd(g_conn_ext);
+        if (g_conn_proto == "matrix") {
+          if (!ep.empty() && !uid.empty() && !sec.empty()) {
+            const std::string cmd = "/login " + ep + " " + uid + " " + sec;
+            pchat_ios_submit_input(cmd.c_str());
+          }
+        } else {
+          (void)pchat_ios_multi_connect_apply(g_conn_proto.c_str(), ep.c_str(), uid.c_str(),
+                                              sec.c_str(), ext.c_str());
+        }
+        ::SetWindowTextW(g_conn_sec, L"");
+        sync_connect_dialog_status();
+        if (g_main_hwnd) refresh_ui(g_main_hwnd);
+      }
+      return 0;
+    }
+    case WM_CLOSE:
+      ::ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+void show_connect_dialog(HWND owner) {
+  static bool reg = false;
+  if (!reg) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = connect_wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"ProgressiveChatConnectWin32";
+    ::RegisterClassW(&wc);
+    reg = true;
+  }
+  if (!g_conn_wnd) {
+    g_conn_wnd = ::CreateWindowExW(0, L"ProgressiveChatConnectWin32",
+                                   L"Multi-Protocol Live Connect (Matrix / IRCv3 / XMPP / AI / Proxy)",
+                                   WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT,
+                                   CW_USEDEFAULT, 472, 336, owner, nullptr,
+                                   ::GetModuleHandleW(nullptr), nullptr);
+  }
+  sync_connect_dialog_status();
+  ::ShowWindow(g_conn_wnd, SW_SHOW);
+  ::SetForegroundWindow(g_conn_wnd);
+}
+
+// M348: Real non-blocking Win32 4-Tab Coding Agent Workbench (Files | Diff | Agent | Room).
+void refresh_workbench_dialog() {
+  if (!g_wb_edit)
+    return;
+  static constexpr const char *kTabs[4] = {"files", "diff", "agent", "room"};
+  const int ti = (g_wb_tab >= 0 && g_wb_tab < 4) ? g_wb_tab : 2;
+  const char *txt = pchat_ios_agent_workbench_text(kTabs[ti]);
+  ::SetWindowTextW(g_wb_edit, normalize_crlf(utf8_to_wide(txt ? txt : "")).c_str());
+}
+
+LRESULT CALLBACK workbench_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      static constexpr const wchar_t *kT[4] = {L"Files", L"Diff Review", L"Coding Agent", L"Room Info"};
+      for (int i = 0; i < 4; ++i) {
+        HWND b = ::CreateWindowExW(0, L"BUTTON", kT[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                   10 + i * 124, 10, 118, 28, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(kWbTabBase + i)),
+                                   nullptr, nullptr);
+        if (g_ui_font) ::SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+      }
+      g_wb_edit = ::CreateWindowExW(
+          WS_EX_CLIENTEDGE, L"EDIT", L"",
+          WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+          10, 46, 520, 340, hwnd, nullptr, nullptr, nullptr);
+      if (g_mono_font) ::SendMessageW(g_wb_edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_mono_font), TRUE);
+      struct wb_btn { int id; const wchar_t *lbl; };
+      static constexpr wb_btn kB[4] = {
+          {kWbApproveBtn, L"Approve HITL"}, {kWbAlwaysBtn, L"Always"},
+          {kWbDenyBtn, L"Deny HITL"},       {kWbRefreshBtn, L"Refresh"}};
+      for (int i = 0; i < 4; ++i) {
+        HWND b = ::CreateWindowExW(0, L"BUTTON", kB[i].lbl, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                   10 + i * 124, 396, 118, 28, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(kB[i].id)),
+                                   nullptr, nullptr);
+        if (g_ui_font) ::SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+      }
+      refresh_workbench_dialog();
+      return 0;
+    }
+    case WM_COMMAND: {
+      const int id = LOWORD(wp);
+      if (id >= kWbTabBase && id < kWbTabBase + 4) {
+        g_wb_tab = id - kWbTabBase;
+      } else if (id == kWbApproveBtn) {
+        (void)pchat_ios_hitl_decide(1);
+      } else if (id == kWbAlwaysBtn) {
+        (void)pchat_ios_hitl_decide(2);
+      } else if (id == kWbDenyBtn) {
+        (void)pchat_ios_hitl_decide(0);
+      }
+      refresh_workbench_dialog();
+      if (g_main_hwnd) refresh_ui(g_main_hwnd);
+      return 0;
+    }
+    case WM_CLOSE:
+      ::ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+void show_workbench_dialog(HWND owner) {
+  static bool reg = false;
+  if (!reg) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = workbench_wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"ProgressiveChatWorkbenchWin32";
+    ::RegisterClassW(&wc);
+    reg = true;
+  }
+  if (!g_wb_wnd) {
+    g_wb_wnd = ::CreateWindowExW(0, L"ProgressiveChatWorkbenchWin32",
+                                 L"Coding Agent Workbench (Files | Diff | Agent | Room | Ctrl+W)",
+                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT,
+                                 CW_USEDEFAULT, 556, 472, owner, nullptr,
+                                 ::GetModuleHandleW(nullptr), nullptr);
+  }
+  refresh_workbench_dialog();
+  ::ShowWindow(g_wb_wnd, SW_SHOW);
+  ::SetForegroundWindow(g_wb_wnd);
+}
+
 LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
@@ -1404,36 +1863,42 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return c;
       };
 
-      g_status = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 12, 8, 430, 24, kIdStatusLbl, g_ui_font);
-      g_mode_btn = mk(L"BUTTON", L"build", BS_PUSHBUTTON, 486, 6, 66, 26, kIdModeBtn, g_ui_font);
-      g_keymap_btn = mk(L"BUTTON", L"DEFAULT", BS_PUSHBUTTON, 558, 6, 68, 26, kIdKeymapBtn, g_ui_font);
-      mk(L"BUTTON", L"PQ Test", BS_PUSHBUTTON, 632, 6, 62, 26, kIdPqBtn, g_ui_font);
-      mk(L"BUTTON", L"E2EE", BS_PUSHBUTTON, 700, 6, 66, 26, kIdE2eeBtn, g_ui_font);
-      mk(L"BUTTON", L"Theme", BS_PUSHBUTTON, 772, 6, 74, 26, kIdThemeBtn, g_ui_font);
-      mk(L"BUTTON", L"Accent", BS_PUSHBUTTON, 852, 6, 78, 26, kIdAccentBtn, g_ui_font);
-      mk(L"BUTTON", L"Lang", BS_PUSHBUTTON, 936, 6, 76, 26, kIdLangBtn, g_ui_font);
+      // M348: Clean single-row top bar + on-demand Radio bar + Room Header + Live Sidebar Filter.
+      g_status = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 12, 8, 430, 22, kIdStatusLbl, g_ui_font);
+      g_ui_mode_btn = mk(L"BUTTON", L"Mode: clean", BS_PUSHBUTTON, 580, 6, 94, 26, kIdUiModeBtn, g_ui_font);
+      mk(L"BUTTON", L"Cmd+K", BS_PUSHBUTTON, 680, 6, 86, 26, kIdPalTopBtn, g_ui_font);
+      mk(L"BUTTON", L"Connect", BS_PUSHBUTTON, 772, 6, 74, 26, kIdConnectTopBtn, g_ui_font);
+      g_radio_toggle_btn = mk(L"BUTTON", L"Radio", BS_PUSHBUTTON, 852, 6, 62, 26, kIdRadioToggleBtn, g_ui_font);
+      mk(L"BUTTON", L"Prefs", BS_PUSHBUTTON, 920, 6, 60, 26, kIdPrefsTopBtn, g_ui_font);
+      mk(L"BUTTON", L"Theme", BS_PUSHBUTTON, 986, 6, 64, 26, kIdThemeBtn, g_ui_font);
+      mk(L"BUTTON", L"EN", BS_PUSHBUTTON, 1056, 6, 28, 26, kIdLangBtn, g_ui_font);
 
-      g_radio_play = mk(L"BUTTON", L"Play", BS_PUSHBUTTON, 12, 38, 64, 26, kIdRadioPlayBtn, g_ui_font);
-      mk(L"BUTTON", L"Next", BS_PUSHBUTTON, 82, 38, 64, 26, kIdRadioNextBtn, g_ui_font);
-      g_eq_btn = mk(L"BUTTON", L"EQ:flat", BS_PUSHBUTTON, 152, 38, 76, 26, kIdEqBtn, g_ui_font);
-      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 316, 42, 300, 24, kIdRadioLbl,
-                       g_ui_font);
-      g_adblock_btn = mk(L"BUTTON", L"Shield:ON", BS_PUSHBUTTON, 594, 38, 68, 26, kIdAdBlockBtn, g_ui_font);
-      mk(L"BUTTON", L"Hub", BS_PUSHBUTTON, 668, 38, 54, 26, kIdHubBtn, g_ui_font);
-      mk(L"BUTTON", L"Accts", BS_PUSHBUTTON, 728, 38, 62, 26, kIdAcctsBtn, g_ui_font);
-      mk(L"BUTTON", L"Find", BS_PUSHBUTTON, 796, 38, 62, 26, kIdFindBtn, g_ui_font);
-      mk(L"BUTTON", L"Proxy", BS_PUSHBUTTON, 864, 38, 64, 26, kIdProxyBtn, g_ui_font);
-      mk(L"BUTTON", L"SAS", BS_PUSHBUTTON, 934, 38, 54, 26, kIdSasBtn, g_ui_font);
-      mk(L"BUTTON", L"AGENTS.md", BS_PUSHBUTTON, 994, 38, 114, 26, kIdAgentsBtn, g_ui_font);
+      // On-demand Radio Bar (hidden until Radio clicked or stream playing).
+      g_radio_play = mk(L"BUTTON", L"Play", BS_PUSHBUTTON, 12, 38, 60, 26, kIdRadioPlayBtn, g_ui_font);
+      g_radio_next_btn = mk(L"BUTTON", L"Next", BS_PUSHBUTTON, 78, 38, 60, 26, kIdRadioNextBtn, g_ui_font);
+      g_eq_btn = mk(L"BUTTON", L"EQ:flat", BS_PUSHBUTTON, 144, 38, 74, 26, kIdEqBtn, g_ui_font);
+      g_radio_lbl = mk(L"STATIC", L"Progressive Radio", SS_LEFT, 312, 42, 300, 22, kIdRadioLbl, g_ui_font);
+      g_adblock_btn = mk(L"BUTTON", L"Shield:ON", BS_PUSHBUTTON, 594, 38, 78, 26, kIdAdBlockBtn, g_ui_font);
+      mk(L"BUTTON", L"Inspector", BS_PUSHBUTTON, 678, 38, 104, 26, kIdHubBtn, g_ui_font);
 
       g_main_hwnd = hwnd;
-      g_space_btn = mk(L"BUTTON", L"Space: All", BS_PUSHBUTTON, 8, 74, 250, 24, kIdSpaceBtn, g_ui_font);
+      g_room_filter = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 8, 40, 258, 24, kIdRoomFilterEdit, g_ui_font);
+      g_space_btn = mk(L"BUTTON", L"Space: All", BS_PUSHBUTTON, 8, 68, 258, 24, kIdSpaceBtn, g_ui_font);
       g_rooms = mk(L"LISTBOX", L"",
                    WS_BORDER | WS_VSCROLL | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY,
-                   8, 102, 250, 504, kIdRoomList, g_ui_font);
+                   8, 96, 258, 510, kIdRoomList, g_ui_font);
+
+      g_room_hdr_lbl = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 274, 46, 480, 22, kIdRoomHdrLbl, g_bold_font);
+      g_hdr_older_btn = mk(L"BUTTON", L"Older", BS_PUSHBUTTON, 760, 44, 62, 26, kIdHdrOlderBtn, g_ui_font);
+      g_hdr_search_btn = mk(L"BUTTON", L"Search", BS_PUSHBUTTON, 828, 44, 68, 26, kIdHdrSearchBtn, g_ui_font);
+      g_hdr_room_btn = mk(L"BUTTON", L"Room", BS_PUSHBUTTON, 902, 44, 62, 26, kIdHdrRoomBtn, g_ui_font);
+      g_hdr_wb_btn = mk(L"BUTTON", L"Workbench", BS_PUSHBUTTON, 970, 44, 90, 26, kIdHdrWorkbenchBtn, g_ui_font);
+
       g_timeline = mk(L"LISTBOX", L"",
                       WS_BORDER | WS_VSCROLL | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOTIFY,
-                      266, 74, 830, 532, kIdTimeline, g_ui_font);
+                      274, 74, 820, 532, kIdTimeline, g_ui_font);
+      g_jump_latest_btn = mk(L"BUTTON", L"Jump Latest", BS_PUSHBUTTON, 960, 570, 114, 26, kIdJumpLatestBtn, g_bold_font);
+      ::ShowWindow(g_jump_latest_btn, SW_HIDE);
       g_ctx_lbl = mk(L"STATIC", L"", SS_LEFT, 8, 612, 860, 20, kIdCtxLbl, g_ui_font);
       g_ctx_send_files =
           mk(L"BUTTON", L"Send Files", BS_PUSHBUTTON, 880, 610, 92, 24, kIdCtxSendFiles, g_ui_font);
@@ -1563,11 +2028,19 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (mis && mis->CtlID == kIdTimeline && mis->itemID < g_bubbles.size()) {
         const auto &b = g_bubbles[mis->itemID];
         const int lines = static_cast<int>((b.body.size() + 68u) / 68u);
-        int h = (b.compact ? 40 : 58) + (lines > 1 ? (lines - 1) * 18 : 0);
+        int h = (b.compact ? 42 : 60) + (lines > 1 ? (lines - 1) * 18 : 0);
+        if (!b.date_divider.empty())
+          h += 22;
+        if (b.unread_divider)
+          h += 20;
+        if (!b.reply_preview_snippet.empty())
+          h += 22;
+        if (b.has_diff_card)
+          h += 26 + static_cast<int>(b.diff_lines.size()) * 15;
         if (!b.footer.empty())
           h += 18;
-        if (h > 180)
-          h = 180;
+        if (h > 300)
+          h = 300;
         mis->itemHeight = static_cast<UINT>(h);
         return TRUE;
       }
@@ -1652,22 +2125,38 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       ::FillRect(hdc, &rc, bg_br);
       ::DeleteObject(bg_br);
 
+      ::SetBkMode(hdc, TRANSPARENT);
+      int top_y = rc.top;
+      if (!b.date_divider.empty()) {
+        ::SetTextColor(hdc, RGB(148, 163, 184));
+        if (g_bold_font) ::SelectObject(hdc, g_bold_font);
+        RECT drc{rc.left + 16, top_y + 2, rc.right - 16, top_y + 20};
+        const std::wstring wd = utf8_to_wide(("--- " + b.date_divider + " ---").c_str());
+        ::DrawTextW(hdc, wd.c_str(), -1, &drc, DT_CENTER | DT_SINGLELINE);
+        top_y += 22;
+      }
+      if (b.unread_divider) {
+        ::SetTextColor(hdc, g_accent_col);
+        if (g_bold_font) ::SelectObject(hdc, g_bold_font);
+        RECT urc{rc.left + 16, top_y + 1, rc.right - 16, top_y + 19};
+        ::DrawTextW(hdc, L"--- New Messages ---", -1, &urc, DT_CENTER | DT_SINGLELINE);
+        top_y += 20;
+      }
+
       const COLORREF av_col = argb_to_colorref(b.avatar_argb);
       if (!b.compact) {
         HBRUSH av_br = ::CreateSolidBrush(av_col);
         HPEN av_pen = ::CreatePen(PS_SOLID, 1, av_col);
         HGDIOBJ old_b = ::SelectObject(hdc, av_br);
         HGDIOBJ old_p = ::SelectObject(hdc, av_pen);
-        ::Ellipse(hdc, rc.left + 8, rc.top + 8, rc.left + 36, rc.top + 36);
+        ::Ellipse(hdc, rc.left + 8, top_y + 6, rc.left + 36, top_y + 34);
         ::SelectObject(hdc, old_b);
         ::SelectObject(hdc, old_p);
         ::DeleteObject(av_br);
         ::DeleteObject(av_pen);
-        RECT arc{rc.left + 8, rc.top + 8, rc.left + 36, rc.top + 36};
-        ::SetBkMode(hdc, TRANSPARENT);
+        RECT arc{rc.left + 8, top_y + 6, rc.left + 36, top_y + 34};
         ::SetTextColor(hdc, RGB(255, 255, 255));
-        if (g_bold_font)
-          ::SelectObject(hdc, g_bold_font);
+        if (g_bold_font) ::SelectObject(hdc, g_bold_font);
         const std::wstring wi = utf8_to_wide(b.avatar_initials.c_str());
         ::DrawTextW(hdc, wi.c_str(), -1, &arc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
       }
@@ -1679,19 +2168,13 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       HPEN bub_pen = ::CreatePen(PS_SOLID, 1, b.shield_level == 2 ? RGB(230, 79, 122) : bub_col);
       HGDIOBJ old_b = ::SelectObject(hdc, bub_br);
       HGDIOBJ old_p = ::SelectObject(hdc, bub_pen);
-      ::RoundRect(hdc, bx, rc.top + 4, br, rc.bottom - 4, 12, 12);
+      ::RoundRect(hdc, bx, top_y + 3, br, rc.bottom - 3, 12, 12);
       ::SelectObject(hdc, old_b);
       ::SelectObject(hdc, old_p);
       ::DeleteObject(bub_br);
       ::DeleteObject(bub_pen);
 
-      ::SetBkMode(hdc, TRANSPARENT);
-      std::string hdr;
-      if (!b.date_divider.empty())
-        hdr += "[" + b.date_divider + "] ";
-      if (b.unread_divider)
-        hdr += "[NEW] ";
-      hdr += b.compact ? b.shield_badge : (b.sender_display_name + "  " + b.shield_badge);
+      std::string hdr = b.compact ? b.shield_badge : (b.sender_display_name + "  " + b.shield_badge);
       if (b.edited)
         hdr += " (edited)";
       if (!b.time_hhmm.empty())
@@ -1704,31 +2187,75 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       else if (b.shield_level == 0)
         hdr_col = g_green_col;
       ::SetTextColor(hdc, hdr_col);
-      if (g_bold_font)
-        ::SelectObject(hdc, g_bold_font);
-      RECT hrc{bx + 10, rc.top + 8, br - 10, rc.top + 26};
+      if (g_bold_font) ::SelectObject(hdc, g_bold_font);
+      int y_cur = top_y + 7;
+      RECT hrc{bx + 10, y_cur, br - 10, y_cur + 18};
       const std::wstring whdr = utf8_to_wide(hdr.c_str());
       ::DrawTextW(hdc, whdr.c_str(), -1, &hrc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+      y_cur += 19;
 
+      if (!b.reply_preview_snippet.empty()) {
+        HBRUSH qbr = ::CreateSolidBrush(g_accent_col);
+        RECT qbar{bx + 10, y_cur + 1, bx + 13, y_cur + 18};
+        ::FillRect(hdc, &qbar, qbr);
+        ::DeleteObject(qbr);
+        ::SetTextColor(hdc, RGB(148, 163, 184));
+        if (g_ui_font) ::SelectObject(hdc, g_ui_font);
+        const std::string qt =
+            (b.reply_preview_sender.empty() ? "Reply" : b.reply_preview_sender) + ": " +
+            b.reply_preview_snippet;
+        RECT qrc{bx + 18, y_cur, br - 10, y_cur + 19};
+        ::DrawTextW(hdc, utf8_to_wide(qt.c_str()).c_str(), -1, &qrc,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y_cur += 21;
+      }
+
+      const int diff_h = b.has_diff_card ? (24 + static_cast<int>(b.diff_lines.size()) * 15) : 0;
+      const int foot_h = b.footer.empty() ? 0 : 18;
       ::SetTextColor(hdc, g_fg_col);
-      if (g_ui_font)
-        ::SelectObject(hdc, g_ui_font);
-      RECT brc{bx + 10, rc.top + 26, br - 10, rc.bottom - (b.footer.empty() ? 6 : 24)};
+      if (g_ui_font) ::SelectObject(hdc, g_ui_font);
+      RECT brc{bx + 10, y_cur, br - 10, rc.bottom - 6 - foot_h - diff_h};
       const std::wstring wbody = utf8_to_wide(b.body.c_str());
       ::DrawTextW(hdc, wbody.c_str(), -1, &brc, DT_LEFT | DT_WORDBREAK);
 
+      if (b.has_diff_card) {
+        const int dy = rc.bottom - 6 - foot_h - diff_h;
+        HBRUSH dbr = ::CreateSolidBrush(RGB(13, 18, 26));
+        RECT drc{bx + 10, dy, br - 10, dy + diff_h - 2};
+        ::FillRect(hdc, &drc, dbr);
+        ::DeleteObject(dbr);
+        if (g_mono_font) ::SelectObject(hdc, g_mono_font);
+        ::SetTextColor(hdc, b.diff_blocked ? RGB(230, 79, 122) : g_green_col);
+        RECT dhrc{bx + 16, dy + 3, br - 14, dy + 20};
+        ::DrawTextW(hdc, utf8_to_wide(b.diff_header.c_str()).c_str(), -1, &dhrc,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        for (size_t li = 0; li < b.diff_lines.size(); ++li) {
+          const std::string &dl = b.diff_lines[li];
+          COLORREF lc = RGB(148, 163, 184);
+          if (!dl.empty() && dl[0] == '+') lc = g_green_col;
+          else if (!dl.empty() && dl[0] == '-') lc = RGB(248, 113, 113);
+          ::SetTextColor(hdc, lc);
+          RECT lrc{bx + 16, dy + 20 + static_cast<int>(li) * 15, br - 14,
+                   dy + 35 + static_cast<int>(li) * 15};
+          ::DrawTextW(hdc, utf8_to_wide(dl.c_str()).c_str(), -1, &lrc,
+                      DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+      }
+
       if (!b.footer.empty()) {
+        if (g_ui_font) ::SelectObject(hdc, g_ui_font);
         ::SetTextColor(hdc, g_accent_col);
         RECT frc{bx + 10, rc.bottom - 22, br - 10, rc.bottom - 5};
         const std::wstring wfoot = utf8_to_wide(b.footer.c_str());
         ::DrawTextW(hdc, wfoot.c_str(), -1, &frc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
       }
       if (b.is_voice_note) {
-        static constexpr int kBarH[16] = {4, 8, 12, 16, 11, 7, 14, 17, 13, 9, 15, 12, 8, 11, 6, 4};
+        static constexpr int kFallback[16] = {4, 8, 12, 16, 11, 7, 14, 17, 13, 9, 15, 12, 8, 11, 6, 4};
         HBRUSH wb = ::CreateSolidBrush(g_accent_col);
         for (int bi = 0; bi < 16; ++bi) {
+          const int bh = (static_cast<size_t>(bi) < b.voice_bars.size()) ? b.voice_bars[static_cast<size_t>(bi)] : kFallback[bi];
           const int x0 = br - 96 + bi * 5;
-          RECT bbar{x0, rc.bottom - 8 - kBarH[bi], x0 + 3, rc.bottom - 8};
+          RECT bbar{x0, rc.bottom - 8 - bh, x0 + 3, rc.bottom - 8};
           ::FillRect(hdc, &bbar, wb);
         }
         ::DeleteObject(wb);
@@ -1748,21 +2275,22 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
       PAINTSTRUCT ps{};
       HDC hdc = ::BeginPaint(hwnd, &ps);
-      // M194: Render live 8-bar GDI FFT audio spectrum visualizer between EQ button and Radio label.
-      const auto bars = parse_spectrum_bars(pchat_ios_spectrum_16_json());
-      HBRUSH br_accent = ::CreateSolidBrush(g_accent_col);
-      HBRUSH br_green = ::CreateSolidBrush(g_green_col);
-      for (std::size_t bi = 0; bi < 8u; ++bi) {
-        const float lvl = (bi * 2u < bars.size()) ? bars[bi * 2u] : 0.12f;
-        int bh = static_cast<int>(lvl * 22.0f);
-        if (bh < 3) bh = 3;
-        if (bh > 22) bh = 22;
-        RECT r{static_cast<LONG>(236 + bi * 9), static_cast<LONG>(62 - bh),
-               static_cast<LONG>(242 + bi * 9), 62};
-        ::FillRect(hdc, &r, (lvl > 0.55f) ? br_accent : br_green);
+      if (g_radio_visible || pchat_ios_radio_is_playing() != 0) {
+        const auto bars = parse_spectrum_bars(pchat_ios_spectrum_16_json());
+        HBRUSH br_accent = ::CreateSolidBrush(g_accent_col);
+        HBRUSH br_green = ::CreateSolidBrush(g_green_col);
+        for (std::size_t bi = 0; bi < 8u; ++bi) {
+          const float lvl = (bi * 2u < bars.size()) ? bars[bi * 2u] : 0.12f;
+          int bh = static_cast<int>(lvl * 22.0f);
+          if (bh < 3) bh = 3;
+          if (bh > 22) bh = 22;
+          RECT r{static_cast<LONG>(226 + bi * 9), static_cast<LONG>(62 - bh),
+                 static_cast<LONG>(232 + bi * 9), 62};
+          ::FillRect(hdc, &r, (lvl > 0.55f) ? br_accent : br_green);
+        }
+        ::DeleteObject(br_accent);
+        ::DeleteObject(br_green);
       }
-      ::DeleteObject(br_accent);
-      ::DeleteObject(br_green);
       ::EndPaint(hwnd, &ps);
       return 0;
     }
@@ -1794,12 +2322,53 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           s_last_typing = now;
           (void)pchat_ios_send_typing(1);
         }
+      } else if (id == kIdRoomFilterEdit && code == EN_CHANGE) {
+        const int flen = ::GetWindowTextLengthW(g_room_filter);
+        std::string fq;
+        if (flen > 0) {
+          std::wstring fbuf(static_cast<size_t>(flen) + 1u, L'\0');
+          ::GetWindowTextW(g_room_filter, fbuf.data(), flen + 1);
+          fbuf.resize(static_cast<size_t>(flen));
+          fq = wide_to_utf8(fbuf);
+        }
+        pchat_ios_set_room_filter(fq.c_str());
+        refresh_ui(hwnd);
       } else if (id == kIdRoomList && code == LBN_SELCHANGE) {
         const LRESULT idx = ::SendMessageW(g_rooms, LB_GETCURSEL, 0, 0);
         if (idx >= 0) {
           pchat_ios_select_room(static_cast<size_t>(idx));
+          g_force_scroll_bottom = true;
           refresh_ui(hwnd);
         }
+      } else if (id == kIdUiModeBtn) {
+        const char *next_m = pchat_ios_cycle_ui_mode();
+        layout_controls(hwnd);
+        if (next_m && std::strcmp(next_m, "agent") == 0)
+          show_workbench_dialog(hwnd);
+        refresh_ui(hwnd);
+      } else if (id == kIdPalTopBtn) {
+        show_palette_dialog(hwnd);
+      } else if (id == kIdConnectTopBtn) {
+        show_connect_dialog(hwnd);
+      } else if (id == kIdRadioToggleBtn) {
+        g_radio_visible = !g_radio_visible;
+        layout_controls(hwnd);
+        refresh_ui(hwnd);
+      } else if (id == kIdPrefsTopBtn) {
+        show_prefs_dialog(hwnd);
+      } else if (id == kIdHdrOlderBtn) {
+        (void)pchat_ios_load_older_messages(30);
+        refresh_ui(hwnd);
+      } else if (id == kIdHdrSearchBtn) {
+        show_search_dialog(hwnd);
+      } else if (id == kIdHdrRoomBtn) {
+        show_room_tools_dialog(hwnd);
+      } else if (id == kIdHdrWorkbenchBtn) {
+        show_workbench_dialog(hwnd);
+      } else if (id == kIdJumpLatestBtn) {
+        (void)pchat_ios_jump_to_latest();
+        g_force_scroll_bottom = true;
+        refresh_ui(hwnd);
       } else if (id == kIdTimeline && code == LBN_DBLCLK) {
         const LRESULT idx = ::SendMessageW(g_timeline, LB_GETCURSEL, 0, 0);
         if (idx >= 0) {
@@ -1818,6 +2387,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         refresh_ui(hwnd);
       } else if (id == kIdRadioPlayBtn) {
         pchat_ios_radio_toggle_play();
+        layout_controls(hwnd);
         refresh_ui(hwnd);
       } else if (id == kIdRadioNextBtn) {
         pchat_ios_radio_next();
@@ -1853,21 +2423,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         pchat_ios_select_account(kAccts[g_account_cycle_idx]);
         refresh_ui(hwnd);
       } else if (id == kIdFindBtn) {
-        const int len = ::GetWindowTextLengthW(g_composer);
-        std::string query;
-        if (len > 0) {
-          std::wstring buf(static_cast<std::size_t>(len) + 1u, L'\0');
-          ::GetWindowTextW(g_composer, buf.data(), len + 1);
-          buf.resize(static_cast<std::size_t>(len));
-          query = wide_to_utf8(buf);
-        }
-        const std::string res_json = pchat_ios_search_timeline_json(query.c_str());
-        const std::string exp_txt = pchat_ios_export_active_room(1);
-        std::string preview = "Query: '" + (query.empty() ? std::string("all") : query) +
-                              "'\n\nSearch JSON:\n" + res_json.substr(0, 420) +
-                              "\n\nExport TXT preview:\n" + exp_txt.substr(0, 360);
-        const std::wstring wmsg = utf8_to_wide(preview.c_str());
-        ::MessageBoxW(hwnd, wmsg.c_str(), L"Timeline Search & Room Export", MB_OK);
+        show_search_dialog(hwnd);
       } else if (id == kIdHubBtn) {
         show_workspace_inspector(hwnd);
         refresh_ui(hwnd);
@@ -2008,9 +2564,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == 'U') {
-        (void)pchat_ios_stage_attachment("capture_win32.png", 58000, 1);
-        const std::wstring tray = utf8_to_wide(pchat_ios_attachment_tray_json());
-        ::MessageBoxW(hwnd, tray.c_str(), L"E2EE Attachment Staging Tray (Ctrl+U)", MB_OK);
+        pick_win32_disk_file(hwnd);
         refresh_ui(hwnd);
         continue;
       }
@@ -2018,44 +2572,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         static constexpr const char *kLayers[3] = {"q", "h", "f"};
         g_simulcast_idx = (g_simulcast_idx + 1) % 3;
         (void)pchat_ios_call_set_simulcast(kLayers[g_simulcast_idx]);
-        const std::string msg_s = std::string("Spaces:\n") + pchat_ios_space_tree_json() +
-                                  "\n\nCall Grid:\n" + pchat_ios_call_grid_json();
-        const std::wstring wmsg = utf8_to_wide(msg_s.c_str());
-        ::MessageBoxW(hwnd, wmsg.c_str(), L"Nested Spaces & MatrixRTC Simulcast (Ctrl+G)", MB_OK);
+        const std::string msg_s = std::string(pchat_ios_human_summary("space_tree")) + "\n" +
+                                  pchat_ios_human_summary("call");
+        ::MessageBoxW(hwnd, utf8_to_wide(msg_s.c_str()).c_str(),
+                      L"Spaces Hierarchy & Call Simulcast (Ctrl+G)", MB_OK);
         refresh_ui(hwnd);
         continue;
       }
       if (msg.wParam == 'N') {
-        const std::string wiz = pchat_ios_human_summary("connect");
-        const int ans = ::MessageBoxW(
-            hwnd,
-            utf8_to_wide(("Multi-Protocol Live Connect (Ctrl+N)\n\n" + wiz +
-                          "\n\nYes = Connect IRCv3 Libera + XMPP OMEMO 2\nNo = Configure OpenAI + Tor Proxy")
-                             .c_str())
-                .c_str(),
-            L"Progressive Chat Multi-Protocol Connect", MB_YESNOCANCEL | MB_ICONINFORMATION);
-        if (ans == IDYES) {
-          (void)pchat_ios_multi_connect_apply("irc", "irc.libera.chat", "pchat_win", "",
-                                              "#progressive");
-          (void)pchat_ios_multi_connect_apply("xmpp", "conversations.im", "user@conversations.im",
-                                              "", "dev@conference.conversations.im");
-        } else if (ans == IDNO) {
-          (void)pchat_ios_multi_connect_apply("ai", "https://api.openai.com/v1", "openai", "",
-                                              "gpt-5");
-          (void)pchat_ios_multi_connect_apply("proxy", "127.0.0.1", "tor", "", "9050");
-        }
-        refresh_ui(hwnd);
+        show_connect_dialog(hwnd);
         continue;
       }
       if (msg.wParam == 'L') {
-        (void)pchat_ios_open_media_lightbox("");
-        const std::string lb = pchat_ios_media_lightbox_json();
-        const std::string sbs = pchat_ios_side_by_side_diff_json();
-        const std::string body = "Media Lightbox:\n" + lb.substr(0, 260) +
-                                 "\n\nSide-by-Side Diff:\n" + sbs.substr(0, 320);
-        ::MessageBoxW(hwnd, utf8_to_wide(body.c_str()).c_str(),
-                      L"Media Lightbox & Side-by-Side Diff (Ctrl+L)", MB_OK);
-        (void)pchat_ios_lightbox_action("close");
+        g_wb_tab = 1;
+        show_workbench_dialog(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'W') {
+        show_workbench_dialog(hwnd);
         continue;
       }
       if (msg.wParam == 'R') {
@@ -2089,13 +2623,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == 'J') {
-        const std::string td = pchat_ios_open_thread("", "$root");
-        const std::string sp = pchat_ios_space_hierarchy_json();
-        const std::string body =
-            "Thread Drawer:\n" + td.substr(0, 260) + "\n\nSpace Hierarchy:\n" + sp.substr(0, 260);
-        ::MessageBoxW(hwnd, utf8_to_wide(body.c_str()).c_str(),
-                      L"Thread Drawer & Spaces Hierarchy (Ctrl+J)", MB_OK);
-        refresh_ui(hwnd);
+        g_wb_tab = 3;
+        show_workbench_dialog(hwnd);
         continue;
       }
       if (msg.wParam == 'O') {
@@ -2103,14 +2632,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == 'F') {
-        const std::string res = pchat_ios_search_global_json("", 0);
-        const long long bidx = json_extract_int(res, "bubble_index", -1);
-        if (bidx >= 0 && static_cast<size_t>(bidx) < g_bubbles.size()) {
-          ::SendMessageW(g_timeline, LB_SETCURSEL, static_cast<WPARAM>(bidx), 0);
-          ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(bidx), 0);
-        }
-        ::MessageBoxW(hwnd, utf8_to_wide(res.substr(0, 600).c_str()).c_str(),
-                      L"Global & Room Search Results (Ctrl+F)", MB_OK);
+        show_search_dialog(hwnd);
         continue;
       }
       if (msg.wParam == 'P') {
