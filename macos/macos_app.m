@@ -101,6 +101,8 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 @property(nonatomic, strong) NSPanel *lightboxPanel;
 @property(nonatomic, strong) NSPanel *callPanel;
 @property(nonatomic, strong) NSTextField *callBannerLabel;
+@property(nonatomic, strong) NSPanel *prefsPanel;
+@property(nonatomic, strong) NSTextField *prefsLabel;
 @property(nonatomic, strong) AVAudioPlayer *voicePlayer;
 @property(nonatomic, strong) NSButton *voiceButton;
 @property(nonatomic, strong) NSTextField *composerField;
@@ -492,6 +494,11 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                                                 keyEquivalent:@"C"];
   callWinItem.target = self;
   [appMenu addItem:callWinItem];
+  NSMenuItem *prefsItem = [[NSMenuItem alloc] initWithTitle:@"Preferences & Privacy..."
+                                                     action:@selector(onOpenPreferences:)
+                                              keyEquivalent:@","];
+  prefsItem.target = self;
+  [appMenu addItem:prefsItem];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Progressive Chat"
                      action:@selector(terminate:)
@@ -1532,6 +1539,70 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   }
   [self refreshCallWindow];
   [self.callPanel makeKeyAndOrderFront:nil];
+}
+
+- (void)refreshPrefsPanel {
+  if (!self.prefsLabel)
+    return;
+  const char *raw = pchat_ios_preferences_json();
+  self.prefsLabel.stringValue = raw ? [NSString stringWithUTF8String:raw] : @"{}";
+}
+
+- (void)onPrefsAction:(NSButton *)sender {
+  NSString *act = sender.identifier ?: @"";
+  if ([act isEqualToString:@"exif"])
+    (void)pchat_ios_preferences_set("strip_exif", "toggle");
+  else if ([act isEqualToString:@"dnd"])
+    (void)pchat_ios_preferences_set("dnd", "toggle");
+  else if ([act isEqualToString:@"block_unv"])
+    (void)pchat_ios_preferences_set("block_unverified", "toggle");
+  else if ([act isEqualToString:@"rr_priv"])
+    (void)pchat_ios_preferences_set("read_receipt_mode", "private");
+  else if ([act isEqualToString:@"rr_off"])
+    (void)pchat_ios_preferences_set("read_receipt_mode", "off");
+  else if ([act isEqualToString:@"km_vim"])
+    (void)pchat_ios_preferences_set("keymap", "vim");
+  else if ([act isEqualToString:@"theme"])
+    (void)pchat_ios_preferences_set("surface_mode", "oled");
+  else if ([act isEqualToString:@"save"])
+    (void)pchat_ios_save_session(pchat_mac_session_path().UTF8String, kPChatMacVaultKey);
+  [self refreshPrefsPanel];
+  [self refreshUI];
+}
+
+- (void)onOpenPreferences:(id)sender {
+  (void)sender;
+  if (!self.prefsPanel) {
+    self.prefsPanel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(280, 220, 540, 230)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    self.prefsPanel.title = @"Preferences & Privacy (Appearance / E2EE / Media / Notifications)";
+    NSView *cv = self.prefsPanel.contentView;
+    self.prefsLabel = [NSTextField wrappingLabelWithString:@""];
+    self.prefsLabel.frame = NSMakeRect(16, 126, 508, 86);
+    self.prefsLabel.font = [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+    [cv addSubview:self.prefsLabel];
+
+    NSArray<NSArray<NSString *> *> *btns = @[
+      @[ @"EXIF Strip", @"exif" ], @[ @"Toggle DND", @"dnd" ], @[ @"Block Unver.", @"block_unv" ],
+      @[ @"RR Private", @"rr_priv" ], @[ @"RR Off", @"rr_off" ], @[ @"Vim Keymap", @"km_vim" ],
+      @[ @"Cycle Theme", @"theme" ], @[ @"Save Vault", @"save" ]
+    ];
+    for (NSUInteger i = 0; i < btns.count; ++i) {
+      CGFloat col = (CGFloat)(i % 4u);
+      CGFloat row = (CGFloat)(i / 4u);
+      NSButton *b = [NSButton buttonWithTitle:btns[i][0]
+                                       target:self
+                                       action:@selector(onPrefsAction:)];
+      b.identifier = btns[i][1];
+      b.frame = NSMakeRect(16.0 + col * 128.0, 68.0 - row * 38.0, 120.0, 28.0);
+      [cv addSubview:b];
+    }
+  }
+  [self refreshPrefsPanel];
+  [self.prefsPanel makeKeyAndOrderFront:nil];
 }
 
 - (void)onJumpToLatest:(id)sender {

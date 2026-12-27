@@ -5571,4 +5571,94 @@ class multi_protocol_connect_form {
   std::string last_status_ = "Ready";
 };
 
+// ============================================================================
+// M309: Cross-Platform Native Preferences / Settings Model (4 Categories)
+// ============================================================================
+
+class native_preferences_model {
+ public:
+  bool apply_setting(std::string_view key, std::string_view value) {
+    if (key == "surface_mode") {
+      if (value == "dark" || value == "oled" || value == "light") {
+        surface_mode_ = std::string(value);
+        return true;
+      }
+      return false;
+    }
+    if (key == "keymap") {
+      if (value == "default" || value == "vim" || value == "emacs") {
+        keymap_ = std::string(value);
+        return true;
+      }
+      return false;
+    }
+    if (key == "read_receipt_mode") {
+      if (value == "public" || value == "private" || value == "off") {
+        read_receipt_mode_ = std::string(value);
+        return true;
+      }
+      return false;
+    }
+    const bool on = (value == "1" || value == "true" || value == "on");
+    if (key == "strip_exif") {
+      strip_exif_ = (value == "toggle") ? !strip_exif_ : on;
+      return true;
+    }
+    if (key == "dnd") {
+      dnd_ = (value == "toggle") ? !dnd_ : on;
+      return true;
+    }
+    if (key == "auto_encrypt_dms") {
+      auto_encrypt_dms_ = (value == "toggle") ? !auto_encrypt_dms_ : on;
+      return true;
+    }
+    if (key == "block_unverified") {
+      block_unverified_ = (value == "toggle") ? !block_unverified_ : on;
+      return true;
+    }
+    if (key == "link_previews") {
+      link_previews_ = (value == "toggle") ? !link_previews_ : on;
+      return true;
+    }
+    if (key == "desktop_sounds") {
+      desktop_sounds_ = (value == "toggle") ? !desktop_sounds_ : on;
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] const std::string &surface_mode() const noexcept { return surface_mode_; }
+  [[nodiscard]] const std::string &keymap() const noexcept { return keymap_; }
+  [[nodiscard]] const std::string &read_receipt_mode() const noexcept { return read_receipt_mode_; }
+  [[nodiscard]] bool strip_exif() const noexcept { return strip_exif_; }
+  [[nodiscard]] bool dnd() const noexcept { return dnd_; }
+  [[nodiscard]] bool auto_encrypt_dms() const noexcept { return auto_encrypt_dms_; }
+  [[nodiscard]] bool block_unverified() const noexcept { return block_unverified_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("surface_mode", core::json::value(surface_mode_));
+    root.insert_or_assign("keymap", core::json::value(keymap_));
+    root.insert_or_assign("read_receipt_mode", core::json::value(read_receipt_mode_));
+    root.insert_or_assign("strip_exif", core::json::value(strip_exif_));
+    root.insert_or_assign("dnd", core::json::value(dnd_));
+    root.insert_or_assign("auto_encrypt_dms", core::json::value(auto_encrypt_dms_));
+    root.insert_or_assign("block_unverified", core::json::value(block_unverified_));
+    root.insert_or_assign("link_previews", core::json::value(link_previews_));
+    root.insert_or_assign("desktop_sounds", core::json::value(desktop_sounds_));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::string surface_mode_ = "dark";
+  std::string keymap_ = "default";
+  std::string read_receipt_mode_ = "private";
+  bool strip_exif_ = true;
+  bool dnd_ = false;
+  bool auto_encrypt_dms_ = true;
+  bool block_unverified_ = false;
+  bool link_previews_ = true;
+  bool desktop_sounds_ = true;
+};
+
 }  // namespace pchat::wm::rich_canvas

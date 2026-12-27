@@ -169,6 +169,7 @@ class program {
   wm::rich_canvas::thread_drawer_model thread_drawer_{};
   wm::rich_canvas::matrix_login_modal_model login_modal_{};
   bool space_hierarchy_open_ = false;
+  wm::rich_canvas::pinned_messages_bar_model pinned_bar_{};
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
   bool browser_adblock_enabled_ = true;
@@ -2442,7 +2443,15 @@ class program {
       }
     }
 
-    scene_.root().sync(palette_, store_, wm_, rt_.status_banner, info, rview, bview, cview,
+    std::string live_banner = rt_.status_banner + " | " + rt_.sync_status_pill();
+    if (store_.active_room) {
+      pinned_bar_.rebuild(store_, store_.active_room->value);
+      const std::string ptxt = pinned_bar_.banner_text();
+      if (!ptxt.empty())
+        live_banner += " | " + ptxt;
+    }
+
+    scene_.root().sync(palette_, store_, wm_, live_banner, info, rview, bview, cview,
                        tview, dview, aview, sview, rdir, accts_view, sbox_view, cnv_view, qs_view,
                        ts_view, ep_view, mbr_view, lb_view, cw_view, media_badges,
                        decoded_media_images_, rt_.custom_emoji_shortcodes, agents_hint_text,

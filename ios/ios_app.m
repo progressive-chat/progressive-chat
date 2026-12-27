@@ -1270,6 +1270,34 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                                                                   handler:nil]];
                                              [self presentViewController:pm animated:YES completion:nil];
                                            }]];
+  [prompt addAction:[UIAlertAction actionWithTitle:@"Preferences & Privacy"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+                                             (void)action;
+                                             const char *pj = pchat_ios_preferences_json();
+                                             UIAlertController *pr =
+                                                 [UIAlertController alertControllerWithTitle:@"Preferences & Privacy"
+                                                                                     message:pj ? [NSString stringWithUTF8String:pj] : @"{}"
+                                                                              preferredStyle:UIAlertControllerStyleAlert];
+                                             [pr addAction:[UIAlertAction actionWithTitle:@"Toggle EXIF Strip"
+                                                                                    style:UIAlertActionStyleDefault
+                                                                                  handler:^(UIAlertAction *a) {
+                                                                                    (void)a;
+                                                                                    (void)pchat_ios_preferences_set("strip_exif", "toggle");
+                                                                                    [self refreshUI];
+                                                                                  }]];
+                                             [pr addAction:[UIAlertAction actionWithTitle:@"Toggle DND"
+                                                                                    style:UIAlertActionStyleDefault
+                                                                                  handler:^(UIAlertAction *a) {
+                                                                                    (void)a;
+                                                                                    (void)pchat_ios_preferences_set("dnd", "toggle");
+                                                                                    [self refreshUI];
+                                                                                  }]];
+                                             [pr addAction:[UIAlertAction actionWithTitle:@"Close"
+                                                                                    style:UIAlertActionStyleCancel
+                                                                                  handler:nil]];
+                                             [self presentViewController:pr animated:YES completion:nil];
+                                           }]];
   [prompt addAction:[UIAlertAction actionWithTitle:@"Export TXT"
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) {

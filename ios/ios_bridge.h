@@ -289,6 +289,8 @@ const char *pchat_ios_multi_connect_apply(const char *protocol, const char *endp
                                           const char *identity, const char *secret,
                                           const char *extra);
 const char *pchat_ios_multi_connect_json(void);
+const char *pchat_ios_preferences_json(void);
+const char *pchat_ios_preferences_set(const char *key, const char *value);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

@@ -1590,6 +1590,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
           ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(last_row), 0);
         continue;
       }
+      if (msg.wParam == VK_OEM_COMMA) {
+        const std::string pj = pchat_ios_preferences_json();
+        const int ans = ::MessageBoxW(
+            hwnd,
+            utf8_to_wide(("Preferences & Privacy (Ctrl+,)\n\n" + pj.substr(0, 480) +
+                          "\n\nYes = Toggle EXIF/GPS Stripping\nNo = Toggle Do-Not-Disturb (DND)")
+                             .c_str())
+                .c_str(),
+            L"Progressive Chat Preferences", MB_YESNOCANCEL | MB_ICONINFORMATION);
+        if (ans == IDYES)
+          (void)pchat_ios_preferences_set("strip_exif", "toggle");
+        else if (ans == IDNO)
+          (void)pchat_ios_preferences_set("dnd", "toggle");
+        refresh_ui(hwnd);
+        continue;
+      }
     }
     ::TranslateMessage(&msg);
     ::DispatchMessageW(&msg);

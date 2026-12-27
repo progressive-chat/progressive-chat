@@ -216,6 +216,7 @@ struct ios_engine {
   wm::rich_canvas::live_search_model live_search{};
   wm::rich_canvas::pinned_messages_bar_model pinned_bar{};
   wm::rich_canvas::multi_protocol_connect_form multi_connect{};
+  wm::rich_canvas::native_preferences_model prefs{};
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
@@ -239,6 +240,7 @@ struct ios_engine {
   std::string playing_voice_event_id;
   std::string voice_audio_b64_cache;
   std::string multi_connect_json_cache;
+  std::string prefs_json_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -4247,6 +4249,40 @@ const char *pchat_ios_multi_connect_json(void) {
   auto &e = eng();
   e.multi_connect_json_cache = e.multi_connect.serialize_json();
   return e.multi_connect_json_cache.c_str();
+}
+
+const char *pchat_ios_preferences_json(void) {
+  auto &e = eng();
+  (void)e.prefs.apply_setting("strip_exif", e.rt.strip_media_exif ? "true" : "false");
+  (void)e.prefs.apply_setting("read_receipt_mode", e.rt.read_receipt_mode);
+  (void)e.prefs.apply_setting("dnd", e.os_notifs.dnd() ? "true" : "false");
+  e.prefs_json_cache = e.prefs.serialize_json();
+  return e.prefs_json_cache.c_str();
+}
+
+const char *pchat_ios_preferences_set(const char *key, const char *value) {
+  auto &e = eng();
+  const std::string_view k = key ? std::string_view(key) : std::string_view{};
+  const std::string_view v = value ? std::string_view(value) : std::string_view{};
+  if (e.prefs.apply_setting(k, v)) {
+    if (k == "strip_exif") {
+      e.rt.strip_media_exif = e.prefs.strip_exif();
+    } else if (k == "read_receipt_mode") {
+      e.rt.read_receipt_mode = e.prefs.read_receipt_mode();
+    } else if (k == "dnd") {
+      e.os_notifs.set_dnd(e.prefs.dnd());
+    } else if (k == "keymap") {
+      using kp = wm::rich_canvas::keymap_profile;
+      const kp p = (v == "vim") ? kp::vim_modal
+                   : (v == "emacs") ? kp::emacs_chords
+                                    : kp::voyage_default;
+      e.rt.keymap.load_profile(p);
+    } else if (k == "surface_mode") {
+      pchat_ios_cycle_theme();
+    }
+  }
+  e.prefs_json_cache = e.prefs.serialize_json();
+  return e.prefs_json_cache.c_str();
 }
 
 size_t pchat_ios_space_count(void) {
