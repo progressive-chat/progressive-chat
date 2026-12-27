@@ -975,6 +975,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 // M349: Native iOS/iPadOS 4-Tab Coding Agent Workbench Sheet (Files | Diff | Agent | Room).
 @interface PChatAgentWorkbenchController : UIViewController
 @property(strong, nonatomic) UISegmentedControl *tabSeg;
+@property(strong, nonatomic) UIProgressView *ctxBar;
 @property(strong, nonatomic) UITextView *textView;
 @property(copy, nonatomic) void (^onDismiss)(void);
 @end
@@ -986,6 +987,17 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   if (idx < 0 || idx > 3) idx = 2;
   const char *txt = pchat_ios_agent_workbench_text(kT[idx]);
   self.textView.text = (txt && *txt) ? [NSString stringWithUTF8String:txt] : @"";
+  // M363: graphical agent context meter on the Agent tab.
+  if (self.ctxBar) {
+    const char *raw = pchat_ios_context_meter_json();
+    NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+    NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    const BOOL avail =
+        (idx == 2) && [doc isKindOfClass:[NSDictionary class]] && [doc[@"available"] boolValue];
+    self.ctxBar.hidden = !avail;
+    if (avail)
+      [self.ctxBar setProgress:(float)([doc[@"pct"] doubleValue] / 100.0) animated:YES];
+  }
 }
 
 - (void)viewDidLoad {
@@ -1003,6 +1015,13 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   self.tabSeg.selectedSegmentIndex = 2;
   [self.tabSeg addTarget:self action:@selector(reloadTab) forControlEvents:UIControlEventValueChanged];
   [self.view addSubview:self.tabSeg];
+
+  self.ctxBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleBar];
+  self.ctxBar.translatesAutoresizingMaskIntoConstraints = NO;
+  self.ctxBar.hidden = YES;
+  self.ctxBar.progressTintColor = PChatColorFromARGB(pal.accent);
+  self.ctxBar.accessibilityLabel = @"Agent context window used";
+  [self.view addSubview:self.ctxBar];
 
   self.textView = [[UITextView alloc] init];
   self.textView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1036,7 +1055,10 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     [self.tabSeg.topAnchor constraintEqualToAnchor:safe.topAnchor constant:10.0],
     [self.tabSeg.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
     [self.tabSeg.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
-    [self.textView.topAnchor constraintEqualToAnchor:self.tabSeg.bottomAnchor constant:10.0],
+    [self.ctxBar.topAnchor constraintEqualToAnchor:self.tabSeg.bottomAnchor constant:6.0],
+    [self.ctxBar.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:14.0],
+    [self.ctxBar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-14.0],
+    [self.textView.topAnchor constraintEqualToAnchor:self.ctxBar.bottomAnchor constant:8.0],
     [self.textView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
     [self.textView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
     [self.textView.bottomAnchor constraintEqualToAnchor:bar.topAnchor constant:-10.0],
