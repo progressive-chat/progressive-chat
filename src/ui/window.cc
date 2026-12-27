@@ -1664,6 +1664,7 @@ struct wm_pane_node : scene::Node {
   // M362: Clean-mode pane header keeps Older + Info reachable without the tool rail.
   label_button hdr_older_btn{};
   label_button hdr_info_btn{};
+  label_button hdr_search_btn{};
   icon_button btn_split_h{icons::split_h()};
   icon_button btn_split_v{icons::split_v()};
   icon_button btn_max{icons::maximize()};
@@ -1933,6 +1934,18 @@ struct wm_pane_node : scene::Node {
       btn_members.setVisible(false);
     }
 
+    if (is_chat_pane && !show_adv && pane.bounds.w >= 340.0f) {
+      hdr_search_btn.sync(q, app::toggle_search_panel{},
+                          {.anchor = scene::anchor::kTopRight,
+                           .origin = scene::anchor::kTopRight,
+                           .x = -186.0f,
+                           .y = 6.0f,
+                           .width = 58.0f,
+                           .height = 22.0f},
+                          "Search", pal.surface_raised, pal.text_primary);
+    } else {
+      hdr_search_btn.setVisible(false);
+    }
     if (is_chat_pane && !show_adv && pane.bounds.w >= 260.0f) {
       hdr_older_btn.sync(q, app::timeline_scroll_req{60},
                          {.anchor = scene::anchor::kTopRight,
@@ -2540,6 +2553,7 @@ struct wm_pane_node : scene::Node {
     f(btn_members);
     f(hdr_older_btn);
     f(hdr_info_btn);
+    f(hdr_search_btn);
     f(btn_split_h);
     f(btn_split_v);
     f(btn_max);

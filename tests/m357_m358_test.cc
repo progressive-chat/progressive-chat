@@ -127,6 +127,7 @@ extern "C++" int main() {
       PCHAT_EXPECT(skia.find("room_avatar") != std::string::npos);
       PCHAT_EXPECT(skia.find("hdr_older_btn") != std::string::npos);
       PCHAT_EXPECT(skia.find("hdr_info_btn") != std::string::npos);
+      PCHAT_EXPECT(skia.find("hdr_search_btn") != std::string::npos);
       break;
     }
   }
