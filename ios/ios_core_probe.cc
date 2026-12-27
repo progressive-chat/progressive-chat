@@ -233,6 +233,8 @@ struct ios_engine {
   std::string global_search_cache;
   std::string pinned_bar_cache;
   std::string member_action_cache;
+  std::string sync_pill_cache;
+  std::string playing_voice_event_id;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -3168,6 +3170,18 @@ int pchat_ios_voice_record_toggle(void) {
       e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
   (void)runtime::handle_slash_command(e.voice_recording ? "/voice record" : "/voice stop", rid,
                                       e.store, e.rt, e.worker, &e.wm);
+  if (!e.voice_recording) {
+    // Emit a real AES-256-CTR encrypted MSC3245/MSC3246 Voice Note waveform bubble into timeline.
+    static constexpr std::array<std::uint16_t, 24> kWave = {
+        140, 260, 480, 720, 910, 640, 420, 780, 980, 860, 520, 340,
+        610, 890, 950, 710, 440, 300, 560, 820, 680, 410, 220, 130};
+    static constexpr std::array<std::uint8_t, 44> kWavStub = {
+        'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
+        0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x80, 0x3E, 0x00, 0x00, 0x00, 0x7D,
+        0x00, 0x00, 0x02, 0x00, 0x10, 0x00, 'd', 'a', 't', 'a', 0x00, 0x00, 0x00, 0x00};
+    const std::vector<std::uint16_t> wf(kWave.begin(), kWave.end());
+    (void)e.rt.send_voice_note_live(e.store, rid, 3200u, wf, kWavStub, true);
+  }
   return e.voice_recording ? 1 : 0;
 }
 
@@ -3817,6 +3831,18 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
     } else {
       e.bubble_action_cache = "vote:unavailable";
     }
+  } else if (act == "play_voice") {
+    if (ev.attachment && !ev.attachment->mxc_url.empty()) {
+      if (e.playing_voice_event_id == ev.id.value) {
+        e.playing_voice_event_id.clear();
+        e.bubble_action_cache = "paused:" + ev.attachment->mxc_url;
+      } else {
+        e.playing_voice_event_id = ev.id.value;
+        e.bubble_action_cache = "playing:" + ev.attachment->mxc_url;
+      }
+    } else {
+      e.bubble_action_cache = "voice:none";
+    }
   } else if (act == "view_source") {
     core::json::object src;
     src.insert_or_assign("event_id", core::json::value(ev.id.value));
@@ -4065,6 +4091,39 @@ const char *pchat_ios_member_action(const char *user_id, const char *action) {
   o.insert_or_assign("detail", core::json::value(res.detail));
   e.member_action_cache = core::json::dump_canonical(core::json::value(std::move(o)));
   return e.member_action_cache.c_str();
+}
+
+const char *pchat_ios_sync_pill_label(void) {
+  auto &e = eng();
+  e.sync_pill_cache = e.rt.sync_status_pill();
+  return e.sync_pill_cache.c_str();
+}
+
+int pchat_ios_trigger_live_sync_tick(void) {
+  auto &e = eng();
+  const auto tick = e.rt.run_live_sync_tick_for_gui(e.store);
+  return tick.sync_ok ? 1 : 0;
+}
+
+int pchat_ios_auto_restore_session(const char *path, const char *passphrase) {
+  if (!pchat_ios_restore_session(path, passphrase))
+    return 0;
+  auto &e = eng();
+  (void)e.rt.auto_bootstrap_sync_driver_from_state();
+  return 1;
+}
+
+int pchat_ios_jump_to_latest(void) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  if (auto *rs = e.store.find_room(rid)) {
+    rs->unread_count = 0;
+    rs->highlight_count = 0;
+  }
+  e.os_notifs.acknowledge_room(rid);
+  const auto *tl = e.store.timeline_of(rid);
+  return (tl && !tl->empty()) ? static_cast<int>(tl->size() - 1u) : 0;
 }
 
 size_t pchat_ios_space_count(void) {

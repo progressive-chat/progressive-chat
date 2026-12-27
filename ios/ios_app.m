@@ -487,7 +487,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 - (void)viewDidLoad {
   [super viewDidLoad];
   pchat_ios_engine_init();
-  (void)pchat_ios_restore_session(PChatSessionVaultPath().UTF8String, kPChatLocalVaultKey);
+  (void)pchat_ios_auto_restore_session(PChatSessionVaultPath().UTF8String, kPChatLocalVaultKey);
   self.radioVisible = YES;
   self.drawerOpen = NO;
 
@@ -818,6 +818,9 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   NSString *dropSum = [dropDoc isKindOfClass:[NSDictionary class]] ? dropDoc[@"summary"] : nil;
   if ([dropSum isKindOfClass:[NSString class]] && dropSum.length > 0)
     baseStatus = [baseStatus stringByAppendingFormat:@" | %@", dropSum];
+  const char *syncPill = pchat_ios_sync_pill_label();
+  if (syncPill && syncPill[0] != '\0')
+    baseStatus = [baseStatus stringByAppendingFormat:@" | %s", syncPill];
   self.statusLabel.text = baseStatus;
 
   for (UIButton *b in @[ self.roomsBtn, self.hubBtn, self.radioToggleBtn, self.themeBtn, self.attachBtn, self.findBtn, self.voiceBtn, self.emojiBtn ]) {
@@ -2085,6 +2088,15 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                               handler:^(UIAlertAction *a) {
                                                 (void)a;
                                                 (void)pchat_ios_bubble_action(idx, "toggle_thinking");
+                                                [self refreshUI];
+                                              }]];
+    }
+    if ([b[@"is_voice_note"] boolValue]) {
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Play / Pause Voice Note"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                (void)pchat_ios_bubble_action(idx, "play_voice");
                                                 [self refreshUI];
                                               }]];
     }

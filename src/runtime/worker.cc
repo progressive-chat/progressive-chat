@@ -5526,6 +5526,7 @@ struct runtime_state {
   store::wal::disk_room_index_store disk_index{};
   proto::matrix::media::disk_authenticated_media_cache disk_media_cache{};
   live_matrix_sync_driver sync_driver{};
+  std::int64_t last_live_sync_ms = 0;
   matrix_push_notification_dispatcher push_dispatcher{};
   proto::matrix::secret_gossip_orchestrator secret_gossip{};
   proto::matrix::rtc::matrix_rtc_call_engine rtc_engine{};
@@ -9270,6 +9271,84 @@ struct runtime_state {
     out.mxc_url = std::move(mxc_uri);
     out.uploaded_bytes = wire_bytes.size();
     return out;
+  }
+
+  // ============================================================================
+  // M301: Auto-Bootstrap Sync Driver from Vault, GUI Live Sync Tick & Voice Notes
+  // ============================================================================
+
+  bool auto_bootstrap_sync_driver_from_state(std::string_view disk_cache_dir = {}) {
+    if (matrix.homeserver.empty() || matrix.access_token.empty())
+      return false;
+    ensure_e2ee_identity();
+    live_sync_driver_config scfg;
+    scfg.homeserver = matrix.homeserver;
+    scfg.access_token = matrix.access_token;
+    scfg.user_id = matrix.user.value;
+    scfg.device_id = matrix.device_id;
+    scfg.account = core::account_id{"matrix"};
+    scfg.sync_timeout_ms = 3000;
+    scfg.proxy = proxy;
+    sync_driver.configure(std::move(scfg));
+    if (!matrix.since_token.empty())
+      sync_driver.set_next_batch(matrix.since_token);
+    if (!disk_cache_dir.empty()) {
+      const std::filesystem::path base{std::string(disk_cache_dir)};
+      (void)disk_index.open(base / "room_index", matrix.access_token);
+      (void)disk_media_cache.open(base / "media_cache", 64u * 1024u * 1024u);
+    }
+    matrix.connected = true;
+    refresh_banner();
+    return sync_driver.is_configured();
+  }
+
+  [[nodiscard]] live_sync_tick_result run_live_sync_tick_for_gui(core::chat_store &chat) {
+    if (!sync_driver.is_configured()) {
+      live_sync_tick_result r;
+      r.error = "sync driver not configured";
+      return r;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto tick = sync_driver.tick_once(
+        chat, e2ee_auto, megolm, echo_reconciler,
+        disk_index.is_open() ? &disk_index : nullptr, &sync_stats,
+        e2ee_account ? &(*e2ee_account) : nullptr, nullptr);
+    last_live_sync_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    if (!tick.next_batch.empty())
+      matrix.since_token = tick.next_batch;
+    refresh_banner();
+    return tick;
+  }
+
+  [[nodiscard]] std::string sync_status_pill() const {
+    if (!sync_driver.is_configured())
+      return "Offline";
+    return "Live /sync #" + std::to_string(sync_driver.sync_cycles()) + " (" +
+           std::to_string(last_live_sync_ms) + "ms)";
+  }
+
+  [[nodiscard]] live_media_upload_result send_voice_note_live(
+      core::chat_store &chat, const core::room_id &room, std::uint32_t duration_ms,
+      const std::vector<std::uint16_t> &waveform, std::span<const std::uint8_t> audio_bytes,
+      bool encrypt_e2ee = true) {
+    const std::uint32_t secs = duration_ms / 1000u;
+    const std::uint32_t tenths = (duration_ms % 1000u) / 100u;
+    const std::string cap =
+        "[Voice Note " + std::to_string(secs) + "." + std::to_string(tenths) + "s]";
+    auto res = upload_staged_attachment_live(chat, room, "voice_note.ogg", "audio/ogg", audio_bytes,
+                                             encrypt_e2ee, cap);
+    if (res.ok) {
+      if (auto it = chat.timelines.find(room.value); it != chat.timelines.end() && !it->second.empty()) {
+        auto &ev = it->second.back();
+        if (ev.attachment) {
+          ev.attachment->duration_ms = duration_ms;
+          ev.attachment->waveform = waveform;
+        }
+      }
+    }
+    return res;
   }
 
   // ============================================================================

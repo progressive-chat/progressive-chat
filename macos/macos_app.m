@@ -115,7 +115,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
   pchat_ios_engine_init();
-  (void)pchat_ios_restore_session(pchat_mac_session_path().UTF8String, kPChatMacVaultKey);
+  (void)pchat_ios_auto_restore_session(pchat_mac_session_path().UTF8String, kPChatMacVaultKey);
 
   NSRect frame = NSMakeRect(120, 120, 1140, 740);
   self.window = [[NSWindow alloc]
@@ -479,6 +479,11 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                                                keyEquivalent:@"i"];
   pinMemItem.target = self;
   [appMenu addItem:pinMemItem];
+  NSMenuItem *jumpItem = [[NSMenuItem alloc] initWithTitle:@"Jump to Latest & Mark Read"
+                                                    action:@selector(onJumpToLatest:)
+                                             keyEquivalent:@"j"];
+  jumpItem.target = self;
+  [appMenu addItem:jumpItem];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Progressive Chat"
                      action:@selector(terminate:)
@@ -519,6 +524,9 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   NSString *dropSum = [droppedDoc isKindOfClass:[NSDictionary class]] ? droppedDoc[@"summary"] : nil;
   if ([dropSum isKindOfClass:[NSString class]] && dropSum.length > 0)
     st = [st stringByAppendingFormat:@" | %@", dropSum];
+  const char *syncPill = pchat_ios_sync_pill_label();
+  if (syncPill && syncPill[0] != '\0')
+    st = [st stringByAppendingFormat:@" | %s", syncPill];
   self.statusLabel.stringValue = st;
   self.statusLabel.textColor = pchat_mac_color(pal.text_secondary);
 
@@ -1433,6 +1441,22 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   }
 }
 
+- (void)onBubbleVoicePlay:(NSButton *)sender {
+  NSInteger r = sender.tag;
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "play_voice");
+    [self refreshUI];
+  }
+}
+
+- (void)onJumpToLatest:(id)sender {
+  (void)sender;
+  int lastRow = pchat_ios_jump_to_latest();
+  [self refreshUI];
+  if (lastRow >= 0 && lastRow < self.timelineTable.numberOfRows)
+    [self.timelineTable scrollRowToVisible:(NSInteger)lastRow];
+}
+
 - (void)onCtxViewSource:(id)sender {
   (void)sender;
   NSInteger r = [self activeContextBubbleRow];
@@ -1597,7 +1621,9 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   }
   if ([b[@"is_agent"] boolValue])
     h += 22.0;
-  return MIN(h, 340.0);
+  if ([b[@"is_voice_note"] boolValue])
+    h += 28.0;
+  return MIN(h, 360.0);
 }
 
 - (NSView *)tableView:(NSTableView *)tableView
@@ -1748,27 +1774,45 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   }
 
   if (mxc.length > 0) {
-    const char *b64 = pchat_ios_media_bytes_base64(mxc.UTF8String);
-    NSImage *img = nil;
-    if (b64 && *b64) {
-      NSData *rawImg =
-          [[NSData alloc] initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
-                                              options:NSDataBase64DecodingIgnoreUnknownCharacters];
-      if (rawImg)
-        img = [[NSImage alloc] initWithData:rawImg];
-    }
-    if (img) {
-      NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10.0, 6.0 + footH, 96.0, 60.0)];
-      iv.image = img;
-      iv.imageScaling = NSImageScaleProportionallyUpOrDown;
-      [bubble addSubview:iv];
+    if ([b[@"is_voice_note"] boolValue]) {
+      NSInteger durMs = [b[@"voice_duration_ms"] integerValue];
+      NSArray *wf = [b[@"voice_waveform"] isKindOfClass:[NSArray class]] ? b[@"voice_waveform"] : @[];
+      NSMutableString *bars = [NSMutableString string];
+      for (NSNumber *v in wf) {
+        NSInteger iv = v.integerValue;
+        [bars appendString:(iv > 750 ? @"#" : (iv > 450 ? @"|" : (iv > 200 ? @":" : @".")))];
+      }
+      NSString *vt = [NSString stringWithFormat:@"Play Voice %.1fs  [%@]",
+                                                (double)durMs / 1000.0,
+                                                bars.length > 0 ? bars : @"..:|:||:|.."];
+      NSButton *vb = [NSButton buttonWithTitle:vt target:self action:@selector(onBubbleVoicePlay:)];
+      vb.tag = row;
+      vb.bezelStyle = NSBezelStyleInline;
+      vb.frame = NSMakeRect(10.0, 8.0 + footH, MAX(180.0, bw - 24.0), 22.0);
+      [bubble addSubview:vb];
     } else {
-      NSString *fn = [b[@"media_filename"] isKindOfClass:[NSString class]] ? b[@"media_filename"] : mxc;
-      NSTextField *ml = [NSTextField labelWithString:[NSString stringWithFormat:@"[Media] %@", fn]];
-      ml.font = [NSFont systemFontOfSize:11.5];
-      ml.textColor = pchat_mac_color(pal.accent);
-      ml.frame = NSMakeRect(10.0, 8.0 + footH, MAX(120.0, bw - 20.0), 18.0);
-      [bubble addSubview:ml];
+      const char *b64 = pchat_ios_media_bytes_base64(mxc.UTF8String);
+      NSImage *img = nil;
+      if (b64 && *b64) {
+        NSData *rawImg =
+            [[NSData alloc] initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
+                                                options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        if (rawImg)
+          img = [[NSImage alloc] initWithData:rawImg];
+      }
+      if (img) {
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10.0, 6.0 + footH, 96.0, 60.0)];
+        iv.image = img;
+        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+        [bubble addSubview:iv];
+      } else {
+        NSString *fn = [b[@"media_filename"] isKindOfClass:[NSString class]] ? b[@"media_filename"] : mxc;
+        NSTextField *ml = [NSTextField labelWithString:[NSString stringWithFormat:@"[Media] %@", fn]];
+        ml.font = [NSFont systemFontOfSize:11.5];
+        ml.textColor = pchat_mac_color(pal.accent);
+        ml.frame = NSMakeRect(10.0, 8.0 + footH, MAX(120.0, bw - 20.0), 18.0);
+        [bubble addSubview:ml];
+      }
     }
   }
 

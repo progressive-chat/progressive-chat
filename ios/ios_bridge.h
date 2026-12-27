@@ -279,6 +279,10 @@ const char *pchat_ios_search_global_json(const char *query, int all_rooms);
 const char *pchat_ios_pinned_bar_json(void);
 const char *pchat_ios_pinned_bar_action(const char *action, const char *event_id);
 const char *pchat_ios_member_action(const char *user_id, const char *action);
+const char *pchat_ios_sync_pill_label(void);
+int pchat_ios_trigger_live_sync_tick(void);
+int pchat_ios_auto_restore_session(const char *path, const char *passphrase);
+int pchat_ios_jump_to_latest(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

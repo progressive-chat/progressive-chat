@@ -66,6 +66,7 @@ constexpr int kCtxMenuThinking = 3110;
 constexpr int kCtxMenuVote1 = 3111;
 constexpr int kCtxMenuVote2 = 3112;
 constexpr int kCtxMenuNewPoll = 3113;
+constexpr int kCtxMenuPlayVoice = 3114;
 constexpr UINT kTrayCallbackMsg = WM_APP + 42;
 constexpr UINT kTrayIconId = 7001;
 constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
@@ -114,6 +115,7 @@ struct win_bubble_row {
   bool outgoing = false;
   bool compact = false;
   bool edited = false;
+  bool is_voice_note = false;
   int shield_level = 3;
 };
 
@@ -384,6 +386,9 @@ void refresh_ui(HWND hwnd) {
   const std::string drop_sum = json_extract_string(drop_json, "summary");
   if (!drop_sum.empty())
     status_line += " | " + drop_sum;
+  const char *sync_pill = pchat_ios_sync_pill_label();
+  if (sync_pill && *sync_pill)
+    status_line += std::string(" | ") + sync_pill;
   ::SetWindowTextW(g_status, utf8_to_wide(status_line.c_str()).c_str());
 
   // Sync Win32 System Tray balloon on unread notifications.
@@ -440,6 +445,7 @@ void refresh_ui(HWND hwnd) {
     r.outgoing = json_extract_bool(bj, "outgoing");
     r.compact = json_extract_bool(bj, "compact");
     r.edited = json_extract_bool(bj, "edited");
+    r.is_voice_note = json_extract_bool(bj, "is_voice_note");
     r.shield_level = static_cast<int>(json_extract_int(bj, "shield_level", 3));
     const long long thr = json_extract_int(bj, "thread_reply_count", 0);
     const std::string mfn = json_extract_string(bj, "media_filename");
@@ -875,7 +881,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
       pchat_ios_engine_init();
-      (void)pchat_ios_restore_session(session_vault_path().c_str(), kWinVaultKey);
+      (void)pchat_ios_auto_restore_session(session_vault_path().c_str(), kWinVaultKey);
       g_ui_font = ::CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                 DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
@@ -971,6 +977,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ::AppendMenuW(pop, MF_STRING, kCtxMenuVote1, L"Vote Poll Option 1");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuVote2, L"Vote Poll Option 2");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuNewPoll, L"Create Quick Poll");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuPlayVoice, L"Play / Pause Voice Note");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuSource, L"View Event JSON");
         ::AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
         ::AppendMenuW(pop, MF_STRING, kCtxMenuRedact, L"Redact Message");
@@ -1008,6 +1015,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (cmd == kCtxMenuNewPoll) {
           (void)pchat_ios_create_poll("Ship Release Candidate?", "Yes, ship now",
                                       "Run extra audit", "Wait");
+        } else if (cmd == kCtxMenuPlayVoice) {
+          (void)pchat_ios_bubble_action(idx, "play_voice");
         } else if (cmd == kCtxMenuSource) {
           const char *src = pchat_ios_bubble_action(idx, "view_source");
           ::MessageBoxW(hwnd, utf8_to_wide(src ? src : "{}").c_str(),
@@ -1110,6 +1119,16 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT frc{bx + 10, rc.bottom - 22, br - 10, rc.bottom - 5};
         const std::wstring wfoot = utf8_to_wide(b.footer.c_str());
         ::DrawTextW(hdc, wfoot.c_str(), -1, &frc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+      }
+      if (b.is_voice_note) {
+        static constexpr int kBarH[16] = {4, 8, 12, 16, 11, 7, 14, 17, 13, 9, 15, 12, 8, 11, 6, 4};
+        HBRUSH wb = ::CreateSolidBrush(g_accent_col);
+        for (int bi = 0; bi < 16; ++bi) {
+          const int x0 = br - 96 + bi * 5;
+          RECT bbar{x0, rc.bottom - 8 - kBarH[bi], x0 + 3, rc.bottom - 8};
+          ::FillRect(hdc, &bbar, wb);
+        }
+        ::DeleteObject(wb);
       }
       return TRUE;
     }
@@ -1480,6 +1499,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         else if (ans == IDNO)
           (void)pchat_ios_member_action("@peer:matrix.org", "verify_sas");
         refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == VK_END) {
+        const int last_row = pchat_ios_jump_to_latest();
+        refresh_ui(hwnd);
+        if (last_row >= 0 && static_cast<size_t>(last_row) < g_bubbles.size())
+          ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(last_row), 0);
         continue;
       }
     }
