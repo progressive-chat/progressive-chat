@@ -171,6 +171,8 @@ class program {
   bool space_hierarchy_open_ = false;
   bool more_tools_open_ = false;
   wm::rich_canvas::ui_experience_mode ui_mode_ = wm::rich_canvas::ui_experience_mode::clean;
+  // M354: Live sidebar quick filter ("" / "unread" / "e2ee" / "agent" / "matrix" ...).
+  std::string sidebar_filter_;
   std::map<std::string, std::string, std::less<>> diff_card_status_;
   struct diff_backup_rec {
     std::string rel_path;
@@ -1466,6 +1468,7 @@ class program {
                 thread_drawer_.close();
               },
               [&](const select_folder_req &r) { store_.active_folder = r.folder; },
+              [&](const select_sidebar_filter_req &r) { sidebar_filter_ = r.filter; },
               [&](const jump_to_room_req &r) {
                 if (store_.find_room(r.room.value)) {
                   store_.active_room = r.room;
@@ -2344,6 +2347,7 @@ class program {
           cnv_view.mismatched_senders.insert(d.user_id);
       }
       cnv_view.ui_mode = ui_mode_;
+      cnv_view.sidebar_filter = sidebar_filter_;
       cnv_view.diff_card_status = diff_card_status_;
     }
 

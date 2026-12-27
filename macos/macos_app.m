@@ -1685,12 +1685,17 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
 - (void)onSpacesAndCall:(id)sender {
   (void)sender;
-  const char *sp = pchat_ios_space_tree_json();
-  const char *cg = pchat_ios_call_grid_json();
+  // M353: zero raw JSON -- spaces tree & call grid rendered as human text.
+  const char *spaces_raw = pchat_ios_human_summary("space_tree");
+  NSString *spacesTxt = (spaces_raw && *spaces_raw)
+                            ? [NSString stringWithUTF8String:spaces_raw]
+                            : @"No spaces configured yet.";
+  const char *call_raw = pchat_ios_human_summary("call");
+  NSString *callTxt = (call_raw && *call_raw) ? [NSString stringWithUTF8String:call_raw]
+                                              : @"Call idle.";
   NSAlert *alert = [[NSAlert alloc] init];
   alert.messageText = @"Nested Spaces & MatrixRTC Call Simulcast (Cmd+G)";
-  alert.informativeText =
-      [NSString stringWithFormat:@"Spaces:\n%s\n\nCall Grid:\n%s", sp ? sp : "{}", cg ? cg : "{}"];
+  alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@", spacesTxt, callTxt];
   [alert addButtonWithTitle:@"Simulcast Q (180p)"];
   [alert addButtonWithTitle:@"Simulcast H (360p)"];
   [alert addButtonWithTitle:@"Simulcast F (720p)"];
@@ -1808,13 +1813,13 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 - (void)onMediaLightbox:(id)sender {
   (void)sender;
   (void)pchat_ios_open_media_lightbox("");
-  const char *lb = pchat_ios_media_lightbox_json();
-  const char *sbs = pchat_ios_side_by_side_diff_json();
+  // M353: zero raw JSON -- lightbox state & diff digest rendered as human text.
   NSAlert *alert = [[NSAlert alloc] init];
   alert.messageText = @"Media Lightbox & Side-by-Side Diff (Cmd+L)";
-  alert.informativeText =
-      [NSString stringWithFormat:@"Lightbox:\n%s\n\nSide-by-Side Diff:\n%s",
-                                 lb ? lb : "{}", sbs ? sbs : "{}"];
+  const char *lightbox_raw = pchat_ios_human_summary("lightbox");
+  alert.informativeText = (lightbox_raw && *lightbox_raw)
+                              ? [NSString stringWithUTF8String:lightbox_raw]
+                              : @"No media in this room yet.";
   [alert addButtonWithTitle:@"Zoom +"];
   [alert addButtonWithTitle:@"Rotate 90"];
   [alert addButtonWithTitle:@"Close"];

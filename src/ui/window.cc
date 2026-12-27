@@ -263,6 +263,8 @@ struct canvas_overlay_view {
   std::set<std::string, std::less<>> mismatched_senders;
   wm::rich_canvas::ui_experience_mode ui_mode = wm::rich_canvas::ui_experience_mode::pro;
   std::map<std::string, std::string, std::less<>> diff_card_status;
+  // M354: Live sidebar quick filter (empty = all rooms).
+  std::string sidebar_filter;
 };
 
 struct quick_switcher_hit_view {
@@ -1782,13 +1784,20 @@ struct wm_pane_node : scene::Node {
     header_title.setText(title);
     header_title.setColour(pal.text_primary);
 
+    // M354: Clean mode keeps only the calm room header; tiling tools stay in Pro/Agent.
+    const auto pane_pol = wm::rich_canvas::chrome_policy_for(canvas.ui_mode);
+    const bool show_adv = pane_pol.show_advanced_chrome;
+    const bool show_members = show_adv && pane.bounds.w >= 310.0f &&
+                              (kind == wm::applet_kind::chat_timeline ||
+                               kind == wm::applet_kind::agent_session);
+
     if (pane.leaf && pane.leaf->tabs.size() > 1 && pane.bounds.w >= 300.0f) {
       const std::string tab_lbl = std::to_string(pane.leaf->active_tab + 1u) + "/" +
                                   std::to_string(pane.leaf->tabs.size());
       btn_tab_cycle.sync(q, app::wm_cycle_tab{pane.pane_id},
                          {.anchor = scene::anchor::kTopRight,
                           .origin = scene::anchor::kTopRight,
-                          .x = -168.0f,
+                          .x = show_members ? -212.0f : -168.0f,
                           .y = 6.0f,
                           .width = 36.0f,
                           .height = 22.0f},
@@ -1797,7 +1806,7 @@ struct wm_pane_node : scene::Node {
       btn_tab_cycle.setVisible(false);
     }
 
-    if (pane.bounds.w >= 390.0f) {
+    if (show_adv && pane.bounds.w >= 390.0f) {
       btn_add_term.sync(q, app::wm_add_terminal_tab{pane.pane_id},
                         {.anchor = scene::anchor::kTopRight,
                          .origin = scene::anchor::kTopRight,
@@ -1819,7 +1828,7 @@ struct wm_pane_node : scene::Node {
       btn_add_diff.setVisible(false);
     }
 
-    if (pane.bounds.w >= 260.0f) {
+    if (show_adv && pane.bounds.w >= 260.0f) {
       btn_add_web.sync(q, app::wm_add_browser_tab{pane.pane_id},
                        {.anchor = scene::anchor::kTopRight,
                         .origin = scene::anchor::kTopRight,
@@ -1831,8 +1840,7 @@ struct wm_pane_node : scene::Node {
     } else {
       btn_add_web.setVisible(false);
     }
-    if (pane.bounds.w >= 310.0f &&
-        (kind == wm::applet_kind::chat_timeline || kind == wm::applet_kind::agent_session)) {
+    if (show_members) {
       btn_members.sync(q, app::toggle_members_panel{},
                        {.anchor = scene::anchor::kTopRight,
                         .origin = scene::anchor::kTopRight,
@@ -1845,24 +1853,29 @@ struct wm_pane_node : scene::Node {
       btn_members.setVisible(false);
     }
 
-    btn_split_h.sync(q, app::wm_split{pane.pane_id, wm::split_axis::horizontal,
-                                      wm::applet_kind::agent_session},
-                     {.anchor = scene::anchor::kTopRight,
-                      .origin = scene::anchor::kTopRight,
-                      .x = -96.0f,
-                      .y = 5.0f,
-                      .width = 24.0f,
-                      .height = 24.0f},
-                     0u, pal.text_secondary);
-    btn_split_v.sync(q, app::wm_split{pane.pane_id, wm::split_axis::vertical,
-                                      wm::applet_kind::progressive_radio},
-                     {.anchor = scene::anchor::kTopRight,
-                      .origin = scene::anchor::kTopRight,
-                      .x = -68.0f,
-                      .y = 5.0f,
-                      .width = 24.0f,
-                      .height = 24.0f},
-                     0u, pal.text_secondary);
+    if (show_adv) {
+      btn_split_h.sync(q, app::wm_split{pane.pane_id, wm::split_axis::horizontal,
+                                        wm::applet_kind::agent_session},
+                       {.anchor = scene::anchor::kTopRight,
+                        .origin = scene::anchor::kTopRight,
+                        .x = -96.0f,
+                        .y = 5.0f,
+                        .width = 24.0f,
+                        .height = 24.0f},
+                       0u, pal.text_secondary);
+      btn_split_v.sync(q, app::wm_split{pane.pane_id, wm::split_axis::vertical,
+                                        wm::applet_kind::progressive_radio},
+                       {.anchor = scene::anchor::kTopRight,
+                        .origin = scene::anchor::kTopRight,
+                        .x = -68.0f,
+                        .y = 5.0f,
+                        .width = 24.0f,
+                        .height = 24.0f},
+                       0u, pal.text_secondary);
+    } else {
+      btn_split_h.setVisible(false);
+      btn_split_v.setVisible(false);
+    }
     btn_max.sync(q, app::wm_toggle_maximize{pane.pane_id},
                  {.anchor = scene::anchor::kTopRight,
                   .origin = scene::anchor::kTopRight,
@@ -5315,6 +5328,8 @@ struct voyage_window : scene::Node {
   nodes::Text sidebar_heading{"ALL CHATS", 11.5f, 0u, true};
   label_button connect_wizard_btn{};
   std::array<label_button, 4> folder_chips{};
+  // M354: Live sidebar quick-filter chips (All / Unread / E2EE / Agents).
+  std::array<label_button, 4> quick_filter_chips{};
   std::array<room_row_node, kMaxRooms> room_rows{};
 
   std::array<wm_pane_node, kMaxPanes> panes{};
@@ -5686,13 +5701,43 @@ struct voyage_window : scene::Node {
 
     for (auto &row : room_rows)
       row.hide();
+    // M354: Live sidebar quick filters (All / Unread / E2EE / Agents) -- one tap, no dialogs.
+    for (auto &qf : quick_filter_chips)
+      qf.setVisible(false);
+    const bool show_qf = show_nav && list_w >= 170.0f;
+    const float qf_y = top_h + (chrome_pol.show_folder_chips ? 56.0f : 28.0f);
+    if (show_qf) {
+      static constexpr std::array<const char *, 4> kQfIds = {"", "unread", "e2ee", "agent"};
+      static constexpr std::array<const char *, 4> kQfLabels = {"All", "Unread", "E2EE",
+                                                                "Agents"};
+      static constexpr std::array<float, 4> kQfWidths = {40.0f, 62.0f, 50.0f, 62.0f};
+      float qx = rail_w + 8.0f;
+      for (std::size_t qi = 0; qi < kQfIds.size(); ++qi) {
+        if (qx + kQfWidths[qi] > rail_w + list_w - 4.0f)
+          break;
+        const bool sel = (canvas_info.sidebar_filter == kQfIds[qi]);
+        quick_filter_chips[qi].sync(
+            q, app::select_sidebar_filter_req{std::string(kQfIds[qi])},
+            {.anchor = scene::anchor::kTopLeft,
+             .x = qx,
+             .y = qf_y,
+             .width = kQfWidths[qi],
+             .height = 22.0f},
+            kQfLabels[qi], sel ? pal.accent_fill : pal.surface_raised,
+            sel ? pal.on_accent : pal.text_secondary, 11.0f);
+        qx += kQfWidths[qi] + 4.0f;
+      }
+    }
     if (show_nav) {
-      const float rooms_top_y = top_h + (chrome_pol.show_folder_chips ? 56.0f : 32.0f);
+      const float rooms_top_y = qf_y + (show_qf ? 26.0f : 4.0f);
       std::size_t slot = 0;
       for (const auto &room : store.rooms) {
         if (slot >= kMaxRooms)
           break;
         if (!store.room_visible_for_filter(room))
+          continue;
+        if (!canvas_info.sidebar_filter.empty() &&
+            !wm::rich_canvas::room_matches_sidebar_query(room, canvas_info.sidebar_filter))
           continue;
         const bool selected = store.active_room && *store.active_room == room.id;
         room_rows[slot].sync(pal, room, selected, rail_w,
@@ -5791,6 +5836,8 @@ struct voyage_window : scene::Node {
     f(connect_wizard_btn);
     for (auto &fc : folder_chips)
       f(fc);
+    for (auto &qf : quick_filter_chips)
+      f(qf);
     for (auto &rr : room_rows)
       f(rr);
     f(top_chrome);

@@ -1110,8 +1110,9 @@ LRESULT CALLBACK inspector_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         (void)pchat_ios_hitl_decide(0);
         refresh_inspector_body();
       } else if (id == kInspQuickSwitch) {
-        const char *qs = pchat_ios_quick_switch_json("");
-        const std::wstring wqs = normalize_crlf(utf8_to_wide(qs ? qs : "{}"));
+        // M353: zero raw JSON -- human-readable quick switch targets.
+        const char *qs = pchat_ios_human_summary("quick_switch");
+        const std::wstring wqs = normalize_crlf(utf8_to_wide(qs && *qs ? qs : "No rooms available"));
         ::SetWindowTextW(g_inspector_edit, wqs.c_str());
       } else if (id == kInspSnapshot) {
         (void)pchat_ios_create_snapshot("win32-inspector");

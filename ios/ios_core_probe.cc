@@ -4672,6 +4672,50 @@ const char *pchat_ios_human_summary(const char *panel_kind) {
     if (items.empty())
       out += "  (No spaces configured yet -- all rooms shown in All Chats)\n";
     e.human_summary_cache = std::move(out);
+  } else if (kind == "lightbox") {
+    std::string out = "Media Lightbox: ";
+    if (!e.lightbox.is_open()) {
+      out += "closed (open any image, or press Cmd+L / Ctrl+L)";
+    } else {
+      out += "item " + std::to_string(e.lightbox.index() + 1u) + " of " +
+             std::to_string(e.lightbox.total());
+      if (const auto *cur = e.lightbox.current()) {
+        out += "\n  File: " + cur->filename + " (" + cur->mimetype + ")";
+        if (cur->width > 0u && cur->height > 0u)
+          out += "\n  Dimensions: " + std::to_string(cur->width) + "x" +
+                 std::to_string(cur->height);
+        out += std::string("\n  E2EE: ") + (cur->encrypted ? "encrypted" : "plain") +
+               " | EXIF/GPS: " + (cur->exif_stripped ? "stripped" : "present");
+      }
+      out += "\n  Zoom: " +
+             std::to_string(static_cast<int>(e.lightbox.zoom() * 100.0f + 0.5f)) +
+             "% | Rotation: " + std::to_string(e.lightbox.rotation_deg()) + " deg";
+    }
+    const std::string lb_raw = e.rt.shadow_review.active()
+                                   ? e.rt.shadow_review.format_unified_diff()
+                                   : (!e.rt.active_diff_text.empty() ? e.rt.active_diff_text
+                                                                     : e.rt.executor.last_diff());
+    if (!lb_raw.empty()) {
+      std::size_t lb_added = 0u;
+      std::size_t lb_removed = 0u;
+      std::size_t lb_pos = 0u;
+      while (lb_pos <= lb_raw.size()) {
+        const std::size_t nl = lb_raw.find('\n', lb_pos);
+        const std::size_t end = (nl == std::string::npos) ? lb_raw.size() : nl;
+        const std::string_view line(lb_raw.data() + lb_pos, end - lb_pos);
+        if (line.size() > 1u && line[0] == '+' && line[1] != '+')
+          ++lb_added;
+        else if (line.size() > 1u && line[0] == '-' && line[1] != '-')
+          ++lb_removed;
+        if (nl == std::string::npos)
+          break;
+        lb_pos = nl + 1u;
+      }
+      if (lb_added > 0u || lb_removed > 0u)
+        out += "\nSide-by-side diff: +" + std::to_string(lb_added) + " / -" +
+               std::to_string(lb_removed) + " lines (open the Diff tab to review)";
+    }
+    e.human_summary_cache = std::move(out);
   } else if (kind == "quick_switch") {
     const auto vis = e.visible_rooms_filtered();
     std::string out = "Quick Jump Targets (" + std::to_string(vis.size()) + " rooms):\n";
