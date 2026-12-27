@@ -65,6 +65,7 @@ constexpr int kIdHdrSearchBtn = 1039;
 constexpr int kIdHdrRoomBtn = 1040;
 constexpr int kIdHdrWorkbenchBtn = 1041;
 constexpr int kIdJumpLatestBtn = 1042;
+constexpr int kIdAcChip0 = 1043;
 constexpr int kCtxMenuReact = 3101;
 constexpr int kCtxMenuReply = 3102;
 constexpr int kCtxMenuEdit = 3103;
@@ -109,6 +110,9 @@ HWND g_ui_mode_btn = nullptr;
 HWND g_radio_toggle_btn = nullptr;
 HWND g_radio_next_btn = nullptr;
 HWND g_room_filter = nullptr;
+// M356: live autocomplete suggestion strip above the Win32 composer.
+HWND g_ac_chips[4] = {nullptr, nullptr, nullptr, nullptr};
+std::string g_ac_chip_inserts[4];
 HWND g_room_hdr_lbl = nullptr;
 HWND g_hdr_older_btn = nullptr;
 HWND g_hdr_search_btn = nullptr;
@@ -933,6 +937,76 @@ void submit_composer(HWND hwnd) {
   refresh_ui(hwnd);
 }
 
+void refresh_ac_chips(HWND hwnd) {
+  (void)hwnd;
+  for (int i = 0; i < 4; ++i) {
+    g_ac_chip_inserts[i].clear();
+    if (g_ac_chips[i]) {
+      ::SetWindowTextW(g_ac_chips[i], L"");
+      ::ShowWindow(g_ac_chips[i], SW_HIDE);
+    }
+  }
+  if (!g_ac_chips[0])
+    return;
+  const int len = ::GetWindowTextLengthW(g_composer);
+  if (len <= 0)
+    return;
+  std::wstring buf(static_cast<std::size_t>(len) + 1u, L'\0');
+  ::GetWindowTextW(g_composer, buf.data(), len + 1);
+  buf.resize(static_cast<std::size_t>(len));
+  const std::string utf8 = wide_to_utf8(buf);
+  const char *raw = pchat_ios_autocomplete_candidates_json(utf8.c_str());
+  if (!raw || !*raw)
+    return;
+  const std::string js(raw);
+  const std::string marker = "{\"insert\":\"";
+  std::size_t pos = 0;
+  int slot = 0;
+  while (slot < 4) {
+    const std::size_t obj = js.find(marker, pos);
+    if (obj == std::string::npos)
+      break;
+    const std::size_t obj_end = js.find('}', obj);
+    if (obj_end == std::string::npos)
+      break;
+    const std::string sub = js.substr(obj, obj_end - obj + 1u);
+    const std::string ins = json_extract_string(sub, "insert");
+    std::string lbl = json_extract_string(sub, "label");
+    if (lbl.empty())
+      lbl = ins;
+    pos = obj_end + 1u;
+    if (ins.empty())
+      continue;
+    g_ac_chip_inserts[slot] = ins;
+    const std::wstring wlbl = utf8_to_wide(lbl.c_str());
+    ::SetWindowTextW(g_ac_chips[slot], wlbl.c_str());
+    ::ShowWindow(g_ac_chips[slot], SW_SHOW);
+    ++slot;
+  }
+}
+
+void apply_ac_chip(HWND hwnd, int slot) {
+  (void)hwnd;
+  if (slot < 0 || slot >= 4 || g_ac_chip_inserts[slot].empty())
+    return;
+  std::string utf8;
+  const int len = ::GetWindowTextLengthW(g_composer);
+  if (len > 0) {
+    std::wstring b(static_cast<std::size_t>(len) + 1u, L'\0');
+    ::GetWindowTextW(g_composer, b.data(), len + 1);
+    b.resize(static_cast<std::size_t>(len));
+    utf8 = wide_to_utf8(b);
+  }
+  std::size_t start = utf8.size();
+  while (start > 0 && utf8[start - 1] != ' ' && utf8[start - 1] != '\t')
+    --start;
+  const std::string next = utf8.substr(0, start) + g_ac_chip_inserts[slot] + " ";
+  const std::wstring wnext = utf8_to_wide(next.c_str());
+  ::SetWindowTextW(g_composer, wnext.c_str());
+  ::SendMessageW(g_composer, EM_SETSEL, wnext.size(), wnext.size());
+  refresh_ac_chips(nullptr);
+}
+
 void layout_controls(HWND hwnd) {
   RECT rc{};
   ::GetClientRect(hwnd, &rc);
@@ -944,7 +1018,7 @@ void layout_controls(HWND hwnd) {
   const bool is_clean = (!um || std::strcmp(um, "clean") == 0);
   const int top_h = show_radio ? 74 : 40;
   const int hdr_h = 34;
-  const int bottom_h = 74;
+  const int bottom_h = 102;
   const int body_h = (h - top_h - bottom_h > 100) ? (h - top_h - bottom_h) : 100;
 
   // M348: Clean single-row top bar (Mode + Palette + Connect + Radio + Prefs + Theme).
@@ -1004,17 +1078,25 @@ void layout_controls(HWND hwnd) {
   if (g_jump_latest_btn)
     ::MoveWindow(g_jump_latest_btn, w - 134, top_h + body_h - 32, 114, 26, TRUE);
 
+  if (g_ac_chips[0]) {
+    const int chip_w = (w > 420) ? ((w - 22) / 4) : 90;
+    for (int i = 0; i < 4; ++i) {
+      if (!g_ac_chips[i])
+        continue;
+      ::MoveWindow(g_ac_chips[i], 8 + i * (chip_w + 2), top_h + body_h + 2, chip_w, 24, TRUE);
+    }
+  }
   if (g_ctx_lbl)
-    ::MoveWindow(g_ctx_lbl, 8, top_h + body_h + 6, (w > 220 ? w - 208 : 100), 20, TRUE);
+    ::MoveWindow(g_ctx_lbl, 8, top_h + body_h + 30, (w > 220 ? w - 208 : 100), 20, TRUE);
   if (g_ctx_send_files)
-    ::MoveWindow(g_ctx_send_files, w - 192, top_h + body_h + 4, 92, 24, TRUE);
+    ::MoveWindow(g_ctx_send_files, w - 192, top_h + body_h + 28, 92, 24, TRUE);
   if (g_ctx_cancel)
-    ::MoveWindow(g_ctx_cancel, w - 92, top_h + body_h + 4, 84, 24, TRUE);
-  ::MoveWindow(g_attach_btn, 8, top_h + body_h + 36, 30, 30, TRUE);
-  ::MoveWindow(g_voice_btn, 42, top_h + body_h + 36, 48, 30, TRUE);
-  ::MoveWindow(g_emoji_btn, 94, top_h + body_h + 36, 38, 30, TRUE);
-  ::MoveWindow(g_composer, 138, top_h + body_h + 36, (w - 238 > 120 ? w - 238 : 120), 30, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 36, 84, 30, TRUE);
+    ::MoveWindow(g_ctx_cancel, w - 92, top_h + body_h + 28, 84, 24, TRUE);
+  ::MoveWindow(g_attach_btn, 8, top_h + body_h + 58, 30, 30, TRUE);
+  ::MoveWindow(g_voice_btn, 42, top_h + body_h + 58, 48, 30, TRUE);
+  ::MoveWindow(g_emoji_btn, 94, top_h + body_h + 58, 38, 30, TRUE);
+  ::MoveWindow(g_composer, 138, top_h + body_h + 58, (w - 238 > 120 ? w - 238 : 120), 30, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 58, 84, 30, TRUE);
 }
 
 // Milestone 115: Native Win32 5-Tab Workspace Inspector (zero comctl32 dependency, pure user32/gdi32).
@@ -1913,6 +1995,12 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_composer = mk(L"EDIT", L"", WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                       138, 642, 860, 30, kIdComposer, g_ui_font);
       mk(L"BUTTON", L"Send", BS_DEFPUSHBUTTON, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
+      // M356: live autocomplete suggestion strip above the composer.
+      for (int i = 0; i < 4; ++i) {
+        g_ac_chips[i] = mk(L"BUTTON", L"", BS_PUSHBUTTON, 8 + i * 120, 610, 118, 24,
+                           kIdAcChip0 + i, g_ui_font);
+        ::ShowWindow(g_ac_chips[i], SW_HIDE);
+      }
 
       enable_win32_drag_drop(hwnd);
       update_win32_tray_icon(hwnd, NIM_ADD, L"Progressive Chat (Pure C++26)");
@@ -2263,6 +2351,16 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return TRUE;
     }
+    case WM_MOUSEWHEEL: {
+      // M356: keep the Jump-to-Latest pill in sync while the user wheels through history.
+      if (g_timeline && g_jump_latest_btn) {
+        const LRESULT top = ::SendMessageW(g_timeline, LB_GETTOPINDEX, 0, 0);
+        const LRESULT cnt = ::SendMessageW(g_timeline, LB_GETCOUNT, 0, 0);
+        const bool near_bottom = (cnt <= 0) || (top + 14 >= cnt);
+        ::ShowWindow(g_jump_latest_btn, near_bottom ? SW_HIDE : SW_SHOW);
+      }
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+    }
     case WM_SIZE:
       layout_controls(hwnd);
       return 0;
@@ -2316,6 +2414,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       const int code = HIWORD(wp);
       if (id == kIdSendBtn) {
         submit_composer(hwnd);
+      } else if (id >= kIdAcChip0 && id < kIdAcChip0 + 4) {
+        apply_ac_chip(hwnd, id - kIdAcChip0);
       } else if (id == kIdComposer && code == EN_CHANGE) {
         static ULONGLONG s_last_typing = 0;
         const ULONGLONG now = ::GetTickCount64();
@@ -2323,6 +2423,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           s_last_typing = now;
           (void)pchat_ios_send_typing(1);
         }
+        refresh_ac_chips(hwnd);
       } else if (id == kIdRoomFilterEdit && code == EN_CHANGE) {
         const int flen = ::GetWindowTextLengthW(g_room_filter);
         std::string fq;

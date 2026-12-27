@@ -105,7 +105,25 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
   (void)sender;
+  // M355: visible drop-zone feedback (accent border while dragging files over the window).
+  self.layer.borderWidth = 2.0;
+  self.layer.borderColor = [NSColor controlAccentColor].CGColor;
   return NSDragOperationCopy;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  self.layer.borderWidth = 0.0;
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  return YES;
+}
+
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  self.layer.borderWidth = 0.0;
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
@@ -127,6 +145,42 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   if (any && self.onFilesDropped)
     self.onFilesDropped();
   return any;
+}
+@end
+
+// M355: Hover-aware table cell so Clean mode can reveal message actions on mouse-over
+// (Telegram / Slack / Element X feel) instead of hiding them entirely.
+@interface PChatHoverView : NSView
+@property(nonatomic, copy) void (^onHoverChange)(BOOL inside);
+@end
+
+@implementation PChatHoverView {
+  NSTrackingArea *_hoverArea;
+}
+
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  if (_hoverArea)
+    [self removeTrackingArea:_hoverArea];
+  _hoverArea = [[NSTrackingArea alloc]
+      initWithRect:NSZeroRect
+           options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow |
+                    NSTrackingInVisibleRect)
+             owner:self
+          userInfo:nil];
+  [self addTrackingArea:_hoverArea];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+  (void)event;
+  if (self.onHoverChange)
+    self.onHoverChange(YES);
+}
+
+- (void)mouseExited:(NSEvent *)event {
+  (void)event;
+  if (self.onHoverChange)
+    self.onHoverChange(NO);
 }
 @end
 
@@ -2015,6 +2069,13 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [self refreshUI];
 }
 
+// M355: one-click emoji reactions (any key) directly from the hover pill bar.
+- (void)onBubbleReactKey:(NSButton *)sender {
+  NSString *verb = sender.identifier ?: @"react:+1";
+  (void)pchat_ios_bubble_action((size_t)sender.tag, verb.UTF8String);
+  [self refreshUI];
+}
+
 - (void)onBubbleReply:(NSButton *)sender {
   (void)pchat_ios_bubble_action((size_t)sender.tag, "reply");
   [self refreshUI];
@@ -2731,7 +2792,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   NSDictionary *b = [self bubbleDictForRow:row];
   CGFloat rowH = [self tableView:tableView heightOfRow:row];
   CGFloat colW = MAX(320.0, tableColumn.width);
-  NSView *cell = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, colW, rowH)];
+  PChatHoverView *cell = [[PChatHoverView alloc] initWithFrame:NSMakeRect(0, 0, colW, rowH)];
   cell.wantsLayer = YES;
 
   NSString *dateDiv =
@@ -2821,31 +2882,46 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   hdrLbl.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
   [bubble addSubview:hdrLbl];
 
-  // Inline quick action buttons shown in Pro/Agent modes (hidden in Clean mode for calm reading).
+  // M355: Hover-reveal pill bar in Clean mode, always-on in Pro/Agent.
   const char *uimNow = pchat_ios_ui_mode();
-  BOOL showInlineBtns = (uimNow && strcmp(uimNow, "clean") != 0);
-  if (showInlineBtns) {
-    NSButton *rxBtn = [NSButton buttonWithTitle:@"+1" target:self action:@selector(onBubbleReact:)];
-    rxBtn.tag = row;
-    rxBtn.bezelStyle = NSBezelStyleInline;
-    rxBtn.frame = NSMakeRect(bw - 134.0, bubble.frame.size.height - 23.0, 34.0, 18.0);
-    rxBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
-    [bubble addSubview:rxBtn];
+  const BOOL cleanMode = (!uimNow || strcmp(uimNow, "clean") == 0);
+  const CGFloat pillW = 196.0;
+  NSView *pillBar = [[NSView alloc] initWithFrame:NSMakeRect(
+      MAX(8.0, bw - pillW - 8.0), bubble.frame.size.height - 24.0, pillW, 20.0)];
+  pillBar.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+  [bubble addSubview:pillBar];
 
-    NSButton *repBtn = [NSButton buttonWithTitle:@"Reply" target:self action:@selector(onBubbleReply:)];
-    repBtn.tag = row;
-    repBtn.bezelStyle = NSBezelStyleInline;
-    repBtn.frame = NSMakeRect(bw - 96.0, bubble.frame.size.height - 23.0, 48.0, 18.0);
-    repBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
-    [bubble addSubview:repBtn];
-
-    NSButton *thrBtn = [NSButton buttonWithTitle:@"Thr" target:self action:@selector(onBubbleThread:)];
-    thrBtn.tag = row;
-    thrBtn.bezelStyle = NSBezelStyleInline;
-    thrBtn.frame = NSMakeRect(bw - 44.0, bubble.frame.size.height - 23.0, 36.0, 18.0);
-    thrBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
-    [bubble addSubview:thrBtn];
+  NSArray<NSString *> *quickTitles = @[
+    @"+1", @"\U0001F44D", @"\U0001F525", @"\U0001F440"
+  ];
+  for (NSUInteger qi = 0; qi < quickTitles.count; ++qi) {
+    NSButton *qb = [NSButton buttonWithTitle:quickTitles[qi]
+                                      target:self
+                                      action:@selector(onBubbleReactKey:)];
+    qb.tag = row;
+    qb.identifier = [@"react:" stringByAppendingString:quickTitles[qi]];
+    qb.bezelStyle = NSBezelStyleInline;
+    qb.frame = NSMakeRect((CGFloat)qi * 26.0, 0.0, 24.0, 20.0);
+    [pillBar addSubview:qb];
   }
+
+  NSButton *repBtn = [NSButton buttonWithTitle:@"Reply" target:self action:@selector(onBubbleReply:)];
+  repBtn.tag = row;
+  repBtn.bezelStyle = NSBezelStyleInline;
+  repBtn.frame = NSMakeRect(110.0, 0.0, 48.0, 20.0);
+  [pillBar addSubview:repBtn];
+
+  NSButton *thrBtn = [NSButton buttonWithTitle:@"Thr" target:self action:@selector(onBubbleThread:)];
+  thrBtn.tag = row;
+  thrBtn.bezelStyle = NSBezelStyleInline;
+  thrBtn.frame = NSMakeRect(160.0, 0.0, 34.0, 20.0);
+  [pillBar addSubview:thrBtn];
+
+  pillBar.hidden = cleanMode;
+  __weak NSView *weakPillBar = pillBar;
+  cell.onHoverChange = ^(BOOL inside) {
+    weakPillBar.hidden = cleanMode ? !inside : NO;
+  };
 
   // Optional structured Reply Quote Bar with vertical accent stripe under header.
   NSString *repSender =

@@ -241,6 +241,10 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 @property(strong, nonatomic) UIImageView *mediaImageView;
 @property(strong, nonatomic) NSLayoutConstraint *mediaHeightConstraint;
 @property(strong, nonatomic) UILabel *footerLabel;
+@property(strong, nonatomic) UIStackView *actionsRow;
+@property(strong, nonatomic) NSLayoutConstraint *actionsHeightConstraint;
+@property(assign, nonatomic) NSInteger bubbleIndex;
+@property(copy, nonatomic) void (^onInlineAction)(NSInteger row, NSString *verb);
 @property(strong, nonatomic) NSLayoutConstraint *bubbleLeadingConstraint;
 @property(strong, nonatomic) NSLayoutConstraint *bubbleTrailingConstraint;
 - (void)configureWithBubble:(NSDictionary *)b palette:(pchat_ios_palette)pal;
@@ -306,6 +310,17 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     self.mediaImageView.layer.cornerRadius = 8.0;
     [self.bubbleView addSubview:self.mediaImageView];
 
+    // M357: inline one-tap action row (Apply / Rollback / Approve / Play / Vote).
+    self.actionsRow = [[UIStackView alloc] init];
+    self.actionsRow.translatesAutoresizingMaskIntoConstraints = NO;
+    self.actionsRow.axis = UILayoutConstraintAxisHorizontal;
+    self.actionsRow.spacing = 6.0;
+    self.actionsRow.alignment = UIStackViewAlignmentFill;
+    self.actionsRow.distribution = UIStackViewDistributionFillProportionally;
+    self.actionsRow.hidden = YES;
+    [self.bubbleView addSubview:self.actionsRow];
+    self.actionsHeightConstraint = [self.actionsRow.heightAnchor constraintEqualToConstant:0.0];
+
     self.footerLabel = [[UILabel alloc] init];
     self.footerLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.footerLabel.font = [UIFont boldSystemFontOfSize:11.0];
@@ -357,7 +372,12 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
       [self.diffLabel.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor constant:10.0],
       [self.diffLabel.trailingAnchor constraintEqualToAnchor:self.bubbleView.trailingAnchor constant:-10.0],
 
-      [self.mediaImageView.topAnchor constraintEqualToAnchor:self.diffLabel.bottomAnchor
+      [self.actionsRow.topAnchor constraintEqualToAnchor:self.diffLabel.bottomAnchor constant:3.0],
+      [self.actionsRow.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor constant:10.0],
+      [self.actionsRow.trailingAnchor constraintEqualToAnchor:self.bubbleView.trailingAnchor constant:-10.0],
+      self.actionsHeightConstraint,
+
+      [self.mediaImageView.topAnchor constraintEqualToAnchor:self.actionsRow.bottomAnchor
                                                     constant:4.0],
       [self.mediaImageView.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor
                                                         constant:10.0],
@@ -380,6 +400,43 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 - (void)configureWithBubble:(NSDictionary *)b palette:(pchat_ios_palette)pal {
   BOOL outgoing = [b[@"outgoing"] boolValue];
   BOOL compact = [b[@"compact"] boolValue];
+
+  // M357: inline one-tap actions -- no ActionSheet round-trip needed.
+  for (UIView *v in [self.actionsRow.arrangedSubviews copy]) {
+    [self.actionsRow removeArrangedSubview:v];
+    [v removeFromSuperview];
+  }
+  NSMutableArray<NSArray<NSString *> *> *inlineActs = [NSMutableArray array];
+  if ([b[@"has_diff_card"] boolValue]) {
+    [inlineActs addObject:@[ @"Apply Patch", @"diff_apply" ]];
+    [inlineActs addObject:@[ @"Rollback", @"diff_discard" ]];
+  }
+  if ([b[@"has_pending_hitl"] boolValue]) {
+    [inlineActs addObject:@[ @"Approve", @"hitl_approve" ]];
+    [inlineActs addObject:@[ @"Always", @"hitl_always" ]];
+    [inlineActs addObject:@[ @"Deny", @"hitl_deny" ]];
+  }
+  if ([b[@"is_voice_note"] boolValue])
+    [inlineActs addObject:@[ @"Play Voice", @"play_voice" ]];
+  if ([b[@"is_poll"] boolValue])
+    [inlineActs addObject:@[ @"Vote", @"vote:opt1" ]];
+  for (NSArray<NSString *> *act in inlineActs) {
+    UIButton *ib = [UIButton buttonWithType:UIButtonTypeSystem];
+    [ib setTitle:act[0] forState:UIControlStateNormal];
+    ib.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
+    ib.contentEdgeInsets = UIEdgeInsetsMake(3.0, 10.0, 3.0, 10.0);
+    ib.layer.cornerRadius = 6.0;
+    ib.backgroundColor = PChatColorFromARGB(pal.toolbar);
+    [ib setTitleColor:PChatColorFromARGB(pal.accent) forState:UIControlStateNormal];
+    ib.accessibilityIdentifier = act[1];
+    ib.accessibilityLabel = act[0];
+    [ib addTarget:self action:@selector(onInlineActionTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.actionsRow addArrangedSubview:ib];
+  }
+  self.actionsRow.hidden = (inlineActs.count == 0);
+  self.actionsHeightConstraint.constant = inlineActs.count > 0 ? 26.0 : 0.0;
+
   NSInteger shieldLvl = [b[@"shield_level"] integerValue];
   uint32_t avArgb = (uint32_t)[b[@"avatar_argb"] unsignedLongLongValue];
   if (avArgb == 0)
@@ -522,6 +579,12 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     [foot appendString:@" [HITL Approval Pending - Tap]"];
   self.footerLabel.text = foot;
   self.footerLabel.textColor = PChatColorFromARGB(pal.accent);
+}
+
+- (void)onInlineActionTapped:(UIButton *)sender {
+  NSString *verb = sender.accessibilityIdentifier ?: @"reply";
+  if (self.onInlineAction)
+    self.onInlineAction(self.bubbleIndex, verb);
 }
 @end
 
@@ -2703,6 +2766,12 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
     id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
     NSDictionary *dict = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+    cell.bubbleIndex = indexPath.row;
+    __weak PChatViewController *weakBubbleSelf = self;
+    cell.onInlineAction = ^(NSInteger row, NSString *verb) {
+      (void)pchat_ios_bubble_action((size_t)row, verb.UTF8String);
+      [weakBubbleSelf refreshUI];
+    };
     [cell configureWithBubble:dict palette:pal];
     return cell;
   }
@@ -2819,6 +2888,65 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   pchat_ios_cancel_composer_context();
   pchat_ios_clear_dropped_files();
   [self refreshUI];
+}
+
+// M357: long-press context menu with native quick actions (Reply / React / Copy / Thread).
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+                                        point:(CGPoint)point {
+  (void)point;
+  if (tableView != self.timelineTable)
+    return nil;
+  const NSInteger row = indexPath.row;
+  __weak PChatViewController *weakCtxSelf = self;
+  return [UIContextMenuConfiguration
+      configurationWithIdentifier:nil
+                  previewProvider:^UIViewController *_Nullable {
+                    return nil;
+                  }
+                   actionProvider:^UIMenu *_Nullable(NSArray<UIMenuElement *> *suggested) {
+                     (void)suggested;
+                     UIAction *replyAct = [UIAction actionWithTitle:@"Reply"
+                                                              image:nil
+                                                         identifier:nil
+                                                            handler:^(UIAction *a) {
+                                                              (void)a;
+                                                              (void)pchat_ios_bubble_action((size_t)row,
+                                                                                           "reply");
+                                                              [weakCtxSelf refreshUI];
+                                                            }];
+                     UIAction *reactAct = [UIAction actionWithTitle:@"React +1"
+                                                              image:nil
+                                                         identifier:nil
+                                                            handler:^(UIAction *a) {
+                                                              (void)a;
+                                                              (void)pchat_ios_bubble_action(
+                                                                  (size_t)row, "react_plus1");
+                                                              [weakCtxSelf refreshUI];
+                                                            }];
+                     UIAction *copyAct = [UIAction actionWithTitle:@"Copy"
+                                                             image:nil
+                                                        identifier:nil
+                                                           handler:^(UIAction *a) {
+                                                             (void)a;
+                                                             const char *txt = pchat_ios_bubble_action(
+                                                                 (size_t)row, "copy_body");
+                                                             if (txt && *txt)
+                                                               [UIPasteboard generalPasteboard].string =
+                                                                   [NSString stringWithUTF8String:txt];
+                                                           }];
+                     UIAction *threadAct = [UIAction actionWithTitle:@"Thread"
+                                                               image:nil
+                                                          identifier:nil
+                                                             handler:^(UIAction *a) {
+                                                               (void)a;
+                                                               (void)pchat_ios_bubble_action(
+                                                                   (size_t)row, "open_thread");
+                                                               [weakCtxSelf refreshUI];
+                                                             }];
+                     return [UIMenu menuWithTitle:@""
+                                         children:@[ replyAct, reactAct, copyAct, threadAct ]];
+                   }];
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {

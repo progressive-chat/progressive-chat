@@ -3903,21 +3903,24 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
     return e.bubble_action_cache.c_str();
   }
   auto &ev = it->second[index];
-  if (act == "react_plus1") {
+  if (act == "react_plus1" || act.starts_with("react:")) {
     const std::string me = e.rt.matrix.connected ? e.rt.matrix.user.value
                                                  : std::string("@anton:progressive.chat");
+    // M355: any reaction key (emoji pill bar), not just +1.
+    const std::string key = (act == "react_plus1") ? std::string("+1")
+                                                  : std::string(act.substr(6u));
     bool found = false;
     for (auto &rx : ev.reactions) {
-      if (rx.key == "+1") {
+      if (rx.key == key) {
         rx.senders.push_back(core::user_id{me});
         found = true;
         break;
       }
     }
     if (!found)
-      ev.reactions.push_back({"+1", {core::user_id{me}}, true});
-    (void)e.rt.dispatch_gui_bubble_wire_op(rid, ev.id.value, "react", "+1");
-    e.bubble_action_cache = "reacted:+1";
+      ev.reactions.push_back({key, {core::user_id{me}}, true});
+    (void)e.rt.dispatch_gui_bubble_wire_op(rid, ev.id.value, "react", key);
+    e.bubble_action_cache = "reacted:" + key;
   } else if (act == "reply") {
     e.composer_ctx.begin_reply(rid, ev.id.value, ev.sender_display_name, ev.body, false);
     e.bubble_action_cache = "reply:" + ev.id.value;
