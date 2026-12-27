@@ -386,6 +386,107 @@ void run_live_homeserver_interop(std::string_view raw_hs) {
                                        hs, alice_auth->first, rid, skey))
                      .ok());
   }
+
+  // 14. M337 Wave 9 Live Interop: Two-User GUI Wire Ops (React, Edit, Typing, Private Receipt)
+  //     via runtime::runtime_state::dispatch_gui_bubble_wire_op against real Tuwunel!
+  {
+    runtime::runtime_state alice_rt;
+    alice_rt.matrix.connected = true;
+    alice_rt.matrix.homeserver = hs;
+    alice_rt.matrix.access_token = alice_auth->first;
+    alice_rt.matrix.user = core::user_id{alice_uid};
+    alice_rt.matrix.device_id = alice_auth->second;
+    alice_rt.read_receipt_mode = "private";
+
+    const auto m_w9 = net::perform_http(proto::matrix::build_send_message_request(
+        hs, alice_auth->first, rid, "w9_gui_m1", "Wave9 Tuwunel wire op base"));
+    const auto eid_w9 = proto::matrix::parse_send_event_id(m_w9);
+    PCHAT_EXPECT(eid_w9.has_value());
+
+    const auto op_rx = alice_rt.dispatch_gui_bubble_wire_op(rid, *eid_w9, "react", "+1");
+    const auto op_ed =
+        alice_rt.dispatch_gui_bubble_wire_op(rid, *eid_w9, "edit", "Wave9 Tuwunel edited live");
+    const auto op_tp = alice_rt.dispatch_gui_bubble_wire_op(rid, "", "typing", "1");
+    const auto op_rr = alice_rt.dispatch_gui_bubble_wire_op(rid, *eid_w9, "receipt");
+    PCHAT_EXPECT(op_rx.dispatched && op_rx.ok);
+    PCHAT_EXPECT(op_ed.dispatched && op_ed.ok);
+    PCHAT_EXPECT(op_tp.dispatched && op_tp.ok);
+    PCHAT_EXPECT(op_rr.dispatched && op_rr.ok);
+  }
+
+  // 15. M337 Wave 9 Live Interop: Alice EXIF-Stripped AES-256-CTR PNG & PCM16 Voice Upload ->
+  //     Independent Bob MSC3916 Authenticated Media Download & Byte-Exact Decryption on Tuwunel!
+  {
+    core::chat_store alice_store;
+    runtime::runtime_state alice_rt;
+    alice_rt.matrix.connected = true;
+    alice_rt.matrix.homeserver = hs;
+    alice_rt.matrix.access_token = alice_auth->first;
+    alice_rt.matrix.user = core::user_id{alice_uid};
+    alice_rt.matrix.device_id = alice_auth->second;
+    alice_rt.strip_media_exif = true;
+
+    runtime::runtime_state bob_rt;
+    bob_rt.matrix.connected = true;
+    bob_rt.matrix.homeserver = hs;
+    bob_rt.matrix.access_token = bob_auth->first;
+    bob_rt.matrix.user = core::user_id{bob_uid};
+    bob_rt.matrix.device_id = bob_auth->second;
+
+    static constexpr std::array<std::uint8_t, 69> kPngBase = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+        0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9C, 0x63, 0x60, 0xD8, 0x73, 0x05, 0x00, 0x02, 0x50, 0x01, 0x91, 0xDD, 0x57, 0x0E,
+        0x45, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+    const std::string meta = std::string("Comment") + '\0' + "GPS=48.85,2.35;TuwunelCam";
+    const std::uint32_t mlen = static_cast<std::uint32_t>(meta.size());
+    std::vector<std::uint8_t> png_meta(kPngBase.begin(), kPngBase.begin() + 33);
+    png_meta.push_back(static_cast<std::uint8_t>((mlen >> 24) & 0xFFu));
+    png_meta.push_back(static_cast<std::uint8_t>((mlen >> 16) & 0xFFu));
+    png_meta.push_back(static_cast<std::uint8_t>((mlen >> 8) & 0xFFu));
+    png_meta.push_back(static_cast<std::uint8_t>(mlen & 0xFFu));
+    png_meta.insert(png_meta.end(), {'t', 'E', 'X', 't'});
+    png_meta.insert(png_meta.end(), meta.begin(), meta.end());
+    png_meta.insert(png_meta.end(), {0x11u, 0x22u, 0x33u, 0x44u});
+    png_meta.insert(png_meta.end(), kPngBase.begin() + 33, kPngBase.end());
+
+    const auto up_img = alice_rt.upload_staged_attachment_live(
+        alice_store, core::room_id{rid}, "tuwunel_photo.png", "image/png", png_meta, true,
+        "Wave9 EXIF-stripped photo");
+    PCHAT_EXPECT(up_img.ok && up_img.encrypted && up_img.exif_stripped &&
+                 !up_img.mxc_url.empty() && !up_img.encrypted_file_json.empty());
+
+    const auto bob_img = bob_rt.fetch_and_cache_mxc_live(
+        up_img.mxc_url, "tuwunel_photo.png", "image/png", up_img.encrypted_file_json);
+    PCHAT_EXPECT(bob_img.ok && bob_img.decrypted && bob_img.bytes.size() == kPngBase.size());
+    if (bob_img.bytes.size() == kPngBase.size()) {
+      PCHAT_EXPECT(std::equal(bob_img.bytes.begin(), bob_img.bytes.end(), kPngBase.begin()));
+    }
+
+    const auto up_voice =
+        alice_rt.send_recorded_voice_wav_live(alice_store, core::room_id{rid}, {}, 500u, true);
+    PCHAT_EXPECT(up_voice.ok && !up_voice.mxc_url.empty() && !up_voice.encrypted_file_json.empty());
+    const auto bob_voice = bob_rt.fetch_and_cache_mxc_live(
+        up_voice.mxc_url, "voice_note.ogg", "audio/ogg", up_voice.encrypted_file_json);
+    PCHAT_EXPECT(bob_voice.ok && bob_voice.decrypted && bob_voice.bytes.size() > 44u &&
+                 bob_voice.bytes[0] == 'R' && bob_voice.bytes[1] == 'I' &&
+                 bob_voice.bytes[8] == 'W' && bob_voice.bytes[9] == 'A');
+  }
+
+  // 16. M338 Wave 9 Live Interop: Independent Bob Backward History Pagination (/messages?dir=b)!
+  {
+    core::chat_store bob_store;
+    runtime::runtime_state bob_rt;
+    bob_rt.matrix.connected = true;
+    bob_rt.matrix.homeserver = hs;
+    bob_rt.matrix.access_token = bob_auth->first;
+    bob_rt.matrix.user = core::user_id{bob_uid};
+    bob_rt.matrix.device_id = bob_auth->second;
+
+    const auto pag = bob_rt.paginate_room_history_live(bob_store, core::room_id{rid}, 20);
+    PCHAT_EXPECT(pag.ok && pag.events_added > 0u);
+  }
 }
 
 }  // namespace
