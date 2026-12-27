@@ -98,9 +98,10 @@ extern "C++" int main() {
 
     const std::size_t total_rooms = pchat_ios_room_count();
     PCHAT_EXPECT(total_rooms > 0u);
-    pchat_ios_set_room_filter("zzz_nonexistent_room_999");
+    pchat_ios_set_sidebar_filter("zzz_nonexistent_room_999");
     PCHAT_EXPECT(pchat_ios_room_count() == 0u);
-    pchat_ios_set_room_filter("");
+    PCHAT_EXPECT(std::string(pchat_ios_sidebar_filter()) == "zzz_nonexistent_room_999");
+    pchat_ios_set_sidebar_filter("");
     PCHAT_EXPECT(pchat_ios_room_count() == total_rooms);
 
     for (const char *k :

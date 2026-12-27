@@ -1621,7 +1621,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
   if (searchBar == self.roomFilterBar) {
-    pchat_ios_set_room_filter((searchText ?: @"").UTF8String);
+    pchat_ios_set_sidebar_filter((searchText ?: @"").UTF8String);
     [self refreshUI];
   }
 }

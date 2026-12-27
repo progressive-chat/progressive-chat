@@ -313,8 +313,8 @@ int pchat_ios_set_workspace_root(const char *dir_path);
 const char *pchat_ios_ui_mode(void);
 int pchat_ios_set_ui_mode(const char *mode);
 const char *pchat_ios_cycle_ui_mode(void);
-void pchat_ios_set_room_filter(const char *query);
-const char *pchat_ios_room_filter(void);
+void pchat_ios_set_sidebar_filter(const char *query);
+const char *pchat_ios_sidebar_filter(void);
 const char *pchat_ios_active_room_header_json(void);
 const char *pchat_ios_agent_workbench_text(const char *tab);
 

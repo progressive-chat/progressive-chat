@@ -49,18 +49,18 @@ extern "C++" int main() {
     (void)pchat_ios_multi_connect_apply("xmpp", "conversations.im", "alice@conversations.im", "",
                                         "dev@conference.conversations.im");
 
-    pchat_ios_set_room_filter("irc");
+    pchat_ios_set_sidebar_filter("irc");
     PCHAT_EXPECT(pchat_ios_room_count() >= 1u);
     const std::string irc_row = pchat_ios_room_row_json(0u);
     PCHAT_EXPECT(irc_row.find("\"protocol\":\"irc\"") != std::string::npos);
 
-    pchat_ios_set_room_filter("xmpp");
+    pchat_ios_set_sidebar_filter("xmpp");
     PCHAT_EXPECT(pchat_ios_room_count() >= 1u);
 
-    pchat_ios_set_room_filter("e2ee");
+    pchat_ios_set_sidebar_filter("e2ee");
     PCHAT_EXPECT(pchat_ios_room_count() >= 1u);
 
-    pchat_ios_set_room_filter("");
+    pchat_ios_set_sidebar_filter("");
     PCHAT_EXPECT(pchat_ios_room_count() >= 3u);
 
     // Every human summary panel must remain strictly free of raw JSON braces.

@@ -1211,7 +1211,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
 - (void)controlTextDidChange:(NSNotification *)obj {
   if (obj.object == self.roomFilterField) {
-    pchat_ios_set_room_filter((self.roomFilterField.stringValue ?: @"").UTF8String);
+    pchat_ios_set_sidebar_filter((self.roomFilterField.stringValue ?: @"").UTF8String);
     [self refreshUI];
     return;
   }

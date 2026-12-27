@@ -82,15 +82,15 @@ extern "C++" int main() {
     const std::string win = read_all(repo_root / "win32" / "win32_app.cc");
     const std::string skia = read_all(repo_root / "src" / "ui" / "window.cc");
     PCHAT_EXPECT(mac.find("pchat_ios_active_room_header_json") != std::string::npos);
-    PCHAT_EXPECT(mac.find("pchat_ios_set_room_filter") != std::string::npos);
+    PCHAT_EXPECT(mac.find("pchat_ios_set_sidebar_filter") != std::string::npos);
     PCHAT_EXPECT(mac.find("pchat_ios_agent_workbench_text") != std::string::npos);
     PCHAT_EXPECT(mac.find("radioBarVisible = NO") != std::string::npos);
     PCHAT_EXPECT(ios.find("pchat_ios_active_room_header_json") != std::string::npos);
-    PCHAT_EXPECT(ios.find("pchat_ios_set_room_filter") != std::string::npos);
+    PCHAT_EXPECT(ios.find("pchat_ios_set_sidebar_filter") != std::string::npos);
     PCHAT_EXPECT(ios.find("UIRefreshControl") != std::string::npos);
     PCHAT_EXPECT(ios.find("self.radioVisible = NO") != std::string::npos);
     PCHAT_EXPECT(win.find("pchat_ios_active_room_header_json") != std::string::npos);
-    PCHAT_EXPECT(win.find("pchat_ios_set_room_filter") != std::string::npos);
+    PCHAT_EXPECT(win.find("pchat_ios_set_sidebar_filter") != std::string::npos);
     PCHAT_EXPECT(win.find("ProgressiveChatSearchWin32") != std::string::npos);
     PCHAT_EXPECT(win.find("ProgressiveChatWorkbenchWin32") != std::string::npos);
     PCHAT_EXPECT(skia.find("compute_top_bar_diet_for_mode") != std::string::npos);

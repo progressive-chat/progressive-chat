@@ -4831,12 +4831,12 @@ const char *pchat_ios_cycle_ui_mode(void) {
   return pchat_ios_ui_mode();
 }
 
-void pchat_ios_set_room_filter(const char *query) {
+void pchat_ios_set_sidebar_filter(const char *query) {
   auto &e = eng();
   e.room_filter_query = query ? std::string(query) : std::string{};
 }
 
-const char *pchat_ios_room_filter(void) { return eng().room_filter_query.c_str(); }
+const char *pchat_ios_sidebar_filter(void) { return eng().room_filter_query.c_str(); }
 
 const char *pchat_ios_active_room_header_json(void) {
   auto &e = eng();

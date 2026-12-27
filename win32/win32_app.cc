@@ -2331,7 +2331,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           fbuf.resize(static_cast<size_t>(flen));
           fq = wide_to_utf8(fbuf);
         }
-        pchat_ios_set_room_filter(fq.c_str());
+        pchat_ios_set_sidebar_filter(fq.c_str());
         refresh_ui(hwnd);
       } else if (id == kIdRoomList && code == LBN_SELCHANGE) {
         const LRESULT idx = ::SendMessageW(g_rooms, LB_GETCURSEL, 0, 0);
