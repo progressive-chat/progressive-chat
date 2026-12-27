@@ -136,9 +136,12 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSView *topBar;
 @property(nonatomic, strong) NSTextField *brandLabel;
+@property(nonatomic, strong) NSSegmentedControl *uiModeControl;
 @property(nonatomic, strong) NSTextField *statusLabel;
 @property(nonatomic, strong) NSButton *agentModeButton;
-@property(nonatomic, strong) NSButton *keymapButton;
+@property(nonatomic, strong) NSButton *workbenchBtn;
+@property(nonatomic, strong) NSButton *radioToggleButton;
+@property(nonatomic, assign) BOOL radioBarVisible;
 @property(nonatomic, strong) NSView *radioBar;
 @property(nonatomic, strong) NSTextField *radioTitleLabel;
 @property(nonatomic, strong) NSButton *radioPlayButton;
@@ -146,9 +149,24 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 @property(nonatomic, strong) NSButton *adblockButton;
 @property(nonatomic, strong) NSArray<NSView *> *spectrumBars;
 @property(nonatomic, strong) NSSplitView *mainSplitView;
+@property(nonatomic, strong) NSSearchField *roomFilterField;
+@property(nonatomic, strong) NSView *roomHeaderBar;
+@property(nonatomic, strong) NSView *roomHeaderAvatar;
+@property(nonatomic, strong) NSTextField *roomHeaderAvatarLbl;
+@property(nonatomic, strong) NSTextField *roomHeaderTitle;
+@property(nonatomic, strong) NSTextField *roomHeaderSub;
+@property(nonatomic, strong) NSView *welcomeBanner;
+@property(nonatomic, assign) BOOL welcomeDismissed;
+@property(nonatomic, strong) NSButton *jumpLatestBtn;
+@property(nonatomic, assign) NSInteger lastBubbleCount;
+@property(nonatomic, assign) BOOL forceScrollBottom;
+@property(nonatomic, strong) NSView *drawerPane;
+@property(nonatomic, strong) NSSegmentedControl *drawerTabControl;
 @property(nonatomic, strong) NSScrollView *drawerScroll;
 @property(nonatomic, strong) NSTextView *drawerTextView;
 @property(nonatomic, assign) BOOL drawerVisible;
+@property(nonatomic, strong) NSView *autocompleteBar;
+@property(nonatomic, strong) NSMutableArray<NSButton *> *autocompleteChips;
 @property(nonatomic, strong) NSTableView *roomTable;
 @property(nonatomic, strong) NSTableView *timelineTable;
 @property(nonatomic, strong) NSSegmentedControl *spaceControl;
@@ -222,82 +240,83 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   };
   self.window.contentView = root;
 
-  // Top Voyage chrome bar
-  self.topBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 692, 1140, 48)];
+  // M347: Clean, calm 44px top bar (Brand + Clean|Pro|Agent + 5 crisp primary actions).
+  self.topBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 696, 1140, 44)];
   self.topBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
   self.topBar.wantsLayer = YES;
   [root addSubview:self.topBar];
 
   self.brandLabel = [NSTextField labelWithString:@"Progressive Chat"];
-  self.brandLabel.font = [NSFont boldSystemFontOfSize:15.0];
-  self.brandLabel.frame = NSMakeRect(14, 14, 150, 22);
+  self.brandLabel.font = [NSFont boldSystemFontOfSize:14.5];
+  self.brandLabel.frame = NSMakeRect(14, 12, 134, 20);
   [self.topBar addSubview:self.brandLabel];
 
+  self.uiModeControl =
+      [NSSegmentedControl segmentedControlWithLabels:@[ @"Clean", @"Pro", @"Agent" ]
+                                        trackingMode:NSSegmentSwitchTrackingSelectOne
+                                              target:self
+                                              action:@selector(onUiModeChanged:)];
+  self.uiModeControl.selectedSegment = 0;
+  self.uiModeControl.frame = NSMakeRect(152, 9, 174, 26);
+  [self.topBar addSubview:self.uiModeControl];
+
   self.statusLabel = [NSTextField labelWithString:@""];
-  self.statusLabel.font = [NSFont systemFontOfSize:12.0];
-  self.statusLabel.frame = NSMakeRect(172, 15, 224, 20);
+  self.statusLabel.font = [NSFont systemFontOfSize:11.5];
+  self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+  self.statusLabel.frame = NSMakeRect(336, 13, 270, 18);
   self.statusLabel.autoresizingMask = NSViewWidthSizable;
   [self.topBar addSubview:self.statusLabel];
 
-  self.agentModeButton = [NSButton buttonWithTitle:@"build" target:self action:@selector(onCycleAgentMode:)];
-  self.agentModeButton.frame = NSMakeRect(402, 10, 62, 28);
+  // Pro/Agent-only contextual controls (hidden in Clean mode for zero clutter).
+  self.agentModeButton =
+      [NSButton buttonWithTitle:@"build" target:self action:@selector(onCycleAgentMode:)];
+  self.agentModeButton.frame = NSMakeRect(616, 8, 66, 28);
   self.agentModeButton.autoresizingMask = NSViewMinXMargin;
+  self.agentModeButton.hidden = YES;
   [self.topBar addSubview:self.agentModeButton];
 
-  self.keymapButton = [NSButton buttonWithTitle:@"KEYS" target:self action:@selector(onCycleKeymap:)];
-  self.keymapButton.frame = NSMakeRect(468, 10, 56, 28);
-  self.keymapButton.autoresizingMask = NSViewMinXMargin;
-  [self.topBar addSubview:self.keymapButton];
+  self.workbenchBtn =
+      [NSButton buttonWithTitle:@"Workbench" target:self action:@selector(onToggleSideDrawer:)];
+  self.workbenchBtn.frame = NSMakeRect(688, 8, 86, 28);
+  self.workbenchBtn.autoresizingMask = NSViewMinXMargin;
+  self.workbenchBtn.hidden = YES;
+  [self.topBar addSubview:self.workbenchBtn];
 
-  NSButton *pqBtn = [NSButton buttonWithTitle:@"PQ" target:self action:@selector(onPQSelfTest:)];
-  pqBtn.frame = NSMakeRect(528, 10, 42, 28);
-  pqBtn.autoresizingMask = NSViewMinXMargin;
-  [self.topBar addSubview:pqBtn];
+  NSButton *paletteBtn =
+      [NSButton buttonWithTitle:@"Cmd+K" target:self action:@selector(onQuickSwitch:)];
+  paletteBtn.frame = NSMakeRect(780, 8, 68, 28);
+  paletteBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:paletteBtn];
 
-  NSButton *proxyBtn = [NSButton buttonWithTitle:@"Proxy" target:self action:@selector(onCycleProxy:)];
-  proxyBtn.frame = NSMakeRect(576, 10, 56, 28);
-  proxyBtn.autoresizingMask = NSViewMinXMargin;
-  [self.topBar addSubview:proxyBtn];
+  NSButton *connectBtn =
+      [NSButton buttonWithTitle:@"Connect" target:self action:@selector(onConnectWizard:)];
+  connectBtn.frame = NSMakeRect(854, 8, 72, 28);
+  connectBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:connectBtn];
 
-  NSButton *sasBtn = [NSButton buttonWithTitle:@"SAS" target:self action:@selector(onSASVerify:)];
-  sasBtn.frame = NSMakeRect(638, 10, 48, 28);
-  sasBtn.autoresizingMask = NSViewMinXMargin;
-  [self.topBar addSubview:sasBtn];
+  self.radioToggleButton =
+      [NSButton buttonWithTitle:@"Radio" target:self action:@selector(onToggleRadioBar:)];
+  self.radioToggleButton.frame = NSMakeRect(932, 8, 60, 28);
+  self.radioToggleButton.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:self.radioToggleButton];
 
-  NSButton *agentsBtn = [NSButton buttonWithTitle:@"AGENTS.md" target:self action:@selector(onInitAgents:)];
-  agentsBtn.frame = NSMakeRect(692, 10, 84, 28);
-  agentsBtn.autoresizingMask = NSViewMinXMargin;
-  [self.topBar addSubview:agentsBtn];
-
-  NSButton *e2eeBtn = [NSButton buttonWithTitle:@"E2EE" target:self action:@selector(onE2EE:)];
-  e2eeBtn.frame = NSMakeRect(782, 10, 60, 28);
-  e2eeBtn.autoresizingMask = NSViewMinXMargin;
-  [self.topBar addSubview:e2eeBtn];
-
-  NSButton *sshBtn = [NSButton buttonWithTitle:@"SSH" target:self action:@selector(onSSHHelp:)];
-  sshBtn.frame = NSMakeRect(848, 10, 54, 28);
-  sshBtn.autoresizingMask = NSViewMinXMargin;
-  [self.topBar addSubview:sshBtn];
-
-  NSButton *accentBtn = [NSButton buttonWithTitle:@"Accent" target:self action:@selector(onAccent:)];
-  accentBtn.frame = NSMakeRect(908, 10, 70, 28);
-  accentBtn.autoresizingMask = NSViewMinXMargin;
-  [self.topBar addSubview:accentBtn];
+  NSButton *prefsBtn =
+      [NSButton buttonWithTitle:@"Prefs" target:self action:@selector(onOpenPreferences:)];
+  prefsBtn.frame = NSMakeRect(998, 8, 60, 28);
+  prefsBtn.autoresizingMask = NSViewMinXMargin;
+  [self.topBar addSubview:prefsBtn];
 
   NSButton *themeBtn = [NSButton buttonWithTitle:@"Theme" target:self action:@selector(onTheme:)];
-  themeBtn.frame = NSMakeRect(984, 10, 70, 28);
+  themeBtn.frame = NSMakeRect(1064, 8, 64, 28);
   themeBtn.autoresizingMask = NSViewMinXMargin;
   [self.topBar addSubview:themeBtn];
 
-  NSButton *langBtn = [NSButton buttonWithTitle:@"Lang" target:self action:@selector(onToggleLang:)];
-  langBtn.frame = NSMakeRect(1060, 10, 68, 28);
-  langBtn.autoresizingMask = NSViewMinXMargin;
-  [self.topBar addSubview:langBtn];
-
-  // Progressive Radio live AVFoundation bar
-  self.radioBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 650, 1140, 42)];
+  // Progressive Radio live AVFoundation bar (hidden by default until user opens or plays Radio!)
+  self.radioBarVisible = NO;
+  self.radioBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 654, 1140, 42)];
   self.radioBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
   self.radioBar.wantsLayer = YES;
+  self.radioBar.hidden = YES;
   [root addSubview:self.radioBar];
 
   NSButton *prevBtn = [NSButton buttonWithTitle:@"Prev" target:self action:@selector(onRadioPrev:)];
@@ -316,7 +335,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   self.radioEqButton.frame = NSMakeRect(208, 7, 74, 28);
   [self.radioBar addSubview:self.radioEqButton];
 
-  // M193: Live 8-bar FFT audio spectrum meter inside the Radio bar.
+  // Live 8-bar FFT audio spectrum meter inside the on-demand Radio bar.
   NSMutableArray<NSView *> *spec = [NSMutableArray arrayWithCapacity:8];
   for (NSInteger bi = 0; bi < 8; ++bi) {
     NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(288.0 + bi * 8.0, 9.0, 5.0, 6.0)];
@@ -329,77 +348,165 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
   self.radioTitleLabel = [NSTextField labelWithString:@"Progressive Radio"];
   self.radioTitleLabel.font = [NSFont systemFontOfSize:12.5];
-  self.radioTitleLabel.frame = NSMakeRect(360, 11, 376, 20);
+  self.radioTitleLabel.frame = NSMakeRect(360, 11, 470, 20);
   self.radioTitleLabel.autoresizingMask = NSViewWidthSizable;
   [self.radioBar addSubview:self.radioTitleLabel];
 
   self.adblockButton = [NSButton buttonWithTitle:@"Shield:ON" target:self action:@selector(onToggleAdBlock:)];
-  self.adblockButton.frame = NSMakeRect(740, 7, 72, 28);
+  self.adblockButton.frame = NSMakeRect(840, 7, 80, 28);
   self.adblockButton.autoresizingMask = NSViewMinXMargin;
   [self.radioBar addSubview:self.adblockButton];
 
-  NSButton *drawerBtn = [NSButton buttonWithTitle:@"Split" target:self action:@selector(onToggleSideDrawer:)];
-  drawerBtn.frame = NSMakeRect(816, 7, 50, 28);
-  drawerBtn.autoresizingMask = NSViewMinXMargin;
-  [self.radioBar addSubview:drawerBtn];
-
-  NSButton *hubBtn = [NSButton buttonWithTitle:@"Hub" target:self action:@selector(onWorkspaceHub:)];
-  hubBtn.frame = NSMakeRect(870, 7, 52, 28);
+  NSButton *hubBtn = [NSButton buttonWithTitle:@"Inspector" target:self action:@selector(onWorkspaceHub:)];
+  hubBtn.frame = NSMakeRect(926, 7, 82, 28);
   hubBtn.autoresizingMask = NSViewMinXMargin;
   [self.radioBar addSubview:hubBtn];
 
   NSButton *acctsBtn = [NSButton buttonWithTitle:@"Accts" target:self action:@selector(onAccounts:)];
-  acctsBtn.frame = NSMakeRect(928, 7, 62, 28);
+  acctsBtn.frame = NSMakeRect(1014, 7, 56, 28);
   acctsBtn.autoresizingMask = NSViewMinXMargin;
   [self.radioBar addSubview:acctsBtn];
 
-  NSButton *findBtn = [NSButton buttonWithTitle:@"Find" target:self action:@selector(onSearchTimeline:)];
-  findBtn.frame = NSMakeRect(996, 7, 56, 28);
-  findBtn.autoresizingMask = NSViewMinXMargin;
-  [self.radioBar addSubview:findBtn];
+  NSButton *hideRadioBtn = [NSButton buttonWithTitle:@"Hide" target:self action:@selector(onToggleRadioBar:)];
+  hideRadioBtn.frame = NSMakeRect(1076, 7, 52, 28);
+  hideRadioBtn.autoresizingMask = NSViewMinXMargin;
+  [self.radioBar addSubview:hideRadioBtn];
 
-  NSButton *exportBtn = [NSButton buttonWithTitle:@"Export" target:self action:@selector(onExportRoom:)];
-  exportBtn.frame = NSMakeRect(1058, 7, 68, 28);
-  exportBtn.autoresizingMask = NSViewMinXMargin;
-  [self.radioBar addSubview:exportBtn];
-
-  // M193/M291: Draggable NSSplitView (Space+Sidebar | Bubble Timeline | Live Drawer)
-  self.mainSplitView = [[NSSplitView alloc] initWithFrame:NSMakeRect(0, 78, 1140, 572)];
+  // Draggable NSSplitView (Filter+Spaces+Sidebar | RoomHeader+Timeline | 4-Tab Agent Workbench)
+  self.mainSplitView = [[NSSplitView alloc] initWithFrame:NSMakeRect(0, 78, 1140, 618)];
   self.mainSplitView.vertical = YES;
   self.mainSplitView.dividerStyle = NSSplitViewDividerStyleThin;
   self.mainSplitView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-  // Sidebar container with Space Filter strip + Room list (left pane)
-  NSView *sidePane = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 250, 572)];
-  self.spaceControl = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(6, 542, 238, 24)];
+  // Sidebar container with Live Room Filter + Space Filter strip + 2-Line Room list (left pane)
+  NSView *sidePane = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 260, 618)];
+  self.roomFilterField = [[NSSearchField alloc] initWithFrame:NSMakeRect(8, 586, 244, 24)];
+  self.roomFilterField.placeholderString = @"Filter chats, unread, agent...";
+  self.roomFilterField.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  self.roomFilterField.delegate = self;
+  [sidePane addSubview:self.roomFilterField];
+
+  self.spaceControl = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(8, 558, 244, 22)];
   self.spaceControl.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
   self.spaceControl.segmentStyle = NSSegmentStyleRounded;
   self.spaceControl.target = self;
   self.spaceControl.action = @selector(onSelectSpace:);
   [sidePane addSubview:self.spaceControl];
 
-  NSScrollView *sideScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 250, 538)];
+  NSScrollView *sideScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 260, 552)];
   sideScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   sideScroll.hasVerticalScroller = YES;
   self.roomTable = [[NSTableView alloc] initWithFrame:sideScroll.bounds];
   NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"room"];
-  col.title = @"All Chats & Agents";
-  col.width = 232;
+  col.title = @"Chats & Coding Agents";
+  col.width = 242;
+  col.resizingMask = NSTableColumnAutoresizingMask;
   [self.roomTable addTableColumn:col];
   self.roomTable.dataSource = self;
   self.roomTable.delegate = self;
-  self.roomTable.rowHeight = 32.0;
+  self.roomTable.rowHeight = 54.0;
   sideScroll.documentView = self.roomTable;
   [sidePane addSubview:sideScroll];
   [self.mainSplitView addArrangedSubview:sidePane];
 
-  // Timeline view (center pane -- M283/M291 Native AppKit Message Bubble Cells + Context Menu)
-  NSScrollView *tlScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 888, 572)];
+  // Center Chat Pane: Dedicated 48px Room Header + Optional Welcome Bar + Timeline + Jump Pill
+  NSView *centerPane = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 878, 618)];
+  centerPane.wantsLayer = YES;
+
+  self.roomHeaderBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 570, 878, 48)];
+  self.roomHeaderBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  self.roomHeaderBar.wantsLayer = YES;
+  [centerPane addSubview:self.roomHeaderBar];
+
+  self.roomHeaderAvatar = [[NSView alloc] initWithFrame:NSMakeRect(12, 8, 32, 32)];
+  self.roomHeaderAvatar.wantsLayer = YES;
+  self.roomHeaderAvatar.layer.cornerRadius = 16.0;
+  self.roomHeaderAvatarLbl = [NSTextField labelWithString:@"PC"];
+  self.roomHeaderAvatarLbl.font = [NSFont boldSystemFontOfSize:12.0];
+  self.roomHeaderAvatarLbl.textColor = [NSColor whiteColor];
+  self.roomHeaderAvatarLbl.alignment = NSTextAlignmentCenter;
+  self.roomHeaderAvatarLbl.frame = NSMakeRect(0, 7, 32, 18);
+  [self.roomHeaderAvatar addSubview:self.roomHeaderAvatarLbl];
+  [self.roomHeaderBar addSubview:self.roomHeaderAvatar];
+
+  self.roomHeaderTitle = [NSTextField labelWithString:@"Progressive Chat"];
+  self.roomHeaderTitle.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
+  self.roomHeaderTitle.lineBreakMode = NSLineBreakByTruncatingTail;
+  self.roomHeaderTitle.frame = NSMakeRect(52, 24, 520, 19);
+  self.roomHeaderTitle.autoresizingMask = NSViewWidthSizable;
+  [self.roomHeaderBar addSubview:self.roomHeaderTitle];
+
+  self.roomHeaderSub = [NSTextField labelWithString:@"End-to-End Encrypted"];
+  self.roomHeaderSub.font = [NSFont systemFontOfSize:11.0];
+  self.roomHeaderSub.lineBreakMode = NSLineBreakByTruncatingTail;
+  self.roomHeaderSub.frame = NSMakeRect(52, 6, 520, 16);
+  self.roomHeaderSub.autoresizingMask = NSViewWidthSizable;
+  [self.roomHeaderBar addSubview:self.roomHeaderSub];
+
+  NSButton *olderHdrBtn =
+      [NSButton buttonWithTitle:@"Older" target:self action:@selector(onLoadOlderMessages:)];
+  olderHdrBtn.frame = NSMakeRect(584, 11, 56, 26);
+  olderHdrBtn.autoresizingMask = NSViewMinXMargin;
+  [self.roomHeaderBar addSubview:olderHdrBtn];
+
+  NSButton *findHdrBtn =
+      [NSButton buttonWithTitle:@"Search" target:self action:@selector(onSearchGlobal:)];
+  findHdrBtn.frame = NSMakeRect(646, 11, 62, 26);
+  findHdrBtn.autoresizingMask = NSViewMinXMargin;
+  [self.roomHeaderBar addSubview:findHdrBtn];
+
+  NSButton *callHdrBtn =
+      [NSButton buttonWithTitle:@"Call" target:self action:@selector(onOpenCallWindow:)];
+  callHdrBtn.frame = NSMakeRect(714, 11, 48, 26);
+  callHdrBtn.autoresizingMask = NSViewMinXMargin;
+  [self.roomHeaderBar addSubview:callHdrBtn];
+
+  NSButton *infoHdrBtn =
+      [NSButton buttonWithTitle:@"Info" target:self action:@selector(onPinnedAndMembers:)];
+  infoHdrBtn.frame = NSMakeRect(768, 11, 48, 26);
+  infoHdrBtn.autoresizingMask = NSViewMinXMargin;
+  [self.roomHeaderBar addSubview:infoHdrBtn];
+
+  NSButton *splitHdrBtn =
+      [NSButton buttonWithTitle:@"Split" target:self action:@selector(onToggleSideDrawer:)];
+  splitHdrBtn.frame = NSMakeRect(822, 11, 48, 26);
+  splitHdrBtn.autoresizingMask = NSViewMinXMargin;
+  [self.roomHeaderBar addSubview:splitHdrBtn];
+
+  // Zero-Friction Welcome Strip (visible only when offline & not dismissed).
+  self.welcomeBanner = [[NSView alloc] initWithFrame:NSMakeRect(0, 536, 878, 34)];
+  self.welcomeBanner.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  self.welcomeBanner.wantsLayer = YES;
+  NSTextField *wLbl = [NSTextField
+      labelWithString:@"Ready! Connect Matrix/IRC/XMPP or bind a local code folder for Coding Agent."];
+  wLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+  wLbl.frame = NSMakeRect(12, 8, 520, 18);
+  wLbl.autoresizingMask = NSViewWidthSizable;
+  [self.welcomeBanner addSubview:wLbl];
+  NSButton *wConnBtn =
+      [NSButton buttonWithTitle:@"Connect Account" target:self action:@selector(onConnectWizard:)];
+  wConnBtn.frame = NSMakeRect(544, 5, 118, 24);
+  wConnBtn.autoresizingMask = NSViewMinXMargin;
+  [self.welcomeBanner addSubview:wConnBtn];
+  NSButton *wFolderBtn =
+      [NSButton buttonWithTitle:@"Open Folder..." target:self action:@selector(onOpenWorkspaceFolder:)];
+  wFolderBtn.frame = NSMakeRect(668, 5, 112, 24);
+  wFolderBtn.autoresizingMask = NSViewMinXMargin;
+  [self.welcomeBanner addSubview:wFolderBtn];
+  NSButton *wHideBtn =
+      [NSButton buttonWithTitle:@"Dismiss" target:self action:@selector(onDismissWelcome:)];
+  wHideBtn.frame = NSMakeRect(786, 5, 76, 24);
+  wHideBtn.autoresizingMask = NSViewMinXMargin;
+  [self.welcomeBanner addSubview:wHideBtn];
+  [centerPane addSubview:self.welcomeBanner];
+
+  NSScrollView *tlScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 878, 536)];
+  tlScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   tlScroll.hasVerticalScroller = YES;
   tlScroll.drawsBackground = YES;
   self.timelineTable = [[NSTableView alloc] initWithFrame:tlScroll.bounds];
   NSTableColumn *tlCol = [[NSTableColumn alloc] initWithIdentifier:@"bubble"];
-  tlCol.width = 860;
+  tlCol.width = 850;
   tlCol.resizingMask = NSTableColumnAutoresizingMask;
   [self.timelineTable addTableColumn:tlCol];
   self.timelineTable.headerView = nil;
@@ -428,19 +535,74 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   self.timelineTable.menu = ctxMenu;
 
   tlScroll.documentView = self.timelineTable;
-  [self.mainSplitView addArrangedSubview:tlScroll];
+  [centerPane addSubview:tlScroll];
 
-  // Optional 3rd live split drawer (Browser Reader + AdBlock + PQ Telemetry)
-  self.drawerScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 300, 572)];
+  self.jumpLatestBtn =
+      [NSButton buttonWithTitle:@"Jump to Latest" target:self action:@selector(onJumpToLatest:)];
+  self.jumpLatestBtn.frame = NSMakeRect(746, 12, 118, 26);
+  self.jumpLatestBtn.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+  self.jumpLatestBtn.hidden = YES;
+  [centerPane addSubview:self.jumpLatestBtn];
+
+  [self.mainSplitView addArrangedSubview:centerPane];
+
+  // M347: 4-Tab Coding Agent & Room Workbench Drawer (Files | Diff | Agent | Room -- Zero Raw JSON!)
+  self.drawerPane = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 618)];
+  self.drawerPane.wantsLayer = YES;
+  self.drawerTabControl =
+      [NSSegmentedControl segmentedControlWithLabels:@[ @"Files", @"Diff", @"Agent", @"Room" ]
+                                        trackingMode:NSSegmentSwitchTrackingSelectOne
+                                              target:self
+                                              action:@selector(onDrawerTabChanged:)];
+  self.drawerTabControl.selectedSegment = 2;
+  self.drawerTabControl.frame = NSMakeRect(8, 584, 304, 26);
+  self.drawerTabControl.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  [self.drawerPane addSubview:self.drawerTabControl];
+
+  NSButton *dFolderBtn =
+      [NSButton buttonWithTitle:@"Folder..." target:self action:@selector(onOpenWorkspaceFolder:)];
+  dFolderBtn.frame = NSMakeRect(8, 552, 76, 24);
+  dFolderBtn.autoresizingMask = NSViewMinYMargin;
+  [self.drawerPane addSubview:dFolderBtn];
+
+  NSButton *dAppBtn =
+      [NSButton buttonWithTitle:@"Approve" target:self action:@selector(onInspectorHitlApprove:)];
+  dAppBtn.frame = NSMakeRect(90, 552, 74, 24);
+  dAppBtn.autoresizingMask = NSViewMinYMargin;
+  [self.drawerPane addSubview:dAppBtn];
+
+  NSButton *dDenBtn =
+      [NSButton buttonWithTitle:@"Deny" target:self action:@selector(onInspectorHitlDeny:)];
+  dDenBtn.frame = NSMakeRect(170, 552, 58, 24);
+  dDenBtn.autoresizingMask = NSViewMinYMargin;
+  [self.drawerPane addSubview:dDenBtn];
+
+  NSButton *dInspBtn =
+      [NSButton buttonWithTitle:@"Full Hub" target:self action:@selector(onWorkspaceHub:)];
+  dInspBtn.frame = NSMakeRect(234, 552, 78, 24);
+  dInspBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+  [self.drawerPane addSubview:dInspBtn];
+
+  self.drawerScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 320, 546)];
+  self.drawerScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   self.drawerScroll.hasVerticalScroller = YES;
   self.drawerTextView = [[NSTextView alloc] initWithFrame:self.drawerScroll.bounds];
   self.drawerTextView.editable = NO;
   self.drawerTextView.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
   self.drawerTextView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   self.drawerScroll.documentView = self.drawerTextView;
+  [self.drawerPane addSubview:self.drawerScroll];
   self.drawerVisible = NO;
   [root addSubview:self.mainSplitView];
-  [self.mainSplitView setPosition:250.0 ofDividerAtIndex:0];
+  [self.mainSplitView setPosition:260.0 ofDividerAtIndex:0];
+
+  // M347: Live Interactive Autocomplete Chip Strip above Composer (`/`, `@`, `#`, `:`).
+  self.autocompleteBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 74, 1140, 26)];
+  self.autocompleteBar.autoresizingMask = NSViewWidthSizable;
+  self.autocompleteBar.wantsLayer = YES;
+  self.autocompleteBar.hidden = YES;
+  self.autocompleteChips = [NSMutableArray array];
+  [root addSubview:self.autocompleteBar];
 
   // M291: Live Composer Reply/Edit Context, Staged-Files & Typing/Receipts Strip
   self.composerCtxBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 46, 1140, 28)];
@@ -659,11 +821,75 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [NSApp dockTile].badgeLabel =
       (unreadNotifs > 0) ? [NSString stringWithFormat:@"%ld", (long)unreadNotifs] : nil;
 
+  // Sync Clean / Pro / Agent UI mode, on-demand Radio bar & Split geometry.
+  const char *uim = pchat_ios_ui_mode();
+  BOOL isClean = (!uim || strcmp(uim, "clean") == 0);
+  BOOL isAgent = (uim && strcmp(uim, "agent") == 0);
+  self.uiModeControl.selectedSegment = isClean ? 0 : (isAgent ? 2 : 1);
+  self.agentModeButton.hidden = isClean;
+  self.workbenchBtn.hidden = isClean;
+  self.spaceControl.hidden = isClean;
+
+  BOOL showRadio = self.radioBarVisible || (pchat_ios_radio_is_playing() != 0);
+  self.radioBar.hidden = !showRadio;
+  CGFloat rootW = self.window.contentView.bounds.size.width;
+  CGFloat rootH = self.window.contentView.bounds.size.height;
+  CGFloat topUsed = 44.0 + (showRadio ? 42.0 : 0.0);
+  CGFloat acH = self.autocompleteBar.hidden ? 0.0 : 26.0;
+  CGFloat botUsed = 74.0 + acH;
+  self.mainSplitView.frame = NSMakeRect(0, botUsed, rootW, MAX(120.0, rootH - topUsed - botUsed));
+
+  // Sync Dedicated 48px Room Header & Zero-Friction Welcome Bar.
+  self.roomHeaderBar.layer.backgroundColor = pchat_mac_color(pal.toolbar).CGColor;
+  const char *hdrRaw = pchat_ios_active_room_header_json();
+  NSData *hdrData = hdrRaw ? [NSData dataWithBytes:hdrRaw length:strlen(hdrRaw)] : nil;
+  NSDictionary *hdrDoc =
+      hdrData ? [NSJSONSerialization JSONObjectWithData:hdrData options:0 error:nil] : @{};
+  if ([hdrDoc isKindOfClass:[NSDictionary class]]) {
+    uint32_t hav = (uint32_t)[hdrDoc[@"avatar_argb"] unsignedLongLongValue];
+    if (hav == 0) hav = pal.accent;
+    self.roomHeaderAvatar.layer.backgroundColor = pchat_mac_color(hav).CGColor;
+    self.roomHeaderAvatarLbl.stringValue =
+        [hdrDoc[@"avatar_initials"] isKindOfClass:[NSString class]] ? hdrDoc[@"avatar_initials"] : @"PC";
+    self.roomHeaderTitle.stringValue =
+        [hdrDoc[@"title"] isKindOfClass:[NSString class]] ? hdrDoc[@"title"] : @"Progressive Chat";
+    self.roomHeaderTitle.textColor = pchat_mac_color(pal.text_primary);
+    self.roomHeaderSub.stringValue =
+        [hdrDoc[@"subtitle"] isKindOfClass:[NSString class]] ? hdrDoc[@"subtitle"] : @"";
+    BOOL isVer = [hdrDoc[@"e2ee_state"] isKindOfClass:[NSString class]] &&
+                 [hdrDoc[@"e2ee_state"] isEqualToString:@"verified"];
+    self.roomHeaderSub.textColor = isVer ? pchat_mac_color(pal.thought_green) : pchat_mac_color(pal.text_secondary);
+    BOOL needWelcome = [hdrDoc[@"welcome_needed"] boolValue] && !self.welcomeDismissed;
+    self.welcomeBanner.hidden = !needWelcome;
+    self.welcomeBanner.layer.backgroundColor =
+        [pchat_mac_color(pal.accent) colorWithAlphaComponent:0.14].CGColor;
+    NSScrollView *tlSc = self.timelineTable.enclosingScrollView;
+    if (tlSc && tlSc.superview) {
+      CGFloat cpW = tlSc.superview.bounds.size.width;
+      CGFloat cpH = tlSc.superview.bounds.size.height;
+      CGFloat tlTop = 48.0 + (needWelcome ? 34.0 : 0.0);
+      tlSc.frame = NSMakeRect(0, 0, cpW, MAX(80.0, cpH - tlTop));
+    }
+  }
+
+  // Smart non-jumping auto-scroll: never yanks user down while reading older history!
+  NSScrollView *tlScroll = self.timelineTable.enclosingScrollView;
+  BOOL wasNearBottom = YES;
+  if (tlScroll) {
+    NSRect vis = tlScroll.documentVisibleRect;
+    CGFloat docH = self.timelineTable.bounds.size.height;
+    wasNearBottom = (docH <= vis.size.height + 44.0) || (NSMaxY(vis) >= docH - 64.0);
+  }
   self.timelineTable.backgroundColor = pchat_mac_color(pal.canvas);
   [self.timelineTable reloadData];
   NSInteger bCount = (NSInteger)pchat_ios_bubble_count();
-  if (bCount > 0)
+  if (bCount > 0 && (self.forceScrollBottom || (wasNearBottom && bCount != self.lastBubbleCount))) {
     [self.timelineTable scrollRowToVisible:bCount - 1];
+    wasNearBottom = YES;
+  }
+  self.forceScrollBottom = NO;
+  self.lastBubbleCount = bCount;
+  self.jumpLatestBtn.hidden = (wasNearBottom || bCount == 0);
 
   // M291: Sync Space Filter strip, Composer Reply/Edit Context & Typing/Receipts Strip.
   size_t spCount = pchat_ios_space_count();
@@ -746,7 +972,6 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   self.radioEqButton.title = [NSString stringWithFormat:@"EQ:%s", eqName ? eqName : "flat"];
   const char *amode = pchat_ios_agent_mode();
   self.agentModeButton.title = [NSString stringWithUTF8String:(amode && *amode) ? amode : "build"];
-  self.keymapButton.title = [NSString stringWithUTF8String:(kmName && *kmName) ? kmName : "KEYS"];
   self.adblockButton.title =
       (abSummary && strstr(abSummary, "AdBlock ON") != NULL) ? @"Shield:ON" : @"Shield:OFF";
 
@@ -769,24 +994,14 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   }
 
   if (self.drawerVisible && self.drawerTextView) {
+    self.drawerPane.layer.backgroundColor = pchat_mac_color(pal.sidebar).CGColor;
     self.drawerTextView.backgroundColor = pchat_mac_color(pal.sidebar);
     self.drawerTextView.textColor = pchat_mac_color(pal.text_primary);
-    const char *reader = pchat_ios_browser_reader_markdown();
-    const char *pqJson = pchat_ios_pq_ratchet_json();
-    const char *filesJson = pchat_ios_workspace_files_json("");
-    const char *rtcBar = pchat_ios_rtc_bar_json();
-    const char *syncDrv = pchat_ios_sync_driver_json();
-    self.drawerTextView.string = [NSString
-        stringWithFormat:@"=== Live Workspace Drawer (M203-M277) ===\n"
-                          "Agent Mode: %s | Shield: %s\nKeymap: %s | EQ: %s\n"
-                          "PQ Ratchet: %s\nMatrixRTC Bar: %s\nSync Driver: %s\n\n"
-                          "--- Workspace File Tree (M201) ---\n%.500s\n\n"
-                          "--- Progressive Browser Reader ---\n%s\n",
-                         amode ? amode : "build", abSummary ? abSummary : "",
-                         kmName ? kmName : "DEFAULT", eqName ? eqName : "flat",
-                         pqJson ? pqJson : "{}", rtcBar ? rtcBar : "{}",
-                         syncDrv ? syncDrv : "{}", filesJson ? filesJson : "{}",
-                         (reader && *reader) ? reader : "(Open /browse <url> for Reader view)"];
+    static const char *const kTabs[4] = {"files", "diff", "agent", "room"};
+    NSInteger ti = self.drawerTabControl ? self.drawerTabControl.selectedSegment : 2;
+    if (ti < 0 || ti > 3) ti = 2;
+    const char *wb = pchat_ios_agent_workbench_text(kTabs[ti]);
+    self.drawerTextView.string = (wb && *wb) ? [NSString stringWithUTF8String:wb] : @"";
   }
 
   [self.roomTable reloadData];
@@ -851,7 +1066,114 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     return;
   pchat_ios_submit_input(text.UTF8String);
   self.composerField.stringValue = @"";
+  self.autocompleteBar.hidden = YES;
+  self.forceScrollBottom = YES;
   [self refreshUI];
+}
+
+- (void)onUiModeChanged:(id)sender {
+  (void)sender;
+  static const char *const kModes[3] = {"clean", "pro", "agent"};
+  NSInteger idx = self.uiModeControl.selectedSegment;
+  if (idx < 0 || idx > 2) idx = 0;
+  (void)pchat_ios_set_ui_mode(kModes[idx]);
+  if (idx == 2 && !self.drawerVisible) {
+    [self onToggleSideDrawer:nil];
+    return;
+  }
+  if (idx == 0 && self.drawerVisible) {
+    [self onToggleSideDrawer:nil];
+    return;
+  }
+  [self refreshUI];
+}
+
+- (void)onToggleRadioBar:(id)sender {
+  (void)sender;
+  self.radioBarVisible = !self.radioBarVisible;
+  [self refreshUI];
+}
+
+- (void)onDrawerTabChanged:(id)sender {
+  (void)sender;
+  [self refreshUI];
+}
+
+- (void)onDismissWelcome:(id)sender {
+  (void)sender;
+  self.welcomeDismissed = YES;
+  [self refreshUI];
+}
+
+- (void)onOpenWorkspaceFolder:(id)sender {
+  (void)sender;
+  NSOpenPanel *panel = [NSOpenPanel openPanel];
+  panel.canChooseFiles = NO;
+  panel.canChooseDirectories = YES;
+  panel.allowsMultipleSelection = NO;
+  panel.prompt = @"Bind Workspace";
+  if ([panel runModal] == NSModalResponseOK && panel.URL.path.length > 0) {
+    (void)pchat_ios_set_workspace_root(panel.URL.path.UTF8String);
+    self.welcomeDismissed = YES;
+    [self refreshUI];
+  }
+}
+
+- (void)onAutocompleteChipClicked:(NSButton *)sender {
+  NSString *ins = sender.identifier ?: @"";
+  if (ins.length == 0)
+    return;
+  NSString *cur = self.composerField.stringValue ?: @"";
+  NSRange ws = [cur rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]
+                                    options:NSBackwardsSearch];
+  NSUInteger tokenStart = (ws.location == NSNotFound) ? 0 : (ws.location + ws.length);
+  NSString *prefix = [cur substringToIndex:tokenStart];
+  self.composerField.stringValue = [NSString stringWithFormat:@"%@%@ ", prefix, ins];
+  self.autocompleteBar.hidden = YES;
+  [self refreshUI];
+}
+
+- (void)refreshAutocompleteBar {
+  for (NSButton *b in self.autocompleteChips)
+    [b removeFromSuperview];
+  [self.autocompleteChips removeAllObjects];
+  NSString *cur = self.composerField.stringValue ?: @"";
+  if (cur.length == 0) {
+    self.autocompleteBar.hidden = YES;
+    return;
+  }
+  const char *raw = pchat_ios_autocomplete_json(cur.UTF8String);
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  NSArray *items = [doc isKindOfClass:[NSDictionary class]] ? doc[@"items"] : nil;
+  if (![items isKindOfClass:[NSArray class]] || items.count == 0) {
+    self.autocompleteBar.hidden = YES;
+    return;
+  }
+  pchat_ios_palette pal = pchat_ios_current_palette();
+  self.autocompleteBar.layer.backgroundColor = pchat_mac_color(pal.sidebar).CGColor;
+  CGFloat x = 10.0;
+  NSUInteger lim = MIN((NSUInteger)6, items.count);
+  for (NSUInteger i = 0; i < lim; ++i) {
+    NSDictionary *it = items[i];
+    if (![it isKindOfClass:[NSDictionary class]])
+      continue;
+    NSString *lbl = [it[@"label"] isKindOfClass:[NSString class]] ? it[@"label"] : it[@"insert"];
+    NSString *ins = [it[@"insert"] isKindOfClass:[NSString class]] ? it[@"insert"] : lbl;
+    if (lbl.length == 0)
+      continue;
+    NSButton *chip = [NSButton buttonWithTitle:lbl
+                                        target:self
+                                        action:@selector(onAutocompleteChipClicked:)];
+    chip.identifier = ins;
+    chip.bezelStyle = NSBezelStyleInline;
+    CGFloat cw = MIN(170.0, MAX(64.0, (CGFloat)lbl.length * 7.5 + 18.0));
+    chip.frame = NSMakeRect(x, 3.0, cw, 20.0);
+    [self.autocompleteBar addSubview:chip];
+    [self.autocompleteChips addObject:chip];
+    x += cw + 6.0;
+  }
+  self.autocompleteBar.hidden = (self.autocompleteChips.count == 0);
 }
 
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)sel {
@@ -888,6 +1210,11 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 }
 
 - (void)controlTextDidChange:(NSNotification *)obj {
+  if (obj.object == self.roomFilterField) {
+    pchat_ios_set_room_filter((self.roomFilterField.stringValue ?: @"").UTF8String);
+    [self refreshUI];
+    return;
+  }
   if (obj.object == self.paletteField) {
     [self reloadPaletteHits];
     return;
@@ -898,6 +1225,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   }
   if (obj.object != self.composerField)
     return;
+  [self refreshAutocompleteBar];
   static NSTimeInterval sLastTypingAt = 0;
   NSTimeInterval now = [NSDate date].timeIntervalSince1970;
   if (self.composerField.stringValue.length > 0 && (now - sLastTypingAt) > 4.0) {
@@ -1514,11 +1842,11 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   (void)sender;
   self.drawerVisible = !self.drawerVisible;
   if (self.drawerVisible) {
-    if (self.drawerScroll.superview != self.mainSplitView)
-      [self.mainSplitView addArrangedSubview:self.drawerScroll];
+    if (self.drawerPane.superview != self.mainSplitView)
+      [self.mainSplitView addArrangedSubview:self.drawerPane];
   } else {
-    if (self.drawerScroll.superview == self.mainSplitView)
-      [self.drawerScroll removeFromSuperview];
+    if (self.drawerPane.superview == self.mainSplitView)
+      [self.drawerPane removeFromSuperview];
   }
   [self.mainSplitView adjustSubviews];
   [self refreshUI];
@@ -1989,6 +2317,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 - (void)onJumpToLatest:(id)sender {
   (void)sender;
   int lastRow = pchat_ios_jump_to_latest();
+  self.forceScrollBottom = YES;
   [self refreshUI];
   if (lastRow >= 0 && lastRow < self.timelineTable.numberOfRows)
     [self.timelineTable scrollRowToVisible:(NSInteger)lastRow];
@@ -2282,9 +2611,15 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     h += 28.0;
   if ([b[@"has_pending_hitl"] boolValue])
     h += 30.0;
-  if ([b[@"has_diff_card"] boolValue])
-    h += 30.0;
-  return MIN(h, 450.0);
+  if ([b[@"has_diff_card"] boolValue]) {
+    NSArray *dlines = [b[@"diff_lines"] isKindOfClass:[NSArray class]] ? b[@"diff_lines"] : @[];
+    h += 32.0 + (CGFloat)MIN((NSUInteger)6, dlines.count) * 14.0;
+  }
+  NSString *repSnip =
+      [b[@"reply_preview_snippet"] isKindOfClass:[NSString class]] ? b[@"reply_preview_snippet"] : @"";
+  if (repSnip.length > 0)
+    h += 28.0;
+  return MIN(h, 520.0);
 }
 
 - (NSView *)tableView:(NSTableView *)tableView
@@ -2481,52 +2816,223 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   hdrLbl.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
   [bubble addSubview:hdrLbl];
 
-  // Inline hover/quick action buttons directly on every native message bubble
-  NSButton *rxBtn = [NSButton buttonWithTitle:@"+1" target:self action:@selector(onBubbleReact:)];
-  rxBtn.tag = row;
-  rxBtn.bezelStyle = NSBezelStyleInline;
-  rxBtn.frame = NSMakeRect(bw - 134.0, bubble.frame.size.height - 23.0, 34.0, 18.0);
-  rxBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
-  [bubble addSubview:rxBtn];
+  // Inline quick action buttons shown in Pro/Agent modes (hidden in Clean mode for calm reading).
+  const char *uimNow = pchat_ios_ui_mode();
+  BOOL showInlineBtns = (uimNow && strcmp(uimNow, "clean") != 0);
+  if (showInlineBtns) {
+    NSButton *rxBtn = [NSButton buttonWithTitle:@"+1" target:self action:@selector(onBubbleReact:)];
+    rxBtn.tag = row;
+    rxBtn.bezelStyle = NSBezelStyleInline;
+    rxBtn.frame = NSMakeRect(bw - 134.0, bubble.frame.size.height - 23.0, 34.0, 18.0);
+    rxBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    [bubble addSubview:rxBtn];
 
-  NSButton *repBtn = [NSButton buttonWithTitle:@"Reply" target:self action:@selector(onBubbleReply:)];
-  repBtn.tag = row;
-  repBtn.bezelStyle = NSBezelStyleInline;
-  repBtn.frame = NSMakeRect(bw - 96.0, bubble.frame.size.height - 23.0, 48.0, 18.0);
-  repBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
-  [bubble addSubview:repBtn];
+    NSButton *repBtn = [NSButton buttonWithTitle:@"Reply" target:self action:@selector(onBubbleReply:)];
+    repBtn.tag = row;
+    repBtn.bezelStyle = NSBezelStyleInline;
+    repBtn.frame = NSMakeRect(bw - 96.0, bubble.frame.size.height - 23.0, 48.0, 18.0);
+    repBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    [bubble addSubview:repBtn];
 
-  NSButton *thrBtn = [NSButton buttonWithTitle:@"Thr" target:self action:@selector(onBubbleThread:)];
-  thrBtn.tag = row;
-  thrBtn.bezelStyle = NSBezelStyleInline;
-  thrBtn.frame = NSMakeRect(bw - 44.0, bubble.frame.size.height - 23.0, 36.0, 18.0);
-  thrBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
-  [bubble addSubview:thrBtn];
+    NSButton *thrBtn = [NSButton buttonWithTitle:@"Thr" target:self action:@selector(onBubbleThread:)];
+    thrBtn.tag = row;
+    thrBtn.bezelStyle = NSBezelStyleInline;
+    thrBtn.frame = NSMakeRect(bw - 44.0, bubble.frame.size.height - 23.0, 36.0, 18.0);
+    thrBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    [bubble addSubview:thrBtn];
+  }
 
-  NSString *body = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
-  NSArray *richSpans =
-      [b[@"rich_spans"] isKindOfClass:[NSArray class]] ? b[@"rich_spans"] : @[];
-  NSTextField *bodyLbl = [NSTextField wrappingLabelWithString:body];
-  bodyLbl.attributedStringValue = pchat_mac_rich_attributed(richSpans, body, pal);
-  bodyLbl.selectable = YES;
-  bodyLbl.allowsEditingTextAttributes = YES;
-  CGFloat footH = 0.0;
+  // Optional structured Reply Quote Bar with vertical accent stripe under header.
+  NSString *repSender =
+      [b[@"reply_preview_sender"] isKindOfClass:[NSString class]] ? b[@"reply_preview_sender"] : @"";
+  NSString *repSnip =
+      [b[@"reply_preview_snippet"] isKindOfClass:[NSString class]] ? b[@"reply_preview_snippet"] : @"";
+  CGFloat quoteH = (repSnip.length > 0) ? 26.0 : 0.0;
+  if (quoteH > 0.0) {
+    CGFloat qy = bubble.frame.size.height - 24.0 - quoteH;
+    NSView *qBar = [[NSView alloc] initWithFrame:NSMakeRect(10.0, qy + 2.0, 3.0, quoteH - 4.0)];
+    qBar.wantsLayer = YES;
+    qBar.layer.cornerRadius = 1.5;
+    qBar.layer.backgroundColor = pchat_mac_color(pal.accent).CGColor;
+    qBar.autoresizingMask = NSViewMinYMargin;
+    [bubble addSubview:qBar];
+    NSTextField *qLbl = [NSTextField
+        labelWithString:[NSString stringWithFormat:@"%@: %@", repSender.length ? repSender : @"Reply",
+                                                   repSnip]];
+    qLbl.font = [NSFont systemFontOfSize:11.0];
+    qLbl.textColor = pchat_mac_color(pal.text_secondary);
+    qLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    qLbl.frame = NSMakeRect(18.0, qy + 4.0, MAX(120.0, bw - 28.0), 18.0);
+    qLbl.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [bubble addSubview:qLbl];
+  }
+
+  // Strictly stacked bottom-up layout (zero overlap between Diff Card, HITL, Reactions, Media, Poll & Body!).
+  CGFloat curY = 4.0;
+  if ([b[@"has_diff_card"] boolValue]) {
+    NSArray *dlines = [b[@"diff_lines"] isKindOfClass:[NSArray class]] ? b[@"diff_lines"] : @[];
+    NSUInteger showLines = MIN((NSUInteger)6, dlines.count);
+    CGFloat cardH = 26.0 + (CGFloat)showLines * 14.0;
+    NSView *dCard = [[NSView alloc] initWithFrame:NSMakeRect(8.0, curY, MAX(160.0, bw - 16.0), cardH)];
+    dCard.wantsLayer = YES;
+    dCard.layer.cornerRadius = 6.0;
+    dCard.layer.backgroundColor = pchat_mac_color(pal.toolbar).CGColor;
+    dCard.autoresizingMask = NSViewWidthSizable;
+    [bubble addSubview:dCard];
+
+    NSString *fp = [b[@"diff_file_path"] isKindOfClass:[NSString class]] ? b[@"diff_file_path"] : @"patch";
+    NSString *dst = [b[@"diff_status"] isKindOfClass:[NSString class]] ? b[@"diff_status"] : @"pending";
+    NSInteger addN = [b[@"diff_added_lines"] integerValue];
+    NSInteger remN = [b[@"diff_removed_lines"] integerValue];
+    NSString *info = [NSString stringWithFormat:@"%@  +%ld / -%ld  [%@]", fp, (long)addN, (long)remN, dst];
+    NSTextField *dLbl = [NSTextField labelWithString:info];
+    dLbl.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    dLbl.textColor = [dst isEqualToString:@"blocked"] ? [NSColor systemRedColor] : pchat_mac_color(pal.thought_green);
+    dLbl.frame = NSMakeRect(8.0, cardH - 20.0, MAX(100.0, dCard.frame.size.width - 178.0), 16.0);
+    dLbl.autoresizingMask = NSViewWidthSizable;
+    [dCard addSubview:dLbl];
+
+    NSButton *apBtn = [NSButton buttonWithTitle:@"Apply"
+                                         target:self
+                                         action:@selector(onBubbleDiffApply:)];
+    apBtn.tag = row;
+    apBtn.bezelStyle = NSBezelStyleInline;
+    apBtn.frame = NSMakeRect(dCard.frame.size.width - 158.0, cardH - 22.0, 68.0, 18.0);
+    apBtn.autoresizingMask = NSViewMinXMargin;
+    [dCard addSubview:apBtn];
+
+    NSButton *dsBtn = [NSButton buttonWithTitle:@"Rollback"
+                                         target:self
+                                         action:@selector(onBubbleDiffDiscard:)];
+    dsBtn.tag = row;
+    dsBtn.bezelStyle = NSBezelStyleInline;
+    dsBtn.frame = NSMakeRect(dCard.frame.size.width - 84.0, cardH - 22.0, 76.0, 18.0);
+    dsBtn.autoresizingMask = NSViewMinXMargin;
+    [dCard addSubview:dsBtn];
+
+    if (showLines > 0) {
+      NSMutableAttributedString *diffAttr = [[NSMutableAttributedString alloc] init];
+      NSFont *dfont = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+      NSColor *addFg = pchat_mac_color(pal.thought_green);
+      NSColor *addBg = [pchat_mac_color(pal.thought_green) colorWithAlphaComponent:0.14];
+      NSColor *remFg = [NSColor systemRedColor];
+      NSColor *remBg = [[NSColor systemRedColor] colorWithAlphaComponent:0.14];
+      NSColor *ctxFg = pchat_mac_color(pal.text_secondary);
+      for (NSUInteger di = 0; di < showLines; ++di) {
+        NSString *dl = [dlines[di] isKindOfClass:[NSString class]] ? dlines[di] : @"";
+        NSString *lineStr = (di + 1u < showLines) ? [dl stringByAppendingString:@"\n"] : dl;
+        NSMutableDictionary *a = [@{NSFontAttributeName : dfont, NSForegroundColorAttributeName : ctxFg} mutableCopy];
+        if ([dl hasPrefix:@"+"]) {
+          a[NSForegroundColorAttributeName] = addFg;
+          a[NSBackgroundColorAttributeName] = addBg;
+        } else if ([dl hasPrefix:@"-"]) {
+          a[NSForegroundColorAttributeName] = remFg;
+          a[NSBackgroundColorAttributeName] = remBg;
+        }
+        [diffAttr appendAttributedString:[[NSAttributedString alloc] initWithString:lineStr attributes:a]];
+      }
+      NSTextField *codeLbl = [NSTextField wrappingLabelWithString:@""];
+      codeLbl.attributedStringValue = diffAttr;
+      codeLbl.selectable = YES;
+      codeLbl.frame = NSMakeRect(8.0, 3.0, MAX(120.0, dCard.frame.size.width - 16.0), (CGFloat)showLines * 14.0);
+      codeLbl.autoresizingMask = NSViewWidthSizable;
+      [dCard addSubview:codeLbl];
+    }
+    curY += cardH + 4.0;
+  }
+
+  if ([b[@"has_pending_hitl"] boolValue]) {
+    NSButton *appBtn = [NSButton buttonWithTitle:@"Approve Tool"
+                                          target:self
+                                          action:@selector(onBubbleHitlApprove:)];
+    appBtn.tag = row;
+    appBtn.bezelStyle = NSBezelStyleInline;
+    appBtn.frame = NSMakeRect(10.0, curY, 96.0, 20.0);
+    [bubble addSubview:appBtn];
+    NSButton *alwBtn = [NSButton buttonWithTitle:@"Always"
+                                          target:self
+                                          action:@selector(onBubbleHitlAlways:)];
+    alwBtn.tag = row;
+    alwBtn.bezelStyle = NSBezelStyleInline;
+    alwBtn.frame = NSMakeRect(112.0, curY, 66.0, 20.0);
+    [bubble addSubview:alwBtn];
+    NSButton *denBtn = [NSButton buttonWithTitle:@"Deny"
+                                          target:self
+                                          action:@selector(onBubbleHitlDeny:)];
+    denBtn.tag = row;
+    denBtn.bezelStyle = NSBezelStyleInline;
+    denBtn.frame = NSMakeRect(184.0, curY, 58.0, 20.0);
+    [bubble addSubview:denBtn];
+    curY += 26.0;
+  }
+
   NSArray *pills = [b[@"reaction_pills"] isKindOfClass:[NSArray class]] ? b[@"reaction_pills"] : @[];
   NSInteger thrN = [b[@"thread_reply_count"] integerValue];
-  if (pills.count > 0 || thrN > 0)
-    footH = 18.0;
+  if (pills.count > 0 || thrN > 0) {
+    NSMutableString *foot = [NSMutableString string];
+    for (NSString *p in pills)
+      [foot appendFormat:@"[%@] ", p];
+    if (thrN > 0)
+      [foot appendFormat:@"| %ld thread reply(s)", (long)thrN];
+    NSTextField *fLbl = [NSTextField labelWithString:foot];
+    fLbl.font = [NSFont boldSystemFontOfSize:11.0];
+    fLbl.textColor = pchat_mac_color(pal.accent);
+    fLbl.frame = NSMakeRect(10.0, curY, MAX(120.0, bw - 20.0), 16.0);
+    [bubble addSubview:fLbl];
+    curY += 18.0;
+  }
+
   NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
-  CGFloat mediaH = (mxc.length > 0) ? 68.0 : 0.0;
+  if (mxc.length > 0) {
+    if ([b[@"is_voice_note"] boolValue]) {
+      NSInteger durMs = [b[@"voice_duration_ms"] integerValue];
+      NSArray *wf = [b[@"voice_waveform"] isKindOfClass:[NSArray class]] ? b[@"voice_waveform"] : @[];
+      NSMutableString *bars = [NSMutableString string];
+      for (NSNumber *v in wf) {
+        NSInteger iv = v.integerValue;
+        [bars appendString:(iv > 750 ? @"#" : (iv > 450 ? @"|" : (iv > 200 ? @":" : @".")))];
+      }
+      NSString *vt = [NSString stringWithFormat:@"Play Voice %.1fs  [%@]",
+                                                (double)durMs / 1000.0,
+                                                bars.length > 0 ? bars : @"..:|:||:|.."];
+      NSButton *vb = [NSButton buttonWithTitle:vt target:self action:@selector(onBubbleVoicePlay:)];
+      vb.tag = row;
+      vb.bezelStyle = NSBezelStyleInline;
+      vb.frame = NSMakeRect(10.0, curY + 2.0, MAX(180.0, bw - 24.0), 22.0);
+      [bubble addSubview:vb];
+      curY += 28.0;
+    } else {
+      const char *b64 = pchat_ios_media_bytes_base64(mxc.UTF8String);
+      NSImage *img = nil;
+      if (b64 && *b64) {
+        NSData *rawImg =
+            [[NSData alloc] initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
+                                                options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        if (rawImg)
+          img = [[NSImage alloc] initWithData:rawImg];
+      }
+      if (img) {
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10.0, curY + 2.0, 96.0, 60.0)];
+        iv.image = img;
+        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+        [bubble addSubview:iv];
+        curY += 66.0;
+      } else {
+        NSString *fn = [b[@"media_filename"] isKindOfClass:[NSString class]] ? b[@"media_filename"] : mxc;
+        NSTextField *ml = [NSTextField labelWithString:[NSString stringWithFormat:@"[Media] %@", fn]];
+        ml.font = [NSFont systemFontOfSize:11.5];
+        ml.textColor = pchat_mac_color(pal.accent);
+        ml.frame = NSMakeRect(10.0, curY + 2.0, MAX(120.0, bw - 20.0), 18.0);
+        [bubble addSubview:ml];
+        curY += 22.0;
+      }
+    }
+  }
+
   NSArray *pollOpts = [b[@"is_poll"] boolValue] && [b[@"poll_options"] isKindOfClass:[NSArray class]]
                           ? b[@"poll_options"]
                           : @[];
   NSUInteger pollN = MIN((NSUInteger)3, pollOpts.count);
-  CGFloat pollH = pollN > 0 ? (CGFloat)pollN * 24.0 + 4.0 : 0.0;
-  bodyLbl.frame = NSMakeRect(10.0, 6.0 + footH + mediaH + pollH, MAX(140.0, bw - 20.0),
-                             MAX(18.0, bubble.frame.size.height - 30.0 - footH - mediaH - pollH));
-  bodyLbl.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-  [bubble addSubview:bodyLbl];
-
   if (pollN > 0) {
     for (NSUInteger pi = 0; pi < pollN; ++pi) {
       NSDictionary *po = pollOpts[pi];
@@ -2544,118 +3050,24 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
       pb.tag = row;
       pb.identifier = oid;
       pb.bezelStyle = NSBezelStyleInline;
-      pb.frame = NSMakeRect(10.0, 6.0 + footH + mediaH + (CGFloat)(pollN - 1u - pi) * 24.0,
+      pb.frame = NSMakeRect(10.0, curY + (CGFloat)(pollN - 1u - pi) * 24.0,
                             MAX(160.0, bw - 24.0), 20.0);
       [bubble addSubview:pb];
     }
+    curY += (CGFloat)pollN * 24.0 + 4.0;
   }
 
-  if (mxc.length > 0) {
-    if ([b[@"is_voice_note"] boolValue]) {
-      NSInteger durMs = [b[@"voice_duration_ms"] integerValue];
-      NSArray *wf = [b[@"voice_waveform"] isKindOfClass:[NSArray class]] ? b[@"voice_waveform"] : @[];
-      NSMutableString *bars = [NSMutableString string];
-      for (NSNumber *v in wf) {
-        NSInteger iv = v.integerValue;
-        [bars appendString:(iv > 750 ? @"#" : (iv > 450 ? @"|" : (iv > 200 ? @":" : @".")))];
-      }
-      NSString *vt = [NSString stringWithFormat:@"Play Voice %.1fs  [%@]",
-                                                (double)durMs / 1000.0,
-                                                bars.length > 0 ? bars : @"..:|:||:|.."];
-      NSButton *vb = [NSButton buttonWithTitle:vt target:self action:@selector(onBubbleVoicePlay:)];
-      vb.tag = row;
-      vb.bezelStyle = NSBezelStyleInline;
-      vb.frame = NSMakeRect(10.0, 8.0 + footH, MAX(180.0, bw - 24.0), 22.0);
-      [bubble addSubview:vb];
-    } else {
-      const char *b64 = pchat_ios_media_bytes_base64(mxc.UTF8String);
-      NSImage *img = nil;
-      if (b64 && *b64) {
-        NSData *rawImg =
-            [[NSData alloc] initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
-                                                options:NSDataBase64DecodingIgnoreUnknownCharacters];
-        if (rawImg)
-          img = [[NSImage alloc] initWithData:rawImg];
-      }
-      if (img) {
-        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10.0, 6.0 + footH, 96.0, 60.0)];
-        iv.image = img;
-        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
-        [bubble addSubview:iv];
-      } else {
-        NSString *fn = [b[@"media_filename"] isKindOfClass:[NSString class]] ? b[@"media_filename"] : mxc;
-        NSTextField *ml = [NSTextField labelWithString:[NSString stringWithFormat:@"[Media] %@", fn]];
-        ml.font = [NSFont systemFontOfSize:11.5];
-        ml.textColor = pchat_mac_color(pal.accent);
-        ml.frame = NSMakeRect(10.0, 8.0 + footH, MAX(120.0, bw - 20.0), 18.0);
-        [bubble addSubview:ml];
-      }
-    }
-  }
-
-  if (footH > 0.0) {
-    NSMutableString *foot = [NSMutableString string];
-    for (NSString *p in pills)
-      [foot appendFormat:@"[%@] ", p];
-    if (thrN > 0)
-      [foot appendFormat:@"| %ld thread reply(s)", (long)thrN];
-    NSTextField *fLbl = [NSTextField labelWithString:foot];
-    fLbl.font = [NSFont boldSystemFontOfSize:11.0];
-    fLbl.textColor = pchat_mac_color(pal.accent);
-    fLbl.frame = NSMakeRect(10.0, 4.0, MAX(120.0, bw - 20.0), 16.0);
-    [bubble addSubview:fLbl];
-  }
-  if ([b[@"has_pending_hitl"] boolValue]) {
-    NSButton *appBtn = [NSButton buttonWithTitle:@"Approve HITL"
-                                          target:self
-                                          action:@selector(onBubbleHitlApprove:)];
-    appBtn.tag = row;
-    appBtn.bezelStyle = NSBezelStyleInline;
-    appBtn.frame = NSMakeRect(10.0, 4.0, 96.0, 20.0);
-    [bubble addSubview:appBtn];
-    NSButton *alwBtn = [NSButton buttonWithTitle:@"Always"
-                                          target:self
-                                          action:@selector(onBubbleHitlAlways:)];
-    alwBtn.tag = row;
-    alwBtn.bezelStyle = NSBezelStyleInline;
-    alwBtn.frame = NSMakeRect(112.0, 4.0, 66.0, 20.0);
-    [bubble addSubview:alwBtn];
-    NSButton *denBtn = [NSButton buttonWithTitle:@"Deny"
-                                          target:self
-                                          action:@selector(onBubbleHitlDeny:)];
-    denBtn.tag = row;
-    denBtn.bezelStyle = NSBezelStyleInline;
-    denBtn.frame = NSMakeRect(184.0, 4.0, 58.0, 20.0);
-    [bubble addSubview:denBtn];
-  }
-  if ([b[@"has_diff_card"] boolValue]) {
-    NSString *fp = [b[@"diff_file_path"] isKindOfClass:[NSString class]] ? b[@"diff_file_path"] : @"patch";
-    NSString *dst = [b[@"diff_status"] isKindOfClass:[NSString class]] ? b[@"diff_status"] : @"pending";
-    NSInteger addN = [b[@"diff_added_lines"] integerValue];
-    NSInteger remN = [b[@"diff_removed_lines"] integerValue];
-    NSString *info = [NSString stringWithFormat:@"Diff %@ (+%ld/-%ld) [%@]", fp, (long)addN, (long)remN, dst];
-    NSTextField *dLbl = [NSTextField labelWithString:info];
-    dLbl.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium];
-    dLbl.textColor = pchat_mac_color(pal.thought_green);
-    dLbl.frame = NSMakeRect(10.0, 6.0, MAX(120.0, bw - 190.0), 16.0);
-    [bubble addSubview:dLbl];
-    NSButton *apBtn = [NSButton buttonWithTitle:@"Apply Patch"
-                                         target:self
-                                         action:@selector(onBubbleDiffApply:)];
-    apBtn.tag = row;
-    apBtn.bezelStyle = NSBezelStyleInline;
-    apBtn.frame = NSMakeRect(bw - 172.0, 4.0, 88.0, 20.0);
-    apBtn.autoresizingMask = NSViewMinXMargin;
-    [bubble addSubview:apBtn];
-    NSButton *dsBtn = [NSButton buttonWithTitle:@"Discard"
-                                         target:self
-                                         action:@selector(onBubbleDiffDiscard:)];
-    dsBtn.tag = row;
-    dsBtn.bezelStyle = NSBezelStyleInline;
-    dsBtn.frame = NSMakeRect(bw - 78.0, 4.0, 68.0, 20.0);
-    dsBtn.autoresizingMask = NSViewMinXMargin;
-    [bubble addSubview:dsBtn];
-  }
+  NSString *body = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
+  NSArray *richSpans =
+      [b[@"rich_spans"] isKindOfClass:[NSArray class]] ? b[@"rich_spans"] : @[];
+  NSTextField *bodyLbl = [NSTextField wrappingLabelWithString:body];
+  bodyLbl.attributedStringValue = pchat_mac_rich_attributed(richSpans, body, pal);
+  bodyLbl.selectable = YES;
+  bodyLbl.allowsEditingTextAttributes = YES;
+  bodyLbl.frame = NSMakeRect(10.0, curY, MAX(140.0, bw - 20.0),
+                             MAX(18.0, bubble.frame.size.height - 28.0 - quoteH - curY));
+  bodyLbl.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  [bubble addSubview:bodyLbl];
   return cell;
 }
 
@@ -2669,6 +3081,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   NSInteger row = self.roomTable.selectedRow;
   if (row >= 0) {
     pchat_ios_select_room((size_t)row);
+    self.forceScrollBottom = YES;
     [self refreshUI];
   }
 }
