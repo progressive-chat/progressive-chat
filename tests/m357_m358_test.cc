@@ -125,6 +125,11 @@ extern "C++" int main() {
       PCHAT_EXPECT(apple_wf.find("-framework PhotosUI") != std::string::npos);
       PCHAT_EXPECT(apple_wf.find("-framework UniformTypeIdentifiers") != std::string::npos);
       PCHAT_EXPECT(apple_wf.find("-framework UserNotifications") != std::string::npos);
+      const std::string mac = read_all(cand / "macos" / "macos_app.m");
+      PCHAT_EXPECT(mac.find("jumpToPatchBubble") != std::string::npos);
+      PCHAT_EXPECT(mac.find("pchat_ios_diff_nav") != std::string::npos);
+      PCHAT_EXPECT(mac.find("ctxProgress") != std::string::npos);
+      PCHAT_EXPECT(mac.find("requestUserAttention") != std::string::npos);
       PCHAT_EXPECT(mac.find("UNMutableNotificationContent") != std::string::npos);
       PCHAT_EXPECT(mac.find("requestAuthorizationWithOptions") != std::string::npos);
       PCHAT_EXPECT(ios.find("UNMutableNotificationContent") != std::string::npos);
@@ -133,11 +138,6 @@ extern "C++" int main() {
       PCHAT_EXPECT(ios.find("Next Patch") != std::string::npos);
       const std::string desktop_wf = read_all(cand / ".github" / "workflows" / "desktop.yml");
       PCHAT_EXPECT(desktop_wf.find("'ios/**'") != std::string::npos);
-      const std::string mac = read_all(cand / "macos" / "macos_app.m");
-      PCHAT_EXPECT(mac.find("jumpToPatchBubble") != std::string::npos);
-      PCHAT_EXPECT(mac.find("pchat_ios_diff_nav") != std::string::npos);
-      PCHAT_EXPECT(mac.find("ctxProgress") != std::string::npos);
-      PCHAT_EXPECT(mac.find("requestUserAttention") != std::string::npos);
       const std::string skia = read_all(cand / "src" / "ui" / "window.cc");
       PCHAT_EXPECT(skia.find("room_avatar") != std::string::npos);
       PCHAT_EXPECT(skia.find("hdr_older_btn") != std::string::npos);
