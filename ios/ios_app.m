@@ -178,9 +178,8 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   int idx = (int)self.tabControl.selectedSegmentIndex;
   const char *txt = pchat_ios_inspector_tab_text(idx);
   self.bodyView.text = (txt && *txt) ? [NSString stringWithUTF8String:txt] : @"";
-  const char *hitl = pchat_ios_hitl_pending_json();
-  self.hitlStatusLabel.text =
-      [NSString stringWithFormat:@"HITL: %s", (hitl && *hitl) ? hitl : "{}"];
+  const char *hitl = pchat_ios_human_summary("hitl");
+  self.hitlStatusLabel.text = (hitl && *hitl) ? [NSString stringWithUTF8String:hitl] : @"Ready";
 }
 
 - (void)onHitlApprove {
@@ -209,10 +208,10 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 }
 
 - (void)onQuickSwitchPopup {
-  const char *qs = pchat_ios_quick_switch_json("");
-  NSString *msg = (qs && *qs) ? [NSString stringWithUTF8String:qs] : @"{}";
+  const char *qs = pchat_ios_human_summary("quick_switch");
+  NSString *msg = (qs && *qs) ? [NSString stringWithUTF8String:qs] : @"No rooms available";
   UIAlertController *ac =
-      [UIAlertController alertControllerWithTitle:@"Quick Switch (4 Indexes)"
+      [UIAlertController alertControllerWithTitle:@"Quick Jump Targets"
                                           message:msg
                                    preferredStyle:UIAlertControllerStyleAlert];
   [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
@@ -230,12 +229,15 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 @end
 
-// M284: Native iOS/iPadOS Voyage Message Bubble Cell (Avatar, Trust Shield, Media & Reactions).
+// M284/M349: Native iOS/iPadOS 10/10 Voyage Bubble Cell (Dividers, Reply Quote, Color Diff & Media).
 @interface PChatBubbleCell : UITableViewCell
+@property(strong, nonatomic) UILabel *dividerLabel;
 @property(strong, nonatomic) UILabel *avatarLabel;
 @property(strong, nonatomic) UIView *bubbleView;
 @property(strong, nonatomic) UILabel *headerLabel;
+@property(strong, nonatomic) UILabel *quoteLabel;
 @property(strong, nonatomic) UILabel *bodyLabel;
+@property(strong, nonatomic) UILabel *diffLabel;
 @property(strong, nonatomic) UIImageView *mediaImageView;
 @property(strong, nonatomic) NSLayoutConstraint *mediaHeightConstraint;
 @property(strong, nonatomic) UILabel *footerLabel;
@@ -250,6 +252,13 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   if (self) {
     self.selectionStyle = UITableViewCellSelectionStyleNone;
     self.backgroundColor = [UIColor clearColor];
+
+    self.dividerLabel = [[UILabel alloc] init];
+    self.dividerLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.dividerLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    self.dividerLabel.textAlignment = NSTextAlignmentCenter;
+    self.dividerLabel.numberOfLines = 0;
+    [self.contentView addSubview:self.dividerLabel];
 
     self.avatarLabel = [[UILabel alloc] init];
     self.avatarLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -270,11 +279,25 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     self.headerLabel.font = [UIFont boldSystemFontOfSize:11.5];
     [self.bubbleView addSubview:self.headerLabel];
 
+    self.quoteLabel = [[UILabel alloc] init];
+    self.quoteLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.quoteLabel.font = [UIFont systemFontOfSize:11.5];
+    self.quoteLabel.numberOfLines = 1;
+    [self.bubbleView addSubview:self.quoteLabel];
+
     self.bodyLabel = [[UILabel alloc] init];
     self.bodyLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.bodyLabel.font = [UIFont systemFontOfSize:14.5];
     self.bodyLabel.numberOfLines = 0;
     [self.bubbleView addSubview:self.bodyLabel];
+
+    self.diffLabel = [[UILabel alloc] init];
+    self.diffLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.diffLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
+    self.diffLabel.numberOfLines = 0;
+    self.diffLabel.layer.cornerRadius = 6.0;
+    self.diffLabel.clipsToBounds = YES;
+    [self.bubbleView addSubview:self.diffLabel];
 
     self.mediaImageView = [[UIImageView alloc] init];
     self.mediaImageView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -298,15 +321,19 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     self.mediaHeightConstraint = [self.mediaImageView.heightAnchor constraintEqualToConstant:0.0];
 
     [NSLayoutConstraint activateConstraints:@[
+      [self.dividerLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:2.0],
+      [self.dividerLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
+      [self.dividerLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
+
       [self.avatarLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor
                                                      constant:10.0],
-      [self.avatarLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:6.0],
+      [self.avatarLabel.topAnchor constraintEqualToAnchor:self.dividerLabel.bottomAnchor constant:4.0],
       [self.avatarLabel.widthAnchor constraintEqualToConstant:30.0],
       [self.avatarLabel.heightAnchor constraintEqualToConstant:30.0],
 
       self.bubbleLeadingConstraint,
       self.bubbleTrailingConstraint,
-      [self.bubbleView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:4.0],
+      [self.bubbleView.topAnchor constraintEqualToAnchor:self.dividerLabel.bottomAnchor constant:3.0],
       [self.bubbleView.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor
                                                    constant:-4.0],
 
@@ -316,13 +343,21 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
       [self.headerLabel.trailingAnchor constraintEqualToAnchor:self.bubbleView.trailingAnchor
                                                       constant:-10.0],
 
-      [self.bodyLabel.topAnchor constraintEqualToAnchor:self.headerLabel.bottomAnchor constant:3.0],
+      [self.quoteLabel.topAnchor constraintEqualToAnchor:self.headerLabel.bottomAnchor constant:2.0],
+      [self.quoteLabel.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor constant:10.0],
+      [self.quoteLabel.trailingAnchor constraintEqualToAnchor:self.bubbleView.trailingAnchor constant:-10.0],
+
+      [self.bodyLabel.topAnchor constraintEqualToAnchor:self.quoteLabel.bottomAnchor constant:2.0],
       [self.bodyLabel.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor
                                                    constant:10.0],
       [self.bodyLabel.trailingAnchor constraintEqualToAnchor:self.bubbleView.trailingAnchor
                                                     constant:-10.0],
 
-      [self.mediaImageView.topAnchor constraintEqualToAnchor:self.bodyLabel.bottomAnchor
+      [self.diffLabel.topAnchor constraintEqualToAnchor:self.bodyLabel.bottomAnchor constant:3.0],
+      [self.diffLabel.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor constant:10.0],
+      [self.diffLabel.trailingAnchor constraintEqualToAnchor:self.bubbleView.trailingAnchor constant:-10.0],
+
+      [self.mediaImageView.topAnchor constraintEqualToAnchor:self.diffLabel.bottomAnchor
                                                     constant:4.0],
       [self.mediaImageView.leadingAnchor constraintEqualToAnchor:self.bubbleView.leadingAnchor
                                                         constant:10.0],
@@ -350,6 +385,19 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   if (avArgb == 0)
     avArgb = pal.accent;
 
+  NSString *dateDiv = [b[@"date_divider"] isKindOfClass:[NSString class]] ? b[@"date_divider"] : @"";
+  BOOL unreadDiv = [b[@"unread_divider_before"] boolValue];
+  NSMutableString *divTxt = [NSMutableString string];
+  if (dateDiv.length > 0)
+    [divTxt appendFormat:@"--- %@ ---", dateDiv];
+  if (unreadDiv) {
+    if (divTxt.length > 0) [divTxt appendString:@"\n"];
+    [divTxt appendString:@"--- New Messages ---"];
+  }
+  self.dividerLabel.text = divTxt;
+  self.dividerLabel.textColor =
+      unreadDiv ? PChatColorFromARGB(pal.accent) : PChatColorFromARGB(pal.text_secondary);
+
   self.avatarLabel.hidden = compact;
   self.avatarLabel.backgroundColor = PChatColorFromARGB(avArgb);
   self.avatarLabel.text =
@@ -367,14 +415,8 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   NSString *shield = [b[@"shield_badge"] isKindOfClass:[NSString class]] ? b[@"shield_badge"] : @"";
   NSString *deliv = [b[@"delivery_badge"] isKindOfClass:[NSString class]] ? b[@"delivery_badge"] : @"";
   NSString *hhmm = [b[@"time_hhmm"] isKindOfClass:[NSString class]] ? b[@"time_hhmm"] : @"";
-  NSString *dateDiv = [b[@"date_divider"] isKindOfClass:[NSString class]] ? b[@"date_divider"] : @"";
-  BOOL unreadDiv = [b[@"unread_divider_before"] boolValue];
   BOOL edited = [b[@"edited"] boolValue];
   NSMutableString *hdr = [NSMutableString string];
-  if (dateDiv.length > 0)
-    [hdr appendFormat:@"[%@] ", dateDiv];
-  if (unreadDiv)
-    [hdr appendString:@"[NEW] "];
   if (!compact)
     [hdr appendFormat:@"%@  ", sender];
   [hdr appendString:shield];
@@ -392,9 +434,60 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   else
     self.headerLabel.textColor = outgoing ? PChatColorFromARGB(pal.accent) : PChatColorFromARGB(avArgb);
 
+  NSString *repSender =
+      [b[@"reply_preview_sender"] isKindOfClass:[NSString class]] ? b[@"reply_preview_sender"] : @"";
+  NSString *repSnip =
+      [b[@"reply_preview_snippet"] isKindOfClass:[NSString class]] ? b[@"reply_preview_snippet"] : @"";
+  if (repSnip.length > 0) {
+    self.quoteLabel.text =
+        [NSString stringWithFormat:@"| %@: %@", repSender.length ? repSender : @"Reply", repSnip];
+    self.quoteLabel.textColor = PChatColorFromARGB(pal.accent);
+  } else {
+    self.quoteLabel.text = @"";
+  }
+
   NSString *bodyStr = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
   NSArray *richSpans = [b[@"rich_spans"] isKindOfClass:[NSArray class]] ? b[@"rich_spans"] : @[];
   self.bodyLabel.attributedText = PChatRichAttributed(richSpans, bodyStr, pal);
+
+  if ([b[@"has_diff_card"] boolValue]) {
+    NSString *fp = [b[@"diff_file_path"] isKindOfClass:[NSString class]] ? b[@"diff_file_path"] : @"patch";
+    NSString *dst = [b[@"diff_status"] isKindOfClass:[NSString class]] ? b[@"diff_status"] : @"pending";
+    NSArray *dlines = [b[@"diff_lines"] isKindOfClass:[NSArray class]] ? b[@"diff_lines"] : @[];
+    NSMutableAttributedString *da = [[NSMutableAttributedString alloc] init];
+    UIFont *mf = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    UIFont *mfb = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    NSString *dh = [NSString stringWithFormat:@" %@ +%@/-%@ [%@] (Tap to Apply/Rollback)",
+                                              fp, b[@"diff_added_lines"] ?: @0,
+                                              b[@"diff_removed_lines"] ?: @0, dst];
+    [da appendAttributedString:[[NSAttributedString alloc]
+                                   initWithString:dh
+                                       attributes:@{
+                                         NSFontAttributeName : mfb,
+                                         NSForegroundColorAttributeName :
+                                             [dst isEqualToString:@"blocked"]
+                                                 ? [UIColor systemRedColor]
+                                                 : PChatColorFromARGB(pal.thought_green)
+                                       }]];
+    NSUInteger lim = MIN((NSUInteger)6, dlines.count);
+    for (NSUInteger di = 0; di < lim; ++di) {
+      NSString *dl = [dlines[di] isKindOfClass:[NSString class]] ? dlines[di] : @"";
+      UIColor *fg = PChatColorFromARGB(pal.text_secondary);
+      if ([dl hasPrefix:@"+"]) fg = PChatColorFromARGB(pal.thought_green);
+      else if ([dl hasPrefix:@"-"]) fg = [UIColor systemRedColor];
+      [da appendAttributedString:[[NSAttributedString alloc]
+                                     initWithString:[NSString stringWithFormat:@"\n %@", dl]
+                                         attributes:@{
+                                           NSFontAttributeName : mf,
+                                           NSForegroundColorAttributeName : fg
+                                         }]];
+    }
+    self.diffLabel.backgroundColor = PChatColorFromARGB(pal.toolbar);
+    self.diffLabel.attributedText = da;
+  } else {
+    self.diffLabel.backgroundColor = [UIColor clearColor];
+    self.diffLabel.text = @"";
+  }
 
   NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
   UIImage *decoded = nil;
@@ -418,10 +511,15 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     [foot appendFormat:@"[%@] ", p];
   if (thrN > 0)
     [foot appendFormat:@"| %ld replies", (long)thrN];
-  if (mxc.length > 0 && !decoded) {
+  if ([b[@"is_voice_note"] boolValue]) {
+    NSInteger durMs = [b[@"voice_duration_ms"] integerValue];
+    [foot appendFormat:@" [Voice %.1fs - Tap to Play]", (double)durMs / 1000.0];
+  } else if (mxc.length > 0 && !decoded) {
     NSString *fn = [b[@"media_filename"] isKindOfClass:[NSString class]] ? b[@"media_filename"] : mxc;
     [foot appendFormat:@" [Media: %@]", fn];
   }
+  if ([b[@"has_pending_hitl"] boolValue])
+    [foot appendString:@" [HITL Approval Pending - Tap]"];
   self.footerLabel.text = foot;
   self.footerLabel.textColor = PChatColorFromARGB(pal.accent);
 }
@@ -811,18 +909,102 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 }
 @end
 
+// M349: Native iOS/iPadOS 4-Tab Coding Agent Workbench Sheet (Files | Diff | Agent | Room).
+@interface PChatAgentWorkbenchController : UIViewController
+@property(strong, nonatomic) UISegmentedControl *tabSeg;
+@property(strong, nonatomic) UITextView *textView;
+@property(copy, nonatomic) void (^onDismiss)(void);
+@end
+
+@implementation PChatAgentWorkbenchController
+- (void)reloadTab {
+  static const char *const kT[4] = {"files", "diff", "agent", "room"};
+  NSInteger idx = self.tabSeg.selectedSegmentIndex;
+  if (idx < 0 || idx > 3) idx = 2;
+  const char *txt = pchat_ios_agent_workbench_text(kT[idx]);
+  self.textView.text = (txt && *txt) ? [NSString stringWithUTF8String:txt] : @"";
+}
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  pchat_ios_palette pal = pchat_ios_current_palette();
+  self.title = @"Coding Agent Workbench";
+  self.view.backgroundColor = PChatColorFromARGB(pal.canvas);
+  self.navigationItem.rightBarButtonItem =
+      [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                    target:self
+                                                    action:@selector(onDone)];
+
+  self.tabSeg = [[UISegmentedControl alloc] initWithItems:@[ @"Files", @"Diff", @"Agent", @"Room" ]];
+  self.tabSeg.translatesAutoresizingMaskIntoConstraints = NO;
+  self.tabSeg.selectedSegmentIndex = 2;
+  [self.tabSeg addTarget:self action:@selector(reloadTab) forControlEvents:UIControlEventValueChanged];
+  [self.view addSubview:self.tabSeg];
+
+  self.textView = [[UITextView alloc] init];
+  self.textView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.textView.editable = NO;
+  self.textView.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightRegular];
+  self.textView.backgroundColor = PChatColorFromARGB(pal.toolbar);
+  self.textView.textColor = PChatColorFromARGB(pal.text_primary);
+  self.textView.layer.cornerRadius = 8.0;
+  [self.view addSubview:self.textView];
+
+  UIStackView *bar = [[UIStackView alloc] init];
+  bar.translatesAutoresizingMaskIntoConstraints = NO;
+  bar.axis = UILayoutConstraintAxisHorizontal;
+  bar.spacing = 8.0;
+  bar.distribution = UIStackViewDistributionFillEqually;
+  NSArray<NSString *> *lbls = @[ @"Approve", @"Always", @"Deny", @"Refresh" ];
+  SEL sels[4] = {@selector(onApprove), @selector(onAlways), @selector(onDeny), @selector(reloadTab)};
+  for (NSUInteger i = 0; i < 4; ++i) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:lbls[i] forState:UIControlStateNormal];
+    b.backgroundColor = PChatColorFromARGB(pal.surface_raised);
+    [b setTitleColor:PChatColorFromARGB(pal.text_primary) forState:UIControlStateNormal];
+    b.layer.cornerRadius = 6.0;
+    [b addTarget:self action:sels[i] forControlEvents:UIControlEventTouchUpInside];
+    [bar addArrangedSubview:b];
+  }
+  [self.view addSubview:bar];
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [self.tabSeg.topAnchor constraintEqualToAnchor:safe.topAnchor constant:10.0],
+    [self.tabSeg.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
+    [self.tabSeg.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+    [self.textView.topAnchor constraintEqualToAnchor:self.tabSeg.bottomAnchor constant:10.0],
+    [self.textView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
+    [self.textView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+    [self.textView.bottomAnchor constraintEqualToAnchor:bar.topAnchor constant:-10.0],
+    [bar.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
+    [bar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+    [bar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12.0],
+    [bar.heightAnchor constraintEqualToConstant:36.0],
+  ]];
+  [self reloadTab];
+}
+
+- (void)onApprove { (void)pchat_ios_hitl_decide(1); [self reloadTab]; }
+- (void)onAlways { (void)pchat_ios_hitl_decide(2); [self reloadTab]; }
+- (void)onDeny { (void)pchat_ios_hitl_decide(0); [self reloadTab]; }
+- (void)onDone { [self dismissViewControllerAnimated:YES completion:self.onDismiss]; }
+@end
+
 @interface PChatViewController
     : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate,
-                        UIDocumentPickerDelegate>
+                        UIDocumentPickerDelegate, UISearchBarDelegate>
 @property(strong, nonatomic) UIView *topBar;
 @property(strong, nonatomic) UILabel *titleLabel;
 @property(strong, nonatomic) UILabel *statusLabel;
 @property(strong, nonatomic) UIButton *roomsBtn;
-@property(strong, nonatomic) UIButton *hubBtn;
-@property(strong, nonatomic) UIButton *e2eeBtn;
-@property(strong, nonatomic) UIButton *radioToggleBtn;
-@property(strong, nonatomic) UIButton *themeBtn;
-@property(strong, nonatomic) UIButton *accentBtn;
+@property(strong, nonatomic) UIButton *uiModeBtn;
+@property(strong, nonatomic) UIButton *searchTopBtn;
+@property(strong, nonatomic) UIButton *menuTopBtn;
+@property(strong, nonatomic) UIButton *jumpLatestBtn;
+@property(strong, nonatomic) UISearchBar *roomFilterBar;
+@property(assign, nonatomic) NSInteger lastBubbleCount;
+@property(assign, nonatomic) BOOL forceScrollBottom;
 
 @property(strong, nonatomic) UITableView *roomTable;
 @property(strong, nonatomic) UISegmentedControl *spaceControl;
@@ -881,10 +1063,12 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   [super viewDidLoad];
   pchat_ios_engine_init();
   (void)pchat_ios_auto_restore_session(PChatSessionVaultPath().UTF8String, kPChatLocalVaultKey);
-  self.radioVisible = YES;
+  // M349: Radio dock starts collapsed by default to maximize mobile chat screen space!
+  self.radioVisible = NO;
   self.drawerOpen = NO;
+  self.forceScrollBottom = YES;
 
-  // Top Voyage chrome bar
+  // M349: Calm 3-action mobile top chrome bar (Chats + Active Room Title/Sub + Mode/Search/Menu).
   self.topBar = [[UIView alloc] init];
   self.topBar.translatesAutoresizingMaskIntoConstraints = NO;
   [self.view addSubview:self.topBar];
@@ -893,52 +1077,65 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   self.titleLabel = [[UILabel alloc] init];
   self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
   self.titleLabel.text = @"Progressive Chat";
-  self.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
+  self.titleLabel.font = [UIFont boldSystemFontOfSize:15.5];
+  self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
 
   self.statusLabel = [[UILabel alloc] init];
   self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-  self.statusLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
+  self.statusLabel.font = [UIFont systemFontOfSize:11.0];
+  self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
 
-  self.hubBtn = [self makeChip:@"Hub" action:@selector(onShowWorkspaceHub)];
-  self.e2eeBtn = [self makeChip:@"E2EE" action:@selector(onShowE2EE)];
-  self.radioToggleBtn = [self makeChip:@"Radio" action:@selector(onToggleRadioCard)];
-  self.themeBtn = [self makeChip:@"Theme" action:@selector(onCycleTheme)];
-  self.accentBtn = [self makeChip:@"Accent" action:@selector(onCycleAccent)];
+  self.uiModeBtn = [self makeChip:@"Clean" action:@selector(onCycleUiMode)];
+  self.searchTopBtn = [self makeChip:@"Find" action:@selector(onOpenSearchSheet)];
+  self.menuTopBtn = [self makeChip:@"Menu" action:@selector(onShowMoreMenu)];
 
   for (UIView *v in @[
-         self.roomsBtn, self.titleLabel, self.statusLabel, self.hubBtn, self.e2eeBtn,
-         self.radioToggleBtn, self.themeBtn, self.accentBtn
+         self.roomsBtn, self.titleLabel, self.statusLabel, self.uiModeBtn, self.searchTopBtn,
+         self.menuTopBtn
        ]) {
     [self.topBar addSubview:v];
   }
 
-  // Rooms sidebar with live Space Filter header (M292)
+  // Rooms sidebar with Live UISearchBar filter + Space Filter header (M349)
   self.roomTable = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
   self.roomTable.translatesAutoresizingMaskIntoConstraints = NO;
   self.roomTable.dataSource = self;
   self.roomTable.delegate = self;
   self.roomTable.separatorStyle = UITableViewCellSeparatorStyleNone;
+  self.roomFilterBar = [[UISearchBar alloc] initWithFrame:CGRectMake(0.0, 0.0, 240.0, 40.0)];
+  self.roomFilterBar.placeholder = @"Filter chats...";
+  self.roomFilterBar.searchBarStyle = UISearchBarStyleMinimal;
+  self.roomFilterBar.delegate = self;
   self.spaceControl = [[UISegmentedControl alloc] initWithItems:@[ @"All" ]];
-  self.spaceControl.frame = CGRectMake(6.0, 4.0, 228.0, 28.0);
+  self.spaceControl.frame = CGRectMake(6.0, 42.0, 228.0, 28.0);
   self.spaceControl.selectedSegmentIndex = 0;
   [self.spaceControl addTarget:self
                         action:@selector(onSpaceChanged)
               forControlEvents:UIControlEventValueChanged];
-  UIView *spHdr = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 240.0, 36.0)];
+  UIView *spHdr = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 240.0, 74.0)];
+  [spHdr addSubview:self.roomFilterBar];
   [spHdr addSubview:self.spaceControl];
   self.roomTable.tableHeaderView = spHdr;
   [self.view addSubview:self.roomTable];
 
-  // Live native Voyage Bubble Timeline (M284)
+  // Live native Voyage Bubble Timeline with Pull-to-Refresh older history & Jump-to-Latest pill!
   self.timelineTable = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
   self.timelineTable.translatesAutoresizingMaskIntoConstraints = NO;
   self.timelineTable.dataSource = self;
   self.timelineTable.delegate = self;
   self.timelineTable.separatorStyle = UITableViewCellSeparatorStyleNone;
   self.timelineTable.rowHeight = UITableViewAutomaticDimension;
-  self.timelineTable.estimatedRowHeight = 76.0;
+  self.timelineTable.estimatedRowHeight = 82.0;
+  UIRefreshControl *rc = [[UIRefreshControl alloc] init];
+  [rc addTarget:self action:@selector(onPullLoadOlder:) forControlEvents:UIControlEventValueChanged];
+  self.timelineTable.refreshControl = rc;
   [self.timelineTable registerClass:[PChatBubbleCell class] forCellReuseIdentifier:@"bubble"];
   [self.view addSubview:self.timelineTable];
+
+  self.jumpLatestBtn = [self makeChip:@"Latest v" action:@selector(onJumpLatestTapped)];
+  self.jumpLatestBtn.hidden = YES;
+  self.jumpLatestBtn.layer.cornerRadius = 14.0;
+  [self.view addSubview:self.jumpLatestBtn];
 
   // Compiled-in Progressive Radio Quasi-WM dock with real AVPlayer playback
   self.radioCard = [[UIView alloc] init];
@@ -1041,7 +1238,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
   UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
   self.sidebarWidthConstraint = [self.roomTable.widthAnchor constraintEqualToConstant:0.0];
-  self.radioHeightConstraint = [self.radioCard.heightAnchor constraintEqualToConstant:74.0];
+  self.radioHeightConstraint = [self.radioCard.heightAnchor constraintEqualToConstant:0.0];
   self.autocompleteHeightConstraint =
       [self.autocompleteScroll.heightAnchor constraintEqualToConstant:0.0];
   self.ctxBannerHeightConstraint = [self.ctxBannerView.heightAnchor constraintEqualToConstant:26.0];
@@ -1062,16 +1259,17 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
     [self.statusLabel.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:2.0],
 
-    [self.accentBtn.trailingAnchor constraintEqualToAnchor:self.topBar.trailingAnchor constant:-10.0],
-    [self.accentBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
-    [self.themeBtn.trailingAnchor constraintEqualToAnchor:self.accentBtn.leadingAnchor constant:-6.0],
-    [self.themeBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
-    [self.radioToggleBtn.trailingAnchor constraintEqualToAnchor:self.themeBtn.leadingAnchor constant:-6.0],
-    [self.radioToggleBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
-    [self.e2eeBtn.trailingAnchor constraintEqualToAnchor:self.radioToggleBtn.leadingAnchor constant:-6.0],
-    [self.e2eeBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
-    [self.hubBtn.trailingAnchor constraintEqualToAnchor:self.e2eeBtn.leadingAnchor constant:-6.0],
-    [self.hubBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+    [self.menuTopBtn.trailingAnchor constraintEqualToAnchor:self.topBar.trailingAnchor constant:-10.0],
+    [self.menuTopBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+    [self.searchTopBtn.trailingAnchor constraintEqualToAnchor:self.menuTopBtn.leadingAnchor constant:-6.0],
+    [self.searchTopBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+    [self.uiModeBtn.trailingAnchor constraintEqualToAnchor:self.searchTopBtn.leadingAnchor constant:-6.0],
+    [self.uiModeBtn.centerYAnchor constraintEqualToAnchor:self.topBar.centerYAnchor],
+    [self.titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.uiModeBtn.leadingAnchor constant:-8.0],
+    [self.statusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.uiModeBtn.leadingAnchor constant:-8.0],
+
+    [self.jumpLatestBtn.trailingAnchor constraintEqualToAnchor:self.timelineTable.trailingAnchor constant:-12.0],
+    [self.jumpLatestBtn.bottomAnchor constraintEqualToAnchor:self.timelineTable.bottomAnchor constant:-10.0],
 
     // Sidebar + Main timeline
     [self.roomTable.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor],
@@ -1191,54 +1389,64 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   self.topBar.backgroundColor = cToolbar;
   self.titleLabel.textColor = cText;
   self.statusLabel.textColor = cSub;
-  const char *banner = pchat_ios_status_banner();
-  const char *acct = pchat_ios_active_account_label();
-  const char *typing = pchat_ios_typing_summary();
-  const char *notif = pchat_ios_notifications_summary();
-  const char *outbox = pchat_ios_outbox_summary();
-  BOOL isDnd = (notif && strstr(notif, "[DND]") != NULL);
-  NSString *baseStatus =
-      (typing && typing[0] != '\0')
-          ? [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All", typing]
-          : [NSString stringWithFormat:@"[%s] %s", acct ? acct : "All", banner ? banner : ""];
-  if (isDnd)
-    baseStatus = [baseStatus stringByAppendingString:@" | DND"];
-  if (outbox && strstr(outbox, "Outbox: 0") == NULL)
-    baseStatus = [baseStatus stringByAppendingFormat:@" | %s", outbox];
+
+  // M349: Active Room Header title & clean human subtitle + Clean/Pro/Agent UI Mode badge.
+  const char *hdrRaw = pchat_ios_active_room_header_json();
+  NSData *hdrData = hdrRaw ? [NSData dataWithBytes:hdrRaw length:strlen(hdrRaw)] : nil;
+  NSDictionary *hdrDoc =
+      hdrData ? [NSJSONSerialization JSONObjectWithData:hdrData options:0 error:nil] : @{};
+  if ([hdrDoc isKindOfClass:[NSDictionary class]]) {
+    NSString *rt = [hdrDoc[@"title"] isKindOfClass:[NSString class]] ? hdrDoc[@"title"] : @"Progressive Chat";
+    NSString *rs = [hdrDoc[@"subtitle"] isKindOfClass:[NSString class]] ? hdrDoc[@"subtitle"] : @"";
+    self.titleLabel.text = rt;
+    self.statusLabel.text = rs;
+    if ([hdrDoc[@"e2ee_state"] isKindOfClass:[NSString class]] &&
+        [hdrDoc[@"e2ee_state"] isEqualToString:@"verified"]) {
+      self.statusLabel.textColor = cGreen;
+    }
+  }
+  const char *um = pchat_ios_ui_mode();
+  BOOL isClean = (!um || strcmp(um, "clean") == 0);
+  NSString *umLbl = isClean ? @"Clean" : ((um && strcmp(um, "agent") == 0) ? @"Agent" : @"Pro");
+  [self.uiModeBtn setTitle:umLbl forState:UIControlStateNormal];
+  self.spaceControl.hidden = isClean;
+
   const char *dropRaw = pchat_ios_dropped_files_json();
   NSData *dropData = dropRaw ? [NSData dataWithBytes:dropRaw length:strlen(dropRaw)] : nil;
   NSDictionary *dropDoc =
       dropData ? [NSJSONSerialization JSONObjectWithData:dropData options:0 error:nil] : nil;
   NSString *dropSum = [dropDoc isKindOfClass:[NSDictionary class]] ? dropDoc[@"summary"] : nil;
-  if ([dropSum isKindOfClass:[NSString class]] && dropSum.length > 0)
-    baseStatus = [baseStatus stringByAppendingFormat:@" | %@", dropSum];
-  const char *syncPill = pchat_ios_sync_pill_label();
-  if (syncPill && syncPill[0] != '\0')
-    baseStatus = [baseStatus stringByAppendingFormat:@" | %s", syncPill];
-  self.statusLabel.text = baseStatus;
 
-  for (UIButton *b in @[ self.roomsBtn, self.hubBtn, self.radioToggleBtn, self.themeBtn, self.attachBtn, self.findBtn, self.voiceBtn, self.emojiBtn ]) {
+  for (UIButton *b in @[ self.roomsBtn, self.searchTopBtn, self.menuTopBtn, self.attachBtn, self.findBtn, self.voiceBtn, self.emojiBtn ]) {
     b.backgroundColor = cRaised;
     [b setTitleColor:cText forState:UIControlStateNormal];
   }
-  self.e2eeBtn.backgroundColor = cRaised;
-  [self.e2eeBtn setTitleColor:cGreen forState:UIControlStateNormal];
-  self.accentBtn.backgroundColor = cAccent;
-  [self.accentBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+  self.uiModeBtn.backgroundColor = isClean ? cRaised : cAccent;
+  [self.uiModeBtn setTitleColor:(isClean ? cAccent : [UIColor blackColor]) forState:UIControlStateNormal];
+  self.jumpLatestBtn.backgroundColor = cAccent;
+  [self.jumpLatestBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
   self.autocompleteScroll.backgroundColor = cSidebar;
 
   self.roomTable.backgroundColor = cSidebar;
   [self.roomTable reloadData];
 
+  // Smart non-jumping auto-scroll on iOS/iPadOS!
+  CGFloat maxY = self.timelineTable.contentOffset.y + self.timelineTable.bounds.size.height;
+  BOOL wasNearBottom = (self.timelineTable.contentSize.height <= self.timelineTable.bounds.size.height + 60.0) ||
+                       (maxY >= self.timelineTable.contentSize.height - 90.0);
   self.timelineTable.backgroundColor = cCanvas;
   [self.timelineTable reloadData];
   NSInteger bCount = (NSInteger)pchat_ios_bubble_count();
-  if (bCount > 0) {
+  if (bCount > 0 && (self.forceScrollBottom || (wasNearBottom && bCount != self.lastBubbleCount))) {
     NSIndexPath *last = [NSIndexPath indexPathForRow:bCount - 1 inSection:0];
     [self.timelineTable scrollToRowAtIndexPath:last
                               atScrollPosition:UITableViewScrollPositionBottom
                                       animated:NO];
+    wasNearBottom = YES;
   }
+  self.forceScrollBottom = NO;
+  self.lastBubbleCount = bCount;
+  self.jumpLatestBtn.hidden = (wasNearBottom || bCount == 0);
 
   self.radioCard.backgroundColor = cToolbar;
   self.radioHeightConstraint.constant = self.radioVisible ? 74.0 : 0.0;
@@ -1363,6 +1571,142 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   [self refreshUI];
 }
 
+- (void)onCycleUiMode {
+  pchat_ios_haptic_light();
+  const char *m = pchat_ios_cycle_ui_mode();
+  if (m && strcmp(m, "agent") == 0)
+    [self onOpenAgentWorkbench];
+  [self refreshUI];
+}
+
+- (void)onOpenSearchSheet {
+  pchat_ios_haptic_light();
+  PChatSearchSheetController *sc = [[PChatSearchSheetController alloc] init];
+  __weak PChatViewController *weakSelf = self;
+  sc.onJumpBubble = ^(NSInteger bidx) {
+    if (bidx >= 0 && bidx < (NSInteger)pchat_ios_bubble_count()) {
+      [weakSelf.timelineTable scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:bidx inSection:0]
+                                    atScrollPosition:UITableViewScrollPositionMiddle
+                                            animated:YES];
+    }
+  };
+  UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:sc];
+  [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)onOpenAgentWorkbench {
+  pchat_ios_haptic_light();
+  PChatAgentWorkbenchController *wb = [[PChatAgentWorkbenchController alloc] init];
+  __weak PChatViewController *weakSelf = self;
+  wb.onDismiss = ^{
+    [weakSelf refreshUI];
+  };
+  UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:wb];
+  [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)onPullLoadOlder:(UIRefreshControl *)rc {
+  pchat_ios_haptic_light();
+  (void)pchat_ios_load_older_messages(30);
+  [rc endRefreshing];
+  [self refreshUI];
+}
+
+- (void)onJumpLatestTapped {
+  pchat_ios_haptic_light();
+  (void)pchat_ios_jump_to_latest();
+  self.forceScrollBottom = YES;
+  [self refreshUI];
+}
+
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+  if (searchBar == self.roomFilterBar) {
+    pchat_ios_set_room_filter((searchText ?: @"").UTF8String);
+    [self refreshUI];
+  }
+}
+
+- (void)onShowMoreMenu {
+  pchat_ios_haptic_light();
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Progressive Chat"
+                                          message:[NSString stringWithUTF8String:pchat_ios_human_summary("sync")]
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  __weak PChatViewController *weakSelf = self;
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Connect Account (Matrix / IRC / XMPP / AI)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *a) {
+                                            (void)a;
+                                            [weakSelf onConnectWizard];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Coding Agent Workbench (Files / Diff / HITL)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *a) {
+                                            (void)a;
+                                            [weakSelf onOpenAgentWorkbench];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Preferences & Privacy"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *a) {
+                                            (void)a;
+                                            PChatPreferencesSheetController *pc =
+                                                [[PChatPreferencesSheetController alloc]
+                                                    initWithStyle:UITableViewStyleInsetGrouped];
+                                            pc.onDismiss = ^{ [weakSelf refreshUI]; };
+                                            UINavigationController *nav =
+                                                [[UINavigationController alloc] initWithRootViewController:pc];
+                                            [weakSelf presentViewController:nav animated:YES completion:nil];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Pinned, Members & Room Shield"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *a) {
+                                            (void)a;
+                                            PChatRoomToolsSheetController *rt =
+                                                [[PChatRoomToolsSheetController alloc]
+                                                    initWithStyle:UITableViewStyleInsetGrouped];
+                                            rt.onDismiss = ^{ [weakSelf refreshUI]; };
+                                            UINavigationController *nav =
+                                                [[UINavigationController alloc] initWithRootViewController:rt];
+                                            [weakSelf presentViewController:nav animated:YES completion:nil];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:self.radioVisible ? @"Hide Radio Player" : @"Show Radio Player"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *a) {
+                                            (void)a;
+                                            [weakSelf onToggleRadioCard];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cycle Theme (Dark / OLED / Light)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *a) {
+                                            (void)a;
+                                            [weakSelf onCycleTheme];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cycle Accent Color"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *a) {
+                                            (void)a;
+                                            [weakSelf onCycleAccent];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Security & E2EE Diagnostics"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *a) {
+                                            (void)a;
+                                            [weakSelf onShowE2EE];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Full Inspector Hub (7 Tabs)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *a) {
+                                            (void)a;
+                                            [weakSelf onShowWorkspaceHub];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+  if (sheet.popoverPresentationController) {
+    sheet.popoverPresentationController.sourceView = self.menuTopBtn;
+    sheet.popoverPresentationController.sourceRect = self.menuTopBtn.bounds;
+  }
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)onShowE2EE {
   pchat_ios_haptic_light();
   const char *ver = pchat_ios_core_version();
@@ -1433,9 +1777,9 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                  style:UIAlertActionStyleDefault
                                handler:^(UIAlertAction *action) {
                                  (void)action;
-                                 const char *wf = pchat_ios_workspace_files_json("");
+                                 const char *wf = pchat_ios_human_summary("files");
                                  NSString *txt =
-                                     wf ? [NSString stringWithUTF8String:wf] : @"{}";
+                                     wf ? [NSString stringWithUTF8String:wf] : @"Workspace empty";
                                  if (txt.length > 900)
                                    txt = [[txt substringToIndex:897] stringByAppendingString:@"..."];
                                  UIAlertController *fa = [UIAlertController
@@ -1470,8 +1814,8 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                             style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
                                             (void)action;
-                                            const char *doc = pchat_ios_doctor_json();
-                                            NSString *txt = doc ? [NSString stringWithUTF8String:doc] : @"{}";
+                                            const char *doc = pchat_ios_human_summary("doctor");
+                                            NSString *txt = doc ? [NSString stringWithUTF8String:doc] : @"OK";
                                             if (txt.length > 850)
                                               txt = [[txt substringToIndex:847] stringByAppendingString:@"..."];
                                             UIAlertController *d = [UIAlertController
@@ -2316,6 +2660,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   pchat_ios_submit_input(txt.UTF8String);
   self.composerField.text = @"";
   self.autocompleteHeightConstraint.constant = 0.0;
+  self.forceScrollBottom = YES;
   [self refreshUI];
 }
 
@@ -2696,6 +3041,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   pchat_ios_haptic_light();
   pchat_ios_select_room((size_t)indexPath.row);
   self.drawerOpen = NO;
+  self.forceScrollBottom = YES;
   [self.view setNeedsLayout];
   [self refreshUI];
 }
