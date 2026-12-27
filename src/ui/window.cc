@@ -26,8 +26,8 @@ namespace nodes = skiff::nodes;
 namespace widgets = skiff::widgets;
 
 inline constexpr std::size_t kMaxSpaces = 8;
-inline constexpr std::size_t kMaxRooms = 12;
-inline constexpr std::size_t kMaxMessages = 16;
+inline constexpr std::size_t kMaxRooms = 24;
+inline constexpr std::size_t kMaxMessages = 24;
 inline constexpr std::size_t kMaxPanes = 6;
 inline constexpr std::size_t kMaxDividers = 5;
 
@@ -261,6 +261,8 @@ struct canvas_overlay_view {
   std::string agent_run_hud;
   std::set<std::string, std::less<>> verified_senders;
   std::set<std::string, std::less<>> mismatched_senders;
+  wm::rich_canvas::ui_experience_mode ui_mode = wm::rich_canvas::ui_experience_mode::pro;
+  std::map<std::string, std::string, std::less<>> diff_card_status;
 };
 
 struct quick_switcher_hit_view {
@@ -324,6 +326,14 @@ struct message_row_node : scene::Node {
   };
   label_button voice_play_btn{};
   label_button link_open_btn{};
+  // M350: Interactive Color-Coded Agent Diff Card directly inside Skia message_row_node.
+  nodes::Box<> diff_card{0u};
+  nodes::Box<> diff_accent{0u};
+  nodes::Text diff_hdr{"", 11.0f, 0u, true};
+  nodes::Text diff_line_0{"", 11.0f, 0u, false};
+  nodes::Text diff_line_1{"", 11.0f, 0u, false};
+  label_button diff_apply_btn{};
+  label_button diff_rollback_btn{};
 
   message_row_node() {
     media_thumb.keepBox(true);
@@ -360,11 +370,16 @@ struct message_row_node : scene::Node {
                              : wm::rich_canvas::link_preview_card_view{};
     const bool has_rich =
         (rich_vm.kind != wm::rich_canvas::rich_inline_card_kind::none) || link_vm.valid;
+    wm::rich_canvas::native_bubble_cell diff_probe;
+    if (ev.kind != core::message_kind::redacted)
+      wm::rich_canvas::extract_agent_diff_summary(ev.body, diff_probe);
+    const bool has_diff = diff_probe.has_diff_card;
     const float poll_extra = has_poll ? 76.0f : 0.0f;
     const float rich_extra = has_rich ? 56.0f : 0.0f;
+    const float diff_extra = has_diff ? 62.0f : 0.0f;
     const float trace_extra = (trace_expanded ? 18.0f : 0.0f) + (inline_hitl ? 26.0f : 0.0f);
     const float row_h = (has_trace ? 76.0f : 56.0f) + trace_extra + (has_code ? 26.0f : 0.0f) +
-                        (has_media ? 48.0f : 0.0f) + poll_extra + rich_extra +
+                        (has_media ? 48.0f : 0.0f) + poll_extra + rich_extra + diff_extra +
                         (has_footer ? 16.0f : 0.0f);
     const float margin = 12.0f;
     const float box_w = std::max(width - 2.0f * margin, 120.0f);
@@ -426,6 +441,8 @@ struct message_row_node : scene::Node {
             : (ev.outgoing ? pal.accent : theme::mxid_color_for(ev.sender.value));
     sender_line.setColour(sender_col);
 
+    const bool show_power_btns =
+        (canvas.ui_mode != wm::rich_canvas::ui_experience_mode::clean);
     if (box_w >= 200.0f && !ev.id.empty()) {
       react_btn.sync(q, app::toggle_reaction{ev.room, ev.id, "+1"},
                      {.anchor = scene::anchor::kTopRight,
@@ -448,7 +465,7 @@ struct message_row_node : scene::Node {
       } else {
         reply_btn.setVisible(false);
       }
-      if (box_w >= 340.0f && ev.kind != core::message_kind::redacted) {
+      if (show_power_btns && box_w >= 340.0f && ev.kind != core::message_kind::redacted) {
         thread_btn.sync(q, app::open_thread_req{ev.room, ev.id},
                         {.anchor = scene::anchor::kTopRight,
                          .origin = scene::anchor::kTopRight,
@@ -460,7 +477,7 @@ struct message_row_node : scene::Node {
       } else {
         thread_btn.setVisible(false);
       }
-      if (box_w >= 390.0f && ev.kind != core::message_kind::redacted) {
+      if (show_power_btns && box_w >= 390.0f && ev.kind != core::message_kind::redacted) {
         pin_btn.sync(q, app::toggle_pin_event_req{ev.room, ev.id},
                      {.anchor = scene::anchor::kTopRight,
                       .origin = scene::anchor::kTopRight,
@@ -472,7 +489,7 @@ struct message_row_node : scene::Node {
       } else {
         pin_btn.setVisible(false);
       }
-      if (box_w >= 435.0f && ev.outgoing && ev.kind != core::message_kind::redacted) {
+      if (show_power_btns && box_w >= 435.0f && ev.outgoing && ev.kind != core::message_kind::redacted) {
         edit_btn.sync(q, app::begin_edit_req{ev.room, ev.id, ev.body},
                       {.anchor = scene::anchor::kTopRight,
                        .origin = scene::anchor::kTopRight,
@@ -945,6 +962,88 @@ struct message_row_node : scene::Node {
         vb.setVisible(false);
     }
 
+    // M350: Interactive Color-Coded Unified Diff Card inside Skia Bubble (Apply / Rollback).
+    const float diff_y = rich_y + rich_extra;
+    if (has_diff) {
+      std::string dst = "pending";
+      if (auto dit = canvas.diff_card_status.find(ev.id.value); dit != canvas.diff_card_status.end())
+        dst = dit->second;
+      const bool blocked = (dst == "blocked");
+      diff_card.apply({.anchor = scene::anchor::kTopLeft,
+                       .x = 12.0f,
+                       .y = diff_y,
+                       .width = std::max(box_w - 24.0f, 130.0f),
+                       .height = 56.0f,
+                       .relativeSize = scene::axes::kNone,
+                       .cornerRadius = 6.0f,
+                       .background = pal.toolbar,
+                       .visible = true});
+      diff_accent.apply({.anchor = scene::anchor::kTopLeft,
+                         .x = 12.0f,
+                         .y = diff_y + 4.0f,
+                         .width = 3.0f,
+                         .height = 48.0f,
+                         .relativeSize = scene::axes::kNone,
+                         .cornerRadius = 1.5f,
+                         .background = blocked ? pal.highlight_bg : pal.thought_green,
+                         .visible = true});
+      diff_hdr.apply({.anchor = scene::anchor::kTopLeft, .x = 22.0f, .y = diff_y + 4.0f, .visible = true});
+      diff_hdr.setText("Patch " + diff_probe.diff_file_path + " +" +
+                       std::to_string(diff_probe.diff_added_lines) + "/-" +
+                       std::to_string(diff_probe.diff_removed_lines) + " [" + dst + "]");
+      diff_hdr.setColour(blocked ? pal.highlight_bg : pal.thought_green);
+
+      if (!diff_probe.diff_lines.empty()) {
+        std::string l0 = diff_probe.diff_lines[0];
+        if (l0.size() > 64u) l0 = l0.substr(0, 61u) + "...";
+        diff_line_0.apply({.anchor = scene::anchor::kTopLeft, .x = 22.0f, .y = diff_y + 20.0f, .visible = true});
+        diff_line_0.setText(l0);
+        diff_line_0.setColour((!l0.empty() && l0[0] == '+') ? pal.thought_green
+                              : ((!l0.empty() && l0[0] == '-') ? pal.highlight_bg : pal.text_secondary));
+      } else {
+        diff_line_0.setVisible(false);
+      }
+      if (diff_probe.diff_lines.size() > 1u) {
+        std::string l1 = diff_probe.diff_lines[1];
+        if (l1.size() > 64u) l1 = l1.substr(0, 61u) + "...";
+        diff_line_1.apply({.anchor = scene::anchor::kTopLeft, .x = 22.0f, .y = diff_y + 36.0f, .visible = true});
+        diff_line_1.setText(l1);
+        diff_line_1.setColour((!l1.empty() && l1[0] == '+') ? pal.thought_green
+                              : ((!l1.empty() && l1[0] == '-') ? pal.highlight_bg : pal.text_secondary));
+      } else {
+        diff_line_1.setVisible(false);
+      }
+      if (box_w >= 260.0f) {
+        diff_apply_btn.sync(q, app::bubble_apply_diff_req{ev.id, ev.body, false},
+                            {.anchor = scene::anchor::kTopRight,
+                             .origin = scene::anchor::kTopRight,
+                             .x = -80.0f,
+                             .y = diff_y + 4.0f,
+                             .width = 52.0f,
+                             .height = 18.0f},
+                            "Apply", pal.accent_fill, pal.on_accent, 4.0f);
+        diff_rollback_btn.sync(q, app::bubble_apply_diff_req{ev.id, ev.body, true},
+                               {.anchor = scene::anchor::kTopRight,
+                                .origin = scene::anchor::kTopRight,
+                                .x = -18.0f,
+                                .y = diff_y + 4.0f,
+                                .width = 56.0f,
+                                .height = 18.0f},
+                               "Revert", pal.surface_raised, pal.text_secondary, 4.0f);
+      } else {
+        diff_apply_btn.setVisible(false);
+        diff_rollback_btn.setVisible(false);
+      }
+    } else {
+      diff_card.setVisible(false);
+      diff_accent.setVisible(false);
+      diff_hdr.setVisible(false);
+      diff_line_0.setVisible(false);
+      diff_line_1.setVisible(false);
+      diff_apply_btn.setVisible(false);
+      diff_rollback_btn.setVisible(false);
+    }
+
     if (has_footer) {
       std::string foot;
       if (ev.reply_to)
@@ -957,7 +1056,7 @@ struct message_row_node : scene::Node {
       meta_footer.apply({.anchor = scene::anchor::kTopLeft,
                          .x = 12.0f,
                          .y = (has_trace ? 60.0f : 46.0f) + trace_extra + (has_code ? 26.0f : 0.0f) +
-                              (has_media ? 48.0f : 0.0f) + poll_extra + rich_extra});
+                              (has_media ? 48.0f : 0.0f) + poll_extra + rich_extra + diff_extra});
       meta_footer.setText(foot);
       meta_footer.setColour(pal.accent);
       meta_footer.setVisible(true);
@@ -1011,6 +1110,13 @@ struct message_row_node : scene::Node {
       f(vb);
     f(voice_play_btn);
     f(link_open_btn);
+    f(diff_card);
+    f(diff_accent);
+    f(diff_hdr);
+    f(diff_line_0);
+    f(diff_line_1);
+    f(diff_apply_btn);
+    f(diff_rollback_btn);
   }
 };
 
@@ -1911,10 +2017,15 @@ struct wm_pane_node : scene::Node {
                 (wm::rich_canvas::build_inline_rich_card(ev).kind !=
                  wm::rich_canvas::rich_inline_card_kind::none) ||
                 wm::rich_canvas::build_link_preview_card(ev).valid;
+            wm::rich_canvas::native_bubble_cell diff_probe;
+            if (ev.kind != core::message_kind::redacted)
+              wm::rich_canvas::extract_agent_diff_summary(ev.body, diff_probe);
+            const bool has_diff = diff_probe.has_diff_card;
             const float step = (ev.agent_meta ? 82.0f : 62.0f) + (trace_exp ? 18.0f : 0.0f) +
                                (inline_hitl ? 26.0f : 0.0f) + (has_code ? 26.0f : 0.0f) +
                                (has_media ? 48.0f : 0.0f) + (has_poll ? 76.0f : 0.0f) +
-                               (has_rich ? 56.0f : 0.0f) + (has_foot ? 16.0f : 0.0f);
+                               (has_rich ? 56.0f : 0.0f) + (has_diff ? 62.0f : 0.0f) +
+                               (has_foot ? 16.0f : 0.0f);
             if (y + step > top_y + usable_h)
               break;
             bool compact_cont = false;
@@ -5170,6 +5281,7 @@ struct voyage_window : scene::Node {
   nodes::Box<> top_chrome{0u};
   icon_button menu_btn{icons::menu()};
   nodes::Text brand_title{"Progressive Chat", 15.0f, 0u, true};
+  label_button ui_mode_btn{};
   nodes::Text status_pill{"", 11.5f, 0u, false};
   label_button qs_btn{};
   label_button keymap_btn{};
@@ -5267,9 +5379,10 @@ struct voyage_window : scene::Node {
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
     const float call_h = call_info.active ? 34.0f : 0.0f;
+    const auto chrome_pol = wm::rich_canvas::chrome_policy_for(canvas_info.ui_mode);
     const bool wide = w >= 860.0f;
     const bool show_nav = wide || drawer_open;
-    const float rail_w = show_nav ? 56.0f : 0.0f;
+    const float rail_w = (show_nav && chrome_pol.show_spaces_rail) ? 56.0f : 0.0f;
     const float list_w = show_nav ? std::min(280.0f, w * 0.34f) : 0.0f;
     const float wm_x = wide ? (rail_w + list_w) : 0.0f;
     const float wm_w = std::max(w - wm_x, 120.0f);
@@ -5278,7 +5391,24 @@ struct voyage_window : scene::Node {
     top_chrome.setColour(pal.toolbar);
     brand_title.setText(std::string(i18n.tr("app.title", "Progressive Chat")));
     brand_title.setColour(pal.text_primary);
+    const std::string mode_lbl =
+        std::string(wm::rich_canvas::ui_experience_mode_label(canvas_info.ui_mode));
+    ui_mode_btn.sync(q, app::cycle_ui_experience_mode{},
+                     {.anchor = scene::anchor::kTopLeft,
+                      .x = 186.0f,
+                      .y = 8.0f,
+                      .width = 62.0f,
+                      .height = 28.0f},
+                     mode_lbl,
+                     canvas_info.ui_mode == wm::rich_canvas::ui_experience_mode::clean
+                         ? pal.surface_raised
+                         : pal.accent_fill,
+                     canvas_info.ui_mode == wm::rich_canvas::ui_experience_mode::clean
+                         ? pal.accent
+                         : pal.on_accent);
+    sidebar_heading.apply({.anchor = scene::anchor::kTopLeft, .x = rail_w + 12.0f, .y = 56.0f});
     sidebar_heading.setText(std::string(i18n.tr("nav.all_chats", "ALL CHATS")));
+    status_pill.apply({.anchor = scene::anchor::kTopLeft, .x = 258.0f, .y = 15.0f});
     status_pill.setVisible(w >= 1040.0f);
     std::string banner_text(status_banner);
     if (banner_text.size() > 34)
@@ -5290,9 +5420,9 @@ struct voyage_window : scene::Node {
                   {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
                   0u, pal.accent);
 
-    // M317: Voyage Top-Bar Diet -- max 6 clean primary buttons in the 44px top strip,
-    // collapsing secondary studio/WM/account tools into an on-demand 2-row Voyage Tools Tray.
-    const auto diet = wm::rich_canvas::compute_top_bar_diet(w, more_tools_open);
+    // M317/M350: Mode-aware Voyage Top-Bar Diet (max 4 buttons in Clean mode, 6 in Pro/Agent).
+    const auto diet =
+        wm::rich_canvas::compute_top_bar_diet_for_mode(w, more_tools_open, canvas_info.ui_mode);
     if (diet.show_cmd_k) {
       qs_btn.sync(q, app::toggle_quick_switcher{},
                   {.anchor = scene::anchor::kTopRight,
@@ -5459,7 +5589,7 @@ struct voyage_window : scene::Node {
                        .height = h - top_h,
                        .relativeSize = scene::axes::kNone,
                        .background = pal.rail,
-                       .visible = show_nav});
+                       .visible = show_nav && chrome_pol.show_spaces_rail});
     sidebar_bg.apply({.anchor = scene::anchor::kTopLeft,
                       .x = rail_w,
                       .y = top_h,
@@ -5496,7 +5626,7 @@ struct voyage_window : scene::Node {
     st_tree.rebuild(store);
     const auto &st_items = st_tree.visible_items();
     for (std::size_t i = 0; i < kMaxSpaces; ++i) {
-      if (show_nav && i < st_items.size()) {
+      if (show_nav && chrome_pol.show_spaces_rail && i < st_items.size()) {
         const auto &sp = st_items[i];
         const bool active = (i == 0 && !store.active_space) ||
                             (store.active_space && store.active_space->value == sp.id);
@@ -5526,7 +5656,7 @@ struct voyage_window : scene::Node {
 
     for (auto &fc : folder_chips)
       fc.setVisible(false);
-    if (show_nav) {
+    if (show_nav && chrome_pol.show_folder_chips) {
       std::vector<std::pair<std::string, std::optional<std::string>>> fopts;
       fopts.push_back({"All", std::nullopt});
       fopts.push_back({"Fav", std::string("favourite")});
@@ -5557,6 +5687,7 @@ struct voyage_window : scene::Node {
     for (auto &row : room_rows)
       row.hide();
     if (show_nav) {
+      const float rooms_top_y = top_h + (chrome_pol.show_folder_chips ? 56.0f : 32.0f);
       std::size_t slot = 0;
       for (const auto &room : store.rooms) {
         if (slot >= kMaxRooms)
@@ -5565,7 +5696,7 @@ struct voyage_window : scene::Node {
           continue;
         const bool selected = store.active_room && *store.active_room == room.id;
         room_rows[slot].sync(pal, room, selected, rail_w,
-                             top_h + 56.0f + static_cast<float>(slot) * 62.0f, list_w - 1.0f, q);
+                             rooms_top_y + static_cast<float>(slot) * 62.0f, list_w - 1.0f, q);
         ++slot;
       }
     }
@@ -5665,6 +5796,7 @@ struct voyage_window : scene::Node {
     f(top_chrome);
     f(menu_btn);
     f(brand_title);
+    f(ui_mode_btn);
     f(status_pill);
     f(qs_btn);
     f(search_btn);

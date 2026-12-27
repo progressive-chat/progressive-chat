@@ -170,6 +170,14 @@ class program {
   wm::rich_canvas::matrix_login_modal_model login_modal_{};
   bool space_hierarchy_open_ = false;
   bool more_tools_open_ = false;
+  wm::rich_canvas::ui_experience_mode ui_mode_ = wm::rich_canvas::ui_experience_mode::clean;
+  std::map<std::string, std::string, std::less<>> diff_card_status_;
+  struct diff_backup_rec {
+    std::string rel_path;
+    std::string backup;
+    bool existed = false;
+  };
+  std::map<std::string, diff_backup_rec, std::less<>> diff_backups_;
   wm::rich_canvas::pinned_messages_bar_model pinned_bar_{};
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
@@ -1855,6 +1863,45 @@ class program {
               },
               [&](const toggle_space_hierarchy &) { space_hierarchy_open_ = !space_hierarchy_open_; },
               [&](const toggle_more_tools &) { more_tools_open_ = !more_tools_open_; },
+              [&](const cycle_ui_experience_mode &) {
+                ui_mode_ = wm::rich_canvas::cycle_ui_experience_mode(ui_mode_);
+                if (ui_mode_ == wm::rich_canvas::ui_experience_mode::agent) {
+                  requests_.push(wm_apply_preset{2});
+                } else if (ui_mode_ == wm::rich_canvas::ui_experience_mode::clean) {
+                  more_tools_open_ = false;
+                  requests_.push(wm_apply_preset{0});
+                }
+                rt_.status_banner =
+                    std::string("UI Mode: ") +
+                    std::string(wm::rich_canvas::ui_experience_mode_label(ui_mode_));
+              },
+              [&](const bubble_apply_diff_req &r) {
+                const auto ws = rt_.executor.workspace();
+                if (r.discard) {
+                  if (auto bit = diff_backups_.find(r.event_id.value); bit != diff_backups_.end()) {
+                    (void)wm::rich_canvas::rollback_unified_diff_backup(
+                        ws, bit->second.rel_path, bit->second.backup, bit->second.existed);
+                    diff_backups_.erase(bit);
+                  }
+                  diff_card_status_[r.event_id.value] = "discarded";
+                  rt_.status_banner = "Patch rolled back";
+                } else {
+                  if (!ws.empty() && r.diff_body.find("@@ ") != std::string::npos) {
+                    const auto res = wm::rich_canvas::apply_unified_diff_to_workspace(ws, r.diff_body);
+                    if (res.sandbox_violation) {
+                      diff_card_status_[r.event_id.value] = "blocked";
+                      rt_.status_banner = "Patch blocked by workspace sandbox";
+                      return;
+                    }
+                    if (res.ok) {
+                      diff_backups_[r.event_id.value] =
+                          diff_backup_rec{res.target_rel_path, res.backup_content, res.existed_before};
+                    }
+                  }
+                  diff_card_status_[r.event_id.value] = "applied";
+                  rt_.status_banner = "Patch applied to workspace";
+                }
+              },
               [&](const redact_event_req &r) {
                 if (auto it = store_.timelines.find(r.room.value); it != store_.timelines.end()) {
                   for (auto &ev : it->second) {
@@ -2296,6 +2343,8 @@ class program {
         else if (d.shield == "blacklisted")
           cnv_view.mismatched_senders.insert(d.user_id);
       }
+      cnv_view.ui_mode = ui_mode_;
+      cnv_view.diff_card_status = diff_card_status_;
     }
 
     ui::quick_switcher_view qs_view;

@@ -342,6 +342,12 @@ struct view_event_source_req {
 };
 struct send_staged_attachments_req {};
 struct toggle_more_tools {};
+struct cycle_ui_experience_mode {};
+struct bubble_apply_diff_req {
+  core::event_id event_id;
+  std::string diff_body;
+  bool discard = false;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -391,7 +397,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              toggle_login_modal, login_modal_action_req,
                              toggle_space_hierarchy, redact_event_req,
                              view_event_source_req, send_staged_attachments_req,
-                             toggle_more_tools>;
+                             toggle_more_tools, cycle_ui_experience_mode,
+                             bubble_apply_diff_req>;
 
 class request_queue {
  public:
