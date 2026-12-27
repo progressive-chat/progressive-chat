@@ -3935,11 +3935,12 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
     e.bubble_action_cache = pchat_ios_hitl_decide(0);
   } else if (act == "diff_apply") {
     e.diff_card_status[ev.id.value] = "applied";
-    (void)pchat_ios_worktree_apply();
+    (void)runtime::handle_slash_command("/worktree apply", ev.room, e.store, e.rt, e.worker, &e.wm);
     e.bubble_action_cache = "diff:applied";
   } else if (act == "diff_discard") {
     e.diff_card_status[ev.id.value] = "discarded";
-    (void)pchat_ios_worktree_discard();
+    (void)runtime::handle_slash_command("/worktree discard", ev.room, e.store, e.rt, e.worker,
+                                        &e.wm);
     e.bubble_action_cache = "diff:discarded";
   } else if (act == "view_source") {
     core::json::object src;
