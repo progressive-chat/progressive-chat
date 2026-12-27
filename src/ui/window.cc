@@ -267,6 +267,8 @@ struct canvas_overlay_view {
   std::map<std::string, std::string, std::less<>> diff_card_status;
   // M354: Live sidebar quick filter (empty = all rooms).
   std::string sidebar_filter;
+  // M369: draft text of the active room (restored by the Skia composer).
+  std::string composer_draft;
 };
 
 struct quick_switcher_hit_view {
@@ -1231,6 +1233,8 @@ struct classic_composer : scene::Node {
   label_button emoji_btn{};
   composer_send_button send_btn{};
   std::array<autocomplete_pill, 4> ac_pills{};
+  core::room_id draft_room{};
+  std::string last_draft_pushed;
   // M198: Voyage Compact Reply / Edit Context Strip above composer.
   nodes::Box<> ctx_bg{0u};
   nodes::Box<> ctx_bar{0u};
@@ -1284,6 +1288,11 @@ struct classic_composer : scene::Node {
       input.setText(*sink->pending_text);
       sink->pending_text.reset();
     }
+    if (room && !(sink->room == draft_room)) {
+      input.setText(canvas.composer_draft);
+      draft_room = sink->room;
+      last_draft_pushed = canvas.composer_draft;
+    }
 
     attach_btn.sync(q, app::toggle_attach_tray{},
                     {.anchor = scene::anchor::kCentreLeft,
@@ -1322,6 +1331,10 @@ struct classic_composer : scene::Node {
     }
 
     const std::string cur_txt(input.plainText());
+    if (room && q && cur_txt != last_draft_pushed) {
+      q->push(app::store_composer_draft{sink->room, cur_txt});
+      last_draft_pushed = cur_txt;
+    }
     emoji_btn.sync(q, app::toggle_emoji_picker{},
                    {.anchor = scene::anchor::kCentreRight,
                     .origin = scene::anchor::kCentreRight,

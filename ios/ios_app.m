@@ -1132,6 +1132,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 @property(strong, nonatomic) UIButton *emojiBtn;
 @property(strong, nonatomic) UITextField *composerField;
 @property(copy, nonatomic) NSString *draftRoomId;
+@property(assign, nonatomic) NSInteger lastUnreadNotifs;
 @property(strong, nonatomic) UIButton *sendBtn;
 
 @property(strong, nonatomic) NSLayoutConstraint *sidebarWidthConstraint;
@@ -1535,6 +1536,24 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
       self.statusLabel.textColor = cGreen;
     }
   }
+  // M370: unread messages bump the app badge and give a haptic cue while the app runs.
+  {
+    const char *notifRaw = pchat_ios_pending_notifications_json();
+    NSData *notifData =
+        notifRaw ? [NSData dataWithBytes:notifRaw length:strlen(notifRaw)] : nil;
+    NSDictionary *notifDoc =
+        notifData ? [NSJSONSerialization JSONObjectWithData:notifData options:0 error:nil] : nil;
+    const NSInteger unread =
+        [notifDoc isKindOfClass:[NSDictionary class]] ? [notifDoc[@"unread_count"] integerValue] : 0;
+    [UIApplication sharedApplication].applicationIconBadgeNumber = unread;
+    if (unread > self.lastUnreadNotifs && unread > 0) {
+      UIImpactFeedbackGenerator *gen =
+          [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+      [gen impactOccurred];
+    }
+    self.lastUnreadNotifs = unread;
+  }
+
   // M367: per-room composer drafts survive room switches and app restarts.
   {
     const char *ridRaw = pchat_ios_active_room_id();

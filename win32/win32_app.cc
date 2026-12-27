@@ -467,6 +467,26 @@ void apply_composer_autocomplete() {
 }
 
 void refresh_ui(HWND hwnd) {
+  // M370: flash the taskbar when unread messages arrive while the window is in the background.
+  {
+    static unsigned long long s_last_unread = 0;
+    const std::string nj = pchat_ios_pending_notifications_json();
+    const std::string uc = json_extract_string(nj, "unread_count");
+    unsigned long long unread = 0ull;
+    for (char ch : uc)
+      if (ch >= '0' && ch <= '9')
+        unread = unread * 10ull + static_cast<unsigned long long>(ch - '0');
+    if (unread > s_last_unread && unread > 0ull && ::GetForegroundWindow() != hwnd) {
+      FLASHWINFO fi{};
+      fi.cbSize = sizeof(fi);
+      fi.hwnd = hwnd;
+      fi.dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG;
+      fi.uCount = 3;
+      ::FlashWindowEx(&fi);
+    }
+    s_last_unread = unread;
+  }
+
   const pchat_ios_palette pal = pchat_ios_current_palette();
   g_bg_col = argb_to_colorref(pal.canvas);
   g_panel_col = argb_to_colorref(pal.toolbar);

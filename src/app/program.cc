@@ -173,6 +173,8 @@ class program {
   wm::rich_canvas::ui_experience_mode ui_mode_ = wm::rich_canvas::ui_experience_mode::clean;
   // M354: Live sidebar quick filter ("" / "unread" / "e2ee" / "agent" / "matrix" ...).
   std::string sidebar_filter_;
+  // M369: Skia composer drafts keyed by room id.
+  std::map<std::string, std::string, std::less<>> composer_drafts_;
   std::map<std::string, std::string, std::less<>> diff_card_status_;
   struct diff_backup_rec {
     std::string rel_path;
@@ -1469,6 +1471,14 @@ class program {
               },
               [&](const select_folder_req &r) { store_.active_folder = r.folder; },
               [&](const select_sidebar_filter_req &r) { sidebar_filter_ = r.filter; },
+              [&](const store_composer_draft &r) {
+                if (r.room.value.empty())
+                  return;
+                if (r.text.empty())
+                  composer_drafts_.erase(r.room.value);
+                else
+                  composer_drafts_.insert_or_assign(r.room.value, r.text);
+              },
               [&](const jump_to_room_req &r) {
                 if (store_.find_room(r.room.value)) {
                   store_.active_room = r.room;
@@ -2348,6 +2358,11 @@ class program {
       }
       cnv_view.ui_mode = ui_mode_;
       cnv_view.sidebar_filter = sidebar_filter_;
+      if (store_.active_room) {
+        if (const auto dit = composer_drafts_.find(store_.active_room->value);
+            dit != composer_drafts_.end())
+          cnv_view.composer_draft = dit->second;
+      }
       cnv_view.diff_card_status = diff_card_status_;
     }
 

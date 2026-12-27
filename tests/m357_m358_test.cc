@@ -115,10 +115,12 @@ extern "C++" int main() {
       PCHAT_EXPECT(ios.find("ctxBar") != std::string::npos);
       PCHAT_EXPECT(ios.find("PHPickerViewController") != std::string::npos);
       PCHAT_EXPECT(ios.find("Pick Photos from Library") != std::string::npos);
+      PCHAT_EXPECT(ios.find("applicationIconBadgeNumber") != std::string::npos);
       const std::string win = read_all(cand / "win32" / "win32_app.cc");
       PCHAT_EXPECT(win.find("kWbPrevPatchBtn") != std::string::npos);
       PCHAT_EXPECT(win.find("BS_OWNERDRAW") != std::string::npos);
       PCHAT_EXPECT(win.find("themed_btn") != std::string::npos);
+      PCHAT_EXPECT(win.find("FlashWindowEx") != std::string::npos);
       PCHAT_EXPECT(win.find("pchat_ios_diff_nav") != std::string::npos);
       PCHAT_EXPECT(ios.find("Next Patch") != std::string::npos);
       const std::string desktop_wf = read_all(cand / ".github" / "workflows" / "desktop.yml");
@@ -127,11 +129,15 @@ extern "C++" int main() {
       PCHAT_EXPECT(mac.find("jumpToPatchBubble") != std::string::npos);
       PCHAT_EXPECT(mac.find("pchat_ios_diff_nav") != std::string::npos);
       PCHAT_EXPECT(mac.find("ctxProgress") != std::string::npos);
+      PCHAT_EXPECT(mac.find("requestUserAttention") != std::string::npos);
       const std::string skia = read_all(cand / "src" / "ui" / "window.cc");
       PCHAT_EXPECT(skia.find("room_avatar") != std::string::npos);
       PCHAT_EXPECT(skia.find("hdr_older_btn") != std::string::npos);
       PCHAT_EXPECT(skia.find("hdr_info_btn") != std::string::npos);
       PCHAT_EXPECT(skia.find("hdr_search_btn") != std::string::npos);
+      PCHAT_EXPECT(skia.find("store_composer_draft") != std::string::npos);
+      const std::string prog_src = read_all(cand / "src" / "app" / "program.cc");
+      PCHAT_EXPECT(prog_src.find("composer_drafts_") != std::string::npos);
       break;
     }
   }

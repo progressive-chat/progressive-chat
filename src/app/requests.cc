@@ -351,6 +351,11 @@ struct bubble_apply_diff_req {
 struct select_sidebar_filter_req {
   std::string filter;
 };
+// M369: per-room composer draft persistence for the Voyage Skia shell.
+struct store_composer_draft {
+  core::room_id room;
+  std::string text;
+};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -401,7 +406,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              toggle_space_hierarchy, redact_event_req,
                              view_event_source_req, send_staged_attachments_req,
                              toggle_more_tools, cycle_ui_experience_mode,
-                             bubble_apply_diff_req, select_sidebar_filter_req>;
+                             bubble_apply_diff_req, select_sidebar_filter_req,
+                             store_composer_draft>;
 
 class request_queue {
  public:

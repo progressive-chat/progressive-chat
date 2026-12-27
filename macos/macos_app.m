@@ -263,6 +263,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 @property(nonatomic, strong) NSButton *voiceButton;
 @property(nonatomic, strong) NSTextField *composerField;
 @property(copy, nonatomic) NSString *draftRoomId;
+@property(assign, nonatomic) NSInteger lastUnreadNotifs;
 @property(nonatomic, strong) NSTimer *pollTimer;
 @property(nonatomic, strong) AVPlayer *radioPlayer;
 @property(nonatomic, strong) AVPlayerItemMetadataOutput *metadataOutput;
@@ -924,6 +925,23 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
       [notifDoc isKindOfClass:[NSDictionary class]] ? [notifDoc[@"unread_count"] integerValue] : 0;
   [NSApp dockTile].badgeLabel =
       (unreadNotifs > 0) ? [NSString stringWithFormat:@"%ld", (long)unreadNotifs] : nil;
+
+  // M370: when the app is not focused, new messages bounce the dock icon and ping
+  // (DND from preferences is respected) so nothing is silently missed.
+  if (unreadNotifs > self.lastUnreadNotifs && unreadNotifs > 0) {
+    BOOL dnd = NO;
+    const char *prefsRaw = pchat_ios_preferences_json();
+    NSData *prefsData = prefsRaw ? [NSData dataWithBytes:prefsRaw length:strlen(prefsRaw)] : nil;
+    NSDictionary *prefsDoc =
+        prefsData ? [NSJSONSerialization JSONObjectWithData:prefsData options:0 error:nil] : nil;
+    if ([prefsDoc isKindOfClass:[NSDictionary class]])
+      dnd = [prefsDoc[@"dnd"] boolValue];
+    if (!dnd && ![NSApp isActive]) {
+      [NSApp requestUserAttention:NSInformationalRequest];
+      (void)[[NSSound soundNamed:@"Ping"] play];
+    }
+  }
+  self.lastUnreadNotifs = unreadNotifs;
 
   // M367: keep a per-room draft so switching chats never loses what you typed.
   {
