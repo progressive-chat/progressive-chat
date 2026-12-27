@@ -846,6 +846,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 }
 
 - (void)onPollTick {
+  (void)pchat_ios_enqueue_async_sync();
   if (pchat_ios_poll_worker() != 0 || pchat_ios_radio_is_playing() != 0)
     [self refreshUI];
 }
@@ -1602,6 +1603,12 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   } else if (self.voiceRecorder) {
     [self.voiceRecorder stop];
     self.voiceRecorder = nil;
+    if (self.voiceCapturePath.length > 0) {
+      NSDictionary *attrs =
+          [[NSFileManager defaultManager] attributesOfItemAtPath:self.voiceCapturePath error:nil];
+      if ([attrs[NSFileSize] unsignedLongLongValue] > 44u)
+        (void)pchat_ios_send_recorded_voice_wav(self.voiceCapturePath.UTF8String);
+    }
   }
   [self.voiceBtn setTitle:(rec ? @"REC" : @"Mic") forState:UIControlStateNormal];
   [self refreshUI];

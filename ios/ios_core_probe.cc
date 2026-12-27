@@ -219,6 +219,8 @@ struct ios_engine {
   wm::rich_canvas::pinned_messages_bar_model pinned_bar{};
   wm::rich_canvas::multi_protocol_connect_form multi_connect{};
   wm::rich_canvas::native_preferences_model prefs{};
+  wm::rich_canvas::async_gui_sync_scheduler async_sync{};
+  std::string async_sync_json_cache;
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
@@ -451,12 +453,15 @@ struct ios_engine {
                   append_notice(lg.reply_room, "Matrix login failed: " + lg.result.error);
                 }
               },
-              [this](const runtime::ev_matrix_synced &sy) {
+              [this, now](const runtime::ev_matrix_synced &sy) {
                 if (!sy.error.empty()) {
+                  async_sync.mark_completed(false, now);
                   rt.sync_stats.record_error();
                   append_notice(sy.reply_room, "Matrix /sync error: " + sy.error);
                   return;
                 }
+                async_sync.mark_completed(true, now);
+                rt.last_live_sync_ms = sy.latency_ms;
                 rt.sync_stats.record_latency(sy.latency_ms);
                 rt.ensure_e2ee_identity();
                 const auto res = proto::matrix::ingest_sync_response(
@@ -467,10 +472,12 @@ struct ios_engine {
                 (void)rt.auto_relay_new_events(store, worker);
                 (void)runtime::evaluate_store_notifications(store, rt);
                 rt.refresh_banner();
-                append_notice(sy.reply_room,
-                              "Synced " + std::to_string(res.rooms_updated) + " room(s), " +
-                                  std::to_string(res.events_added) + " event(s) in " +
-                                  std::to_string(sy.latency_ms) + "ms.");
+                if (res.events_added > 0u || res.rooms_updated > 0u) {
+                  append_notice(sy.reply_room,
+                                "Synced " + std::to_string(res.rooms_updated) + " room(s), " +
+                                    std::to_string(res.events_added) + " event(s) in " +
+                                    std::to_string(sy.latency_ms) + "ms.");
+                }
                 for (const auto &smsg :
                      runtime::handle_incoming_sas_events(res.sas_events, sy.reply_room, rt, worker))
                   append_notice(sy.reply_room, smsg);
@@ -4522,6 +4529,37 @@ int pchat_ios_stage_clipboard_png_base64(const char *png_b64, const char *filena
   const std::string staged =
       wm::rich_canvas::stage_clipboard_png_bytes(*decoded, {}, fname, e.drag_drop);
   return staged.empty() ? 0 : 1;
+}
+
+int pchat_ios_send_recorded_voice_wav(const char *wav_path) {
+  auto &e = eng();
+  const core::room_id rid =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const std::string_view p = wav_path ? std::string_view(wav_path) : std::string_view{};
+  const auto res = e.rt.send_recorded_voice_wav_live(e.store, rid, p, 1200u, true);
+  return res.ok ? 1 : 0;
+}
+
+int pchat_ios_enqueue_async_sync(void) {
+  auto &e = eng();
+  if (!e.rt.matrix.connected || e.rt.matrix.homeserver.empty() || e.rt.matrix.access_token.empty())
+    return 0;
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  if (!e.async_sync.due_for_tick(now_ms))
+    return 0;
+  e.async_sync.mark_dispatched(now_ms);
+  const core::room_id rid =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  e.worker.enqueue(runtime::cmd_matrix_sync{rid, e.rt.matrix, e.rt.proxy, 0});
+  return 1;
+}
+
+const char *pchat_ios_async_sync_status_json(void) {
+  auto &e = eng();
+  e.async_sync_json_cache = e.async_sync.serialize_json();
+  return e.async_sync_json_cache.c_str();
 }
 
 }  // extern "C"

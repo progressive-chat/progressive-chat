@@ -6056,4 +6056,151 @@ struct top_bar_diet_spec {
   return full;
 }
 
+// ============================================================================
+// M321: Real PCM16 WAV Waveform Extractor & Non-Blocking Async Sync Scheduler
+// ============================================================================
+
+[[nodiscard]] inline std::vector<std::uint16_t> extract_pcm16_wav_waveform_24(
+    std::span<const std::uint8_t> wav_bytes, std::uint32_t &out_duration_ms) {
+  out_duration_ms = 0u;
+  if (wav_bytes.size() < 44u || wav_bytes[0] != 'R' || wav_bytes[1] != 'I' ||
+      wav_bytes[2] != 'F' || wav_bytes[3] != 'F' || wav_bytes[8] != 'W' ||
+      wav_bytes[9] != 'A' || wav_bytes[10] != 'V' || wav_bytes[11] != 'E') {
+    return {};
+  }
+  auto rd_u16 = [&](std::size_t off) -> std::uint16_t {
+    return static_cast<std::uint16_t>(wav_bytes[off] | (wav_bytes[off + 1u] << 8));
+  };
+  auto rd_u32 = [&](std::size_t off) -> std::uint32_t {
+    return static_cast<std::uint32_t>(wav_bytes[off]) |
+           (static_cast<std::uint32_t>(wav_bytes[off + 1u]) << 8) |
+           (static_cast<std::uint32_t>(wav_bytes[off + 2u]) << 16) |
+           (static_cast<std::uint32_t>(wav_bytes[off + 3u]) << 24);
+  };
+
+  std::uint16_t channels = 1u;
+  std::uint32_t sample_rate = 16000u;
+  std::uint16_t bits_per_sample = 16u;
+  std::size_t data_off = 0u;
+  std::size_t data_len = 0u;
+
+  std::size_t pos = 12u;
+  while (pos + 8u <= wav_bytes.size()) {
+    const std::uint32_t csz = rd_u32(pos + 4u);
+    const std::size_t body_off = pos + 8u;
+    const std::size_t avail = (body_off <= wav_bytes.size()) ? (wav_bytes.size() - body_off) : 0u;
+    const std::size_t take = std::min<std::size_t>(csz, avail);
+    if (wav_bytes[pos] == 'f' && wav_bytes[pos + 1u] == 'm' && wav_bytes[pos + 2u] == 't' &&
+        wav_bytes[pos + 3u] == ' ' && take >= 16u) {
+      channels = std::max<std::uint16_t>(1u, rd_u16(body_off + 2u));
+      sample_rate = std::max<std::uint32_t>(8000u, rd_u32(body_off + 4u));
+      bits_per_sample = rd_u16(body_off + 14u);
+    } else if (wav_bytes[pos] == 'd' && wav_bytes[pos + 1u] == 'a' && wav_bytes[pos + 2u] == 't' &&
+               wav_bytes[pos + 3u] == 'a') {
+      data_off = body_off;
+      data_len = take;
+      break;
+    }
+    const std::size_t step = 8u + static_cast<std::size_t>(csz) + (csz & 1u);
+    if (step == 0u || pos + step <= pos)
+      break;
+    pos += step;
+  }
+
+  if (data_off == 0u || data_len < 4u || bits_per_sample != 16u)
+    return {};
+  const std::size_t bytes_per_frame = static_cast<std::size_t>(channels) * 2u;
+  const std::size_t total_frames = data_len / bytes_per_frame;
+  if (total_frames == 0u)
+    return {};
+
+  const std::uint64_t raw_ms = (static_cast<std::uint64_t>(total_frames) * 1000ull) / sample_rate;
+  out_duration_ms = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(raw_ms, 100ull, 600000ull));
+
+  std::vector<std::uint16_t> bars(24u, 64u);
+  for (std::size_t b = 0; b < 24u; ++b) {
+    const std::size_t f0 = (b * total_frames) / 24u;
+    const std::size_t f1 = std::max(f0 + 1u, ((b + 1u) * total_frames) / 24u);
+    double sum_sq = 0.0;
+    std::size_t cnt = 0u;
+    const std::size_t stride = std::max<std::size_t>(1u, (f1 - f0) / 128u);
+    for (std::size_t f = f0; f < f1 && f < total_frames; f += stride) {
+      const std::size_t off = data_off + f * bytes_per_frame;
+      if (off + 1u >= wav_bytes.size())
+        break;
+      const auto s16 = static_cast<std::int16_t>(rd_u16(off));
+      const double norm = static_cast<double>(s16) / 32768.0;
+      sum_sq += norm * norm;
+      ++cnt;
+    }
+    const double rms = (cnt > 0u) ? std::sqrt(sum_sq / static_cast<double>(cnt)) : 0.0;
+    const double scaled = std::clamp(rms * 2.4, 0.05, 1.0);
+    bars[b] = static_cast<std::uint16_t>(std::clamp(scaled * 1024.0, 48.0, 1024.0));
+  }
+  return bars;
+}
+
+class async_gui_sync_scheduler {
+ public:
+  static constexpr std::int64_t kDefaultIntervalMs = 5000;
+  static constexpr std::int64_t kMaxBackoffMs = 30000;
+
+  [[nodiscard]] bool due_for_tick(std::int64_t now_ms) const noexcept {
+    if (in_flight_)
+      return false;
+    const std::int64_t wait_ms = (backoff_ms_ > 0) ? backoff_ms_ : kDefaultIntervalMs;
+    return last_dispatch_ms_ == 0 || (now_ms - last_dispatch_ms_) >= wait_ms;
+  }
+
+  void mark_dispatched(std::int64_t now_ms) noexcept {
+    in_flight_ = true;
+    last_dispatch_ms_ = now_ms;
+    ++dispatched_;
+  }
+
+  void mark_completed(bool ok, std::int64_t now_ms) noexcept {
+    in_flight_ = false;
+    last_complete_ms_ = now_ms;
+    if (ok) {
+      ++completed_;
+      consecutive_errors_ = 0u;
+      backoff_ms_ = 0;
+    } else {
+      ++errors_;
+      ++consecutive_errors_;
+      const std::int64_t next_bo =
+          (backoff_ms_ <= 0) ? 2000 : std::min<std::int64_t>(backoff_ms_ * 2, kMaxBackoffMs);
+      backoff_ms_ = next_bo;
+    }
+  }
+
+  [[nodiscard]] bool in_flight() const noexcept { return in_flight_; }
+  [[nodiscard]] std::uint64_t dispatched() const noexcept { return dispatched_; }
+  [[nodiscard]] std::uint64_t completed() const noexcept { return completed_; }
+  [[nodiscard]] std::uint64_t errors() const noexcept { return errors_; }
+  [[nodiscard]] std::int64_t backoff_ms() const noexcept { return backoff_ms_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object o;
+    o.insert_or_assign("in_flight", core::json::value(in_flight_));
+    o.insert_or_assign("dispatched", core::json::value(static_cast<std::int64_t>(dispatched_)));
+    o.insert_or_assign("completed", core::json::value(static_cast<std::int64_t>(completed_)));
+    o.insert_or_assign("errors", core::json::value(static_cast<std::int64_t>(errors_)));
+    o.insert_or_assign("consecutive_errors",
+                       core::json::value(static_cast<std::int64_t>(consecutive_errors_)));
+    o.insert_or_assign("backoff_ms", core::json::value(backoff_ms_));
+    return core::json::dump_canonical(core::json::value(std::move(o)));
+  }
+
+ private:
+  bool in_flight_ = false;
+  std::int64_t last_dispatch_ms_ = 0;
+  std::int64_t last_complete_ms_ = 0;
+  std::uint64_t dispatched_ = 0;
+  std::uint64_t completed_ = 0;
+  std::uint64_t errors_ = 0;
+  std::uint32_t consecutive_errors_ = 0;
+  std::int64_t backoff_ms_ = 0;
+};
+
 }  // namespace pchat::wm::rich_canvas

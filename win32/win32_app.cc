@@ -1220,8 +1220,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       layout_controls(hwnd);
       return 0;
     case WM_TIMER:
-      if (wp == kPollTimerId && (pchat_ios_poll_worker() || pchat_ios_radio_is_playing()))
-        refresh_ui(hwnd);
+      if (wp == kPollTimerId) {
+        (void)pchat_ios_enqueue_async_sync();
+        if (pchat_ios_poll_worker() || pchat_ios_radio_is_playing())
+          refresh_ui(hwnd);
+      }
       return 0;
     case WM_PAINT: {
       PAINTSTRUCT ps{};
