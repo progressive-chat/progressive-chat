@@ -170,10 +170,23 @@ extern "C++" int main() {
   {
     pchat_ios_submit_input("/outbox queue ping from the train");
     PCHAT_EXPECT(pchat_ios_bubble_count() > 0u);
-    const std::size_t idx = pchat_ios_bubble_count() - 1u;
+    // The slash reply appends a System notice after the queued echo, so locate the
+    // outgoing bubble that carries the queued text instead of assuming it is last.
+    std::size_t idx = pchat_ios_bubble_count() - 1u;
+    bool found = false;
+    for (std::size_t i = pchat_ios_bubble_count(); i-- > 0;) {
+      const std::string cand = pchat_ios_bubble_json(i);
+      if (cand.find("ping from the train") != std::string::npos &&
+          cand.find("\"outgoing\":true") != std::string::npos) {
+        idx = i;
+        found = true;
+        break;
+      }
+    }
+    PCHAT_EXPECT(found);
     const std::string bj = pchat_ios_bubble_json(idx);
     PCHAT_EXPECT(bj.find("\"can_retry\":true") != std::string::npos);
-    PCHAT_EXPECT(bj.find("\"delivery_state\":") != std::string::npos);
+    PCHAT_EXPECT(bj.find("\"delivery_state\":1") != std::string::npos);
 
     const std::string ret = pchat_ios_bubble_action(idx, "retry_send");
     PCHAT_EXPECT(ret.find("send:retrying:") == 0u);
