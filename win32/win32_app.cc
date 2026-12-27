@@ -2310,12 +2310,12 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ::SetTextColor(hdc, RGB(148, 163, 184));
         if (g_ui_font) ::SelectObject(hdc, g_ui_font);
         RECT prc{rc.left + 48, rc.top + 26, rc.right - (r.unread_count > 0 ? 40 : 8), rc.bottom - 4};
-        const std::wstring wprev =
-            utf8_to_wide(r.has_draft
-                             ? (r.last_preview.empty() ? std::string("Draft in progress")
-                                                       : ("Draft: " + r.last_preview))
-                             : (r.last_preview.empty() ? std::string("No messages yet")
-                                                       : r.last_preview));
+        const std::string prev_txt =
+            r.has_draft
+                ? (r.last_preview.empty() ? std::string("Draft in progress")
+                                          : ("Draft: " + r.last_preview))
+                : (r.last_preview.empty() ? std::string("No messages yet") : r.last_preview);
+        const std::wstring wprev = utf8_to_wide(prev_txt.c_str());
         ::DrawTextW(hdc, wprev.c_str(), -1, &prc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         if (r.unread_count > 0) {
