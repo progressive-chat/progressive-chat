@@ -341,7 +341,8 @@ struct message_row_node : scene::Node {
             const canvas_overlay_view &canvas, bool show_inline_hitl,
             const std::map<std::string, std::string, std::less<>> &media_badges,
             const std::map<std::string, skia::Sp<skia::SkImage>, std::less<>> &decoded_images,
-            float y, float width, app::request_queue *q, bool compact_continuation = false) {
+            float y, float width, app::request_queue *q, bool compact_continuation = false,
+            std::string_view date_divider = {}, bool unread_divider_before = false) {
     const bool is_agent = (ev.kind == core::message_kind::agent_response);
     const bool has_trace = ev.agent_meta.has_value();
     const bool trace_expanded = has_trace && ev.agent_meta->thinking_expanded;
@@ -397,10 +398,19 @@ struct message_row_node : scene::Node {
     const auto shield = wm::rich_canvas::classify_event_trust_shield(
         ev, canvas.verified_senders, canvas.mismatched_senders);
     const std::string_view shield_lbl = wm::rich_canvas::trust_shield_badge(shield);
-    std::string header = compact_continuation
-                             ? ("  " + std::string(shield_lbl))
-                             : (theme::sanitize_bidi_overrides(ev.sender_display_name) + " " +
-                                std::string(shield_lbl));
+    std::string header;
+    if (!date_divider.empty())
+      header += "[" + std::string(date_divider) + "] ";
+    if (unread_divider_before)
+      header += "[NEW] ";
+    header += compact_continuation
+                  ? ("  " + std::string(shield_lbl))
+                  : (theme::sanitize_bidi_overrides(ev.sender_display_name) + " " +
+                     std::string(shield_lbl));
+    if (const std::string hhmm = wm::rich_canvas::format_hhmm_utc(ev.origin_server_ts);
+        !hhmm.empty()) {
+      header += " " + hhmm;
+    }
     if (!ev.edit_history.empty())
       header += " (edited)";
     if (ev.thread_root && !ev.thread_root->empty())
@@ -1868,9 +1878,28 @@ struct wm_pane_node : scene::Node {
               std::min(canvas.timeline_scroll_offset, total_n > 1u ? total_n - 1u : 0u);
           const std::size_t end_idx = total_n - eff_off;
           const std::size_t start = (end_idx > kMaxMessages) ? (end_idx - kMaxMessages) : 0u;
+          const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+          std::int64_t prev_day = -1;
+          bool mark_next_unread = false;
+          const std::string fully_read_id =
+              shown_room->fully_read_event_id ? shown_room->fully_read_event_id->value : std::string{};
           std::size_t slot = 0;
           for (std::size_t i = start; i < end_idx && slot < kMaxMessages; ++i, ++slot) {
             const auto &ev = *visible_evs[i];
+            std::string date_div;
+            if (ev.origin_server_ts > 0) {
+              const std::int64_t ev_day = ev.origin_server_ts / 86'400'000;
+              if (ev_day != prev_day) {
+                date_div = wm::rich_canvas::format_date_divider_utc(ev.origin_server_ts, now_ms);
+                prev_day = ev_day;
+              }
+            }
+            const bool unread_div = mark_next_unread;
+            mark_next_unread = false;
+            if (!fully_read_id.empty() && ev.id.value == fully_read_id)
+              mark_next_unread = true;
             const bool is_last_ev = (i + 1u == visible_evs.size());
             const bool trace_exp = ev.agent_meta && ev.agent_meta->thinking_expanded;
             const bool inline_hitl = ev.agent_meta && is_last_ev && canvas.pending_hitl;
@@ -1903,7 +1932,7 @@ struct wm_pane_node : scene::Node {
               compact_cont = same_s && normal_k && dt <= 300'000;
             }
             messages[slot].sync(pal, ev, canvas, is_last_ev, media_badges, decoded_images, y,
-                                pane.bounds.w, q, compact_cont);
+                                pane.bounds.w, q, compact_cont, date_div, unread_div);
             y += step;
           }
           // M197: Floating Timeline Scroll & Jump-to-Latest controls.

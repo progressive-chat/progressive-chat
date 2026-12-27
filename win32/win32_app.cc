@@ -126,9 +126,21 @@ struct win_bubble_row {
 };
 
 std::vector<win_bubble_row> g_bubbles;
+// M325: Parsed 2-line Voyage room cell row for Win32 LBS_OWNERDRAWFIXED room list.
+struct win_room_row {
+  std::string name;
+  std::string avatar_initials;
+  uint32_t avatar_argb = 0xFF00BCD4u;
+  std::string last_preview;
+  std::string time_hhmm;
+  int unread_count = 0;
+  bool encrypted = false;
+};
+std::vector<win_room_row> g_room_rows;
 std::vector<uint8_t> g_active_wav_buf;
 bool g_tray_added = false;
 int g_last_tray_unread = -1;
+HWND g_main_hwnd = nullptr;
 HWND g_login_wnd = nullptr;
 HWND g_login_hs = nullptr;
 HWND g_login_user = nullptr;
@@ -136,6 +148,25 @@ HWND g_login_pass = nullptr;
 constexpr int kLoginConnectBtn = 2301;
 constexpr int kLoginOidcBtn = 2302;
 constexpr int kLoginCancelBtn = 2303;
+HWND g_prefs_wnd = nullptr;
+HWND g_prefs_exif = nullptr;
+HWND g_prefs_dnd = nullptr;
+HWND g_prefs_blk = nullptr;
+HWND g_prefs_lbl = nullptr;
+constexpr int kPrefsExifChk = 2401;
+constexpr int kPrefsDndChk = 2402;
+constexpr int kPrefsBlkChk = 2403;
+constexpr int kPrefsRrPrivBtn = 2404;
+constexpr int kPrefsRrOffBtn = 2405;
+constexpr int kPrefsVimBtn = 2406;
+constexpr int kPrefsSaveBtn = 2407;
+HWND g_pal_wnd = nullptr;
+HWND g_pal_edit = nullptr;
+HWND g_pal_list = nullptr;
+std::vector<std::string> g_pal_targets;
+constexpr int kPalEdit = 2501;
+constexpr int kPalList = 2502;
+constexpr int kPalJumpBtn = 2503;
 
 std::string json_extract_string(const std::string &json, const std::string &key) {
   const std::string pat = "\"" + key + "\":\"";
@@ -505,10 +536,26 @@ void refresh_ui(HWND hwnd) {
   if (bn > 0)
     ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(bn - 1u), 0);
 
+  g_room_rows.clear();
   ::SendMessageW(g_rooms, LB_RESETCONTENT, 0, 0);
   const size_t n = pchat_ios_room_count();
+  g_room_rows.reserve(n);
   for (size_t i = 0; i < n; ++i) {
-    const std::wstring lbl = utf8_to_wide(pchat_ios_room_label(i));
+    const std::string rj = pchat_ios_room_row_json(i);
+    win_room_row rr;
+    rr.name = json_extract_string(rj, "name");
+    if (rr.name.empty())
+      rr.name = pchat_ios_room_label(i);
+    rr.avatar_initials = json_extract_string(rj, "avatar_initials");
+    if (rr.avatar_initials.empty())
+      rr.avatar_initials = "?";
+    rr.avatar_argb = static_cast<uint32_t>(json_extract_int(rj, "avatar_argb", 0xFF00BCD4LL));
+    rr.last_preview = json_extract_string(rj, "last_preview");
+    rr.time_hhmm = json_extract_string(rj, "time_hhmm");
+    rr.unread_count = static_cast<int>(json_extract_int(rj, "unread_count", 0));
+    rr.encrypted = json_extract_bool(rj, "encrypted");
+    g_room_rows.push_back(rr);
+    const std::wstring lbl = utf8_to_wide(rr.name.c_str());
     ::SendMessageW(g_rooms, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
   }
   ::SendMessageW(g_rooms, LB_SETCURSEL, static_cast<WPARAM>(pchat_ios_active_room_index()), 0);
@@ -940,6 +987,210 @@ void show_login_dialog(HWND owner) {
   ::SetForegroundWindow(g_login_wnd);
 }
 
+// M325: Real non-blocking Win32 Preferences window with native BS_AUTOCHECKBOX controls.
+void sync_prefs_dialog_controls() {
+  if (!g_prefs_wnd)
+    return;
+  const std::string pj = pchat_ios_preferences_json();
+  if (g_prefs_exif)
+    ::SendMessageW(g_prefs_exif, BM_SETCHECK, json_extract_bool(pj, "strip_exif") ? BST_CHECKED : BST_UNCHECKED, 0);
+  if (g_prefs_dnd)
+    ::SendMessageW(g_prefs_dnd, BM_SETCHECK, json_extract_bool(pj, "dnd") ? BST_CHECKED : BST_UNCHECKED, 0);
+  if (g_prefs_blk)
+    ::SendMessageW(g_prefs_blk, BM_SETCHECK, json_extract_bool(pj, "block_unverified") ? BST_CHECKED : BST_UNCHECKED, 0);
+  if (g_prefs_lbl)
+    ::SetWindowTextW(g_prefs_lbl, utf8_to_wide(pchat_ios_human_summary("preferences")).c_str());
+}
+
+LRESULT CALLBACK prefs_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      auto mk = [&](const wchar_t *cls, const wchar_t *txt, DWORD st, int x, int y, int w, int h,
+                    int id) {
+        HWND c = ::CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | st, x, y, w, h, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr,
+                                   nullptr);
+        if (g_ui_font)
+          ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+        return c;
+      };
+      g_prefs_lbl = mk(L"STATIC", L"", SS_LEFT, 14, 12, 430, 80, 0);
+      g_prefs_exif = mk(L"BUTTON", L"Strip EXIF/GPS Metadata on Image Upload", BS_AUTOCHECKBOX,
+                        14, 98, 380, 22, kPrefsExifChk);
+      g_prefs_dnd = mk(L"BUTTON", L"Do Not Disturb (Silence Notifications)", BS_AUTOCHECKBOX,
+                       14, 124, 380, 22, kPrefsDndChk);
+      g_prefs_blk = mk(L"BUTTON", L"Block Unverified Devices (Strict E2EE)", BS_AUTOCHECKBOX,
+                       14, 150, 380, 22, kPrefsBlkChk);
+      mk(L"BUTTON", L"RR Private", BS_PUSHBUTTON, 14, 184, 98, 26, kPrefsRrPrivBtn);
+      mk(L"BUTTON", L"RR Off", BS_PUSHBUTTON, 120, 184, 88, 26, kPrefsRrOffBtn);
+      mk(L"BUTTON", L"Vim Keymap", BS_PUSHBUTTON, 216, 184, 102, 26, kPrefsVimBtn);
+      mk(L"BUTTON", L"Save Vault", BS_PUSHBUTTON, 326, 184, 110, 26, kPrefsSaveBtn);
+      sync_prefs_dialog_controls();
+      return 0;
+    }
+    case WM_COMMAND: {
+      const int id = LOWORD(wp);
+      if (id == kPrefsExifChk) {
+        const bool on = (::SendMessageW(g_prefs_exif, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        (void)pchat_ios_preferences_set("strip_exif", on ? "true" : "false");
+      } else if (id == kPrefsDndChk) {
+        const bool on = (::SendMessageW(g_prefs_dnd, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        (void)pchat_ios_preferences_set("dnd", on ? "true" : "false");
+      } else if (id == kPrefsBlkChk) {
+        const bool on = (::SendMessageW(g_prefs_blk, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        (void)pchat_ios_preferences_set("block_unverified", on ? "true" : "false");
+      } else if (id == kPrefsRrPrivBtn) {
+        (void)pchat_ios_preferences_set("read_receipt_mode", "private");
+      } else if (id == kPrefsRrOffBtn) {
+        (void)pchat_ios_preferences_set("read_receipt_mode", "off");
+      } else if (id == kPrefsVimBtn) {
+        (void)pchat_ios_preferences_set("keymap", "vim");
+      } else if (id == kPrefsSaveBtn) {
+        (void)pchat_ios_save_session(session_vault_path().c_str(), kWinVaultKey);
+      }
+      sync_prefs_dialog_controls();
+      if (g_main_hwnd)
+        refresh_ui(g_main_hwnd);
+      return 0;
+    }
+    case WM_CLOSE:
+      ::ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+void show_prefs_dialog(HWND owner) {
+  static bool reg = false;
+  if (!reg) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = prefs_wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"ProgressiveChatPrefsWin32";
+    ::RegisterClassW(&wc);
+    reg = true;
+  }
+  if (!g_prefs_wnd) {
+    g_prefs_wnd = ::CreateWindowExW(
+        0, L"ProgressiveChatPrefsWin32", L"Preferences & Privacy (Ctrl+,)",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 468, 258, owner,
+        nullptr, ::GetModuleHandleW(nullptr), nullptr);
+  }
+  sync_prefs_dialog_controls();
+  ::ShowWindow(g_prefs_wnd, SW_SHOW);
+  ::SetForegroundWindow(g_prefs_wnd);
+}
+
+// M325: Real non-blocking Win32 Command Palette (Ctrl+K) with live fuzzy filtering.
+void reload_palette_list() {
+  if (!g_pal_list || !g_pal_edit)
+    return;
+  const int len = ::GetWindowTextLengthW(g_pal_edit);
+  std::string query;
+  if (len > 0) {
+    std::wstring buf(static_cast<std::size_t>(len) + 1u, L'\0');
+    ::GetWindowTextW(g_pal_edit, buf.data(), len + 1);
+    buf.resize(static_cast<std::size_t>(len));
+    query = wide_to_utf8(buf);
+  }
+  const std::string raw = pchat_ios_quick_switch_json(query.c_str());
+  g_pal_targets.clear();
+  ::SendMessageW(g_pal_list, LB_RESETCONTENT, 0, 0);
+  std::size_t pos = 0;
+  while (pos < raw.size() && g_pal_targets.size() < 24u) {
+    const std::size_t obj_pos = raw.find("{\"id\":", pos);
+    if (obj_pos == std::string::npos)
+      break;
+    const std::size_t obj_end = raw.find('}', obj_pos);
+    if (obj_end == std::string::npos)
+      break;
+    const std::string sub = raw.substr(obj_pos, obj_end - obj_pos + 1u);
+    const std::string id = json_extract_string(sub, "id");
+    const std::string kind = json_extract_string(sub, "kind");
+    const std::string title = json_extract_string(sub, "title");
+    const std::string target = !id.empty() ? id : title;
+    if (!target.empty()) {
+      g_pal_targets.push_back(target);
+      const std::string line = "[" + kind + "] " + (title.empty() ? id : title);
+      const std::wstring wline = utf8_to_wide(line.c_str());
+      ::SendMessageW(g_pal_list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wline.c_str()));
+    }
+    pos = obj_end + 1u;
+  }
+  if (!g_pal_targets.empty())
+    ::SendMessageW(g_pal_list, LB_SETCURSEL, 0, 0);
+}
+
+LRESULT CALLBACK palette_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      auto mk = [&](const wchar_t *cls, const wchar_t *txt, DWORD st, int x, int y, int w, int h,
+                    int id) {
+        HWND c = ::CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | st, x, y, w, h, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr,
+                                   nullptr);
+        if (g_ui_font)
+          ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+        return c;
+      };
+      g_pal_edit = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 12, 12, 354, 26, kPalEdit);
+      mk(L"BUTTON", L"Jump", BS_DEFPUSHBUTTON, 374, 12, 74, 26, kPalJumpBtn);
+      g_pal_list = mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 12, 46, 436, 232, kPalList);
+      reload_palette_list();
+      return 0;
+    }
+    case WM_COMMAND: {
+      const int id = LOWORD(wp);
+      const int code = HIWORD(wp);
+      if (id == kPalEdit && code == EN_CHANGE) {
+        reload_palette_list();
+      } else if (id == kPalJumpBtn || (id == kPalList && code == LBN_DBLCLK)) {
+        const LRESULT sel = ::SendMessageW(g_pal_list, LB_GETCURSEL, 0, 0);
+        if (sel >= 0 && static_cast<size_t>(sel) < g_pal_targets.size()) {
+          (void)pchat_ios_quick_switch(g_pal_targets[static_cast<size_t>(sel)].c_str());
+        }
+        ::ShowWindow(hwnd, SW_HIDE);
+        if (g_main_hwnd)
+          refresh_ui(g_main_hwnd);
+      }
+      return 0;
+    }
+    case WM_CLOSE:
+      ::ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+void show_palette_dialog(HWND owner) {
+  static bool reg = false;
+  if (!reg) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = palette_wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"ProgressiveChatPaletteWin32";
+    ::RegisterClassW(&wc);
+    reg = true;
+  }
+  if (!g_pal_wnd) {
+    g_pal_wnd = ::CreateWindowExW(
+        0, L"ProgressiveChatPaletteWin32", L"Command Palette (Live Fuzzy Search | Ctrl+K)",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 474, 326, owner,
+        nullptr, ::GetModuleHandleW(nullptr), nullptr);
+  }
+  ::SetWindowTextW(g_pal_edit, L"");
+  reload_palette_list();
+  ::ShowWindow(g_pal_wnd, SW_SHOW);
+  ::SetForegroundWindow(g_pal_wnd);
+  ::SetFocus(g_pal_edit);
+}
+
 LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
@@ -987,9 +1238,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       mk(L"BUTTON", L"SAS", BS_PUSHBUTTON, 934, 38, 54, 26, kIdSasBtn, g_ui_font);
       mk(L"BUTTON", L"AGENTS.md", BS_PUSHBUTTON, 994, 38, 114, 26, kIdAgentsBtn, g_ui_font);
 
+      g_main_hwnd = hwnd;
       g_space_btn = mk(L"BUTTON", L"Space: All", BS_PUSHBUTTON, 8, 74, 250, 24, kIdSpaceBtn, g_ui_font);
-      g_rooms = mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 8, 102, 250, 504,
-                   kIdRoomList, g_ui_font);
+      g_rooms = mk(L"LISTBOX", L"",
+                   WS_BORDER | WS_VSCROLL | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY,
+                   8, 102, 250, 504, kIdRoomList, g_ui_font);
       g_timeline = mk(L"LISTBOX", L"",
                       WS_BORDER | WS_VSCROLL | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOTIFY,
                       266, 74, 830, 532, kIdTimeline, g_ui_font);
@@ -1109,6 +1362,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MEASUREITEM: {
       auto *mis = reinterpret_cast<MEASUREITEMSTRUCT *>(lp);
+      if (mis && mis->CtlID == kIdRoomList) {
+        mis->itemHeight = 52u;
+        return TRUE;
+      }
       if (mis && mis->CtlID == kIdTimeline && mis->itemID < g_bubbles.size()) {
         const auto &b = g_bubbles[mis->itemID];
         const int lines = static_cast<int>((b.body.size() + 68u) / 68u);
@@ -1124,7 +1381,75 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DRAWITEM: {
       auto *dis = reinterpret_cast<DRAWITEMSTRUCT *>(lp);
-      if (!dis || dis->CtlID != kIdTimeline || dis->itemID >= g_bubbles.size())
+      if (!dis)
+        return 0;
+      if (dis->CtlID == kIdRoomList && dis->itemID < g_room_rows.size()) {
+        const auto &r = g_room_rows[dis->itemID];
+        HDC hdc = dis->hDC;
+        RECT rc = dis->rcItem;
+        const bool sel = (dis->itemState & ODS_SELECTED) != 0;
+        HBRUSH rbg = ::CreateSolidBrush(sel ? RGB(28, 45, 56) : g_panel_col);
+        ::FillRect(hdc, &rc, rbg);
+        ::DeleteObject(rbg);
+
+        const COLORREF av_col = argb_to_colorref(r.avatar_argb);
+        HBRUSH av_br = ::CreateSolidBrush(av_col);
+        HPEN av_pen = ::CreatePen(PS_SOLID, 1, av_col);
+        HGDIOBJ ob = ::SelectObject(hdc, av_br);
+        HGDIOBJ op = ::SelectObject(hdc, av_pen);
+        ::Ellipse(hdc, rc.left + 8, rc.top + 9, rc.left + 42, rc.top + 43);
+        ::SelectObject(hdc, ob);
+        ::SelectObject(hdc, op);
+        ::DeleteObject(av_br);
+        ::DeleteObject(av_pen);
+
+        ::SetBkMode(hdc, TRANSPARENT);
+        ::SetTextColor(hdc, RGB(255, 255, 255));
+        if (g_bold_font) ::SelectObject(hdc, g_bold_font);
+        RECT arc{rc.left + 8, rc.top + 9, rc.left + 42, rc.top + 43};
+        const std::wstring winit = utf8_to_wide(r.avatar_initials.c_str());
+        ::DrawTextW(hdc, winit.c_str(), -1, &arc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        ::SetTextColor(hdc, g_fg_col);
+        const std::string title = r.encrypted ? (r.name + " [E2EE]") : r.name;
+        RECT trc{rc.left + 48, rc.top + 6, rc.right - 46, rc.top + 24};
+        const std::wstring wtitle = utf8_to_wide(title.c_str());
+        ::DrawTextW(hdc, wtitle.c_str(), -1, &trc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        if (!r.time_hhmm.empty()) {
+          ::SetTextColor(hdc, RGB(148, 163, 184));
+          if (g_ui_font) ::SelectObject(hdc, g_ui_font);
+          RECT tmrc{rc.right - 44, rc.top + 6, rc.right - 6, rc.top + 22};
+          const std::wstring wt = utf8_to_wide(r.time_hhmm.c_str());
+          ::DrawTextW(hdc, wt.c_str(), -1, &tmrc, DT_RIGHT | DT_SINGLELINE);
+        }
+
+        ::SetTextColor(hdc, RGB(148, 163, 184));
+        if (g_ui_font) ::SelectObject(hdc, g_ui_font);
+        RECT prc{rc.left + 48, rc.top + 26, rc.right - (r.unread_count > 0 ? 40 : 8), rc.bottom - 4};
+        const std::wstring wprev =
+            utf8_to_wide(r.last_preview.empty() ? "No messages yet" : r.last_preview.c_str());
+        ::DrawTextW(hdc, wprev.c_str(), -1, &prc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        if (r.unread_count > 0) {
+          HBRUSH bbr = ::CreateSolidBrush(g_accent_col);
+          HPEN bpen = ::CreatePen(PS_SOLID, 1, g_accent_col);
+          HGDIOBJ ob2 = ::SelectObject(hdc, bbr);
+          HGDIOBJ op2 = ::SelectObject(hdc, bpen);
+          ::RoundRect(hdc, rc.right - 34, rc.top + 26, rc.right - 6, rc.top + 44, 14, 14);
+          ::SelectObject(hdc, ob2);
+          ::SelectObject(hdc, op2);
+          ::DeleteObject(bbr);
+          ::DeleteObject(bpen);
+          ::SetTextColor(hdc, RGB(0, 0, 0));
+          if (g_bold_font) ::SelectObject(hdc, g_bold_font);
+          RECT urc{rc.right - 34, rc.top + 26, rc.right - 6, rc.top + 44};
+          const std::wstring wu = utf8_to_wide(std::to_string(r.unread_count).c_str());
+          ::DrawTextW(hdc, wu.c_str(), -1, &urc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        return TRUE;
+      }
+      if (dis->CtlID != kIdTimeline || dis->itemID >= g_bubbles.size())
         return 0;
       const auto &b = g_bubbles[dis->itemID];
       HDC hdc = dis->hDC;
@@ -1461,11 +1786,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     }
     if (msg.message == WM_KEYDOWN && (::GetKeyState(VK_CONTROL) & 0x8000) != 0) {
       if (msg.wParam == 'K') {
-        const std::size_t n = pchat_ios_room_count();
-        if (n > 0) {
-          pchat_ios_select_room((pchat_ios_active_room_index() + 1u) % n);
-          refresh_ui(hwnd);
-        }
+        show_palette_dialog(hwnd);
         continue;
       }
       if (msg.wParam == 'T') {
@@ -1664,19 +1985,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == VK_OEM_COMMA) {
-        const std::string pj = pchat_ios_human_summary("preferences");
-        const int ans = ::MessageBoxW(
-            hwnd,
-            utf8_to_wide(("Preferences & Privacy (Ctrl+,)\n\n" + pj +
-                          "\n\nYes = Toggle EXIF/GPS Stripping\nNo = Toggle Do-Not-Disturb (DND)")
-                             .c_str())
-                .c_str(),
-            L"Progressive Chat Preferences", MB_YESNOCANCEL | MB_ICONINFORMATION);
-        if (ans == IDYES)
-          (void)pchat_ios_preferences_set("strip_exif", "toggle");
-        else if (ans == IDNO)
-          (void)pchat_ios_preferences_set("dnd", "toggle");
-        refresh_ui(hwnd);
+        show_prefs_dialog(hwnd);
         continue;
       }
     }
