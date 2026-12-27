@@ -486,6 +486,220 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 }
 @end
 
+// M324: Native UIKit Preferences & Privacy Sheet with real UISwitch & UISegmentedControl.
+@interface PChatPreferencesSheetController : UITableViewController
+@property(copy, nonatomic) void (^onDismiss)(void);
+@property(strong, nonatomic) NSDictionary *prefsDoc;
+@end
+
+@implementation PChatPreferencesSheetController
+- (void)reloadPrefs {
+  const char *raw = pchat_ios_preferences_json();
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  self.prefsDoc = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+}
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"Preferences & Privacy";
+  self.navigationItem.rightBarButtonItem =
+      [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                    target:self
+                                                    action:@selector(onDoneTapped)];
+  [self reloadPrefs];
+}
+
+- (void)onDoneTapped {
+  [self dismissViewControllerAnimated:YES completion:self.onDismiss];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+  (void)tableView;
+  return 2;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+  (void)tableView;
+  return section == 0 ? @"Privacy, E2EE & Notifications" : @"Receipts & Keymap";
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+  (void)tableView;
+  return section == 0 ? 4 : 2;
+}
+
+- (void)onSwitchChanged:(UISwitch *)sw {
+  static const char *kKeys[4] = {"strip_exif", "dnd", "block_unverified", "auto_encrypt_dms"};
+  if (sw.tag >= 0 && sw.tag < 4) {
+    (void)pchat_ios_preferences_set(kKeys[sw.tag], sw.isOn ? "true" : "false");
+    [self reloadPrefs];
+  }
+}
+
+- (void)onSegmentChanged:(UISegmentedControl *)seg {
+  if (seg.tag == 0) {
+    static const char *kRR[3] = {"public", "private", "off"};
+    NSInteger idx = seg.selectedSegmentIndex;
+    if (idx >= 0 && idx < 3)
+      (void)pchat_ios_preferences_set("read_receipt_mode", kRR[idx]);
+  } else {
+    static const char *kKM[3] = {"default", "vim", "emacs"};
+    NSInteger idx = seg.selectedSegmentIndex;
+    if (idx >= 0 && idx < 3)
+      (void)pchat_ios_preferences_set("keymap", kKM[idx]);
+  }
+  [self reloadPrefs];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                 reuseIdentifier:nil];
+  cell.selectionStyle = UITableViewCellSelectionStyleNone;
+  if (indexPath.section == 0) {
+    NSArray<NSString *> *titles = @[
+      @"Strip EXIF/GPS Metadata", @"Do Not Disturb (DND)", @"Block Unverified Devices",
+      @"Auto-Encrypt DMs"
+    ];
+    NSArray<NSString *> *keys = @[ @"strip_exif", @"dnd", @"block_unverified", @"auto_encrypt_dms" ];
+    cell.textLabel.text = titles[(NSUInteger)indexPath.row];
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.tag = indexPath.row;
+    sw.on = [self.prefsDoc[keys[(NSUInteger)indexPath.row]] boolValue];
+    [sw addTarget:self action:@selector(onSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = sw;
+  } else if (indexPath.row == 0) {
+    cell.textLabel.text = @"Receipts";
+    UISegmentedControl *seg =
+        [[UISegmentedControl alloc] initWithItems:@[ @"Public", @"Private", @"Off" ]];
+    seg.tag = 0;
+    NSString *cur = [self.prefsDoc[@"read_receipt_mode"] isKindOfClass:[NSString class]]
+                        ? self.prefsDoc[@"read_receipt_mode"]
+                        : @"private";
+    seg.selectedSegmentIndex = [cur isEqualToString:@"public"] ? 0 : ([cur isEqualToString:@"off"] ? 2 : 1);
+    [seg addTarget:self action:@selector(onSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = seg;
+  } else {
+    cell.textLabel.text = @"Keymap";
+    UISegmentedControl *seg =
+        [[UISegmentedControl alloc] initWithItems:@[ @"Default", @"Vim", @"Emacs" ]];
+    seg.tag = 1;
+    NSString *cur =
+        [self.prefsDoc[@"keymap"] isKindOfClass:[NSString class]] ? self.prefsDoc[@"keymap"] : @"default";
+    seg.selectedSegmentIndex = [cur isEqualToString:@"vim"] ? 1 : ([cur isEqualToString:@"emacs"] ? 2 : 0);
+    [seg addTarget:self action:@selector(onSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = seg;
+  }
+  return cell;
+}
+@end
+
+// M324: Native UIKit Live Search & Jump Sheet (UISearchBar + Scope + UITableView).
+@interface PChatSearchSheetController
+    : UIViewController <UISearchBarDelegate, UITableViewDataSource, UITableViewDelegate>
+@property(copy, nonatomic) void (^onJumpBubble)(NSInteger bubbleIndex);
+@property(strong, nonatomic) UISearchBar *searchBar;
+@property(strong, nonatomic) UISegmentedControl *scopeSeg;
+@property(strong, nonatomic) UITableView *tableView;
+@property(strong, nonatomic) NSArray<NSDictionary *> *hits;
+@end
+
+@implementation PChatSearchSheetController
+- (void)reloadHits {
+  NSString *q = self.searchBar.text ?: @"";
+  int allRooms = (self.scopeSeg.selectedSegmentIndex == 1) ? 1 : 0;
+  const char *raw = pchat_ios_search_global_json(q.UTF8String, allRooms);
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  NSDictionary *doc = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+  self.hits = [doc[@"hits"] isKindOfClass:[NSArray class]] ? doc[@"hits"] : @[];
+  [self.tableView reloadData];
+}
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"Live Search & Jump";
+  self.view.backgroundColor = [UIColor systemBackgroundColor];
+  self.navigationItem.rightBarButtonItem =
+      [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                    target:self
+                                                    action:@selector(onClose)];
+  self.searchBar = [[UISearchBar alloc] init];
+  self.searchBar.translatesAutoresizingMaskIntoConstraints = NO;
+  self.searchBar.placeholder = @"Keyword, sender:, has:media, has:poll, has:code";
+  self.searchBar.delegate = self;
+  [self.view addSubview:self.searchBar];
+
+  self.scopeSeg = [[UISegmentedControl alloc] initWithItems:@[ @"This Room", @"All Rooms" ]];
+  self.scopeSeg.translatesAutoresizingMaskIntoConstraints = NO;
+  self.scopeSeg.selectedSegmentIndex = 0;
+  [self.scopeSeg addTarget:self action:@selector(reloadHits) forControlEvents:UIControlEventValueChanged];
+  [self.view addSubview:self.scopeSeg];
+
+  self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+  self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.tableView.dataSource = self;
+  self.tableView.delegate = self;
+  [self.view addSubview:self.tableView];
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [self.searchBar.topAnchor constraintEqualToAnchor:safe.topAnchor],
+    [self.searchBar.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+    [self.searchBar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+    [self.scopeSeg.topAnchor constraintEqualToAnchor:self.searchBar.bottomAnchor constant:6.0],
+    [self.scopeSeg.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
+    [self.scopeSeg.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+    [self.tableView.topAnchor constraintEqualToAnchor:self.scopeSeg.bottomAnchor constant:8.0],
+    [self.tableView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+    [self.tableView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+    [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+  ]];
+  [self reloadHits];
+}
+
+- (void)onClose {
+  [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+  (void)searchBar;
+  (void)searchText;
+  [self reloadHits];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+  (void)tableView;
+  (void)section;
+  return (NSInteger)self.hits.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"srchCell"];
+  if (!cell)
+    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                  reuseIdentifier:@"srchCell"];
+  NSDictionary *h = self.hits[(NSUInteger)indexPath.row];
+  cell.textLabel.text = [NSString stringWithFormat:@"[#%@] %@", h[@"bubble_index"] ?: @0,
+                                                   h[@"sender"] ?: @""];
+  cell.detailTextLabel.text = [h[@"snippet"] isKindOfClass:[NSString class]] ? h[@"snippet"] : @"";
+  return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+  [tableView deselectRowAtIndexPath:indexPath animated:YES];
+  NSDictionary *h = self.hits[(NSUInteger)indexPath.row];
+  NSInteger bidx = [h[@"bubble_index"] integerValue];
+  [self dismissViewControllerAnimated:YES
+                           completion:^{
+                             if (self.onJumpBubble)
+                               self.onJumpBubble(bidx);
+                           }];
+}
+@end
+
 @interface PChatViewController
     : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate,
                         UIDocumentPickerDelegate>
@@ -1263,47 +1477,34 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 - (void)onSearchTimeline {
   pchat_ios_haptic_light();
   UIAlertController *prompt =
-      [UIAlertController alertControllerWithTitle:@"Search Timeline & Export"
-                                          message:@"Enter query (e.g. has:link, has:code, from:System) or export active room."
-                                   preferredStyle:UIAlertControllerStyleAlert];
-  [prompt addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-    tf.placeholder = @"Search query (blank = all)";
-  }];
-  __weak UIAlertController *weakPrompt = prompt;
-  [prompt addAction:[UIAlertAction actionWithTitle:@"Search & Jump"
+      [UIAlertController alertControllerWithTitle:@"Search, Preferences & Room Tools"
+                                          message:nil
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  if (prompt.popoverPresentationController && self.findBtn) {
+    prompt.popoverPresentationController.sourceView = self.findBtn;
+    prompt.popoverPresentationController.sourceRect = self.findBtn.bounds;
+  }
+  [prompt addAction:[UIAlertAction actionWithTitle:@"Live Search & Jump Sheet"
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) {
                                              (void)action;
-                                             NSString *q = weakPrompt.textFields.firstObject.text ?: @"";
-                                             const char *json =
-                                                 pchat_ios_search_global_json(q.UTF8String, 0);
-                                             NSData *d = json ? [NSData dataWithBytes:json length:strlen(json)] : nil;
-                                             NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-                                             NSArray *hits = [doc isKindOfClass:[NSDictionary class]] ? doc[@"hits"] : @[];
-                                             NSMutableString *body = [NSMutableString stringWithFormat:@"Matches: %lu\n\n", (unsigned long)hits.count];
-                                             NSUInteger shown = 0;
-                                             NSInteger jumpRow = -1;
-                                             for (NSDictionary *h in hits) {
-                                               if (jumpRow < 0)
-                                                 jumpRow = [h[@"bubble_index"] integerValue];
-                                               if (shown++ >= 6)
-                                                 break;
-                                               [body appendFormat:@"%@: %@\n", h[@"sender"] ?: @"", h[@"snippet"] ?: @""];
-                                             }
-                                             if (jumpRow >= 0 && jumpRow < (NSInteger)pchat_ios_bubble_count()) {
-                                               NSIndexPath *jp = [NSIndexPath indexPathForRow:jumpRow inSection:0];
-                                               [self.timelineTable scrollToRowAtIndexPath:jp
-                                                                         atScrollPosition:UITableViewScrollPositionMiddle
-                                                                                 animated:YES];
-                                             }
-                                             UIAlertController *res =
-                                                 [UIAlertController alertControllerWithTitle:@"Search Results"
-                                                                                     message:body
-                                                                              preferredStyle:UIAlertControllerStyleAlert];
-                                             [res addAction:[UIAlertAction actionWithTitle:@"Close"
-                                                                                     style:UIAlertActionStyleCancel
-                                                                                   handler:nil]];
-                                             [self presentViewController:res animated:YES completion:nil];
+                                             PChatSearchSheetController *sc =
+                                                 [[PChatSearchSheetController alloc] init];
+                                             __weak PChatViewController *weakSelf = self;
+                                             sc.onJumpBubble = ^(NSInteger jumpRow) {
+                                               if (jumpRow >= 0 &&
+                                                   jumpRow < (NSInteger)pchat_ios_bubble_count()) {
+                                                 NSIndexPath *jp =
+                                                     [NSIndexPath indexPathForRow:jumpRow inSection:0];
+                                                 [weakSelf.timelineTable
+                                                     scrollToRowAtIndexPath:jp
+                                                           atScrollPosition:UITableViewScrollPositionMiddle
+                                                                   animated:YES];
+                                               }
+                                             };
+                                             UINavigationController *nav =
+                                                 [[UINavigationController alloc] initWithRootViewController:sc];
+                                             [self presentViewController:nav animated:YES completion:nil];
                                            }]];
   [prompt addAction:[UIAlertAction actionWithTitle:@"Pinned Bar & Members"
                                              style:UIAlertActionStyleDefault
@@ -1338,29 +1539,16 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) {
                                              (void)action;
-                                             const char *pj = pchat_ios_human_summary("preferences");
-                                             UIAlertController *pr =
-                                                 [UIAlertController alertControllerWithTitle:@"Preferences & Privacy"
-                                                                                     message:pj ? [NSString stringWithUTF8String:pj] : @""
-                                                                              preferredStyle:UIAlertControllerStyleAlert];
-                                             [pr addAction:[UIAlertAction actionWithTitle:@"Toggle EXIF Strip"
-                                                                                    style:UIAlertActionStyleDefault
-                                                                                  handler:^(UIAlertAction *a) {
-                                                                                    (void)a;
-                                                                                    (void)pchat_ios_preferences_set("strip_exif", "toggle");
-                                                                                    [self refreshUI];
-                                                                                  }]];
-                                             [pr addAction:[UIAlertAction actionWithTitle:@"Toggle DND"
-                                                                                    style:UIAlertActionStyleDefault
-                                                                                  handler:^(UIAlertAction *a) {
-                                                                                    (void)a;
-                                                                                    (void)pchat_ios_preferences_set("dnd", "toggle");
-                                                                                    [self refreshUI];
-                                                                                  }]];
-                                             [pr addAction:[UIAlertAction actionWithTitle:@"Close"
-                                                                                    style:UIAlertActionStyleCancel
-                                                                                  handler:nil]];
-                                             [self presentViewController:pr animated:YES completion:nil];
+                                             PChatPreferencesSheetController *pc =
+                                                 [[PChatPreferencesSheetController alloc]
+                                                     initWithStyle:UITableViewStyleInsetGrouped];
+                                             __weak PChatViewController *weakSelf = self;
+                                             pc.onDismiss = ^{
+                                               [weakSelf refreshUI];
+                                             };
+                                             UINavigationController *nav =
+                                                 [[UINavigationController alloc] initWithRootViewController:pc];
+                                             [self presentViewController:nav animated:YES completion:nil];
                                            }]];
   [prompt addAction:[UIAlertAction actionWithTitle:@"Export TXT"
                                              style:UIAlertActionStyleDefault

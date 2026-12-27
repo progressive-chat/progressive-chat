@@ -161,6 +161,22 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 @property(nonatomic, strong) NSTextField *callBannerLabel;
 @property(nonatomic, strong) NSPanel *prefsPanel;
 @property(nonatomic, strong) NSTextField *prefsLabel;
+@property(nonatomic, strong) NSPanel *palettePanel;
+@property(nonatomic, strong) NSTextField *paletteField;
+@property(nonatomic, strong) NSTableView *paletteTable;
+@property(nonatomic, strong) NSArray<NSDictionary *> *paletteHits;
+@property(nonatomic, strong) NSPanel *searchPanel;
+@property(nonatomic, strong) NSTextField *searchField;
+@property(nonatomic, strong) NSButton *searchAllCheck;
+@property(nonatomic, strong) NSTableView *searchTable;
+@property(nonatomic, strong) NSArray<NSDictionary *> *searchHits;
+@property(nonatomic, strong) NSPanel *connectPanel;
+@property(nonatomic, strong) NSPopUpButton *connectProtoPop;
+@property(nonatomic, strong) NSTextField *connectHostField;
+@property(nonatomic, strong) NSTextField *connectIdentField;
+@property(nonatomic, strong) NSSecureTextField *connectSecretField;
+@property(nonatomic, strong) NSTextField *connectExtraField;
+@property(nonatomic, strong) NSTextField *connectStatusLabel;
 @property(nonatomic, strong) AVAudioPlayer *voicePlayer;
 @property(nonatomic, strong) AVAudioRecorder *voiceRecorder;
 @property(nonatomic, copy) NSString *voiceCapturePath;
@@ -827,6 +843,14 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 }
 
 - (void)controlTextDidChange:(NSNotification *)obj {
+  if (obj.object == self.paletteField) {
+    [self reloadPaletteHits];
+    return;
+  }
+  if (obj.object == self.searchField) {
+    [self reloadSearchHits];
+    return;
+  }
   if (obj.object != self.composerField)
     return;
   static NSTimeInterval sLastTypingAt = 0;
@@ -1061,30 +1085,75 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [res runModal];
 }
 
+- (void)reloadPaletteHits {
+  NSString *q = self.paletteField.stringValue ?: @"";
+  const char *qsRaw = pchat_ios_quick_switch_json(q.UTF8String);
+  NSData *qsData = qsRaw ? [NSData dataWithBytes:qsRaw length:strlen(qsRaw)] : nil;
+  id obj = qsData ? [NSJSONSerialization JSONObjectWithData:qsData options:0 error:nil] : nil;
+  NSDictionary *qsDoc = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+  self.paletteHits = [qsDoc[@"hits"] isKindOfClass:[NSArray class]] ? qsDoc[@"hits"] : @[];
+  [self.paletteTable reloadData];
+}
+
+- (void)onPaletteJump:(id)sender {
+  (void)sender;
+  NSInteger sel = self.paletteTable.selectedRow;
+  NSString *target = nil;
+  if (sel >= 0 && sel < (NSInteger)self.paletteHits.count) {
+    NSDictionary *h = self.paletteHits[(NSUInteger)sel];
+    target = [h[@"id"] isKindOfClass:[NSString class]] ? h[@"id"] : h[@"title"];
+  } else if (self.paletteField.stringValue.length > 0) {
+    target = self.paletteField.stringValue;
+  }
+  if (target.length > 0)
+    (void)pchat_ios_quick_switch(target.UTF8String);
+  [self.palettePanel orderOut:nil];
+  [self refreshUI];
+}
+
 - (void)onQuickSwitch:(id)sender {
   (void)sender;
-  const char *qsRaw = pchat_ios_quick_switch_json("");
-  NSData *qsData = qsRaw ? [NSData dataWithBytes:qsRaw length:strlen(qsRaw)] : nil;
-  NSDictionary *qsDoc =
-      qsData ? [NSJSONSerialization JSONObjectWithData:qsData options:0 error:nil] : nil;
-  NSArray *hits = [qsDoc isKindOfClass:[NSDictionary class]] ? qsDoc[@"hits"] : nil;
-  NSMutableString *hint = [NSMutableString stringWithString:@"Enter room, alias, or /command:\n"];
-  NSUInteger shown = 0;
-  for (NSDictionary *h in hits) {
-    if (shown++ >= 5)
-      break;
-    [hint appendFormat:@"  * [%@] %@\n", h[@"kind"] ?: @"", h[@"title"] ?: h[@"id"] ?: @""];
+  if (!self.palettePanel) {
+    self.palettePanel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(260, 260, 520, 340)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                             NSWindowStyleMaskResizable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    self.palettePanel.title = @"Command Palette (Live Fuzzy Search | Cmd+K)";
+    self.palettePanel.releasedWhenClosed = NO;
+    NSView *cv = self.palettePanel.contentView;
+
+    self.paletteField = [[NSTextField alloc] initWithFrame:NSMakeRect(14, 296, 404, 28)];
+    self.paletteField.placeholderString = @"Type room name, alias, symbol, or /command...";
+    self.paletteField.delegate = self;
+    self.paletteField.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [cv addSubview:self.paletteField];
+
+    NSButton *jumpBtn = [NSButton buttonWithTitle:@"Jump" target:self action:@selector(onPaletteJump:)];
+    jumpBtn.frame = NSMakeRect(426, 296, 80, 28);
+    jumpBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    [cv addSubview:jumpBtn];
+
+    NSScrollView *sc = [[NSScrollView alloc] initWithFrame:NSMakeRect(14, 14, 492, 272)];
+    sc.hasVerticalScroller = YES;
+    sc.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.paletteTable = [[NSTableView alloc] initWithFrame:sc.bounds];
+    NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"pal"];
+    col.width = 480;
+    [self.paletteTable addTableColumn:col];
+    self.paletteTable.headerView = nil;
+    self.paletteTable.dataSource = self;
+    self.paletteTable.delegate = self;
+    self.paletteTable.doubleAction = @selector(onPaletteJump:);
+    self.paletteTable.target = self;
+    sc.documentView = self.paletteTable;
+    [cv addSubview:sc];
   }
-  NSAlert *qAlert = [[NSAlert alloc] init];
-  qAlert.messageText = @"Command Palette v2 (6 Indexes | Cmd+K)";
-  qAlert.informativeText = hint;
-  NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
-  qAlert.accessoryView = input;
-  [qAlert addButtonWithTitle:@"Jump"];
-  [qAlert addButtonWithTitle:@"Cancel"];
-  if ([qAlert runModal] == NSAlertFirstButtonReturn && input.stringValue.length > 0)
-    (void)pchat_ios_quick_switch(input.stringValue.UTF8String);
-  [self refreshUI];
+  self.paletteField.stringValue = @"";
+  [self reloadPaletteHits];
+  [self.palettePanel makeKeyAndOrderFront:nil];
+  [self.palettePanel makeFirstResponder:self.paletteField];
 }
 
 - (void)onRadioCycleEQ:(id)sender {
@@ -1224,29 +1293,104 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [self refreshUI];
 }
 
-- (void)onConnectWizard:(id)sender {
+- (void)refreshConnectPanel {
+  if (!self.connectStatusLabel)
+    return;
+  const char *sum = pchat_ios_human_summary("connect");
+  self.connectStatusLabel.stringValue = sum ? [NSString stringWithUTF8String:sum] : @"";
+}
+
+- (void)onConnectApply:(id)sender {
   (void)sender;
-  const char *wiz = pchat_ios_human_summary("connect");
-  NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Multi-Protocol Live Connect (IRCv3 / XMPP / AI / Tor | Cmd+N)";
-  alert.informativeText = [NSString stringWithUTF8String:(wiz && *wiz) ? wiz : ""];
-  [alert addButtonWithTitle:@"IRCv3 Libera TLS"];
-  [alert addButtonWithTitle:@"XMPP OMEMO 2"];
-  [alert addButtonWithTitle:@"AI Provider (OpenAI)"];
-  [alert addButtonWithTitle:@"Tor SOCKS5h Proxy"];
-  [alert addButtonWithTitle:@"Close"];
-  NSModalResponse resp = [alert runModal];
-  if (resp == NSAlertFirstButtonReturn) {
+  NSString *proto = self.connectProtoPop.titleOfSelectedItem ?: @"irc";
+  NSString *host = self.connectHostField.stringValue ?: @"";
+  NSString *ident = self.connectIdentField.stringValue ?: @"";
+  NSString *sec = self.connectSecretField.stringValue ?: @"";
+  NSString *extra = self.connectExtraField.stringValue ?: @"";
+  if (host.length > 0 || ident.length > 0) {
+    (void)pchat_ios_multi_connect_apply(proto.UTF8String, host.UTF8String, ident.UTF8String,
+                                        sec.UTF8String, extra.UTF8String);
+  }
+  self.connectSecretField.stringValue = @"";
+  [self refreshConnectPanel];
+  [self refreshUI];
+}
+
+- (void)onConnectPreset:(NSButton *)sender {
+  NSString *pid = sender.identifier ?: @"";
+  if ([pid isEqualToString:@"irc"]) {
     (void)pchat_ios_multi_connect_apply("irc", "irc.libera.chat", "pchat_mac", "", "#progressive");
-  } else if (resp == NSAlertSecondButtonReturn) {
+  } else if ([pid isEqualToString:@"xmpp"]) {
     (void)pchat_ios_multi_connect_apply("xmpp", "conversations.im", "user@conversations.im", "",
                                         "dev@conference.conversations.im");
-  } else if (resp == NSAlertThirdButtonReturn) {
+  } else if ([pid isEqualToString:@"ai"]) {
     (void)pchat_ios_multi_connect_apply("ai", "https://api.openai.com/v1", "openai", "", "gpt-5");
-  } else if (resp == NSAlertThirdButtonReturn + 1) {
+  } else if ([pid isEqualToString:@"tor"]) {
     (void)pchat_ios_multi_connect_apply("proxy", "127.0.0.1", "tor", "", "9050");
   }
+  [self refreshConnectPanel];
   [self refreshUI];
+}
+
+- (void)onConnectWizard:(id)sender {
+  (void)sender;
+  if (!self.connectPanel) {
+    self.connectPanel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(240, 210, 540, 350)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    self.connectPanel.title = @"Multi-Protocol Live Connect (IRCv3 / XMPP / AI / Tor | Cmd+N)";
+    self.connectPanel.releasedWhenClosed = NO;
+    NSView *cv = self.connectPanel.contentView;
+
+    self.connectStatusLabel = [NSTextField wrappingLabelWithString:@""];
+    self.connectStatusLabel.frame = NSMakeRect(16, 248, 508, 86);
+    self.connectStatusLabel.font =
+        [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+    [cv addSubview:self.connectStatusLabel];
+
+    self.connectProtoPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(16, 210, 110, 26)
+                                                      pullsDown:NO];
+    [self.connectProtoPop addItemsWithTitles:@[ @"irc", @"xmpp", @"ai", @"proxy" ]];
+    [cv addSubview:self.connectProtoPop];
+
+    self.connectHostField = [[NSTextField alloc] initWithFrame:NSMakeRect(134, 210, 390, 26)];
+    self.connectHostField.placeholderString = @"Host / Base URL (e.g. irc.libera.chat or https://api.openai.com/v1)";
+    [cv addSubview:self.connectHostField];
+
+    self.connectIdentField = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 174, 248, 26)];
+    self.connectIdentField.placeholderString = @"Nick / JID / Provider (openai, tor)";
+    [cv addSubview:self.connectIdentField];
+
+    self.connectExtraField = [[NSTextField alloc] initWithFrame:NSMakeRect(274, 174, 250, 26)];
+    self.connectExtraField.placeholderString = @"Channel / MUC / Model / Port";
+    [cv addSubview:self.connectExtraField];
+
+    self.connectSecretField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(16, 138, 360, 26)];
+    self.connectSecretField.placeholderString = @"Optional Secret / Password / API Key (redacted)";
+    [cv addSubview:self.connectSecretField];
+
+    NSButton *applyBtn =
+        [NSButton buttonWithTitle:@"Connect & Apply" target:self action:@selector(onConnectApply:)];
+    applyBtn.frame = NSMakeRect(386, 136, 138, 28);
+    [cv addSubview:applyBtn];
+
+    NSArray<NSArray<NSString *> *> *presets = @[
+      @[ @"IRCv3 Libera", @"irc" ], @[ @"XMPP OMEMO 2", @"xmpp" ],
+      @[ @"AI OpenAI", @"ai" ], @[ @"Tor Proxy", @"tor" ]
+    ];
+    for (NSUInteger i = 0; i < presets.count; ++i) {
+      NSButton *pb = [NSButton buttonWithTitle:presets[i][0]
+                                        target:self
+                                        action:@selector(onConnectPreset:)];
+      pb.identifier = presets[i][1];
+      pb.frame = NSMakeRect(16.0 + (CGFloat)i * 128.0, 86.0, 120.0, 28.0);
+      [cv addSubview:pb];
+    }
+  }
+  [self refreshConnectPanel];
+  [self.connectPanel makeKeyAndOrderFront:nil];
 }
 
 - (void)onMediaLightbox:(id)sender {
@@ -1838,48 +1982,87 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   }
 }
 
-- (void)onSearchGlobal:(id)sender {
-  (void)sender;
-  NSAlert *prompt = [[NSAlert alloc] init];
-  prompt.messageText = @"Search Messages (Active Room or Global | Cmd+F)";
-  prompt.informativeText = @"Supports keywords, sender:, has:media, has:e2ee, has:poll, has:code.";
-  NSTextField *qField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 320, 24)];
-  qField.placeholderString = @"e.g. has:poll or Matrix";
-  prompt.accessoryView = qField;
-  [prompt addButtonWithTitle:@"Search Room & Jump"];
-  [prompt addButtonWithTitle:@"Search All Rooms"];
-  [prompt addButtonWithTitle:@"Cancel"];
-  NSModalResponse resp = [prompt runModal];
-  if (resp == NSAlertThirdButtonReturn)
-    return;
-  int allRooms = (resp == NSAlertSecondButtonReturn) ? 1 : 0;
-  const char *raw = pchat_ios_search_global_json(qField.stringValue.UTF8String ?: "", allRooms);
+- (void)reloadSearchHits {
+  NSString *q = self.searchField.stringValue ?: @"";
+  int allRooms = (self.searchAllCheck && self.searchAllCheck.state == NSControlStateValueOn) ? 1 : 0;
+  const char *raw = pchat_ios_search_global_json(q.UTF8String, allRooms);
   NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
   id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
   NSDictionary *doc = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
-  NSArray *hits = [doc[@"hits"] isKindOfClass:[NSArray class]] ? doc[@"hits"] : @[];
-  if (hits.count > 0 && !allRooms) {
-    NSDictionary *first = hits[0];
-    NSInteger bidx = [first[@"bubble_index"] integerValue];
+  self.searchHits = [doc[@"hits"] isKindOfClass:[NSArray class]] ? doc[@"hits"] : @[];
+  [self.searchTable reloadData];
+}
+
+- (void)onSearchToggleScope:(id)sender {
+  (void)sender;
+  [self reloadSearchHits];
+}
+
+- (void)onSearchJumpHit:(id)sender {
+  (void)sender;
+  NSInteger sel = self.searchTable.selectedRow;
+  if (sel < 0 && self.searchHits.count > 0)
+    sel = 0;
+  if (sel >= 0 && sel < (NSInteger)self.searchHits.count) {
+    NSDictionary *hit = self.searchHits[(NSUInteger)sel];
+    NSInteger bidx = [hit[@"bubble_index"] integerValue];
     if (bidx >= 0 && bidx < self.timelineTable.numberOfRows) {
       [self.timelineTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)bidx]
                       byExtendingSelection:NO];
       [self.timelineTable scrollRowToVisible:bidx];
     }
   }
-  NSAlert *res = [[NSAlert alloc] init];
-  res.messageText =
-      [NSString stringWithFormat:@"Search Results (%lu matches)", (unsigned long)hits.count];
-  NSMutableString *txt = [NSMutableString string];
-  NSUInteger shown = 0;
-  for (NSDictionary *h in hits) {
-    if (shown++ >= 8)
-      break;
-    [txt appendFormat:@"[#%@] %@: %@\n", h[@"bubble_index"] ?: @0, h[@"sender"] ?: @"",
-                      h[@"snippet"] ?: @""];
+}
+
+- (void)onSearchGlobal:(id)sender {
+  (void)sender;
+  if (!self.searchPanel) {
+    self.searchPanel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(280, 230, 560, 360)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                             NSWindowStyleMaskResizable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    self.searchPanel.title = @"Live Search & Jump (Active Room or All Rooms | Cmd+F)";
+    self.searchPanel.releasedWhenClosed = NO;
+    NSView *cv = self.searchPanel.contentView;
+
+    self.searchField = [[NSTextField alloc] initWithFrame:NSMakeRect(14, 316, 332, 28)];
+    self.searchField.placeholderString = @"Search text, sender:, has:media, has:poll, has:code...";
+    self.searchField.delegate = self;
+    self.searchField.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [cv addSubview:self.searchField];
+
+    self.searchAllCheck = [NSButton checkboxWithTitle:@"All Rooms"
+                                               target:self
+                                               action:@selector(onSearchToggleScope:)];
+    self.searchAllCheck.frame = NSMakeRect(354, 320, 96, 20);
+    self.searchAllCheck.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    [cv addSubview:self.searchAllCheck];
+
+    NSButton *jmpBtn = [NSButton buttonWithTitle:@"Jump" target:self action:@selector(onSearchJumpHit:)];
+    jmpBtn.frame = NSMakeRect(458, 316, 88, 28);
+    jmpBtn.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    [cv addSubview:jmpBtn];
+
+    NSScrollView *sc = [[NSScrollView alloc] initWithFrame:NSMakeRect(14, 14, 532, 292)];
+    sc.hasVerticalScroller = YES;
+    sc.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.searchTable = [[NSTableView alloc] initWithFrame:sc.bounds];
+    NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"srch"];
+    col.width = 516;
+    [self.searchTable addTableColumn:col];
+    self.searchTable.headerView = nil;
+    self.searchTable.dataSource = self;
+    self.searchTable.delegate = self;
+    self.searchTable.doubleAction = @selector(onSearchJumpHit:);
+    self.searchTable.target = self;
+    sc.documentView = self.searchTable;
+    [cv addSubview:sc];
   }
-  res.informativeText = txt.length > 0 ? txt : @"No matching messages found.";
-  [res runModal];
+  [self reloadSearchHits];
+  [self.searchPanel makeKeyAndOrderFront:nil];
+  [self.searchPanel makeFirstResponder:self.searchField];
 }
 
 - (void)onPinnedAndMembers:(id)sender {
@@ -1911,12 +2094,20 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+  if (tableView == self.paletteTable)
+    return (NSInteger)self.paletteHits.count;
+  if (tableView == self.searchTable)
+    return (NSInteger)self.searchHits.count;
   if (tableView == self.timelineTable)
     return (NSInteger)pchat_ios_bubble_count();
   return (NSInteger)pchat_ios_room_count();
 }
 
 - (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row {
+  if (tableView == self.paletteTable)
+    return 28.0;
+  if (tableView == self.searchTable)
+    return 36.0;
   if (tableView != self.timelineTable)
     return 54.0;
   NSDictionary *b = [self bubbleDictForRow:row];
@@ -1953,6 +2144,26 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 - (NSView *)tableView:(NSTableView *)tableView
     viewForTableColumn:(NSTableColumn *)tableColumn
                    row:(NSInteger)row {
+  if (tableView == self.paletteTable) {
+    NSDictionary *h =
+        (row >= 0 && row < (NSInteger)self.paletteHits.count) ? self.paletteHits[(NSUInteger)row] : @{};
+    NSString *line = [NSString stringWithFormat:@"[%@]  %@", h[@"kind"] ?: @"",
+                                                h[@"title"] ?: h[@"id"] ?: @""];
+    NSTextField *tf = [NSTextField labelWithString:line];
+    tf.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+    tf.lineBreakMode = NSLineBreakByTruncatingTail;
+    return tf;
+  }
+  if (tableView == self.searchTable) {
+    NSDictionary *h =
+        (row >= 0 && row < (NSInteger)self.searchHits.count) ? self.searchHits[(NSUInteger)row] : @{};
+    NSString *line = [NSString stringWithFormat:@"[#%@] %@: %@", h[@"bubble_index"] ?: @0,
+                                                h[@"sender"] ?: @"", h[@"snippet"] ?: @""];
+    NSTextField *tf = [NSTextField labelWithString:line];
+    tf.font = [NSFont systemFontOfSize:12.0];
+    tf.lineBreakMode = NSLineBreakByTruncatingTail;
+    return tf;
+  }
   if (tableView != self.timelineTable) {
     pchat_ios_palette pal = pchat_ios_current_palette();
     CGFloat colW = MAX(190.0, tableColumn.width);
@@ -2275,6 +2486,10 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 }
 
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
+  if (notification.object == self.searchTable) {
+    [self onSearchJumpHit:nil];
+    return;
+  }
   if (notification.object != self.roomTable)
     return;
   NSInteger row = self.roomTable.selectedRow;
