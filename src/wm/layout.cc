@@ -5312,7 +5312,7 @@ struct room_member_action_result {
       dm.id = core::room_id{dm_id};
       dm.name = "DM " + tgt;
       dm.kind = core::room_kind::direct;
-      dm.encryption = core::encryption_state::e2ee_verified;
+      dm.encryption = core::encryption_state::verified;
       dm.members[tgt] = tgt;
       dm.members[std::string(actor)] = "You";
       dm.member_count = 2;
