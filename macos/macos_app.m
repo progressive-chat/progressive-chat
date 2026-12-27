@@ -1072,24 +1072,26 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
 - (void)onConnectWizard:(id)sender {
   (void)sender;
-  const char *wiz = pchat_ios_connect_wizard_json("matrix");
+  const char *wiz = pchat_ios_multi_connect_json();
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Multi-Protocol & AI Connect Wizard (Cmd+N)";
+  alert.messageText = @"Multi-Protocol Live Connect (IRCv3 / XMPP / AI / Tor | Cmd+N)";
   alert.informativeText = [NSString stringWithUTF8String:(wiz && *wiz) ? wiz : "{}"];
-  [alert addButtonWithTitle:@"Matrix OIDC"];
-  [alert addButtonWithTitle:@"IRCv3 Libera"];
-  [alert addButtonWithTitle:@"DeepSeek AI"];
-  [alert addButtonWithTitle:@"Tor Proxy"];
+  [alert addButtonWithTitle:@"IRCv3 Libera TLS"];
+  [alert addButtonWithTitle:@"XMPP OMEMO 2"];
+  [alert addButtonWithTitle:@"AI Provider (OpenAI)"];
+  [alert addButtonWithTitle:@"Tor SOCKS5h Proxy"];
   [alert addButtonWithTitle:@"Close"];
   NSModalResponse resp = [alert runModal];
-  if (resp == NSAlertFirstButtonReturn)
-    (void)pchat_ios_connect_wizard_apply("matrix_oidc");
-  else if (resp == NSAlertSecondButtonReturn)
-    (void)pchat_ios_connect_wizard_apply("irc_libera");
-  else if (resp == NSAlertThirdButtonReturn)
-    (void)pchat_ios_connect_wizard_apply("ai_deepseek");
-  else if (resp == NSAlertThirdButtonReturn + 1)
-    (void)pchat_ios_connect_wizard_apply("proxy_tor");
+  if (resp == NSAlertFirstButtonReturn) {
+    (void)pchat_ios_multi_connect_apply("irc", "irc.libera.chat", "pchat_mac", "", "#progressive");
+  } else if (resp == NSAlertSecondButtonReturn) {
+    (void)pchat_ios_multi_connect_apply("xmpp", "conversations.im", "user@conversations.im", "",
+                                        "dev@conference.conversations.im");
+  } else if (resp == NSAlertThirdButtonReturn) {
+    (void)pchat_ios_multi_connect_apply("ai", "https://api.openai.com/v1", "openai", "", "gpt-5");
+  } else if (resp == NSAlertThirdButtonReturn + 1) {
+    (void)pchat_ios_multi_connect_apply("proxy", "127.0.0.1", "tor", "", "9050");
+  }
   [self refreshUI];
 }
 
@@ -1540,6 +1542,21 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     [self.timelineTable scrollRowToVisible:(NSInteger)lastRow];
 }
 
+- (void)onBubbleHitlApprove:(NSButton *)sender {
+  (void)pchat_ios_bubble_action((size_t)MAX(0, sender.tag), "hitl_approve");
+  [self refreshUI];
+}
+
+- (void)onBubbleHitlAlways:(NSButton *)sender {
+  (void)pchat_ios_bubble_action((size_t)MAX(0, sender.tag), "hitl_always");
+  [self refreshUI];
+}
+
+- (void)onBubbleHitlDeny:(NSButton *)sender {
+  (void)pchat_ios_bubble_action((size_t)MAX(0, sender.tag), "hitl_deny");
+  [self refreshUI];
+}
+
 - (void)onCtxViewSource:(id)sender {
   (void)sender;
   NSInteger r = [self activeContextBubbleRow];
@@ -1706,7 +1723,9 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     h += 22.0;
   if ([b[@"is_voice_note"] boolValue])
     h += 28.0;
-  return MIN(h, 360.0);
+  if ([b[@"has_pending_hitl"] boolValue])
+    h += 30.0;
+  return MIN(h, 390.0);
 }
 
 - (NSView *)tableView:(NSTableView *)tableView
@@ -1910,6 +1929,29 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     fLbl.textColor = pchat_mac_color(pal.accent);
     fLbl.frame = NSMakeRect(10.0, 4.0, MAX(120.0, bw - 20.0), 16.0);
     [bubble addSubview:fLbl];
+  }
+  if ([b[@"has_pending_hitl"] boolValue]) {
+    NSButton *appBtn = [NSButton buttonWithTitle:@"Approve HITL"
+                                          target:self
+                                          action:@selector(onBubbleHitlApprove:)];
+    appBtn.tag = row;
+    appBtn.bezelStyle = NSBezelStyleInline;
+    appBtn.frame = NSMakeRect(10.0, 4.0, 96.0, 20.0);
+    [bubble addSubview:appBtn];
+    NSButton *alwBtn = [NSButton buttonWithTitle:@"Always"
+                                          target:self
+                                          action:@selector(onBubbleHitlAlways:)];
+    alwBtn.tag = row;
+    alwBtn.bezelStyle = NSBezelStyleInline;
+    alwBtn.frame = NSMakeRect(112.0, 4.0, 66.0, 20.0);
+    [bubble addSubview:alwBtn];
+    NSButton *denBtn = [NSButton buttonWithTitle:@"Deny"
+                                          target:self
+                                          action:@selector(onBubbleHitlDeny:)];
+    denBtn.tag = row;
+    denBtn.bezelStyle = NSBezelStyleInline;
+    denBtn.frame = NSMakeRect(184.0, 4.0, 58.0, 20.0);
+    [bubble addSubview:denBtn];
   }
   return cell;
 }

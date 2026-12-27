@@ -67,6 +67,9 @@ constexpr int kCtxMenuVote1 = 3111;
 constexpr int kCtxMenuVote2 = 3112;
 constexpr int kCtxMenuNewPoll = 3113;
 constexpr int kCtxMenuPlayVoice = 3114;
+constexpr int kCtxMenuHitlApprove = 3115;
+constexpr int kCtxMenuHitlAlways = 3116;
+constexpr int kCtxMenuHitlDeny = 3117;
 constexpr UINT kTrayCallbackMsg = WM_APP + 42;
 constexpr UINT kTrayIconId = 7001;
 constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
@@ -482,6 +485,12 @@ void refresh_ui(HWND hwnd) {
         r.footer += " | ";
       r.footer += json_extract_bool(bj, "agent_thinking_expanded") ? "[AI Thinking: Open]"
                                                                   : "[AI Thinking: Folded]";
+    }
+    if (json_extract_bool(bj, "has_pending_hitl")) {
+      if (!r.footer.empty())
+        r.footer += " | ";
+      r.footer += "[HITL PENDING: " + json_extract_string(bj, "hitl_tool_name") +
+                  " - Right-click Approve/Deny]";
     }
     g_bubbles.push_back(r);
     const std::wstring wbody = utf8_to_wide(r.body.c_str());
@@ -1026,6 +1035,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ::AppendMenuW(pop, MF_STRING, kCtxMenuVote2, L"Vote Poll Option 2");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuNewPoll, L"Create Quick Poll");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuPlayVoice, L"Play / Pause Voice Note");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuHitlApprove, L"Approve Agent HITL Tool");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuHitlAlways, L"Always Allow HITL Tool");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuHitlDeny, L"Deny Agent HITL Tool");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuSource, L"View Event JSON");
         ::AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
         ::AppendMenuW(pop, MF_STRING, kCtxMenuRedact, L"Redact Message");
@@ -1070,6 +1082,12 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           } else {
             play_win32_wav_base64(nullptr);
           }
+        } else if (cmd == kCtxMenuHitlApprove) {
+          (void)pchat_ios_bubble_action(idx, "hitl_approve");
+        } else if (cmd == kCtxMenuHitlAlways) {
+          (void)pchat_ios_bubble_action(idx, "hitl_always");
+        } else if (cmd == kCtxMenuHitlDeny) {
+          (void)pchat_ios_bubble_action(idx, "hitl_deny");
         } else if (cmd == kCtxMenuSource) {
           const char *src = pchat_ios_bubble_action(idx, "view_source");
           ::MessageBoxW(hwnd, utf8_to_wide(src ? src : "{}").c_str(),
@@ -1449,18 +1467,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == 'N') {
-        const std::string wiz = pchat_ios_connect_wizard_json("matrix");
+        const std::string wiz = pchat_ios_multi_connect_json();
         const int ans = ::MessageBoxW(
             hwnd,
-            utf8_to_wide(("Multi-Protocol & AI Connect Wizard (Ctrl+N)\n\n" + wiz.substr(0, 420) +
-                          "\n\nYes = Apply DeepSeek Reasoner Harness\nNo = Enable Tor SOCKS5h Proxy")
+            utf8_to_wide(("Multi-Protocol Live Connect (Ctrl+N)\n\n" + wiz.substr(0, 460) +
+                          "\n\nYes = Connect IRCv3 Libera + XMPP OMEMO 2\nNo = Configure OpenAI + Tor Proxy")
                              .c_str())
                 .c_str(),
-            L"Progressive Chat Connect Wizard", MB_YESNOCANCEL | MB_ICONINFORMATION);
-        if (ans == IDYES)
-          (void)pchat_ios_connect_wizard_apply("ai_deepseek");
-        else if (ans == IDNO)
-          (void)pchat_ios_connect_wizard_apply("proxy_tor");
+            L"Progressive Chat Multi-Protocol Connect", MB_YESNOCANCEL | MB_ICONINFORMATION);
+        if (ans == IDYES) {
+          (void)pchat_ios_multi_connect_apply("irc", "irc.libera.chat", "pchat_win", "",
+                                              "#progressive");
+          (void)pchat_ios_multi_connect_apply("xmpp", "conversations.im", "user@conversations.im",
+                                              "", "dev@conference.conversations.im");
+        } else if (ans == IDNO) {
+          (void)pchat_ios_multi_connect_apply("ai", "https://api.openai.com/v1", "openai", "",
+                                              "gpt-5");
+          (void)pchat_ios_multi_connect_apply("proxy", "127.0.0.1", "tor", "", "9050");
+        }
         refresh_ui(hwnd);
         continue;
       }

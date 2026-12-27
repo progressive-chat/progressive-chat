@@ -1766,6 +1766,18 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                               [self refreshUI];
                                             }]];
   }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Custom IRCv3 / XMPP / AI Setup"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_multi_connect_apply(
+                                                "irc", "irc.libera.chat", "pchat_ios", "",
+                                                "#progressive");
+                                            (void)pchat_ios_multi_connect_apply(
+                                                "xmpp", "conversations.im", "user@conversations.im",
+                                                "", "dev@conference.conversations.im");
+                                            [self refreshUI];
+                                          }]];
   [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
                                             style:UIAlertActionStyleCancel
                                           handler:nil]];
@@ -2090,6 +2102,29 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                               handler:^(UIAlertAction *a) {
                                                 (void)a;
                                                 (void)pchat_ios_bubble_action(idx, "toggle_thinking");
+                                                [self refreshUI];
+                                              }]];
+    }
+    if ([b[@"has_pending_hitl"] boolValue]) {
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Approve Agent HITL Tool"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                (void)pchat_ios_bubble_action(idx, "hitl_approve");
+                                                [self refreshUI];
+                                              }]];
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Always Allow HITL Tool"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                (void)pchat_ios_bubble_action(idx, "hitl_always");
+                                                [self refreshUI];
+                                              }]];
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Deny Agent HITL Tool"
+                                                style:UIAlertActionStyleDestructive
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                (void)pchat_ios_bubble_action(idx, "hitl_deny");
                                                 [self refreshUI];
                                               }]];
     }

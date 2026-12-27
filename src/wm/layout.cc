@@ -4730,6 +4730,9 @@ struct native_bubble_cell {
   bool is_voice_note = false;
   std::uint32_t voice_duration_ms = 0u;
   std::vector<std::uint16_t> voice_waveform;
+  bool has_pending_hitl = false;
+  std::string hitl_tool_name;
+  std::string hitl_preview;
 };
 
 [[nodiscard]] inline std::vector<native_bubble_cell> build_native_bubble_cells(
@@ -4869,6 +4872,9 @@ struct native_bubble_cell {
   for (const std::uint16_t v : c.voice_waveform)
     wf.push_back(core::json::value(static_cast<std::int64_t>(v)));
   o.insert_or_assign("voice_waveform", core::json::value(std::move(wf)));
+  o.insert_or_assign("has_pending_hitl", core::json::value(c.has_pending_hitl));
+  o.insert_or_assign("hitl_tool_name", core::json::value(c.hitl_tool_name));
+  o.insert_or_assign("hitl_preview", core::json::value(c.hitl_preview));
   return core::json::dump_canonical(core::json::value(std::move(o)));
 }
 
@@ -5472,5 +5478,97 @@ struct room_member_action_result {
   }
   return wav;
 }
+
+// ============================================================================
+// M307: Unified Secret-Redacted Multi-Protocol Live Connect Form (IRC/XMPP/AI/Proxy)
+// ============================================================================
+
+class multi_protocol_connect_form {
+ public:
+  bool set_irc(std::string_view host, std::string_view nick, std::string_view channel = "#progressive",
+               bool has_sasl_pass = false) {
+    if (host.empty() || nick.empty())
+      return false;
+    irc_host_ = std::string(host);
+    irc_nick_ = std::string(nick);
+    irc_channel_ = channel.empty() ? std::string("#progressive") : std::string(channel);
+    irc_sasl_configured_ = has_sasl_pass;
+    last_status_ = "IRCv3 configured: " + irc_nick_ + "@" + irc_host_ + " (" + irc_channel_ + ")";
+    return true;
+  }
+
+  bool set_xmpp(std::string_view jid, std::string_view muc_room = {}, bool omemo2 = true) {
+    if (jid.empty() || jid.find('@') == std::string_view::npos)
+      return false;
+    xmpp_jid_ = std::string(jid);
+    xmpp_muc_ = std::string(muc_room);
+    xmpp_omemo2_ = omemo2;
+    last_status_ = "XMPP configured: " + xmpp_jid_ + (omemo2 ? " [OMEMO 2]" : "");
+    return true;
+  }
+
+  bool set_ai_provider(std::string_view kind, std::string_view base_url, std::string_view model,
+                       bool has_api_key) {
+    if (kind.empty() || model.empty())
+      return false;
+    ai_kind_ = std::string(kind);
+    ai_base_url_ = std::string(base_url);
+    ai_model_ = std::string(model);
+    ai_key_set_ = has_api_key;
+    last_status_ = "AI Provider configured: " + ai_kind_ + " / " + ai_model_;
+    return true;
+  }
+
+  bool set_proxy(std::string_view kind, std::string_view host, std::uint16_t port) {
+    if (kind.empty())
+      return false;
+    proxy_kind_ = std::string(kind);
+    proxy_host_ = std::string(host);
+    proxy_port_ = port;
+    last_status_ = "Proxy configured: " + proxy_kind_ +
+                   (proxy_host_.empty() ? std::string{} : (" " + proxy_host_ + ":" + std::to_string(port)));
+    return true;
+  }
+
+  [[nodiscard]] const std::string &last_status() const noexcept { return last_status_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("irc_host", core::json::value(irc_host_));
+    root.insert_or_assign("irc_nick", core::json::value(irc_nick_));
+    root.insert_or_assign("irc_channel", core::json::value(irc_channel_));
+    root.insert_or_assign("irc_sasl_configured", core::json::value(irc_sasl_configured_));
+    root.insert_or_assign("xmpp_jid", core::json::value(xmpp_jid_));
+    root.insert_or_assign("xmpp_muc", core::json::value(xmpp_muc_));
+    root.insert_or_assign("xmpp_omemo2", core::json::value(xmpp_omemo2_));
+    root.insert_or_assign("ai_kind", core::json::value(ai_kind_));
+    root.insert_or_assign("ai_base_url", core::json::value(ai_base_url_));
+    root.insert_or_assign("ai_model", core::json::value(ai_model_));
+    root.insert_or_assign("ai_key_configured", core::json::value(ai_key_set_));
+    root.insert_or_assign("proxy_kind", core::json::value(proxy_kind_));
+    root.insert_or_assign("proxy_host", core::json::value(proxy_host_));
+    root.insert_or_assign("proxy_port",
+                          core::json::value(static_cast<std::int64_t>(proxy_port_)));
+    root.insert_or_assign("last_status", core::json::value(last_status_));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::string irc_host_;
+  std::string irc_nick_;
+  std::string irc_channel_;
+  bool irc_sasl_configured_ = false;
+  std::string xmpp_jid_;
+  std::string xmpp_muc_;
+  bool xmpp_omemo2_ = true;
+  std::string ai_kind_;
+  std::string ai_base_url_;
+  std::string ai_model_;
+  bool ai_key_set_ = false;
+  std::string proxy_kind_ = "direct";
+  std::string proxy_host_;
+  std::uint16_t proxy_port_ = 0;
+  std::string last_status_ = "Ready";
+};
 
 }  // namespace pchat::wm::rich_canvas

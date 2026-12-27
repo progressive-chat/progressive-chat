@@ -215,6 +215,7 @@ struct ios_engine {
   wm::rich_canvas::native_notification_queue os_notifs{};
   wm::rich_canvas::live_search_model live_search{};
   wm::rich_canvas::pinned_messages_bar_model pinned_bar{};
+  wm::rich_canvas::multi_protocol_connect_form multi_connect{};
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
@@ -237,6 +238,7 @@ struct ios_engine {
   std::string sync_pill_cache;
   std::string playing_voice_event_id;
   std::string voice_audio_b64_cache;
+  std::string multi_connect_json_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -3758,7 +3760,12 @@ const char *pchat_ios_bubble_json(size_t index) {
   std::set<std::string, std::less<>> mismatched;
   if (e.sas_modal.phase() == wm::rich_canvas::sas_modal_phase::mismatched)
     mismatched.insert(e.sas_modal.peer_user());
-  const auto cells = wm::rich_canvas::build_native_bubble_cells(*tl, verified, mismatched);
+  auto cells = wm::rich_canvas::build_native_bubble_cells(*tl, verified, mismatched);
+  if (index < cells.size() && e.rt.pending_approval.active && index + 1u == cells.size()) {
+    cells[index].has_pending_hitl = true;
+    cells[index].hitl_tool_name = e.rt.pending_approval.request.tool_name;
+    cells[index].hitl_preview = e.rt.pending_approval.preview_detail;
+  }
   e.bubble_cell_json_cache =
       index < cells.size() ? wm::rich_canvas::serialize_native_bubble_cell_json(cells[index])
                            : std::string("{}");
@@ -3850,6 +3857,12 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
     } else {
       e.bubble_action_cache = "voice:none";
     }
+  } else if (act == "hitl_approve") {
+    e.bubble_action_cache = pchat_ios_hitl_decide(1);
+  } else if (act == "hitl_always") {
+    e.bubble_action_cache = pchat_ios_hitl_decide(2);
+  } else if (act == "hitl_deny") {
+    e.bubble_action_cache = pchat_ios_hitl_decide(0);
   } else if (act == "view_source") {
     core::json::object src;
     src.insert_or_assign("event_id", core::json::value(ev.id.value));
@@ -4150,6 +4163,90 @@ const char *pchat_ios_voice_audio_base64(const char *mxc_url) {
   const auto fallback = wm::rich_canvas::synthesize_pcm16_wav_tone(16000u, 450u, 440.0);
   e.voice_audio_b64_cache = crypto::base64_encode(fallback, true);
   return e.voice_audio_b64_cache.c_str();
+}
+
+const char *pchat_ios_multi_connect_apply(const char *protocol, const char *endpoint,
+                                          const char *identity, const char *secret,
+                                          const char *extra) {
+  auto &e = eng();
+  const std::string_view proto = protocol ? std::string_view(protocol) : std::string_view{};
+  const std::string ep = endpoint ? std::string(endpoint) : std::string{};
+  const std::string id = identity ? std::string(identity) : std::string{};
+  const std::string sec = secret ? std::string(secret) : std::string{};
+  const std::string ex = extra ? std::string(extra) : std::string{};
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+
+  if (proto == "irc") {
+    if (e.multi_connect.set_irc(ep, id, ex, !sec.empty())) {
+      const std::string chan = ex.empty() ? std::string("#progressive") : ex;
+      const std::string rid = "irc:" + ep + "/" + chan;
+      if (!e.store.find_room(rid)) {
+        core::room_summary rm;
+        rm.id = core::room_id{rid};
+        rm.protocol = core::protocol_kind::irc;
+        rm.kind = core::room_kind::irc_channel;
+        rm.name = chan + " (" + ep + ")";
+        rm.encryption = core::encryption_state::none;
+        e.store.rooms.push_back(std::move(rm));
+      }
+      e.append_notice(room, e.multi_connect.last_status());
+    }
+  } else if (proto == "xmpp") {
+    if (e.multi_connect.set_xmpp(id, ex, true)) {
+      const std::string rid = "xmpp:" + (ex.empty() ? id : ex);
+      if (!e.store.find_room(rid)) {
+        core::room_summary rm;
+        rm.id = core::room_id{rid};
+        rm.protocol = core::protocol_kind::xmpp;
+        rm.kind = ex.empty() ? core::room_kind::direct : core::room_kind::xmpp_muc;
+        rm.name = ex.empty() ? id : ex;
+        rm.encryption = core::encryption_state::verified;
+        e.store.rooms.push_back(std::move(rm));
+      }
+      e.append_notice(room, e.multi_connect.last_status());
+    }
+  } else if (proto == "ai") {
+    const std::string kind = id.empty() ? std::string("openai") : id;
+    const std::string model = ex.empty() ? std::string("gpt-5") : ex;
+    if (e.multi_connect.set_ai_provider(kind, ep, model, !sec.empty())) {
+      const auto pk = runtime::parse_provider_kind(kind);
+      e.rt.provider.kind = (pk == runtime::ai_provider_kind::none) ? runtime::ai_provider_kind::openai : pk;
+      e.rt.provider.base_url = ep;
+      e.rt.provider.secret = sec;
+      e.rt.provider.model_id = model;
+      e.rt.agent_cfg.model_id = model;
+      e.rt.refresh_banner();
+      e.append_notice(room, e.multi_connect.last_status());
+    }
+  } else if (proto == "proxy") {
+    const std::string pkind = id.empty() ? std::string("tor") : id;
+    const std::uint16_t port =
+        !ex.empty() ? static_cast<std::uint16_t>(std::strtoul(ex.c_str(), nullptr, 10))
+                    : (pkind == "tor" ? 9050u : (pkind == "i2p" ? 4444u : 1080u));
+    const std::string phost = ep.empty() ? std::string("127.0.0.1") : ep;
+    if (e.multi_connect.set_proxy(pkind, phost, port)) {
+      if (pkind == "direct") {
+        e.rt.proxy = {};
+      } else {
+        e.rt.proxy.kind = (pkind == "tor") ? core::transport_proxy_kind::tor
+                          : (pkind == "i2p") ? core::transport_proxy_kind::i2p
+                                             : core::transport_proxy_kind::socks5;
+        e.rt.proxy.proxy_host = phost;
+        e.rt.proxy.proxy_port = port;
+      }
+      e.rt.refresh_banner();
+      e.append_notice(room, e.multi_connect.last_status());
+    }
+  }
+  e.multi_connect_json_cache = e.multi_connect.serialize_json();
+  return e.multi_connect_json_cache.c_str();
+}
+
+const char *pchat_ios_multi_connect_json(void) {
+  auto &e = eng();
+  e.multi_connect_json_cache = e.multi_connect.serialize_json();
+  return e.multi_connect_json_cache.c_str();
 }
 
 size_t pchat_ios_space_count(void) {
