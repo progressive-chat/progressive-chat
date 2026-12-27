@@ -124,6 +124,11 @@ extern "C++" int main() {
       const std::string apple_wf = read_all(cand / ".github" / "workflows" / "apple.yml");
       PCHAT_EXPECT(apple_wf.find("-framework PhotosUI") != std::string::npos);
       PCHAT_EXPECT(apple_wf.find("-framework UniformTypeIdentifiers") != std::string::npos);
+      PCHAT_EXPECT(apple_wf.find("-framework UserNotifications") != std::string::npos);
+      PCHAT_EXPECT(mac.find("UNMutableNotificationContent") != std::string::npos);
+      PCHAT_EXPECT(mac.find("requestAuthorizationWithOptions") != std::string::npos);
+      PCHAT_EXPECT(ios.find("UNMutableNotificationContent") != std::string::npos);
+      PCHAT_EXPECT(ios.find("userNotificationCenter:") != std::string::npos);
       PCHAT_EXPECT(win.find("pchat_ios_diff_nav") != std::string::npos);
       PCHAT_EXPECT(ios.find("Next Patch") != std::string::npos);
       const std::string desktop_wf = read_all(cand / ".github" / "workflows" / "desktop.yml");

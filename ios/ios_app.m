@@ -3,6 +3,9 @@
 // Progressive Radio host (pure Objective-C UIKit calling pure C++26 engine).
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
+#if __has_include(<UserNotifications/UserNotifications.h>)
+#import <UserNotifications/UserNotifications.h>
+#endif
 #if __has_include(<PhotosUI/PhotosUI.h>)
 #import <PhotosUI/PhotosUI.h>
 #endif
@@ -1085,7 +1088,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 @interface PChatViewController
     : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate,
                         UIDocumentPickerDelegate, UISearchBarDelegate,
-                        PHPickerViewControllerDelegate>
+                        PHPickerViewControllerDelegate, UNUserNotificationCenterDelegate>
 @property(strong, nonatomic) UIView *topBar;
 @property(strong, nonatomic) UILabel *titleLabel;
 @property(strong, nonatomic) UILabel *statusLabel;
@@ -1160,6 +1163,14 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   [super viewDidLoad];
   pchat_ios_engine_init();
   (void)pchat_ios_auto_restore_session(PChatSessionVaultPath().UTF8String, kPChatLocalVaultKey);
+  [UNUserNotificationCenter currentNotificationCenter].delegate = self;
+  [[UNUserNotificationCenter currentNotificationCenter]
+      requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound |
+                                      UNAuthorizationOptionBadge)
+                    completionHandler:^(BOOL granted, NSError *err) {
+                      (void)granted;
+                      (void)err;
+                    }];
   // M349: Radio dock starts collapsed by default to maximize mobile chat screen space!
   self.radioVisible = NO;
   self.drawerOpen = NO;
@@ -1550,6 +1561,29 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
       UIImpactFeedbackGenerator *gen =
           [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
       [gen impactOccurred];
+      NSArray *items = [notifDoc isKindOfClass:[NSDictionary class]] &&
+                               [notifDoc[@"items"] isKindOfClass:[NSArray class]]
+                           ? notifDoc[@"items"]
+                           : @[];
+      for (NSDictionary *it in items) {
+        if (![it isKindOfClass:[NSDictionary class]])
+          continue;
+        NSString *title = [it[@"title"] isKindOfClass:[NSString class]] ? it[@"title"] : @"New Message";
+        NSString *body = [it[@"body"] isKindOfClass:[NSString class]] ? it[@"body"] : @"";
+        NSString *rid = [it[@"room_id"] isKindOfClass:[NSString class]] ? it[@"room_id"] : @"";
+        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+        content.title = title;
+        content.body = body;
+        content.userInfo = @{ @"room_id" : rid };
+        UNTimeIntervalNotificationTrigger *trig =
+            [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:0.2 repeats:NO];
+        UNNotificationRequest *req =
+            [UNNotificationRequest requestWithIdentifier:[NSString stringWithFormat:@"pchat-%@", rid]
+                                                 content:content
+                                                 trigger:trig];
+        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req
+                                                               withCompletionHandler:nil];
+      }
     }
     self.lastUnreadNotifs = unread;
   }
@@ -1854,6 +1888,29 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   };
   UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:wb];
   [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+  (void)center;
+  (void)notification;
+  completionHandler(UNNotificationPresentationOptionBanner |
+                    UNNotificationPresentationOptionList |
+                    UNNotificationPresentationOptionSound);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))completionHandler {
+  (void)center;
+  NSDictionary *info = response.notification.request.content.userInfo;
+  NSString *rid = [info[@"room_id"] isKindOfClass:[NSString class]] ? info[@"room_id"] : @"";
+  if (rid.length > 0) {
+    (void)pchat_ios_quick_switch(rid.UTF8String);
+    [self refreshUI];
+  }
+  completionHandler();
 }
 
 - (void)onPullLoadOlder:(UIRefreshControl *)rc {

@@ -5,6 +5,9 @@
 // hardware-decoded AVPlayer Progressive Radio with live ICY StreamTitle).
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#if __has_include(<UserNotifications/UserNotifications.h>)
+#import <UserNotifications/UserNotifications.h>
+#endif
 #include <string.h>
 #include "ios_bridge.h"
 
@@ -186,7 +189,8 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
 @interface PChatMacAppDelegate
     : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
-                NSTextFieldDelegate, AVPlayerItemMetadataOutputPushDelegate>
+                NSTextFieldDelegate, AVPlayerItemMetadataOutputPushDelegate,
+                UNUserNotificationCenterDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSView *topBar;
 @property(nonatomic, strong) NSTextField *brandLabel;
@@ -279,6 +283,16 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   (void)notification;
   pchat_ios_engine_init();
   (void)pchat_ios_auto_restore_session(pchat_mac_session_path().UTF8String, kPChatMacVaultKey);
+  // M374: request notification permission once so unread messages raise native
+  // Notification Center banners (clicking a banner jumps to that room).
+  [UNUserNotificationCenter currentNotificationCenter].delegate = self;
+  [[UNUserNotificationCenter currentNotificationCenter]
+      requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound |
+                                      UNAuthorizationOptionBadge)
+                    completionHandler:^(BOOL granted, NSError *err) {
+                      (void)granted;
+                      (void)err;
+                    }];
 
   NSRect frame = NSMakeRect(120, 120, 1140, 740);
   self.window = [[NSWindow alloc]
@@ -948,6 +962,30 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     if (!dnd && ![NSApp isActive]) {
       [NSApp requestUserAttention:NSInformationalRequest];
       (void)[[NSSound soundNamed:@"Ping"] play];
+      // Native Notification Center banner for each unread room, tapping focuses it.
+      NSArray *items = [notifDoc isKindOfClass:[NSDictionary class]] &&
+                               [notifDoc[@"items"] isKindOfClass:[NSArray class]]
+                           ? notifDoc[@"items"]
+                           : @[];
+      for (NSDictionary *it in items) {
+        if (![it isKindOfClass:[NSDictionary class]])
+          continue;
+        NSString *title = [it[@"title"] isKindOfClass:[NSString class]] ? it[@"title"] : @"New Message";
+        NSString *body = [it[@"body"] isKindOfClass:[NSString class]] ? it[@"body"] : @"";
+        NSString *rid = [it[@"room_id"] isKindOfClass:[NSString class]] ? it[@"room_id"] : @"";
+        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+        content.title = title;
+        content.body = body;
+        content.userInfo = @{ @"room_id" : rid };
+        UNTimeIntervalNotificationTrigger *trig =
+            [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:0.2 repeats:NO];
+        UNNotificationRequest *req =
+            [UNNotificationRequest requestWithIdentifier:[NSString stringWithFormat:@"pchat-%@", rid]
+                                                 content:content
+                                                 trigger:trig];
+        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req
+                                                               withCompletionHandler:nil];
+      }
     }
   }
   self.lastUnreadNotifs = unreadNotifs;
@@ -3465,6 +3503,30 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     self.forceScrollBottom = YES;
     [self refreshUI];
   }
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+  (void)center;
+  (void)notification;
+  completionHandler(UNNotificationPresentationOptionBanner |
+                    UNNotificationPresentationOptionList |
+                    UNNotificationPresentationOptionSound);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))completionHandler {
+  (void)center;
+  NSDictionary *info = response.notification.request.content.userInfo;
+  NSString *rid = [info[@"room_id"] isKindOfClass:[NSString class]] ? info[@"room_id"] : @"";
+  if (rid.length > 0) {
+    (void)pchat_ios_quick_switch(rid.UTF8String);
+    [NSApp activateIgnoringOtherApps:YES];
+    [self refreshUI];
+  }
+  completionHandler();
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
