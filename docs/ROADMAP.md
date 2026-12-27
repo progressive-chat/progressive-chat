@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M344`, 180 CTest Suites, 145.2K+ LOC, Battle-Tested Interop Wave 9)
+## Delivered Incremental Milestones (`M0`--`M352`, 184 CTest Suites, 147.6K+ LOC, 10/10 Universal UX Wave 10)
 
-Continuous pure C++26 delivery has surpassed **145,200 lines of pure C++26/ObjC** across **344 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **180 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 16-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **147,600 lines of pure C++26/ObjC** across **352 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **184 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 16-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M351--M352 (10/10 Universal UX Wave 10 Parity & 120-Pillar Gate v28)**: **120-Pillar 10/10 Universal UX Wave 10 Release Gate v28** (`/release-gate v28 [json]`, `/release-report v28 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v28_json`, single-pass O(N) inspector slicing, **184th CTest**).
+
+- **M349--M350 (10/10 Mobile iOS/iPadOS UIKit & Voyage SDL3+Skia Clean/Pro/Agent UX)**: **Upgraded `ios/ios_app.m` (collapsed Radio by default, calm 3-action top bar with live room header, `UIRefreshControl` pull-to-refresh older messages, smart non-jumping auto-scroll + `Jump Latest` pill, live sidebar `UISearchBar`, 4-tab `PChatAgentWorkbenchController`, separate date/unread dividers, reply quote bars & color diff cards inside `PChatBubbleCell`, 0 raw JSON) and `src/ui/window.cc` + `src/app/program.cc` (Clean/Pro/Agent mode switcher, mode-aware Top-Bar Diet, calm bubbles in Clean mode, interactive color-coded Agent Diff Card with live Apply/Revert, 24-slot room/message pool)** (**183rd CTest**).
+
+- **M347--M348 (10/10 Native Desktop macOS AppKit & Windows Win32 Shells)**: **Overhauled `macos/macos_app.m` (single 44px top bar with `[Clean | Pro | Agent]` segmented control, on-demand Radio bar, dedicated 48px Room Header + Welcome onboarding bar, live `NSSearchField` chat filter, live composer autocomplete chips, smart non-jumping auto-scroll + `Jump to Latest`, non-overlapping bottom-up bubbles with reply quote bars & color-coded unified diff cards, 4-tab Agent Workbench drawer with `NSOpenPanel` folder picker) and `win32/win32_app.cc` (single 40px top bar, on-demand Radio bar, dedicated Room Header, live sidebar filter, real non-blocking `ProgressiveChatSearchWin32`, `ProgressiveChatConnectWin32` & `ProgressiveChatWorkbenchWin32` windows replacing all raw JSON MessageBoxes, color diff cards & real RMS voice waveforms)** (**182nd CTest**).
+
+- **M345--M346 (10/10 Universal UX Engine -- Clean/Pro/Agent Modes, Room Header, Filter & Smart Scroll)**: **Added `ui_experience_mode` (`clean`/`pro`/`agent`), `chrome_policy_for`, `compute_top_bar_diet_for_mode`, `active_room_header_view`, `room_matches_sidebar_query`, `smart_scroll_state`, structured `reply_preview_sender`/`reply_preview_snippet` & `diff_lines` in `native_bubble_cell`, and C ABI `pchat_ios_ui_mode`/`pchat_ios_set_ui_mode`/`pchat_ios_cycle_ui_mode`/`pchat_ios_set_room_filter`/`pchat_ios_active_room_header_json`/`pchat_ios_agent_workbench_text` plus 100% zero-raw-JSON `pchat_ios_human_summary` coverage** (**181st CTest**).
 
 - **M343--M344 (Battle-Tested Interop Wave 9 Parity & 116-Pillar Gate v27)**: **116-Pillar Battle-Tested Interop Wave 9 Release Gate v27** (`/release-gate v27 [json]`, `/release-report v27 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v27_json`, single-pass O(N) inspector slicing, **180th CTest**).
 

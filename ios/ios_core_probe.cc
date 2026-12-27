@@ -201,6 +201,7 @@ struct ios_engine {
   std::string release_gate_v25_json_cache;
   std::string release_gate_v26_json_cache;
   std::string release_gate_v27_json_cache;
+  std::string release_gate_v28_json_cache;
   std::string release_manifest_json_cache;
   std::string sbs_diff_json_cache;
   std::string connect_wizard_json_cache;
@@ -2301,16 +2302,16 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
       out += std::string("Relays: ") + pchat_ios_relays_json() + "\n";
       out += std::string("Binary WAL (PWF1): ") + pchat_ios_wal_status_json() + "\n";
       out += std::string("MSC4186 Sliding Sync: ") + pchat_ios_sliding_sync_json() + "\n";
-      // Single-pass O(N) evaluation of all 116 pillars (eliminates O(N^2) 378x re-execution).
-      const auto rep27 = e.rt.run_release_gate_v27(e.store);
+      // Single-pass O(N) evaluation of all 120 pillars (eliminates O(N^2) 406x re-execution).
+      const auto rep28 = e.rt.run_release_gate_v28(e.store);
       auto slice_json = [&](std::size_t gv, std::size_t total_k) -> std::string {
-        const std::size_t lim = std::min(total_k, rep27.pillars.size());
+        const std::size_t lim = std::min(total_k, rep28.pillars.size());
         std::size_t pass_k = 0;
         for (std::size_t i = 0; i < lim; ++i) {
-          if (rep27.pillars[i].passed)
+          if (rep28.pillars[i].passed)
             ++pass_k;
         }
-        const bool ok = (pass_k == total_k) && rep27.benchmark_ok;
+        const bool ok = (pass_k == total_k) && rep28.benchmark_ok;
         return "{\"gate_version\":" + std::to_string(gv) + ",\"passed\":" +
                std::to_string(pass_k) + ",\"total\":" + std::to_string(total_k) +
                ",\"verdict\":\"" + (ok ? "READY" : "BLOCKED") + "\"}";
@@ -2364,6 +2365,8 @@ const char *pchat_ios_inspector_tab_text(int tab_index) {
              slice_json(26u, 112u) + "\n";
       out += "Release Gate v27 (M344 Battle-Tested Interop Wave 9, 180 CTests, 116-Pillar): " +
              slice_json(27u, 116u) + "\n";
+      out += "Release Gate v28 (M352 10/10 Universal UX Wave 10, 184 CTests, 120-Pillar): " +
+             slice_json(28u, 120u) + "\n";
       out += std::string("Reproducible Release Manifest (M239, 8 Targets): ") +
              pchat_ios_release_manifest_json() + "\n";
       out += std::string("PQ Hybrid E2EE (M159-M160, FIPS 203): ") +
@@ -3172,6 +3175,12 @@ const char *pchat_ios_release_gate_v27_json(void) {
   auto &e = eng();
   e.release_gate_v27_json_cache = e.rt.serialize_release_gate_v27_json(e.store);
   return e.release_gate_v27_json_cache.c_str();
+}
+
+const char *pchat_ios_release_gate_v28_json(void) {
+  auto &e = eng();
+  e.release_gate_v28_json_cache = e.rt.serialize_release_gate_v28_json(e.store);
+  return e.release_gate_v28_json_cache.c_str();
 }
 
 const char *pchat_ios_release_manifest_json(void) {
