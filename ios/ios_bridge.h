@@ -322,6 +322,9 @@ const char *pchat_ios_agent_workbench_text(const char *tab);
 // M358: Coding Agent Studio quick prompts & workspace file chips.
 const char *pchat_ios_quick_prompts_json(void);
 const char *pchat_ios_workspace_quick_files_json(void);
+// M372: MSC2545 sticker catalog + one-tap send.
+const char *pchat_ios_sticker_packs_json(void);
+const char *pchat_ios_send_sticker(const char *shortcode_or_mxc, const char *desc);
 // M359: step through agent patch bubbles (-1 previous, +1 next); returns bubble index or -1.
 int pchat_ios_diff_nav(int direction);
 // M362: live agent context-window meter {used, limit, pct, available}.

@@ -1231,6 +1231,8 @@ struct classic_composer : scene::Node {
   nodes::Icon meter_ring{icons::context_ring(0.0f, 0u, 0u), 0u};
   nodes::Text context_strip{"", 10.5f, 0u, false};
   label_button emoji_btn{};
+  // M372: MSC2545 sticker picker button (sends a starter sticker on click in Skia).
+  label_button sticker_btn{};
   composer_send_button send_btn{};
   std::array<autocomplete_pill, 4> ac_pills{};
   core::room_id draft_room{};
@@ -1311,7 +1313,7 @@ struct classic_composer : scene::Node {
     input.apply({.anchor = scene::anchor::kCentreLeft,
                  .origin = scene::anchor::kCentreLeft,
                  .x = 46.0f,
-                 .width = std::max(w - 154.0f, 60.0f),
+                 .width = std::max(w - 186.0f, 60.0f),
                  .height = 36.0f});
 
     const bool is_agent = room && room->protocol == core::protocol_kind::agent;
@@ -1342,6 +1344,13 @@ struct classic_composer : scene::Node {
                     .width = 28.0f,
                     .height = 28.0f},
                    ":)", pal.surface_raised, pal.accent, 6.0f);
+    sticker_btn.sync(q, app::toggle_sticker_picker{},
+                     {.anchor = scene::anchor::kCentreRight,
+                      .origin = scene::anchor::kCentreRight,
+                      .x = -78.0f,
+                      .width = 30.0f,
+                      .height = 28.0f},
+                     "Stk", pal.surface_raised, pal.thought_green, 6.0f);
     send_btn.sync(sink, cur_txt,
                   {.anchor = scene::anchor::kCentreRight,
                    .origin = scene::anchor::kCentreRight,
@@ -1531,6 +1540,7 @@ struct classic_composer : scene::Node {
     f(meter_ring);
     f(context_strip);
     f(emoji_btn);
+    f(sticker_btn);
     f(send_btn);
     for (auto &p : ac_pills)
       f(p);

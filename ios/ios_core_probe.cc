@@ -244,6 +244,8 @@ struct ios_engine {
   std::string draft_text_cache;
   std::string presence_badge_cache;
   std::string quick_files_json_cache;
+  std::string sticker_packs_json_cache;
+  std::string sticker_send_cache;
   std::string workbench_text_cache;
 
   [[nodiscard]] std::vector<const core::room_summary *> visible_rooms_filtered() const {
@@ -5020,6 +5022,99 @@ int pchat_ios_diff_nav(int direction) {
   else if (direction < 0)
     e.diff_nav_cursor = (e.diff_nav_cursor + diffs.size() - 1u) % diffs.size();
   return static_cast<int>(diffs[e.diff_nav_cursor]);
+}
+
+
+const char *pchat_ios_sticker_packs_json(void) {
+  auto &e = eng();
+  struct sticker_def {
+    const char *shortcode;
+    const char *label;
+    const char *mxc;
+  };
+  static constexpr sticker_def kStickers[8] = {
+      {"party", "Party", "mxc://progressive.chat/stickers/party.png"},
+      {"rocket", "Rocket", "mxc://progressive.chat/stickers/rocket.png"},
+      {"approved", "Approved", "mxc://progressive.chat/stickers/approved.png"},
+      {"bugfix", "Bugfix", "mxc://progressive.chat/stickers/bugfix.png"},
+      {"shipit", "Ship It", "mxc://progressive.chat/stickers/shipit.png"},
+      {"coffee", "Coffee", "mxc://progressive.chat/stickers/coffee.png"},
+      {"spark", "Spark", "mxc://progressive.chat/stickers/spark.png"},
+      {"shield", "Shield", "mxc://progressive.chat/stickers/shield.png"},
+  };
+  core::json::array arr;
+  for (const auto &st : kStickers) {
+    core::json::object o;
+    o.insert_or_assign("shortcode", core::json::value(std::string(st.shortcode)));
+    o.insert_or_assign("label", core::json::value(std::string(st.label)));
+    o.insert_or_assign("mxc", core::json::value(std::string(st.mxc)));
+    arr.emplace_back(core::json::value(std::move(o)));
+  }
+  core::json::object root;
+  root.insert_or_assign("pack", core::json::value(std::string("Progressive Starter")));
+  root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(arr.size())));
+  root.insert_or_assign("stickers", core::json::value(std::move(arr)));
+  e.sticker_packs_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.sticker_packs_json_cache.c_str();
+}
+
+const char *pchat_ios_send_sticker(const char *shortcode_or_mxc, const char *desc) {
+  auto &e = eng();
+  std::string mxc = shortcode_or_mxc ? std::string(shortcode_or_mxc) : std::string{};
+  if (mxc.empty()) {
+    e.sticker_send_cache = "sticker:empty";
+    return e.sticker_send_cache.c_str();
+  }
+  // Map shortcodes to the built-in pack so the UI can send by shortcode alone.
+  if (mxc.find("://") == std::string::npos) {
+    static constexpr const char *kPairs[8][2] = {
+        {"party", "party"},     {"rocket", "rocket"}, {"approved", "approved"},
+        {"bugfix", "bugfix"},   {"shipit", "shipit"}, {"coffee", "coffee"},
+        {"spark", "spark"},     {"shield", "shield"},
+    };
+    bool mapped = false;
+    for (const auto &p : kPairs) {
+      if (mxc == p[0]) {
+        mxc = std::string("mxc://progressive.chat/stickers/") + p[1] + ".png";
+        mapped = true;
+        break;
+      }
+    }
+    if (!mapped)
+      mxc = std::string("mxc://progressive.chat/stickers/") + mxc + ".png";
+  }
+  const std::string label = (desc && *desc) ? std::string(desc) : std::string{"sticker"};
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  const core::room_id room{rid};
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  core::timeline_event ev;
+  ev.id = core::event_id{"$stk-" + std::to_string(e.next_seq++)};
+  ev.room = room;
+  ev.sender = e.rt.matrix.connected ? e.rt.matrix.user : core::user_id{"@anton:progressive.chat"};
+  ev.sender_display_name = "You";
+  ev.kind = core::message_kind::media;
+  ev.body = "[Sticker] " + label;
+  ev.origin_server_ts = now_ms;
+  ev.outgoing = true;
+  ev.attachment = core::media_attachment{mxc, label, "image/png", {}, 256u, 256u, 0u, 0u, {},
+                                         false, {}};
+  e.store.append_event(std::move(ev));
+  // Register the pack shortcode so /sticker and autocomplete resolve it too, then
+  // dispatch through the real MSC2545 wire op when connected.
+  if (shortcode_or_mxc && *shortcode_or_mxc &&
+      std::string_view(shortcode_or_mxc).find("://") == std::string_view::npos) {
+    e.rt.custom_emoji_shortcodes.insert_or_assign(std::string(shortcode_or_mxc), mxc);
+  }
+  if (e.rt.matrix.connected) {
+    e.worker.enqueue(runtime::cmd_matrix_room_op{
+        room, runtime::matrix_room_op_kind::send_sticker, e.rt.matrix, mxc, label, false,
+        e.rt.proxy});
+  }
+  e.sticker_send_cache = "sticker:sent:" + label;
+  return e.sticker_send_cache.c_str();
 }
 
 const char *pchat_ios_quick_prompts_json(void) {

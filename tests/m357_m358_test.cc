@@ -195,5 +195,28 @@ extern "C++" int main() {
     PCHAT_EXPECT(disc == "send:discarded");
   }
 
+  // 8. M372: MSC2545 sticker catalog and one-tap send produce a real sticker bubble.
+  {
+    const char *raw = pchat_ios_sticker_packs_json();
+    PCHAT_EXPECT(raw != nullptr);
+    const std::string sj(raw ? raw : "");
+    PCHAT_EXPECT(sj.find("Progressive Starter") != std::string::npos);
+    PCHAT_EXPECT(sj.find("\"shortcode\":\"party\"") != std::string::npos);
+    PCHAT_EXPECT(sj.find("\"mxc\":\"mxc://") != std::string::npos);
+
+    const std::string sent = pchat_ios_send_sticker("party", "Party");
+    PCHAT_EXPECT(sent == "sticker:sent:Party");
+    PCHAT_EXPECT(pchat_ios_bubble_count() > 0u);
+    const std::string last = pchat_ios_bubble_json(pchat_ios_bubble_count() - 1u);
+    PCHAT_EXPECT(last.find("[Sticker] Party") != std::string::npos);
+    PCHAT_EXPECT(last.find("stickers/party.png") != std::string::npos);
+
+    // Slash command resolves the same built-in shortcode.
+    pchat_ios_submit_input("/sticker rocket Launch");
+    const std::string after = pchat_ios_bubble_json(pchat_ios_bubble_count() - 1u);
+    PCHAT_EXPECT(after.find("Sending MSC2545 sticker 'Launch'") != std::string::npos ||
+                 after.find("[Sticker]") != std::string::npos);
+  }
+
   return pchat::test::finish("m357_m358");
 }

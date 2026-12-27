@@ -15525,9 +15525,23 @@ struct command_reply {
         key = key.substr(1, key.size() - 2);
       if (auto it = rt.custom_emoji_shortcodes.find(key); it != rt.custom_emoji_shortcodes.end())
         mxc = it->second;
-      else
-        return {true, "Unknown MSC2545 sticker shortcode '" + args[0] +
-                          "'. Register with /emoji add <code> <mxc://...> or pass an mxc:// URI."};
+      else {
+        // M372: built-in MSC2545 starter pack so sticker pickers work out of the box.
+        static constexpr std::array<std::string_view, 8> kStarter = {
+            "party", "rocket", "approved", "bugfix", "shipit", "coffee", "spark", "shield"};
+        bool builtin = false;
+        for (std::string_view sc : kStarter) {
+          if (key == sc) {
+            mxc = std::string("mxc://progressive.chat/stickers/") + std::string(key) + ".png";
+            rt.custom_emoji_shortcodes.insert_or_assign(key, mxc);
+            builtin = true;
+            break;
+          }
+        }
+        if (!builtin)
+          return {true, "Unknown MSC2545 sticker shortcode '" + args[0] +
+                            "'. Register with /emoji add <code> <mxc://...> or pass an mxc:// URI."};
+      }
     }
     std::string desc;
     for (std::size_t i = 1; i < args.size(); ++i) {

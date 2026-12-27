@@ -746,11 +746,18 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [root addSubview:self.voiceButton];
 
   NSButton *emojiBtn = [NSButton buttonWithTitle:@":)" target:self action:@selector(onEmojiPicker:)];
-  emojiBtn.frame = NSMakeRect(106, 10, 42, 32);
+  emojiBtn.frame = NSMakeRect(106, 10, 34, 32);
+  emojiBtn.accessibilityLabel = @"Emoji reactions";
   [root addSubview:emojiBtn];
 
+  // M372: MSC2545 sticker button next to the emoji picker.
+  NSButton *stickerBtn = [NSButton buttonWithTitle:@"Stk" target:self action:@selector(onStickerPicker:)];
+  stickerBtn.frame = NSMakeRect(142, 10, 42, 32);
+  stickerBtn.accessibilityLabel = @"Stickers";
+  [root addSubview:stickerBtn];
+
   // M360: two-line wrapping composer (long drafts stay readable, Shift+Enter adds a line).
-  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(154, 6, 880, 52)];
+  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(190, 6, 844, 52)];
   self.composerField.placeholderString = @"Message or /help (/login, /e2ee, /eq, /adblock, /provider, /tool, /radio)...";
   self.composerField.autoresizingMask = NSViewWidthSizable;
   self.composerField.delegate = self;
@@ -1881,6 +1888,41 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 - (void)onCycleAgentMode:(id)sender {
   (void)sender;
   (void)pchat_ios_cycle_agent_mode();
+  [self refreshUI];
+}
+
+- (void)onStickerPicker:(id)sender {
+  (void)sender;
+  const char *raw = pchat_ios_sticker_packs_json();
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  NSArray *stickers = [doc isKindOfClass:[NSDictionary class]] && [doc[@"stickers"] isKindOfClass:[NSArray class]]
+                          ? doc[@"stickers"]
+                          : @[];
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = [NSString stringWithFormat:@"MSC2545 Stickers  (%@)",
+                                                 doc[@"pack"] ?: @"Starter"];
+  alert.informativeText = @"Pick a sticker to send to this room:";
+  NSMutableArray<NSDictionary *> *picked = [NSMutableArray array];
+  for (id item in stickers) {
+    if (![item isKindOfClass:[NSDictionary class]])
+      continue;
+    NSDictionary *st = (NSDictionary *)item;
+    NSString *lbl = [st[@"label"] isKindOfClass:[NSString class]] ? st[@"label"] : @"Sticker";
+    [alert addButtonWithTitle:lbl];
+    [picked addObject:st];
+    if (picked.count >= 6)
+      break;
+  }
+  [alert addButtonWithTitle:@"Cancel"];
+  NSModalResponse resp = [alert runModal];
+  NSInteger idx = (NSInteger)resp - NSAlertFirstButtonReturn;
+  if (idx >= 0 && idx < (NSInteger)picked.count) {
+    NSDictionary *st = picked[(NSUInteger)idx];
+    NSString *code = [st[@"shortcode"] isKindOfClass:[NSString class]] ? st[@"shortcode"] : @"";
+    NSString *lbl = [st[@"label"] isKindOfClass:[NSString class]] ? st[@"label"] : @"sticker";
+    (void)pchat_ios_send_sticker(code.UTF8String, lbl.UTF8String);
+  }
   [self refreshUI];
 }
 

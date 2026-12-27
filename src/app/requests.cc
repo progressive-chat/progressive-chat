@@ -351,6 +351,12 @@ struct bubble_apply_diff_req {
 struct select_sidebar_filter_req {
   std::string filter;
 };
+// M372: MSC2545 sticker picker toggle and send action for Voyage Skia.
+struct toggle_sticker_picker {};
+struct send_sticker_req {
+  std::string shortcode;
+  std::string label;
+};
 // M369: per-room composer draft persistence for the Voyage Skia shell.
 struct store_composer_draft {
   core::room_id room;
@@ -407,7 +413,7 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              view_event_source_req, send_staged_attachments_req,
                              toggle_more_tools, cycle_ui_experience_mode,
                              bubble_apply_diff_req, select_sidebar_filter_req,
-                             store_composer_draft>;
+                             store_composer_draft, toggle_sticker_picker, send_sticker_req>;
 
 class request_queue {
  public:

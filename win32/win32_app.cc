@@ -66,6 +66,7 @@ constexpr int kIdHdrRoomBtn = 1040;
 constexpr int kIdHdrWorkbenchBtn = 1041;
 constexpr int kIdJumpLatestBtn = 1042;
 constexpr int kIdAcChip0 = 1043;
+constexpr int kIdStickerBtn = 1044;
 constexpr int kCtxMenuReact = 3101;
 constexpr int kCtxMenuReply = 3102;
 constexpr int kCtxMenuEdit = 3103;
@@ -1162,8 +1163,9 @@ void layout_controls(HWND hwnd) {
     ::MoveWindow(g_ctx_cancel, w - 92, top_h + body_h + 28, 84, 24, TRUE);
   ::MoveWindow(g_attach_btn, 8, top_h + body_h + 58, 30, 30, TRUE);
   ::MoveWindow(g_voice_btn, 42, top_h + body_h + 58, 48, 30, TRUE);
-  ::MoveWindow(g_emoji_btn, 94, top_h + body_h + 58, 38, 30, TRUE);
-  ::MoveWindow(g_composer, 138, top_h + body_h + 58, (w - 238 > 120 ? w - 238 : 120), 30, TRUE);
+  ::MoveWindow(g_emoji_btn, 94, top_h + body_h + 58, 32, 30, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdStickerBtn), 128, top_h + body_h + 58, 36, 30, TRUE);
+  ::MoveWindow(g_composer, 168, top_h + body_h + 58, (w - 268 > 120 ? w - 268 : 120), 30, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 58, 84, 30, TRUE);
 }
 
@@ -2071,7 +2073,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       ::ShowWindow(g_ctx_cancel, SW_HIDE);
       g_attach_btn = mk(L"BUTTON", L"+", BS_PUSHBUTTON, 8, 642, 30, 30, kIdAttachBtn, g_ui_font);
       g_voice_btn = mk(L"BUTTON", L"Mic", BS_PUSHBUTTON, 42, 642, 48, 30, kIdVoiceBtn, g_ui_font);
-      g_emoji_btn = mk(L"BUTTON", L":)", BS_PUSHBUTTON, 94, 642, 38, 30, kIdEmojiBtn, g_ui_font);
+      g_emoji_btn = mk(L"BUTTON", L":)", BS_PUSHBUTTON, 94, 642, 32, 30, kIdEmojiBtn, g_ui_font);
+      mk(L"BUTTON", L"Stk", BS_PUSHBUTTON, 128, 642, 36, 30, kIdStickerBtn, g_ui_font);
       g_composer = mk(L"EDIT", L"", WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                       138, 642, 860, 30, kIdComposer, g_ui_font);
       mk(L"BUTTON", L"Send", BS_OWNERDRAW, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
@@ -2708,6 +2711,27 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == kIdEmojiBtn) {
         (void)pchat_ios_pick_emoji(":rocket:");
         refresh_ui(hwnd);
+      } else if (id == kIdStickerBtn) {
+        HMENU sm = ::CreatePopupMenu();
+        for (int si = 0; si < 6; ++si) {
+          static constexpr const wchar_t *kStkNames[6] = {L"Party", L"Rocket", L"Approved",
+                                                          L"Bugfix", L"Ship It", L"Coffee"};
+          ::AppendMenuW(sm, MF_STRING, 3300 + si, kStkNames[si]);
+        }
+        POINT spt{};
+        ::GetCursorPos(&spt);
+        const UINT scmd = static_cast<UINT>(::TrackPopupMenu(
+            sm, TPM_RETURNCMD | TPM_RIGHTBUTTON, spt.x, spt.y, 0, hwnd, nullptr));
+        ::DestroyMenu(sm);
+        if (scmd >= 3300 && scmd < 3306) {
+          static constexpr const char *kStkCodes[6] = {"party", "rocket", "approved",
+                                                       "bugfix", "shipit", "coffee"};
+          static constexpr const char *kStkLabels[6] = {"Party", "Rocket", "Approved",
+                                                        "Bugfix", "Ship It", "Coffee"};
+          const int k = static_cast<int>(scmd - 3300);
+          (void)pchat_ios_send_sticker(kStkCodes[k], kStkLabels[k]);
+          refresh_ui(hwnd);
+        }
       } else if (id == kIdAttachBtn) {
         pick_win32_disk_file(hwnd);
         refresh_ui(hwnd);

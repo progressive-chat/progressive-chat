@@ -155,6 +155,7 @@ class program {
   bool quick_switcher_open_ = false;
   bool theme_studio_open_ = false;
   bool emoji_picker_open_ = false;
+  bool sticker_picker_open_ = false;
   bool members_panel_open_ = false;
   bool attach_tray_open_ = false;
   wm::rich_canvas::composer_attachment_tray attach_tray_{};
@@ -1687,6 +1688,18 @@ class program {
               },
               [&](const timeline_jump_latest &) { timeline_vp_.jump_to_latest(); },
               [&](const toggle_emoji_picker &) { emoji_picker_open_ = !emoji_picker_open_; },
+              [&](const toggle_sticker_picker &) {
+                sticker_picker_open_ = !sticker_picker_open_;
+              },
+              [&](const send_sticker_req &r) {
+                sticker_picker_open_ = false;
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                const std::string cmd = "/sticker " + r.shortcode + " " + r.label;
+                const auto rep = runtime::handle_slash_command(cmd, target, store_, rt_, worker_, &wm_);
+                if (rep.handled && !rep.message.empty())
+                  append_system_notice(target, rep.message);
+              },
               [&](const select_emoji_category &r) { emoji_category_ = r.category; },
               [&](const pick_emoji_req &r) {
                 emoji_picker_.record_use(r.shortcode);

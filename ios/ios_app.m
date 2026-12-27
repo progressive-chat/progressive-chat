@@ -2494,6 +2494,45 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   [self refreshUI];
 }
 
+- (void)onStickerPicker {
+  pchat_ios_haptic_light();
+  const char *raw = pchat_ios_sticker_packs_json();
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  NSArray *stickers = [doc isKindOfClass:[NSDictionary class]] && [doc[@"stickers"] isKindOfClass:[NSArray class]]
+                          ? doc[@"stickers"]
+                          : @[];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:
+                              [NSString stringWithFormat:@"Stickers (%@)", doc[@"pack"] ?: @"Starter"]
+                                          message:@"Tap to send an MSC2545 sticker"
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  NSUInteger shown = 0;
+  for (id item in stickers) {
+    if (![item isKindOfClass:[NSDictionary class]])
+      continue;
+    NSDictionary *st = (NSDictionary *)item;
+    NSString *code = [st[@"shortcode"] isKindOfClass:[NSString class]] ? st[@"shortcode"] : @"";
+    NSString *lbl = [st[@"label"] isKindOfClass:[NSString class]] ? st[@"label"] : @"Sticker";
+    if (code.length == 0)
+      continue;
+    [sheet addAction:[UIAlertAction actionWithTitle:lbl
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              (void)pchat_ios_send_sticker(code.UTF8String,
+                                                                           lbl.UTF8String);
+                                              [self refreshUI];
+                                            }]];
+    if (++shown >= 6)
+      break;
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)onEmojiPicker {
   pchat_ios_haptic_light();
   UIAlertController *sheet =
@@ -2598,6 +2637,12 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                             (void)action;
                                             (void)pchat_ios_load_older_messages(30);
                                             [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Send Sticker (MSC2545)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onStickerPicker];
                                           }]];
   [sheet addAction:[UIAlertAction actionWithTitle:@"Pick Photos from Library (up to 4)"
                                             style:UIAlertActionStyleDefault
