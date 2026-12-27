@@ -362,6 +362,65 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 }
 @end
 
+// M292: Full-Screen Native Pinch-to-Zoom UIKit Media Lightbox Controller.
+@interface PChatImageLightboxController : UIViewController <UIScrollViewDelegate>
+@property(strong, nonatomic) UIImage *image;
+@property(copy, nonatomic) NSString *captionTitle;
+@property(strong, nonatomic) UIImageView *imageView;
+@end
+
+@implementation PChatImageLightboxController
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.view.backgroundColor = [UIColor blackColor];
+  UIScrollView *sc = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+  sc.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  sc.minimumZoomScale = 1.0;
+  sc.maximumZoomScale = 4.0;
+  sc.delegate = self;
+  self.imageView = [[UIImageView alloc] initWithFrame:sc.bounds];
+  self.imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  self.imageView.contentMode = UIViewContentModeScaleAspectFit;
+  self.imageView.image = self.image;
+  [sc addSubview:self.imageView];
+  [self.view addSubview:sc];
+
+  UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+  doneBtn.translatesAutoresizingMaskIntoConstraints = NO;
+  [doneBtn setTitle:@"Done" forState:UIControlStateNormal];
+  [doneBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+  doneBtn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.65];
+  doneBtn.layer.cornerRadius = 8.0;
+  doneBtn.contentEdgeInsets = UIEdgeInsetsMake(6.0, 12.0, 6.0, 12.0);
+  [doneBtn addTarget:self action:@selector(onDone) forControlEvents:UIControlEventTouchUpInside];
+  [self.view addSubview:doneBtn];
+
+  UILabel *cap = [[UILabel alloc] init];
+  cap.translatesAutoresizingMaskIntoConstraints = NO;
+  cap.text = self.captionTitle ?: @"Media Lightbox";
+  cap.textColor = [UIColor whiteColor];
+  cap.font = [UIFont boldSystemFontOfSize:14.0];
+  [self.view addSubview:cap];
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [doneBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12.0],
+    [doneBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-14.0],
+    [cap.centerYAnchor constraintEqualToAnchor:doneBtn.centerYAnchor],
+    [cap.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:14.0],
+  ]];
+}
+
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+  (void)scrollView;
+  return self.imageView;
+}
+
+- (void)onDone {
+  [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
 @interface PChatViewController
     : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate,
                         UIDocumentPickerDelegate>
@@ -376,7 +435,13 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 @property(strong, nonatomic) UIButton *accentBtn;
 
 @property(strong, nonatomic) UITableView *roomTable;
+@property(strong, nonatomic) UISegmentedControl *spaceControl;
 @property(strong, nonatomic) UITableView *timelineTable;
+@property(strong, nonatomic) UIView *ctxBannerView;
+@property(strong, nonatomic) UILabel *ctxBannerLabel;
+@property(strong, nonatomic) UIButton *ctxSendStagedBtn;
+@property(strong, nonatomic) UIButton *ctxCancelBtn;
+@property(strong, nonatomic) NSLayoutConstraint *ctxBannerHeightConstraint;
 
 @property(strong, nonatomic) UIView *radioCard;
 @property(strong, nonatomic) UILabel *radioStationLabel;
@@ -454,12 +519,21 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     [self.topBar addSubview:v];
   }
 
-  // Rooms sidebar
+  // Rooms sidebar with live Space Filter header (M292)
   self.roomTable = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
   self.roomTable.translatesAutoresizingMaskIntoConstraints = NO;
   self.roomTable.dataSource = self;
   self.roomTable.delegate = self;
   self.roomTable.separatorStyle = UITableViewCellSeparatorStyleNone;
+  self.spaceControl = [[UISegmentedControl alloc] initWithItems:@[ @"All" ]];
+  self.spaceControl.frame = CGRectMake(6.0, 4.0, 228.0, 28.0);
+  self.spaceControl.selectedSegmentIndex = 0;
+  [self.spaceControl addTarget:self
+                        action:@selector(onSpaceChanged)
+              forControlEvents:UIControlEventValueChanged];
+  UIView *spHdr = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 240.0, 36.0)];
+  [spHdr addSubview:self.spaceControl];
+  self.roomTable.tableHeaderView = spHdr;
   [self.view addSubview:self.roomTable];
 
   // Live native Voyage Bubble Timeline (M284)
@@ -527,6 +601,22 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.autocompleteStack.spacing = 6.0;
   [self.autocompleteScroll addSubview:self.autocompleteStack];
 
+  // M292: Live Composer Reply/Edit Context, Staged Files & Typing/Receipts Banner
+  self.ctxBannerView = [[UIView alloc] init];
+  self.ctxBannerView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.ctxBannerView.clipsToBounds = YES;
+  [self.view addSubview:self.ctxBannerView];
+
+  self.ctxBannerLabel = [[UILabel alloc] init];
+  self.ctxBannerLabel.translatesAutoresizingMaskIntoConstraints = NO;
+  self.ctxBannerLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+  [self.ctxBannerView addSubview:self.ctxBannerLabel];
+
+  self.ctxSendStagedBtn = [self makeChip:@"Send Files" action:@selector(onSendStagedFiles)];
+  self.ctxCancelBtn = [self makeChip:@"X" action:@selector(onCancelComposerCtx)];
+  [self.ctxBannerView addSubview:self.ctxSendStagedBtn];
+  [self.ctxBannerView addSubview:self.ctxCancelBtn];
+
   // Voyage Classic Flat Composer
   self.composerBar = [[UIView alloc] init];
   self.composerBar.translatesAutoresizingMaskIntoConstraints = NO;
@@ -561,6 +651,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.radioHeightConstraint = [self.radioCard.heightAnchor constraintEqualToConstant:74.0];
   self.autocompleteHeightConstraint =
       [self.autocompleteScroll.heightAnchor constraintEqualToConstant:0.0];
+  self.ctxBannerHeightConstraint = [self.ctxBannerView.heightAnchor constraintEqualToConstant:26.0];
   self.composerBottomConstraint =
       [self.composerBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor];
 
@@ -606,14 +697,27 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     [self.radioCard.bottomAnchor constraintEqualToAnchor:self.autocompleteScroll.topAnchor],
     self.radioHeightConstraint,
 
-    // Autocomplete strip above composer
+    // Autocomplete strip above composer context banner
     [self.autocompleteScroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
     [self.autocompleteScroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-    [self.autocompleteScroll.bottomAnchor constraintEqualToAnchor:self.composerBar.topAnchor],
+    [self.autocompleteScroll.bottomAnchor constraintEqualToAnchor:self.ctxBannerView.topAnchor],
     self.autocompleteHeightConstraint,
     [self.autocompleteStack.leadingAnchor constraintEqualToAnchor:self.autocompleteScroll.leadingAnchor constant:10.0],
     [self.autocompleteStack.trailingAnchor constraintEqualToAnchor:self.autocompleteScroll.trailingAnchor constant:-10.0],
     [self.autocompleteStack.centerYAnchor constraintEqualToAnchor:self.autocompleteScroll.centerYAnchor],
+
+    // Composer Reply/Edit Context & Typing/Receipts Banner
+    [self.ctxBannerView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.ctxBannerView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.ctxBannerView.bottomAnchor constraintEqualToAnchor:self.composerBar.topAnchor],
+    self.ctxBannerHeightConstraint,
+    [self.ctxBannerLabel.leadingAnchor constraintEqualToAnchor:self.ctxBannerView.leadingAnchor constant:10.0],
+    [self.ctxBannerLabel.centerYAnchor constraintEqualToAnchor:self.ctxBannerView.centerYAnchor],
+    [self.ctxBannerLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.ctxSendStagedBtn.leadingAnchor constant:-6.0],
+    [self.ctxCancelBtn.trailingAnchor constraintEqualToAnchor:self.ctxBannerView.trailingAnchor constant:-8.0],
+    [self.ctxCancelBtn.centerYAnchor constraintEqualToAnchor:self.ctxBannerView.centerYAnchor],
+    [self.ctxSendStagedBtn.trailingAnchor constraintEqualToAnchor:self.ctxCancelBtn.leadingAnchor constant:-6.0],
+    [self.ctxSendStagedBtn.centerYAnchor constraintEqualToAnchor:self.ctxBannerView.centerYAnchor],
 
     [self.radioStationLabel.topAnchor constraintEqualToAnchor:self.radioCard.topAnchor constant:6.0],
     [self.radioStationLabel.leadingAnchor constraintEqualToAnchor:self.radioCard.leadingAnchor constant:12.0],
@@ -781,6 +885,51 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   self.composerField.textColor = cText;
   self.sendBtn.backgroundColor = cAccent;
   [self.sendBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+
+  // M292: Refresh Space Filter segments & Composer Context / Typing strip.
+  size_t spN = pchat_ios_space_count();
+  NSUInteger wantSegs = (NSUInteger)MIN((size_t)4, MAX((size_t)1, spN));
+  if (self.spaceControl.numberOfSegments != wantSegs) {
+    [self.spaceControl removeAllSegments];
+    for (NSUInteger si = 0; si < wantSegs; ++si) {
+      const char *sl = pchat_ios_space_label((size_t)si);
+      NSString *sLbl = (sl && *sl) ? [NSString stringWithUTF8String:sl] : @"All";
+      if (sLbl.length > 9)
+        sLbl = [sLbl substringToIndex:9];
+      [self.spaceControl insertSegmentWithTitle:sLbl atIndex:si animated:NO];
+    }
+    self.spaceControl.selectedSegmentIndex = 0;
+  }
+
+  self.ctxBannerView.backgroundColor = cSidebar;
+  const char *ctxRaw = pchat_ios_composer_context_json();
+  NSData *ctxData = ctxRaw ? [NSData dataWithBytes:ctxRaw length:strlen(ctxRaw)] : nil;
+  NSDictionary *ctxDoc =
+      ctxData ? [NSJSONSerialization JSONObjectWithData:ctxData options:0 error:nil] : nil;
+  BOOL ctxActive = [ctxDoc isKindOfClass:[NSDictionary class]] && [ctxDoc[@"active"] boolValue];
+  NSString *ctxBanner = [ctxDoc isKindOfClass:[NSDictionary class]] ? ctxDoc[@"banner"] : nil;
+  BOOL hasDrop = ([dropSum isKindOfClass:[NSString class]] && dropSum.length > 0);
+  if (ctxActive && [ctxBanner isKindOfClass:[NSString class]] && ctxBanner.length > 0) {
+    self.ctxBannerLabel.text = ctxBanner;
+    self.ctxBannerLabel.textColor = cAccent;
+    self.ctxCancelBtn.hidden = NO;
+    self.ctxSendStagedBtn.hidden = !hasDrop;
+  } else if (hasDrop) {
+    self.ctxBannerLabel.text = dropSum;
+    self.ctxBannerLabel.textColor = cGreen;
+    self.ctxCancelBtn.hidden = NO;
+    self.ctxSendStagedBtn.hidden = NO;
+  } else {
+    const char *tb = pchat_ios_typing_receipts_bar();
+    self.ctxBannerLabel.text = tb ? [NSString stringWithUTF8String:tb] : @"";
+    self.ctxBannerLabel.textColor = cSub;
+    self.ctxCancelBtn.hidden = YES;
+    self.ctxSendStagedBtn.hidden = YES;
+  }
+  self.ctxSendStagedBtn.backgroundColor = cGreen;
+  [self.ctxSendStagedBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+  self.ctxCancelBtn.backgroundColor = cRaised;
+  [self.ctxCancelBtn setTitleColor:cText forState:UIControlStateNormal];
 }
 
 - (void)syncRadioAudio {
@@ -1805,9 +1954,133 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   return [UISwipeActionsConfiguration configurationWithActions:@[ react, pin ]];
 }
 
+- (void)onSpaceChanged {
+  NSInteger idx = self.spaceControl.selectedSegmentIndex;
+  if (idx >= 0) {
+    pchat_ios_haptic_light();
+    pchat_ios_select_space((size_t)idx);
+    [self refreshUI];
+  }
+}
+
+- (void)onSendStagedFiles {
+  pchat_ios_haptic_light();
+  NSString *cap = self.composerField.text ?: @"";
+  (void)pchat_ios_send_staged_files(cap.UTF8String);
+  self.composerField.text = @"";
+  [self refreshUI];
+}
+
+- (void)onCancelComposerCtx {
+  pchat_ios_haptic_light();
+  pchat_ios_cancel_composer_context();
+  pchat_ios_clear_dropped_files();
+  [self refreshUI];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-  if (tableView != self.roomTable)
+  if (tableView == self.timelineTable) {
+    pchat_ios_haptic_light();
+    size_t idx = (size_t)indexPath.row;
+    const char *raw = pchat_ios_bubble_json(idx);
+    NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+    id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    NSDictionary *b = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+    NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
+    NSString *fn = [b[@"media_filename"] isKindOfClass:[NSString class]] ? b[@"media_filename"] : mxc;
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"Message Actions"
+                                            message:b[@"sender_display_name"] ?: @""
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Reply"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                              (void)a;
+                                              (void)pchat_ios_bubble_action(idx, "reply");
+                                              [self refreshUI];
+                                            }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Edit Message"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                              (void)a;
+                                              (void)pchat_ios_bubble_action(idx, "edit");
+                                              const char *orig = pchat_ios_bubble_action(idx, "copy_body");
+                                              if (orig && *orig)
+                                                self.composerField.text = [NSString stringWithUTF8String:orig];
+                                              [self refreshUI];
+                                            }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"React +1"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                              (void)a;
+                                              (void)pchat_ios_bubble_action(idx, "react_plus1");
+                                              [self refreshUI];
+                                            }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Copy Text"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                              (void)a;
+                                              const char *txt = pchat_ios_bubble_action(idx, "copy_body");
+                                              if (txt && *txt)
+                                                [UIPasteboard generalPasteboard].string =
+                                                    [NSString stringWithUTF8String:txt];
+                                            }]];
+    if (mxc.length > 0) {
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Open Full-Screen Image Lightbox"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                const char *b64 = pchat_ios_media_bytes_base64(mxc.UTF8String);
+                                                UIImage *img = nil;
+                                                if (b64 && *b64) {
+                                                  NSData *rd = [[NSData alloc]
+                                                      initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
+                                                                          options:NSDataBase64DecodingIgnoreUnknownCharacters];
+                                                  if (rd)
+                                                    img = [UIImage imageWithData:rd];
+                                                }
+                                                if (img) {
+                                                  PChatImageLightboxController *lb =
+                                                      [[PChatImageLightboxController alloc] init];
+                                                  lb.image = img;
+                                                  lb.captionTitle = fn;
+                                                  lb.modalPresentationStyle = UIModalPresentationFullScreen;
+                                                  [self presentViewController:lb animated:YES completion:nil];
+                                                }
+                                              }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"View Event Source JSON"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                              (void)a;
+                                              const char *src = pchat_ios_bubble_action(idx, "view_source");
+                                              UIAlertController *al = [UIAlertController
+                                                  alertControllerWithTitle:@"Event Source JSON"
+                                                                   message:src ? [NSString stringWithUTF8String:src] : @"{}"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+                                              [al addAction:[UIAlertAction actionWithTitle:@"Close"
+                                                                                     style:UIAlertActionStyleCancel
+                                                                                   handler:nil]];
+                                              [self presentViewController:al animated:YES completion:nil];
+                                            }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Redact Message"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *a) {
+                                              (void)a;
+                                              (void)pchat_ios_bubble_action(idx, "redact");
+                                              [self refreshUI];
+                                            }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    if (sheet.popoverPresentationController) {
+      sheet.popoverPresentationController.sourceView = self.timelineTable;
+      sheet.popoverPresentationController.sourceRect =
+          [self.timelineTable rectForRowAtIndexPath:indexPath];
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
     return;
+  }
   pchat_ios_haptic_light();
   pchat_ios_select_room((size_t)indexPath.row);
   self.drawerOpen = NO;

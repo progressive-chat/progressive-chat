@@ -93,6 +93,12 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 @property(nonatomic, assign) BOOL drawerVisible;
 @property(nonatomic, strong) NSTableView *roomTable;
 @property(nonatomic, strong) NSTableView *timelineTable;
+@property(nonatomic, strong) NSSegmentedControl *spaceControl;
+@property(nonatomic, strong) NSView *composerCtxBar;
+@property(nonatomic, strong) NSTextField *composerCtxLabel;
+@property(nonatomic, strong) NSButton *sendStagedBtn;
+@property(nonatomic, strong) NSButton *cancelCtxBtn;
+@property(nonatomic, strong) NSPanel *lightboxPanel;
 @property(nonatomic, strong) NSButton *voiceButton;
 @property(nonatomic, strong) NSTextField *composerField;
 @property(nonatomic, strong) NSTimer *pollTimer;
@@ -101,6 +107,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 @property(nonatomic, copy) NSString *loadedStreamUrl;
 @property(nonatomic, strong) NSPanel *inspectorPanel;
 @property(nonatomic, strong) NSMutableArray<NSTextView *> *inspectorTextViews;
+- (NSDictionary *)bubbleDictForRow:(NSInteger)row;
 @end
 
 @implementation PChatMacAppDelegate
@@ -268,14 +275,23 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   exportBtn.autoresizingMask = NSViewMinXMargin;
   [self.radioBar addSubview:exportBtn];
 
-  // M193: Draggable NSSplitView (Sidebar | Timeline | Live Browser/PQ Drawer)
-  self.mainSplitView = [[NSSplitView alloc] initWithFrame:NSMakeRect(0, 52, 1140, 598)];
+  // M193/M291: Draggable NSSplitView (Space+Sidebar | Bubble Timeline | Live Drawer)
+  self.mainSplitView = [[NSSplitView alloc] initWithFrame:NSMakeRect(0, 78, 1140, 572)];
   self.mainSplitView.vertical = YES;
   self.mainSplitView.dividerStyle = NSSplitViewDividerStyleThin;
   self.mainSplitView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-  // Sidebar room list (left pane)
-  NSScrollView *sideScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 250, 598)];
+  // Sidebar container with Space Filter strip + Room list (left pane)
+  NSView *sidePane = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 250, 572)];
+  self.spaceControl = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(6, 542, 238, 24)];
+  self.spaceControl.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  self.spaceControl.segmentStyle = NSSegmentStyleRounded;
+  self.spaceControl.target = self;
+  self.spaceControl.action = @selector(onSelectSpace:);
+  [sidePane addSubview:self.spaceControl];
+
+  NSScrollView *sideScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 250, 538)];
+  sideScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   sideScroll.hasVerticalScroller = YES;
   self.roomTable = [[NSTableView alloc] initWithFrame:sideScroll.bounds];
   NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"room"];
@@ -286,10 +302,11 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   self.roomTable.delegate = self;
   self.roomTable.rowHeight = 32.0;
   sideScroll.documentView = self.roomTable;
-  [self.mainSplitView addArrangedSubview:sideScroll];
+  [sidePane addSubview:sideScroll];
+  [self.mainSplitView addArrangedSubview:sidePane];
 
-  // Timeline view (center pane -- M283 Native AppKit Message Bubble Cells)
-  NSScrollView *tlScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 888, 598)];
+  // Timeline view (center pane -- M283/M291 Native AppKit Message Bubble Cells + Context Menu)
+  NSScrollView *tlScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 888, 572)];
   tlScroll.hasVerticalScroller = YES;
   tlScroll.drawsBackground = YES;
   self.timelineTable = [[NSTableView alloc] initWithFrame:tlScroll.bounds];
@@ -302,11 +319,27 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   self.timelineTable.intercellSpacing = NSMakeSize(0.0, 4.0);
   self.timelineTable.dataSource = self;
   self.timelineTable.delegate = self;
+
+  NSMenu *ctxMenu = [[NSMenu alloc] initWithTitle:@"Message Actions"];
+  [ctxMenu addItemWithTitle:@"React +1" action:@selector(onCtxReact:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Reply" action:@selector(onCtxReply:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Edit Message" action:@selector(onCtxEdit:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Open Thread" action:@selector(onCtxThread:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Pin Event" action:@selector(onCtxPin:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Copy Text" action:@selector(onCtxCopy:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"View Event JSON" action:@selector(onCtxViewSource:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Open Media Lightbox" action:@selector(onCtxLightbox:) keyEquivalent:@""];
+  [ctxMenu addItem:[NSMenuItem separatorItem]];
+  [ctxMenu addItemWithTitle:@"Redact Message" action:@selector(onCtxRedact:) keyEquivalent:@""];
+  for (NSMenuItem *mi in ctxMenu.itemArray)
+    mi.target = self;
+  self.timelineTable.menu = ctxMenu;
+
   tlScroll.documentView = self.timelineTable;
   [self.mainSplitView addArrangedSubview:tlScroll];
 
   // Optional 3rd live split drawer (Browser Reader + AdBlock + PQ Telemetry)
-  self.drawerScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 300, 598)];
+  self.drawerScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 300, 572)];
   self.drawerScroll.hasVerticalScroller = YES;
   self.drawerTextView = [[NSTextView alloc] initWithFrame:self.drawerScroll.bounds];
   self.drawerTextView.editable = NO;
@@ -316,6 +349,30 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   self.drawerVisible = NO;
   [root addSubview:self.mainSplitView];
   [self.mainSplitView setPosition:250.0 ofDividerAtIndex:0];
+
+  // M291: Live Composer Reply/Edit Context, Staged-Files & Typing/Receipts Strip
+  self.composerCtxBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 46, 1140, 28)];
+  self.composerCtxBar.autoresizingMask = NSViewWidthSizable;
+  self.composerCtxBar.wantsLayer = YES;
+  [root addSubview:self.composerCtxBar];
+
+  self.composerCtxLabel = [NSTextField labelWithString:@""];
+  self.composerCtxLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+  self.composerCtxLabel.frame = NSMakeRect(14, 5, 900, 18);
+  self.composerCtxLabel.autoresizingMask = NSViewWidthSizable;
+  [self.composerCtxBar addSubview:self.composerCtxLabel];
+
+  self.sendStagedBtn = [NSButton buttonWithTitle:@"Send Files" target:self action:@selector(onSendStagedFiles:)];
+  self.sendStagedBtn.frame = NSMakeRect(940, 3, 96, 22);
+  self.sendStagedBtn.autoresizingMask = NSViewMinXMargin;
+  self.sendStagedBtn.hidden = YES;
+  [self.composerCtxBar addSubview:self.sendStagedBtn];
+
+  self.cancelCtxBtn = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(onCancelComposerCtx:)];
+  self.cancelCtxBtn.frame = NSMakeRect(1044, 3, 82, 22);
+  self.cancelCtxBtn.autoresizingMask = NSViewMinXMargin;
+  self.cancelCtxBtn.hidden = YES;
+  [self.composerCtxBar addSubview:self.cancelCtxBtn];
 
   // Voyage classic flat composer (bottom) with Attach, Voice Rec & Emoji Picker buttons
   NSButton *attachBtn = [NSButton buttonWithTitle:@"+" target:self action:@selector(onAttachStage:)];
@@ -466,6 +523,47 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   NSInteger bCount = (NSInteger)pchat_ios_bubble_count();
   if (bCount > 0)
     [self.timelineTable scrollRowToVisible:bCount - 1];
+
+  // M291: Sync Space Filter strip, Composer Reply/Edit Context & Typing/Receipts Strip.
+  size_t spCount = pchat_ios_space_count();
+  NSInteger segN = (NSInteger)MIN((size_t)4, spCount);
+  if (segN > 0 && self.spaceControl.segmentCount != segN) {
+    self.spaceControl.segmentCount = segN;
+    self.spaceControl.selectedSegment = 0;
+  }
+  for (NSInteger si = 0; si < segN; ++si) {
+    const char *sl = pchat_ios_space_label((size_t)si);
+    NSString *sStr = sl ? [NSString stringWithUTF8String:sl] : @"All";
+    if (sStr.length > 10)
+      sStr = [sStr substringToIndex:10];
+    [self.spaceControl setLabel:sStr forSegment:si];
+  }
+
+  self.composerCtxBar.layer.backgroundColor = pchat_mac_color(pal.toolbar).CGColor;
+  const char *ctxRaw = pchat_ios_composer_context_json();
+  NSData *ctxData = ctxRaw ? [NSData dataWithBytes:ctxRaw length:strlen(ctxRaw)] : nil;
+  NSDictionary *ctxDoc =
+      ctxData ? [NSJSONSerialization JSONObjectWithData:ctxData options:0 error:nil] : nil;
+  BOOL ctxActive = [ctxDoc isKindOfClass:[NSDictionary class]] && [ctxDoc[@"active"] boolValue];
+  NSString *ctxBanner = [ctxDoc isKindOfClass:[NSDictionary class]] ? ctxDoc[@"banner"] : nil;
+  BOOL hasDrop = ([dropSum isKindOfClass:[NSString class]] && dropSum.length > 0);
+  if (ctxActive && [ctxBanner isKindOfClass:[NSString class]] && ctxBanner.length > 0) {
+    self.composerCtxLabel.stringValue = ctxBanner;
+    self.composerCtxLabel.textColor = pchat_mac_color(pal.accent);
+    self.cancelCtxBtn.hidden = NO;
+    self.sendStagedBtn.hidden = !hasDrop;
+  } else if (hasDrop) {
+    self.composerCtxLabel.stringValue = dropSum;
+    self.composerCtxLabel.textColor = pchat_mac_color(pal.thought_green);
+    self.cancelCtxBtn.hidden = NO;
+    self.sendStagedBtn.hidden = NO;
+  } else {
+    const char *tb = pchat_ios_typing_receipts_bar();
+    self.composerCtxLabel.stringValue = tb ? [NSString stringWithUTF8String:tb] : @"";
+    self.composerCtxLabel.textColor = pchat_mac_color(pal.text_secondary);
+    self.cancelCtxBtn.hidden = YES;
+    self.sendStagedBtn.hidden = YES;
+  }
 
   NSString *station = [NSString stringWithUTF8String:pchat_ios_radio_station_name()];
   NSString *nowPlaying = [NSString stringWithUTF8String:pchat_ios_radio_now_playing()];
@@ -1163,6 +1261,160 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 - (void)onBubbleThread:(NSButton *)sender {
   (void)pchat_ios_bubble_action((size_t)sender.tag, "open_thread");
   [self refreshUI];
+}
+
+- (void)onSelectSpace:(NSSegmentedControl *)sender {
+  NSInteger idx = sender.selectedSegment;
+  if (idx >= 0) {
+    pchat_ios_select_space((size_t)idx);
+    [self refreshUI];
+  }
+}
+
+- (void)onSendStagedFiles:(id)sender {
+  (void)sender;
+  NSString *cap = self.composerField.stringValue ?: @"";
+  (void)pchat_ios_send_staged_files(cap.UTF8String);
+  self.composerField.stringValue = @"";
+  [self refreshUI];
+}
+
+- (void)onCancelComposerCtx:(id)sender {
+  (void)sender;
+  pchat_ios_cancel_composer_context();
+  pchat_ios_clear_dropped_files();
+  [self refreshUI];
+}
+
+- (NSInteger)activeContextBubbleRow {
+  NSInteger r = self.timelineTable.clickedRow;
+  if (r < 0)
+    r = (NSInteger)pchat_ios_bubble_count() - 1;
+  return r;
+}
+
+- (void)onCtxReact:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "react_plus1");
+    [self refreshUI];
+  }
+}
+
+- (void)onCtxReply:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "reply");
+    [self refreshUI];
+  }
+}
+
+- (void)onCtxEdit:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "edit");
+    const char *orig = pchat_ios_bubble_action((size_t)r, "copy_body");
+    if (orig && *orig)
+      self.composerField.stringValue = [NSString stringWithUTF8String:orig];
+    [self refreshUI];
+  }
+}
+
+- (void)onCtxThread:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "open_thread");
+    [self refreshUI];
+  }
+}
+
+- (void)onCtxPin:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "pin");
+    [self refreshUI];
+  }
+}
+
+- (void)onCtxCopy:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    const char *txt = pchat_ios_bubble_action((size_t)r, "copy_body");
+    if (txt && *txt) {
+      NSPasteboard *pb = [NSPasteboard generalPasteboard];
+      [pb clearContents];
+      [pb setString:[NSString stringWithUTF8String:txt] forType:NSPasteboardTypeString];
+    }
+  }
+}
+
+- (void)onCtxViewSource:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    const char *src = pchat_ios_bubble_action((size_t)r, "view_source");
+    NSAlert *al = [[NSAlert alloc] init];
+    al.messageText = @"Matrix Event Source JSON";
+    al.informativeText = src ? [NSString stringWithUTF8String:src] : @"{}";
+    [al runModal];
+  }
+}
+
+- (void)onCtxLightbox:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r < 0)
+    return;
+  NSDictionary *b = [self bubbleDictForRow:r];
+  NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
+  NSString *fn = [b[@"media_filename"] isKindOfClass:[NSString class]] ? b[@"media_filename"] : mxc;
+  NSImage *img = nil;
+  if (mxc.length > 0) {
+    const char *b64 = pchat_ios_media_bytes_base64(mxc.UTF8String);
+    if (b64 && *b64) {
+      NSData *rawImg =
+          [[NSData alloc] initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
+                                              options:NSDataBase64DecodingIgnoreUnknownCharacters];
+      if (rawImg)
+        img = [[NSImage alloc] initWithData:rawImg];
+    }
+  }
+  self.lightboxPanel = [[NSPanel alloc]
+      initWithContentRect:NSMakeRect(220, 180, 520, 420)
+                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                           NSWindowStyleMaskResizable)
+                  backing:NSBackingStoreBuffered
+                    defer:NO];
+  self.lightboxPanel.title =
+      fn.length > 0 ? [NSString stringWithFormat:@"Media Lightbox -- %@", fn] : @"Media Lightbox";
+  if (img) {
+    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(16, 16, 488, 388)];
+    iv.image = img;
+    iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+    iv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [self.lightboxPanel.contentView addSubview:iv];
+  } else {
+    NSTextField *lbl = [NSTextField labelWithString:@"No cached image attached to this event."];
+    lbl.frame = NSMakeRect(24, 190, 472, 28);
+    lbl.alignment = NSTextAlignmentCenter;
+    [self.lightboxPanel.contentView addSubview:lbl];
+  }
+  [self.lightboxPanel makeKeyAndOrderFront:nil];
+}
+
+- (void)onCtxRedact:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "redact");
+    [self refreshUI];
+  }
 }
 
 - (NSDictionary *)bubbleDictForRow:(NSInteger)row {
