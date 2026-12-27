@@ -217,6 +217,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 @property(nonatomic, strong) NSView *drawerPane;
 @property(nonatomic, strong) NSSegmentedControl *drawerTabControl;
 @property(nonatomic, strong) NSScrollView *drawerScroll;
+@property(nonatomic, strong) NSProgressIndicator *ctxProgress;
 @property(nonatomic, strong) NSTextView *drawerTextView;
 @property(nonatomic, assign) BOOL drawerVisible;
 @property(nonatomic, strong) NSView *autocompleteBar;
@@ -640,6 +641,16 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   promptBtn.bezelStyle = NSBezelStyleInline;
   promptBtn.accessibilityLabel = @"Insert fix-bug prompt";
   [self.drawerPane addSubview:promptBtn];
+
+  // M362: graphical agent context-window meter in the Coding Agent drawer.
+  self.ctxProgress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(8, 528, 300, 12)];
+  self.ctxProgress.style = NSProgressIndicatorStyleBar;
+  self.ctxProgress.indeterminate = NO;
+  self.ctxProgress.minValue = 0.0;
+  self.ctxProgress.maxValue = 100.0;
+  self.ctxProgress.hidden = YES;
+  self.ctxProgress.accessibilityLabel = @"Agent context window used";
+  [self.drawerPane addSubview:self.ctxProgress];
 
   NSButton *dFolderBtn =
       [NSButton buttonWithTitle:@"Folder..." target:self action:@selector(onOpenWorkspaceFolder:)];
@@ -1097,6 +1108,17 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   }
 
   if (self.drawerVisible && self.drawerTextView) {
+    const char *cmRaw = pchat_ios_context_meter_json();
+    NSData *cmData = cmRaw ? [NSData dataWithBytes:cmRaw length:strlen(cmRaw)] : nil;
+    NSDictionary *cmDoc =
+        cmData ? [NSJSONSerialization JSONObjectWithData:cmData options:0 error:nil] : nil;
+    const BOOL cmAvail =
+        [cmDoc isKindOfClass:[NSDictionary class]] && [cmDoc[@"available"] boolValue];
+    if (self.ctxProgress) {
+      self.ctxProgress.hidden = !cmAvail;
+      if (cmAvail)
+        self.ctxProgress.doubleValue = (double)[cmDoc[@"pct"] integerValue];
+    }
     self.drawerPane.layer.backgroundColor = pchat_mac_color(pal.sidebar).CGColor;
     self.drawerTextView.backgroundColor = pchat_mac_color(pal.sidebar);
     self.drawerTextView.textColor = pchat_mac_color(pal.text_primary);

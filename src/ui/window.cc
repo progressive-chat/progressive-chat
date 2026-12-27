@@ -1661,6 +1661,9 @@ struct wm_pane_node : scene::Node {
   label_button btn_add_diff{};
   label_button btn_add_web{};
   label_button btn_members{};
+  // M362: Clean-mode pane header keeps Older + Info reachable without the tool rail.
+  label_button hdr_older_btn{};
+  label_button hdr_info_btn{};
   icon_button btn_split_h{icons::split_h()};
   icon_button btn_split_v{icons::split_v()};
   icon_button btn_max{icons::maximize()};
@@ -1928,6 +1931,28 @@ struct wm_pane_node : scene::Node {
                        "Mbr", pal.surface_raised, pal.accent);
     } else {
       btn_members.setVisible(false);
+    }
+
+    if (is_chat_pane && !show_adv && pane.bounds.w >= 260.0f) {
+      hdr_older_btn.sync(q, app::timeline_scroll_req{60},
+                         {.anchor = scene::anchor::kTopRight,
+                          .origin = scene::anchor::kTopRight,
+                          .x = -124.0f,
+                          .y = 6.0f,
+                          .width = 58.0f,
+                          .height = 22.0f},
+                         "Older", pal.surface_raised, pal.text_secondary);
+      hdr_info_btn.sync(q, app::toggle_room_settings{},
+                        {.anchor = scene::anchor::kTopRight,
+                         .origin = scene::anchor::kTopRight,
+                         .x = -70.0f,
+                         .y = 6.0f,
+                         .width = 48.0f,
+                         .height = 22.0f},
+                        "Info", pal.surface_raised, pal.accent);
+    } else {
+      hdr_older_btn.setVisible(false);
+      hdr_info_btn.setVisible(false);
     }
 
     if (show_adv) {
@@ -2513,6 +2538,8 @@ struct wm_pane_node : scene::Node {
     f(btn_add_diff);
     f(btn_add_web);
     f(btn_members);
+    f(hdr_older_btn);
+    f(hdr_info_btn);
     f(btn_split_h);
     f(btn_split_v);
     f(btn_max);

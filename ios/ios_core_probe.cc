@@ -240,6 +240,7 @@ struct ios_engine {
   std::string quick_prompts_json_cache;
   std::string release_gate_v29_json_cache;
   std::size_t diff_nav_cursor = 0;
+  std::string context_meter_json_cache;
   std::string quick_files_json_cache;
   std::string workbench_text_cache;
 
@@ -4909,6 +4910,27 @@ const char *pchat_ios_active_room_header_json(void) {
 }
 
 
+
+
+const char *pchat_ios_context_meter_json(void) {
+  auto &e = eng();
+  std::uint64_t used = 0;
+  std::uint64_t limit = 0;
+  if (const auto *ar =
+          e.store.active_room ? e.store.find_room(e.store.active_room->value) : nullptr) {
+    used = ar->context_used_tokens;
+    limit = ar->context_limit_tokens;
+  }
+  const int pct =
+      (limit > 0u) ? static_cast<int>((used * 100u) / limit) : 0;
+  core::json::object root;
+  root.insert_or_assign("used", core::json::value(static_cast<std::int64_t>(used)));
+  root.insert_or_assign("limit", core::json::value(static_cast<std::int64_t>(limit)));
+  root.insert_or_assign("pct", core::json::value(static_cast<std::int64_t>(pct)));
+  root.insert_or_assign("available", core::json::value(limit > 0u));
+  e.context_meter_json_cache = core::json::dump_canonical(core::json::value(std::move(root)));
+  return e.context_meter_json_cache.c_str();
+}
 
 int pchat_ios_diff_nav(int direction) {
   auto &e = eng();

@@ -66,6 +66,12 @@ extern "C++" int main() {
     for (const char *label : {"Fix Bug", "Write Tests", "Explain Diff", "Review PR", "Refactor"})
       PCHAT_EXPECT(pj.find(label) != std::string::npos);
 
+    const char *meter = pchat_ios_context_meter_json();
+    PCHAT_EXPECT(meter != nullptr);
+    const std::string mj(meter ? meter : "");
+    PCHAT_EXPECT(mj.find("\"available\":") != std::string::npos);
+    PCHAT_EXPECT(mj.find("\"pct\":") != std::string::npos);
+
     const char *agent_tab = pchat_ios_agent_workbench_text("agent");
     PCHAT_EXPECT(agent_tab != nullptr);
     PCHAT_EXPECT(std::string(agent_tab ? agent_tab : "").find("Context Meter:") != std::string::npos);
@@ -115,8 +121,11 @@ extern "C++" int main() {
       const std::string mac = read_all(cand / "macos" / "macos_app.m");
       PCHAT_EXPECT(mac.find("jumpToPatchBubble") != std::string::npos);
       PCHAT_EXPECT(mac.find("pchat_ios_diff_nav") != std::string::npos);
+      PCHAT_EXPECT(mac.find("ctxProgress") != std::string::npos);
       const std::string skia = read_all(cand / "src" / "ui" / "window.cc");
       PCHAT_EXPECT(skia.find("room_avatar") != std::string::npos);
+      PCHAT_EXPECT(skia.find("hdr_older_btn") != std::string::npos);
+      PCHAT_EXPECT(skia.find("hdr_info_btn") != std::string::npos);
       break;
     }
   }
