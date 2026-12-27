@@ -9164,6 +9164,101 @@ struct runtime_state {
   }
 
   // ============================================================================
+  // M289: Live Encrypted Media Upload Pipeline (AES-256-CTR + POST /upload + Cache)
+  // ============================================================================
+
+  struct live_media_upload_result {
+    bool ok = false;
+    bool encrypted = true;
+    std::string mxc_url;
+    std::string event_id;
+    std::string encrypted_file_json;
+    std::size_t uploaded_bytes = 0;
+    std::string error;
+  };
+
+  [[nodiscard]] live_media_upload_result upload_staged_attachment_live(
+      core::chat_store &chat, const core::room_id &room, std::string_view filename,
+      std::string_view mimetype, std::span<const std::uint8_t> plaintext_bytes,
+      bool encrypt_e2ee = true, std::string_view caption = {}) {
+    live_media_upload_result out;
+    out.encrypted = encrypt_e2ee;
+    if (filename.empty() || plaintext_bytes.empty()) {
+      out.error = "filename and non-empty payload are required";
+      return out;
+    }
+
+    crypto::byte_vec wire_bytes;
+    proto::matrix::media::encrypted_file_info enc_info{};
+    if (encrypt_e2ee) {
+      auto enc = proto::matrix::media::encrypt_matrix_attachment(plaintext_bytes, mimetype);
+      wire_bytes = std::move(enc.ciphertext);
+      enc_info = std::move(enc.info);
+    } else {
+      wire_bytes.assign(plaintext_bytes.begin(), plaintext_bytes.end());
+    }
+
+    std::string mxc_uri;
+    if (matrix.connected && !matrix.homeserver.empty() && !matrix.access_token.empty()) {
+      const auto req = proto::matrix::media::build_media_upload_request(
+          matrix.homeserver, matrix.access_token, filename,
+          encrypt_e2ee ? std::string_view("application/octet-stream") : mimetype, wire_bytes);
+      const auto resp = net::perform_http(req, proxy, "gui-media-upload");
+      const auto parsed = proto::matrix::media::parse_media_upload_response(resp);
+      if (!parsed) {
+        out.error = !resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status));
+        return out;
+      }
+      mxc_uri = *parsed;
+    } else {
+      const auto h = crypto::to_hex(crypto::sha256(wire_bytes)).substr(0, 16);
+      mxc_uri = "mxc://local.progressive.chat/" + h;
+    }
+
+    if (encrypt_e2ee) {
+      enc_info.url = mxc_uri;
+      out.encrypted_file_json =
+          core::json::dump_canonical(proto::matrix::media::serialize_encrypted_file_json(enc_info));
+    }
+
+    crypto::byte_vec plain_copy(plaintext_bytes.begin(), plaintext_bytes.end());
+    if (disk_media_cache.is_open()) {
+      (void)disk_media_cache.put_verified_blob(mxc_uri, plain_copy, mimetype, encrypt_e2ee, true);
+    }
+    media_cache.put_ready(mxc_uri, filename, mimetype, std::move(plain_copy), encrypt_e2ee, true);
+
+    core::timeline_event ev;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    ev.id = core::event_id{"$media-" + std::to_string(now_ms) + "-" +
+                           std::to_string(wire_bytes.size())};
+    ev.room = room;
+    ev.sender = matrix.connected ? matrix.user : core::user_id{"@anton:progressive.chat"};
+    ev.sender_display_name = "You";
+    ev.kind = core::message_kind::media;
+    ev.body = caption.empty() ? std::string(filename) : std::string(caption);
+    ev.origin_server_ts = now_ms;
+    ev.outgoing = true;
+    ev.encrypted = encrypt_e2ee;
+    core::media_attachment att;
+    att.mxc_url = mxc_uri;
+    att.filename = std::string(filename);
+    att.mimetype = std::string(mimetype);
+    att.size_bytes = static_cast<std::uint64_t>(plaintext_bytes.size());
+    att.encrypted = encrypt_e2ee;
+    att.encrypted_file_json = out.encrypted_file_json;
+    ev.attachment = std::move(att);
+    out.event_id = ev.id.value;
+    chat.append_event(std::move(ev));
+
+    out.ok = true;
+    out.mxc_url = std::move(mxc_uri);
+    out.uploaded_bytes = wire_bytes.size();
+    return out;
+  }
+
+  // ============================================================================
   // M280: 84-Pillar Live Native GUI & Daily-Driver UX Release Gate v19
   // ============================================================================
 

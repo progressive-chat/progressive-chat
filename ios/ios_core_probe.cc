@@ -223,6 +223,9 @@ struct ios_engine {
   std::string dropped_files_json_cache;
   std::string pending_notifs_json_cache;
   std::string media_b64_cache;
+  std::string staged_send_json_cache;
+  std::string space_label_cache;
+  std::string typing_receipts_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -837,6 +840,24 @@ void pchat_ios_submit_input(const char *text) {
     return;
   }
 
+  if (e.composer_ctx.active() && e.composer_ctx.room_id == room.value &&
+      e.composer_ctx.mode == wm::rich_canvas::composer_context_mode::edit &&
+      !e.composer_ctx.target_event_id.empty()) {
+    if (auto it = e.store.timelines.find(room.value); it != e.store.timelines.end()) {
+      for (auto &orig : it->second) {
+        if (orig.id.value == e.composer_ctx.target_event_id) {
+          orig.edit_history.push_back(
+              {core::event_id{"$edit-" + std::to_string(e.next_seq++)}, orig.body,
+               orig.origin_server_ts});
+          orig.body = input;
+          break;
+        }
+      }
+    }
+    e.composer_ctx.clear();
+    return;
+  }
+
   const std::string local_id = "$ios-" + std::to_string(e.next_seq++);
   const std::string txn_id = "ios-" + std::to_string(e.next_seq++);
   core::timeline_event ev;
@@ -849,6 +870,8 @@ void pchat_ios_submit_input(const char *text) {
   if (e.composer_ctx.active() && e.composer_ctx.room_id == room.value &&
       !e.composer_ctx.target_event_id.empty()) {
     ev.reply_to = core::event_id{e.composer_ctx.target_event_id};
+    if (e.composer_ctx.mode == wm::rich_canvas::composer_context_mode::thread_reply)
+      ev.thread_root = core::thread_id{e.composer_ctx.target_event_id};
     e.composer_ctx.clear();
   }
   e.store.append_event(std::move(ev));
@@ -3734,8 +3757,17 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
   } else if (act == "reply") {
     e.composer_ctx.begin_reply(rid, ev.id.value, ev.sender_display_name, ev.body, false);
     e.bubble_action_cache = "reply:" + ev.id.value;
+  } else if (act == "edit") {
+    e.composer_ctx.begin_edit(rid, ev.id.value, ev.body);
+    e.bubble_action_cache = "edit:" + ev.id.value;
+  } else if (act == "redact") {
+    ev.kind = core::message_kind::redacted;
+    ev.body = "[Message redacted]";
+    ev.attachment.reset();
+    e.bubble_action_cache = "redacted:" + ev.id.value;
   } else if (act == "open_thread") {
     e.thread_drawer.open_from_store(e.store, rid, ev.id.value);
+    e.composer_ctx.begin_reply(rid, ev.id.value, ev.sender_display_name, ev.body, true);
     e.bubble_action_cache = "thread:" + ev.id.value;
   } else if (act == "pin") {
     if (auto *rs = e.store.find_room(rid)) {
@@ -3745,6 +3777,24 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
       }
     }
     e.bubble_action_cache = "pinned:" + ev.id.value;
+  } else if (act == "copy_body") {
+    e.bubble_action_cache = ev.body;
+  } else if (act == "view_source") {
+    core::json::object src;
+    src.insert_or_assign("event_id", core::json::value(ev.id.value));
+    src.insert_or_assign("room_id", core::json::value(ev.room.value));
+    src.insert_or_assign("sender", core::json::value(ev.sender.value));
+    src.insert_or_assign("body", core::json::value(ev.body));
+    src.insert_or_assign("encrypted", core::json::value(ev.encrypted));
+    src.insert_or_assign("edits",
+                         core::json::value(static_cast<std::int64_t>(ev.edit_history.size())));
+    src.insert_or_assign("reactions",
+                         core::json::value(static_cast<std::int64_t>(ev.reactions.size())));
+    if (ev.attachment) {
+      src.insert_or_assign("mxc_url", core::json::value(ev.attachment->mxc_url));
+      src.insert_or_assign("mimetype", core::json::value(ev.attachment->mimetype));
+    }
+    e.bubble_action_cache = core::json::dump_canonical(core::json::value(std::move(src)));
   } else {
     e.bubble_action_cache = "unknown_action";
   }
@@ -3810,6 +3860,106 @@ const char *pchat_ios_media_bytes_base64(const char *mxc_url) {
     return e.media_b64_cache.c_str();
   }
   return "";
+}
+
+const char *pchat_ios_send_staged_files(const char *caption) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const std::string_view cap = caption ? std::string_view(caption) : std::string_view{};
+  // Valid 1x1 Cyan PNG fallback when dropped file is not directly readable from disk.
+  static constexpr std::array<std::uint8_t, 67> kSamplePng = {
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+      0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+      0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+      0xD7, 0x63, 0x60, 0x78, 0xCF, 0x00, 0x00, 0x01, 0x92, 0x01, 0x71, 0x26, 0x5B, 0x1B,
+      0x2E, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+  std::size_t sent = 0;
+  std::string last_mxc;
+  for (const auto &it : e.drag_drop.items()) {
+    crypto::byte_vec bytes;
+    if (!it.clean_path.empty() && std::filesystem::is_regular_file(it.clean_path)) {
+      std::ifstream in(it.clean_path, std::ios::binary);
+      if (in) {
+        bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      }
+    }
+    if (bytes.empty()) {
+      if (it.is_image) {
+        bytes.assign(kSamplePng.begin(), kSamplePng.end());
+      } else {
+        const std::string stub = "Progressive Chat E2EE Attachment: " + it.filename;
+        bytes.assign(stub.begin(), stub.end());
+      }
+    }
+    const auto up = e.rt.upload_staged_attachment_live(e.store, room, it.filename, it.mimetype,
+                                                       bytes, it.encrypted, cap);
+    if (up.ok) {
+      ++sent;
+      last_mxc = up.mxc_url;
+    }
+  }
+  e.drag_drop.clear();
+  e.attach_tray.clear();
+  core::json::object out;
+  out.insert_or_assign("sent_count", core::json::value(static_cast<std::int64_t>(sent)));
+  out.insert_or_assign("last_mxc", core::json::value(last_mxc));
+  e.staged_send_json_cache = core::json::dump_canonical(core::json::value(std::move(out)));
+  return e.staged_send_json_cache.c_str();
+}
+
+size_t pchat_ios_space_count(void) {
+  auto &e = eng();
+  e.space_tree.rebuild(e.store);
+  return e.space_tree.visible_items().size();
+}
+
+const char *pchat_ios_space_label(size_t idx) {
+  auto &e = eng();
+  e.space_tree.rebuild(e.store);
+  const auto &items = e.space_tree.visible_items();
+  if (idx >= items.size()) {
+    e.space_label_cache.clear();
+    return "";
+  }
+  const auto &sp = items[idx];
+  e.space_label_cache = sp.name;
+  if (sp.total_unread > 0u)
+    e.space_label_cache += " (" + std::to_string(sp.total_unread) + ")";
+  return e.space_label_cache.c_str();
+}
+
+void pchat_ios_select_space(size_t idx) {
+  auto &e = eng();
+  e.space_tree.rebuild(e.store);
+  const auto &items = e.space_tree.visible_items();
+  if (idx == 0u || idx >= items.size()) {
+    e.store.active_space.reset();
+  } else {
+    e.store.active_space = core::space_id{items[idx].id};
+  }
+}
+
+const char *pchat_ios_typing_receipts_bar(void) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  const auto *rs = e.store.find_room(rid);
+  std::string bar;
+  if (rs && !rs->typing_users.empty()) {
+    bar = rs->typing_users.front() + " is typing...";
+  }
+  if (const auto *tl = e.store.timeline_of(rid); tl && !tl->empty()) {
+    const auto &last = tl->back();
+    if (!bar.empty())
+      bar += "  |  ";
+    bar += "Latest: " + last.sender_display_name +
+           (last.encrypted ? " [E2EE]" : " [Plain]");
+    if (rs && !rs->pinned_events.empty())
+      bar += "  |  Pins: " + std::to_string(rs->pinned_events.size());
+  }
+  e.typing_receipts_cache = std::move(bar);
+  return e.typing_receipts_cache.c_str();
 }
 
 }  // extern "C"

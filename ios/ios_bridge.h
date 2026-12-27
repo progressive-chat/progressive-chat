@@ -267,6 +267,11 @@ void pchat_ios_clear_dropped_files(void);
 const char *pchat_ios_pending_notifications_json(void);
 int pchat_ios_ack_notification(const char *notif_id);
 const char *pchat_ios_media_bytes_base64(const char *mxc_url);
+const char *pchat_ios_send_staged_files(const char *caption);
+size_t pchat_ios_space_count(void);
+const char *pchat_ios_space_label(size_t idx);
+void pchat_ios_select_space(size_t idx);
+const char *pchat_ios_typing_receipts_bar(void);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
