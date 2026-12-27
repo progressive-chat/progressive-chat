@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M320`, 168 CTest Suites, 141.3K+ LOC, Daily-Driver UI Polish Wave 6)
+## Delivered Incremental Milestones (`M0`--`M328`, 172 CTest Suites, 142.8K+ LOC, Native UX Overhaul Wave 7)
 
-Continuous pure C++26 delivery has surpassed **141,300 lines of pure C++26/ObjC** across **320 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **168 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **142,800 lines of pure C++26/ObjC** across **328 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **172 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M327--M328 (Native UX Overhaul Wave 7 Parity & 108-Pillar Gate v25)**: **108-Pillar Native UX Overhaul Wave 7 Release Gate v25** (`/release-gate v25 [json]`, `/release-report v25 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v25_json`, **172nd CTest**).
+
+- **M325--M326 (Win32 2-Line Owner-Draw Room List, Native Preferences/Palette Dialogs & Voyage Skia Parity)**: **Upgraded `win32/win32_app.cc` room list to `LBS_OWNERDRAWFIXED` 2-line Voyage cards (circular avatar, bold name + `[E2EE]`, preview, `HH:MM`, Cyan unread badge), replaced modal `MessageBoxW` dialogs with real non-blocking Win32 `Preferences` (`BS_AUTOCHECKBOX`, `Ctrl+,`) & live fuzzy `Command Palette` (`Ctrl+K`) windows, and added date/unread/`HH:MM` bubble visual parity to Voyage SDL3+Skia (`src/ui/window.cc`)** (**171st CTest**).
+
+- **M323--M324 (Real Non-Blocking macOS `NSPanel` Windows & Native iOS UIKit Sheets)**: **Replaced modal alerts in `macos/macos_app.m` with live non-blocking `NSPanel` windows for Command Palette (`Cmd+K`), Live Search & Jump (`Cmd+F` with `All Rooms` scope), and Multi-Protocol Live Connect (`Cmd+N` with `NSSecureTextField`), and added native UIKit `PChatPreferencesSheetController` (`UISwitch` + `UISegmentedControl`) and `PChatSearchSheetController` (`UISearchBar` + `UITableView`) in `ios/ios_app.m`** (**170th CTest**).
+
+- **M321--M322 (Non-Blocking Async GUI `/sync` Scheduler & Real PCM16 Mic Waveform Extraction)**: **Added `extract_pcm16_wav_waveform_24`, `async_gui_sync_scheduler` (in-flight dedup + exponential backoff), `send_recorded_voice_wav_live`, and C ABI `pchat_ios_send_recorded_voice_wav` / `pchat_ios_enqueue_async_sync` / `pchat_ios_async_sync_status_json`, wiring real `AVAudioRecorder` WAV capture and non-blocking background `/sync` across macOS, iOS, and Win32** (**169th CTest**).
 
 - **M319--M320 (Native DPI/Mic Polish, Multiline Win32 Composer & 104-Pillar Gate v24)**: **Enabled dynamic Per-Monitor DPIv2 awareness (`SetProcessDpiAwarenessContext`) & multiline `Shift+Enter` composer + live typing dispatch in `win32/win32_app.cc`, wired real `AVAudioRecorder` microphone capture with graceful PCM16 fallback in `macos/macos_app.m` and `ios/ios_app.m`, and delivered 104-Pillar Daily-Driver UX Release Gate v24** (`/release-gate v24 [json]`, `/release-report v24 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v24_json`, **168th CTest**).
 
