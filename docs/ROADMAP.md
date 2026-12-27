@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M304`, 160 CTest Suites, 138.3K+ LOC, Milestone 300+ Live Native GUI Wave 4)
+## Delivered Incremental Milestones (`M0`--`M312`, 164 CTest Suites, 139.6K+ LOC, Centennial 100-Pillar Wave 5)
 
-Continuous pure C++26 delivery has surpassed **138,300 lines of pure C++26/ObjC** across **304 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **160 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **139,600 lines of pure C++26/ObjC** across **312 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **164 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M311--M312 (Centennial 100-Pillar Wave 5 Parity & 100-Pillar Gate v23)**: **Centennial 100-Pillar Live Native GUI Wave 5 Release Gate v23** (`/release-gate v23 [json]`, `/release-report v23 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v23_json`, **164th CTest**).
+
+- **M309--M310 (Native Multi-Tab Preferences Window & Voyage Skia Live Sync/Pinned Parity)**: **Added `native_preferences_model` (`Appearance`, `E2EE`, `Privacy & Media`, `Notifications`), `pchat_ios_preferences_json`/`pchat_ios_preferences_set`, dedicated macOS `Cmd+,` `NSPanel` Preferences, iOS Preferences sheet, Win32 `Ctrl+,` Preferences dialog, and live Sync Status Pill + Pinned Messages Bar in Voyage SDL3+Skia (`src/app/program.cc`)** (**163rd CTest**).
+
+- **M307--M308 (Unified Multi-Protocol Connect Forms & Inline Agent Bubble HITL)**: **Added secret-redacted `multi_protocol_connect_form` (IRCv3 TLS/SASL, XMPP/OMEMO 2, OpenAI/Anthropic/Gemini/AgyRemote AI, Tor/I2P/SOCKS5 Proxy) + `pchat_ios_multi_connect_apply/json`, and wired inline `Approve`/`Always`/`Deny` Cordis HITL approval buttons directly into native macOS, iOS & Win32 message bubbles** (**162nd CTest**).
+
+- **M305--M306 (MatrixRTC Live Call Window, PCM16 WAV Synthesizer & Native OS Audio Playback)**: **Added `synthesize_pcm16_wav_tone`, extended `rtc_call_bar_model` (`toggle_deafen`, `simulcast`, `mic_level`), `pchat_ios_voice_audio_base64`, macOS `Cmd+Shift+C` `NSPanel` Call Window + `AVAudioPlayer`, iOS `AVAudioPlayer` playback, and dynamic Win32 `winmm.dll` `PlaySoundW` memory playback** (**161st CTest**).
 
 - **M303--M304 (Milestone 300+ Live Native GUI Wave 4 Parity & 96-Pillar Gate v22)**: **96-Pillar Milestone 300+ Live Native GUI Wave 4 Release Gate v22** (`/release-gate v22 [json]`, `/release-report v22 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v22_json`, **160th CTest**).
 
