@@ -4797,6 +4797,54 @@ struct bubble_rich_span {
   return std::string(buf);
 }
 
+[[nodiscard]] inline std::tm local_tm_of(core::moment ts_ms, bool &ok) {
+  std::tm out{};
+  ok = false;
+  if (ts_ms <= 0)
+    return out;
+  const std::time_t secs = static_cast<std::time_t>(ts_ms / 1000);
+  const std::tm *tp = std::localtime(&secs);
+  if (tp == nullptr)
+    return out;
+  out = *tp;
+  ok = true;
+  return out;
+}
+
+// M367: wall-clock time in the user's local zone (was UTC-only, which confused everyone).
+[[nodiscard]] inline std::string format_hhmm_local(core::moment ts_ms) {
+  bool ok = false;
+  const std::tm tmv = local_tm_of(ts_ms, ok);
+  if (!ok)
+    return "--:--";
+  const int hh = tmv.tm_hour;
+  const int mm = tmv.tm_min;
+  return std::string(hh < 10 ? "0" : "") + std::to_string(hh) + ":" +
+         (mm < 10 ? "0" : "") + std::to_string(mm);
+}
+
+[[nodiscard]] inline std::string format_date_divider_local(core::moment ts_ms,
+                                                          core::moment now_ms) {
+  bool ok = false;
+  const std::tm ev = local_tm_of(ts_ms, ok);
+  if (!ok)
+    return {};
+  if (now_ms > 0) {
+    bool nok = false;
+    const std::tm nw = local_tm_of(now_ms, nok);
+    if (nok) {
+      if (ev.tm_year == nw.tm_year && ev.tm_yday == nw.tm_yday)
+        return "Today";
+      if (ev.tm_year == nw.tm_year && (nw.tm_yday - ev.tm_yday) == 1)
+        return "Yesterday";
+    }
+  }
+  static constexpr const char *kMonths[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  const int mon = (ev.tm_mon >= 0 && ev.tm_mon < 12) ? ev.tm_mon : 0;
+  return std::string(kMonths[mon]) + " " + std::to_string(ev.tm_mday);
+}
+
 [[nodiscard]] inline std::string format_date_divider_utc(core::moment ts_ms, core::moment now_ms) {
   if (ts_ms <= 0)
     return {};
@@ -5276,11 +5324,11 @@ struct unified_diff_apply_result {
     c.shield_badge = g.shield_badge;
     c.delivery_badge = g.delivery_badge;
     c.reaction_pills = g.reaction_pills;
-    c.time_hhmm = format_hhmm_utc(ev.origin_server_ts);
+    c.time_hhmm = format_hhmm_local(ev.origin_server_ts);
     if (ev.origin_server_ts > 0) {
       const std::int64_t ev_day = ev.origin_server_ts / 86'400'000;
       if (ev_day != prev_day) {
-        c.date_divider = format_date_divider_utc(ev.origin_server_ts, now_ms);
+        c.date_divider = format_date_divider_local(ev.origin_server_ts, now_ms);
         prev_day = ev_day;
       }
     }
@@ -5496,7 +5544,7 @@ struct native_room_row_cell {
         ch = ' ';
     if (r.last_preview.size() > 54u)
       r.last_preview = r.last_preview.substr(0, 51u) + "...";
-    r.time_hhmm = format_hhmm_utc(ts);
+    r.time_hhmm = format_hhmm_local(ts);
     out.push_back(std::move(r));
   }
   return out;

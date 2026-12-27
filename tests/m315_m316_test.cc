@@ -60,7 +60,9 @@ extern "C++" int main() {
     PCHAT_EXPECT(!cells[0].unread_divider_before);
     PCHAT_EXPECT(cells[1].date_divider == "Today");
     PCHAT_EXPECT(cells[1].unread_divider_before);
-    PCHAT_EXPECT(cells[1].time_hhmm == "12:00");
+    PCHAT_EXPECT(cells[1].time_hhmm ==
+                 wm::rich_canvas::format_hhmm_local(today_noon));
+    PCHAT_EXPECT(cells[1].time_hhmm.size() == 5u && cells[1].time_hhmm[2] == ':');
   }
 
   // 3. M316: Rich 2-Line Room List C ABI (`pchat_ios_room_row_json`) & Bubble Rich Spans JSON.

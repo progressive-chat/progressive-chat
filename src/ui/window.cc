@@ -424,7 +424,7 @@ struct message_row_node : scene::Node {
                   ? ("  " + std::string(shield_lbl))
                   : (theme::sanitize_bidi_overrides(ev.sender_display_name) + " " +
                      std::string(shield_lbl));
-    if (const std::string hhmm = wm::rich_canvas::format_hhmm_utc(ev.origin_server_ts);
+    if (const std::string hhmm = wm::rich_canvas::format_hhmm_local(ev.origin_server_ts);
         !hhmm.empty()) {
       header += " " + hhmm;
     }
@@ -2126,7 +2126,7 @@ struct wm_pane_node : scene::Node {
             if (ev.origin_server_ts > 0) {
               const std::int64_t ev_day = ev.origin_server_ts / 86'400'000;
               if (ev_day != prev_day) {
-                date_div = wm::rich_canvas::format_date_divider_utc(ev.origin_server_ts, now_ms);
+                date_div = wm::rich_canvas::format_date_divider_local(ev.origin_server_ts, now_ms);
                 prev_day = ev_day;
               }
             }

@@ -1999,13 +1999,13 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
       // M348: Clean single-row top bar + on-demand Radio bar + Room Header + Live Sidebar Filter.
       g_status = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 12, 8, 430, 22, kIdStatusLbl, g_ui_font);
-      g_ui_mode_btn = mk(L"BUTTON", L"Mode: clean", BS_PUSHBUTTON, 580, 6, 94, 26, kIdUiModeBtn, g_ui_font);
-      mk(L"BUTTON", L"Cmd+K", BS_PUSHBUTTON, 680, 6, 86, 26, kIdPalTopBtn, g_ui_font);
-      mk(L"BUTTON", L"Connect", BS_PUSHBUTTON, 772, 6, 74, 26, kIdConnectTopBtn, g_ui_font);
-      g_radio_toggle_btn = mk(L"BUTTON", L"Radio", BS_PUSHBUTTON, 852, 6, 62, 26, kIdRadioToggleBtn, g_ui_font);
-      mk(L"BUTTON", L"Prefs", BS_PUSHBUTTON, 920, 6, 60, 26, kIdPrefsTopBtn, g_ui_font);
-      mk(L"BUTTON", L"Theme", BS_PUSHBUTTON, 986, 6, 64, 26, kIdThemeBtn, g_ui_font);
-      mk(L"BUTTON", L"EN", BS_PUSHBUTTON, 1056, 6, 28, 26, kIdLangBtn, g_ui_font);
+      g_ui_mode_btn = mk(L"BUTTON", L"Mode: clean", BS_OWNERDRAW, 580, 6, 94, 26, kIdUiModeBtn, g_ui_font);
+      mk(L"BUTTON", L"Cmd+K", BS_OWNERDRAW, 680, 6, 86, 26, kIdPalTopBtn, g_ui_font);
+      mk(L"BUTTON", L"Connect", BS_OWNERDRAW, 772, 6, 74, 26, kIdConnectTopBtn, g_ui_font);
+      g_radio_toggle_btn = mk(L"BUTTON", L"Radio", BS_OWNERDRAW, 852, 6, 62, 26, kIdRadioToggleBtn, g_ui_font);
+      mk(L"BUTTON", L"Prefs", BS_OWNERDRAW, 920, 6, 60, 26, kIdPrefsTopBtn, g_ui_font);
+      mk(L"BUTTON", L"Theme", BS_OWNERDRAW, 986, 6, 64, 26, kIdThemeBtn, g_ui_font);
+      mk(L"BUTTON", L"EN", BS_OWNERDRAW, 1056, 6, 28, 26, kIdLangBtn, g_ui_font);
 
       // On-demand Radio Bar (hidden until Radio clicked or stream playing).
       g_radio_play = mk(L"BUTTON", L"Play", BS_PUSHBUTTON, 12, 38, 60, 26, kIdRadioPlayBtn, g_ui_font);
@@ -2023,15 +2023,15 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                    8, 96, 258, 510, kIdRoomList, g_ui_font);
 
       g_room_hdr_lbl = mk(L"STATIC", L"Progressive Chat", SS_LEFT, 274, 46, 480, 22, kIdRoomHdrLbl, g_bold_font);
-      g_hdr_older_btn = mk(L"BUTTON", L"Older", BS_PUSHBUTTON, 760, 44, 62, 26, kIdHdrOlderBtn, g_ui_font);
-      g_hdr_search_btn = mk(L"BUTTON", L"Search", BS_PUSHBUTTON, 828, 44, 68, 26, kIdHdrSearchBtn, g_ui_font);
-      g_hdr_room_btn = mk(L"BUTTON", L"Room", BS_PUSHBUTTON, 902, 44, 62, 26, kIdHdrRoomBtn, g_ui_font);
-      g_hdr_wb_btn = mk(L"BUTTON", L"Workbench", BS_PUSHBUTTON, 970, 44, 90, 26, kIdHdrWorkbenchBtn, g_ui_font);
+      g_hdr_older_btn = mk(L"BUTTON", L"Older", BS_OWNERDRAW, 760, 44, 62, 26, kIdHdrOlderBtn, g_ui_font);
+      g_hdr_search_btn = mk(L"BUTTON", L"Search", BS_OWNERDRAW, 828, 44, 68, 26, kIdHdrSearchBtn, g_ui_font);
+      g_hdr_room_btn = mk(L"BUTTON", L"Room", BS_OWNERDRAW, 902, 44, 62, 26, kIdHdrRoomBtn, g_ui_font);
+      g_hdr_wb_btn = mk(L"BUTTON", L"Workbench", BS_OWNERDRAW, 970, 44, 90, 26, kIdHdrWorkbenchBtn, g_ui_font);
 
       g_timeline = mk(L"LISTBOX", L"",
                       WS_BORDER | WS_VSCROLL | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOTIFY,
                       274, 74, 820, 532, kIdTimeline, g_ui_font);
-      g_jump_latest_btn = mk(L"BUTTON", L"Jump Latest", BS_PUSHBUTTON, 960, 570, 114, 26, kIdJumpLatestBtn, g_bold_font);
+      g_jump_latest_btn = mk(L"BUTTON", L"Jump Latest", BS_OWNERDRAW, 960, 570, 114, 26, kIdJumpLatestBtn, g_bold_font);
       ::ShowWindow(g_jump_latest_btn, SW_HIDE);
       g_ctx_lbl = mk(L"STATIC", L"", SS_LEFT, 8, 612, 860, 20, kIdCtxLbl, g_ui_font);
       g_ctx_send_files =
@@ -2045,7 +2045,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_emoji_btn = mk(L"BUTTON", L":)", BS_PUSHBUTTON, 94, 642, 38, 30, kIdEmojiBtn, g_ui_font);
       g_composer = mk(L"EDIT", L"", WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                       138, 642, 860, 30, kIdComposer, g_ui_font);
-      mk(L"BUTTON", L"Send", BS_DEFPUSHBUTTON, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
+      mk(L"BUTTON", L"Send", BS_OWNERDRAW, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
       // M356: live autocomplete suggestion strip above the composer.
       for (int i = 0; i < 4; ++i) {
         g_ac_chips[i] = mk(L"BUTTON", L"", BS_PUSHBUTTON, 8 + i * 120, 610, 118, 24,
@@ -2190,6 +2190,41 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       auto *dis = reinterpret_cast<DRAWITEMSTRUCT *>(lp);
       if (!dis)
         return 0;
+      // M366: owner-drawn dark controls so Win32 matches the Voyage dark palette.
+      const bool themed_btn =
+          dis->CtlID == kIdUiModeBtn || dis->CtlID == kIdPalTopBtn ||
+          dis->CtlID == kIdConnectTopBtn || dis->CtlID == kIdRadioToggleBtn ||
+          dis->CtlID == kIdPrefsTopBtn || dis->CtlID == kIdThemeBtn ||
+          dis->CtlID == kIdLangBtn || dis->CtlID == kIdHdrOlderBtn ||
+          dis->CtlID == kIdHdrSearchBtn || dis->CtlID == kIdHdrRoomBtn ||
+          dis->CtlID == kIdHdrWorkbenchBtn || dis->CtlID == kIdSendBtn ||
+          dis->CtlID == kIdJumpLatestBtn;
+      if (themed_btn) {
+        HDC hdc = dis->hDC;
+        RECT rc = dis->rcItem;
+        const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+        const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+        const COLORREF fill = pressed ? g_accent_col : g_panel_col;
+        HBRUSH br = ::CreateSolidBrush(fill);
+        HPEN pen = ::CreatePen(PS_SOLID, 1, pressed ? g_accent_col : RGB(58, 74, 88));
+        HGDIOBJ ob = ::SelectObject(hdc, br);
+        HGDIOBJ op = ::SelectObject(hdc, pen);
+        ::RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+        ::SelectObject(hdc, ob);
+        ::SelectObject(hdc, op);
+        ::DeleteObject(br);
+        ::DeleteObject(pen);
+        wchar_t label[128] = {};
+        ::GetWindowTextW(::GetDlgItem(hwnd, dis->CtlID), label, 128);
+        ::SetBkMode(hdc, TRANSPARENT);
+        ::SetTextColor(hdc, pressed ? RGB(0, 0, 0)
+                                    : (disabled ? RGB(120, 130, 140) : g_fg_col));
+        if (g_ui_font)
+          ::SelectObject(hdc, g_ui_font);
+        ::DrawTextW(hdc, label, -1, &rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        return TRUE;
+      }
       if (dis->CtlID == kIdRoomList && dis->itemID < g_room_rows.size()) {
         const auto &r = g_room_rows[dis->itemID];
         HDC hdc = dis->hDC;
