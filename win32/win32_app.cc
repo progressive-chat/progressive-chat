@@ -70,6 +70,8 @@ constexpr int kCtxMenuPlayVoice = 3114;
 constexpr int kCtxMenuHitlApprove = 3115;
 constexpr int kCtxMenuHitlAlways = 3116;
 constexpr int kCtxMenuHitlDeny = 3117;
+constexpr int kCtxMenuDiffApply = 3118;
+constexpr int kCtxMenuDiffDiscard = 3119;
 constexpr UINT kTrayCallbackMsg = WM_APP + 42;
 constexpr UINT kTrayIconId = 7001;
 constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
@@ -528,6 +530,14 @@ void refresh_ui(HWND hwnd) {
         r.footer += " | ";
       r.footer += "[HITL PENDING: " + json_extract_string(bj, "hitl_tool_name") +
                   " - Right-click Approve/Deny]";
+    }
+    if (json_extract_bool(bj, "has_diff_card")) {
+      if (!r.footer.empty())
+        r.footer += " | ";
+      r.footer += "[Patch " + json_extract_string(bj, "diff_file_path") + " +" +
+                  std::to_string(json_extract_int(bj, "diff_added_lines", 0)) + "/-" +
+                  std::to_string(json_extract_int(bj, "diff_removed_lines", 0)) + " (" +
+                  json_extract_string(bj, "diff_status") + ") - Right-click Apply/Discard]";
     }
     g_bubbles.push_back(r);
     const std::wstring wbody = utf8_to_wide(r.body.c_str());
@@ -1380,6 +1390,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ::AppendMenuW(pop, MF_STRING, kCtxMenuHitlApprove, L"Approve Agent HITL Tool");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuHitlAlways, L"Always Allow HITL Tool");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuHitlDeny, L"Deny Agent HITL Tool");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuDiffApply, L"Apply Agent Patch");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuDiffDiscard, L"Discard Agent Patch");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuSource, L"View Event JSON");
         ::AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
         ::AppendMenuW(pop, MF_STRING, kCtxMenuRedact, L"Redact Message");
@@ -1430,6 +1442,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           (void)pchat_ios_bubble_action(idx, "hitl_always");
         } else if (cmd == kCtxMenuHitlDeny) {
           (void)pchat_ios_bubble_action(idx, "hitl_deny");
+        } else if (cmd == kCtxMenuDiffApply) {
+          (void)pchat_ios_bubble_action(idx, "diff_apply");
+        } else if (cmd == kCtxMenuDiffDiscard) {
+          (void)pchat_ios_bubble_action(idx, "diff_discard");
         } else if (cmd == kCtxMenuSource) {
           const char *src = pchat_ios_bubble_action(idx, "view_source");
           ::MessageBoxW(hwnd, utf8_to_wide(src ? src : "{}").c_str(),

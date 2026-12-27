@@ -2470,6 +2470,26 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                                 [self refreshUI];
                                               }]];
     }
+    if ([b[@"has_diff_card"] boolValue]) {
+      NSString *fp = [b[@"diff_file_path"] isKindOfClass:[NSString class]] ? b[@"diff_file_path"] : @"patch";
+      NSString *apTitle = [NSString stringWithFormat:@"Apply Agent Patch (%@ +%@/-%@)", fp,
+                                                     b[@"diff_added_lines"] ?: @0,
+                                                     b[@"diff_removed_lines"] ?: @0];
+      [sheet addAction:[UIAlertAction actionWithTitle:apTitle
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                (void)pchat_ios_bubble_action(idx, "diff_apply");
+                                                [self refreshUI];
+                                              }]];
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Discard Agent Patch"
+                                                style:UIAlertActionStyleDestructive
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                (void)pchat_ios_bubble_action(idx, "diff_discard");
+                                                [self refreshUI];
+                                              }]];
+    }
     if ([b[@"is_voice_note"] boolValue]) {
       [sheet addAction:[UIAlertAction
                            actionWithTitle:@"Play / Pause Voice Note"

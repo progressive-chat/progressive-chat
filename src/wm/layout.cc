@@ -4888,7 +4888,62 @@ struct native_bubble_cell {
   std::string date_divider;
   bool unread_divider_before = false;
   std::vector<bubble_rich_span> rich_spans;
+  // M331: Interactive Agent Diff Card metadata (file path, +/- line counts, status).
+  bool has_diff_card = false;
+  std::string diff_file_path;
+  std::uint32_t diff_added_lines = 0u;
+  std::uint32_t diff_removed_lines = 0u;
+  std::string diff_preview;
+  std::string diff_status = "pending";
 };
+
+inline void extract_agent_diff_summary(std::string_view body, native_bubble_cell &cell) {
+  if (body.find("@@ ") == std::string_view::npos && body.find("+++ ") == std::string_view::npos &&
+      body.find("diff --git ") == std::string_view::npos) {
+    return;
+  }
+  std::size_t pos = 0;
+  std::uint32_t added = 0u;
+  std::uint32_t removed = 0u;
+  std::string fpath;
+  std::string preview;
+  while (pos < body.size()) {
+    const std::size_t nl = body.find('\n', pos);
+    const std::string_view line =
+        (nl == std::string_view::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
+    if (line.starts_with("+++ ")) {
+      std::string_view p = line.substr(4u);
+      if (p.starts_with("b/"))
+        p.remove_prefix(2u);
+      if (!p.empty() && fpath.empty())
+        fpath = std::string(p);
+    } else if (line.starts_with("+") && !line.starts_with("+++")) {
+      ++added;
+      if (preview.size() < 96u) {
+        if (!preview.empty())
+          preview += " | ";
+        preview += std::string(line.substr(0, std::min<std::size_t>(line.size(), 44u)));
+      }
+    } else if (line.starts_with("-") && !line.starts_with("---")) {
+      ++removed;
+      if (preview.size() < 96u) {
+        if (!preview.empty())
+          preview += " | ";
+        preview += std::string(line.substr(0, std::min<std::size_t>(line.size(), 44u)));
+      }
+    }
+    if (nl == std::string_view::npos)
+      break;
+    pos = nl + 1u;
+  }
+  if (added > 0u || removed > 0u || !fpath.empty()) {
+    cell.has_diff_card = true;
+    cell.diff_file_path = fpath.empty() ? std::string("workspace.patch") : std::move(fpath);
+    cell.diff_added_lines = added;
+    cell.diff_removed_lines = removed;
+    cell.diff_preview = std::move(preview);
+  }
+}
 
 [[nodiscard]] inline std::vector<native_bubble_cell> build_native_bubble_cells(
     const std::vector<core::timeline_event> &events,
@@ -4942,6 +4997,8 @@ struct native_bubble_cell {
     if (!fully_read_event_id.empty() && ev.id.value == fully_read_event_id)
       mark_next_unread = true;
     c.rich_spans = parse_bubble_rich_spans(c.body);
+    if (!c.redacted)
+      extract_agent_diff_summary(c.body, c);
     if (ev.attachment) {
       c.media_mxc_url = ev.attachment->mxc_url;
       c.media_filename = ev.attachment->filename;
@@ -5059,6 +5116,14 @@ struct native_bubble_cell {
     rspans.push_back(core::json::value(std::move(so)));
   }
   o.insert_or_assign("rich_spans", core::json::value(std::move(rspans)));
+  o.insert_or_assign("has_diff_card", core::json::value(c.has_diff_card));
+  o.insert_or_assign("diff_file_path", core::json::value(c.diff_file_path));
+  o.insert_or_assign("diff_added_lines",
+                     core::json::value(static_cast<std::int64_t>(c.diff_added_lines)));
+  o.insert_or_assign("diff_removed_lines",
+                     core::json::value(static_cast<std::int64_t>(c.diff_removed_lines)));
+  o.insert_or_assign("diff_preview", core::json::value(c.diff_preview));
+  o.insert_or_assign("diff_status", core::json::value(c.diff_status));
   return core::json::dump_canonical(core::json::value(std::move(o)));
 }
 

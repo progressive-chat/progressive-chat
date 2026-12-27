@@ -1965,6 +1965,16 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [self refreshUI];
 }
 
+- (void)onBubbleDiffApply:(NSButton *)sender {
+  (void)pchat_ios_bubble_action((size_t)MAX(0, sender.tag), "diff_apply");
+  [self refreshUI];
+}
+
+- (void)onBubbleDiffDiscard:(NSButton *)sender {
+  (void)pchat_ios_bubble_action((size_t)MAX(0, sender.tag), "diff_discard");
+  [self refreshUI];
+}
+
 - (void)onCtxViewSource:(id)sender {
   (void)sender;
   NSInteger r = [self activeContextBubbleRow];
@@ -2184,7 +2194,9 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     h += 28.0;
   if ([b[@"has_pending_hitl"] boolValue])
     h += 30.0;
-  return MIN(h, 420.0);
+  if ([b[@"has_diff_card"] boolValue])
+    h += 30.0;
+  return MIN(h, 450.0);
 }
 
 - (NSView *)tableView:(NSTableView *)tableView
@@ -2527,6 +2539,34 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     denBtn.bezelStyle = NSBezelStyleInline;
     denBtn.frame = NSMakeRect(184.0, 4.0, 58.0, 20.0);
     [bubble addSubview:denBtn];
+  }
+  if ([b[@"has_diff_card"] boolValue]) {
+    NSString *fp = [b[@"diff_file_path"] isKindOfClass:[NSString class]] ? b[@"diff_file_path"] : @"patch";
+    NSString *dst = [b[@"diff_status"] isKindOfClass:[NSString class]] ? b[@"diff_status"] : @"pending";
+    NSInteger addN = [b[@"diff_added_lines"] integerValue];
+    NSInteger remN = [b[@"diff_removed_lines"] integerValue];
+    NSString *info = [NSString stringWithFormat:@"Diff %@ (+%ld/-%ld) [%@]", fp, (long)addN, (long)remN, dst];
+    NSTextField *dLbl = [NSTextField labelWithString:info];
+    dLbl.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    dLbl.textColor = pchat_mac_color(pal.thought_green);
+    dLbl.frame = NSMakeRect(10.0, 6.0, MAX(120.0, bw - 190.0), 16.0);
+    [bubble addSubview:dLbl];
+    NSButton *apBtn = [NSButton buttonWithTitle:@"Apply Patch"
+                                         target:self
+                                         action:@selector(onBubbleDiffApply:)];
+    apBtn.tag = row;
+    apBtn.bezelStyle = NSBezelStyleInline;
+    apBtn.frame = NSMakeRect(bw - 172.0, 4.0, 88.0, 20.0);
+    apBtn.autoresizingMask = NSViewMinXMargin;
+    [bubble addSubview:apBtn];
+    NSButton *dsBtn = [NSButton buttonWithTitle:@"Discard"
+                                         target:self
+                                         action:@selector(onBubbleDiffDiscard:)];
+    dsBtn.tag = row;
+    dsBtn.bezelStyle = NSBezelStyleInline;
+    dsBtn.frame = NSMakeRect(bw - 78.0, 4.0, 68.0, 20.0);
+    dsBtn.autoresizingMask = NSViewMinXMargin;
+    [bubble addSubview:dsBtn];
   }
   return cell;
 }

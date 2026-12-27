@@ -223,6 +223,7 @@ struct ios_engine {
   wm::rich_canvas::async_gui_sync_scheduler async_sync{};
   std::string async_sync_json_cache;
   std::string attach_preview_strip_cache;
+  std::map<std::string, std::string, std::less<>> diff_card_status;
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
@@ -3818,6 +3819,12 @@ const char *pchat_ios_bubble_json(size_t index) {
     cells[index].hitl_tool_name = e.rt.pending_approval.request.tool_name;
     cells[index].hitl_preview = e.rt.pending_approval.preview_detail;
   }
+  if (index < cells.size() && cells[index].has_diff_card) {
+    if (auto dit = e.diff_card_status.find(cells[index].event_id);
+        dit != e.diff_card_status.end()) {
+      cells[index].diff_status = dit->second;
+    }
+  }
   e.bubble_cell_json_cache =
       index < cells.size() ? wm::rich_canvas::serialize_native_bubble_cell_json(cells[index])
                            : std::string("{}");
@@ -3917,6 +3924,14 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
     e.bubble_action_cache = pchat_ios_hitl_decide(2);
   } else if (act == "hitl_deny") {
     e.bubble_action_cache = pchat_ios_hitl_decide(0);
+  } else if (act == "diff_apply") {
+    e.diff_card_status[ev.id.value] = "applied";
+    (void)pchat_ios_worktree_apply();
+    e.bubble_action_cache = "diff:applied";
+  } else if (act == "diff_discard") {
+    e.diff_card_status[ev.id.value] = "discarded";
+    (void)pchat_ios_worktree_discard();
+    e.bubble_action_cache = "diff:discarded";
   } else if (act == "view_source") {
     core::json::object src;
     src.insert_or_assign("event_id", core::json::value(ev.id.value));
