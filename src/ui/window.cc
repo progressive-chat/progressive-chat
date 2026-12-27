@@ -1653,6 +1653,9 @@ struct wm_pane_node : scene::Node {
   nodes::Box<> header{0u};
   nodes::Box<> focus_bar{0u};
   nodes::Text header_title{"", 12.5f, 0u, true};
+  // M359: in-pane room header avatar (Room Identity at a glance, all modes).
+  nodes::Box<> room_avatar{0u};
+  nodes::Text room_avatar_lbl{"", 9.5f, 0u, true};
   label_button btn_tab_cycle{};
   label_button btn_add_term{};
   label_button btn_add_diff{};
@@ -1723,6 +1726,10 @@ struct wm_pane_node : scene::Node {
     header.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 34.0f});
     focus_bar.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 2.0f});
     header_title.apply({.anchor = scene::anchor::kTopLeft, .x = 12.0f, .y = 9.0f});
+    room_avatar_lbl.apply({.anchor = scene::anchor::kTopLeft,
+                           .origin = scene::anchor::kTopLeft,
+                           .x = 13.0f,
+                           .y = 11.0f});
     applet_subtitle.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 48.0f});
     applet_detail.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 70.0f});
     radio_meta_line.apply({.anchor = scene::anchor::kTopLeft, .x = 16.0f, .y = 92.0f});
@@ -1820,6 +1827,39 @@ struct wm_pane_node : scene::Node {
     }
     header_title.setText(title);
     header_title.setColour(pal.text_primary);
+    const bool is_chat_pane = (kind == wm::applet_kind::chat_timeline ||
+                               kind == wm::applet_kind::agent_session) &&
+                              active_room != nullptr;
+    if (is_chat_pane) {
+      std::string initials;
+      for (char ch : active_room->name) {
+        if (ch == ' ' || ch == '@' || ch == '#' || ch == ':')
+          continue;
+        if (ch >= 'a' && ch <= 'z')
+          ch = static_cast<char>(ch - 32);
+        initials.push_back(ch);
+        if (initials.size() >= 2u)
+          break;
+      }
+      if (initials.empty())
+        initials = "PC";
+      room_avatar.apply({.anchor = scene::anchor::kTopLeft,
+                         .x = 10.0f,
+                         .y = 7.0f,
+                         .width = 20.0f,
+                         .height = 20.0f,
+                         .relativeSize = scene::axes::kNone,
+                         .cornerRadius = 10.0f,
+                         .background = pal.accent_fill,
+                         .visible = true});
+      room_avatar_lbl.setText(initials);
+      room_avatar_lbl.setColour(pal.on_accent);
+      room_avatar_lbl.setVisible(true);
+      header_title.apply({.anchor = scene::anchor::kTopLeft, .x = 38.0f, .y = 9.0f});
+    } else {
+      room_avatar.setVisible(false);
+      room_avatar_lbl.setVisible(false);
+    }
 
     // M354: Clean mode keeps only the calm room header; tiling tools stay in Pro/Agent.
     const auto pane_pol = wm::rich_canvas::chrome_policy_for(canvas.ui_mode);
@@ -2466,6 +2506,8 @@ struct wm_pane_node : scene::Node {
     f(header);
     f(focus_bar);
     f(header_title);
+    f(room_avatar);
+    f(room_avatar_lbl);
     f(btn_tab_cycle);
     f(btn_add_term);
     f(btn_add_diff);

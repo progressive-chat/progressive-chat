@@ -616,6 +616,30 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   self.drawerTabControl.frame = NSMakeRect(8, 584, 304, 26);
   self.drawerTabControl.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
   [self.drawerPane addSubview:self.drawerTabControl];
+  // M359: jump between agent patch bubbles from the Diff tab (Prev / Next).
+  NSButton *prevDiffBtn = [NSButton buttonWithTitle:@"< Patch"
+                                            target:self
+                                            action:@selector(onPrevDiffPatch:)];
+  prevDiffBtn.frame = NSMakeRect(8, 556, 92, 24);
+  prevDiffBtn.bezelStyle = NSBezelStyleInline;
+  prevDiffBtn.accessibilityLabel = @"Previous patch";
+  [self.drawerPane addSubview:prevDiffBtn];
+
+  NSButton *nextDiffBtn = [NSButton buttonWithTitle:@"Patch >"
+                                            target:self
+                                            action:@selector(onNextDiffPatch:)];
+  nextDiffBtn.frame = NSMakeRect(106, 556, 92, 24);
+  nextDiffBtn.bezelStyle = NSBezelStyleInline;
+  nextDiffBtn.accessibilityLabel = @"Next patch";
+  [self.drawerPane addSubview:nextDiffBtn];
+
+  NSButton *promptBtn = [NSButton buttonWithTitle:@"Fix Bug"
+                                          target:self
+                                        action:@selector(onQuickPromptBar:)];
+  promptBtn.frame = NSMakeRect(204, 556, 92, 24);
+  promptBtn.bezelStyle = NSBezelStyleInline;
+  promptBtn.accessibilityLabel = @"Insert fix-bug prompt";
+  [self.drawerPane addSubview:promptBtn];
 
   NSButton *dFolderBtn =
       [NSButton buttonWithTitle:@"Folder..." target:self action:@selector(onOpenWorkspaceFolder:)];
@@ -1162,6 +1186,47 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 - (void)onToggleRadioBar:(id)sender {
   (void)sender;
   self.radioBarVisible = !self.radioBarVisible;
+  [self refreshUI];
+}
+
+- (void)jumpToPatchBubble:(int)direction {
+  const int idx = pchat_ios_diff_nav(direction);
+  if (idx < 0)
+    return;
+  if (self.drawerTabControl)
+    self.drawerTabControl.selectedSegment = 1;
+  NSInteger rows = (NSInteger)pchat_ios_bubble_count();
+  if ((NSInteger)idx < rows) {
+    [self.timelineTable scrollRowToVisible:(NSInteger)idx];
+    [self.timelineTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)idx]
+                    byExtendingSelection:NO];
+  }
+  [self refreshUI];
+}
+
+- (void)onPrevDiffPatch:(id)sender {
+  (void)sender;
+  [self jumpToPatchBubble:-1];
+}
+
+- (void)onNextDiffPatch:(id)sender {
+  (void)sender;
+  [self jumpToPatchBubble:1];
+}
+
+- (void)onQuickPromptBar:(id)sender {
+  (void)sender;
+  const char *raw = pchat_ios_quick_prompts_json();
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  NSArray *items = [doc isKindOfClass:[NSDictionary class]] && [doc[@"items"] isKindOfClass:[NSArray class]]
+                       ? doc[@"items"]
+                       : @[];
+  if (items.count > 0 && [items[0] isKindOfClass:[NSDictionary class]]) {
+    NSString *txt = items[0][@"text"];
+    if ([txt isKindOfClass:[NSString class]])
+      self.composerField.stringValue = txt;
+  }
   [self refreshUI];
 }
 

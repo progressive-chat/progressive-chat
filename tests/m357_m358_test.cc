@@ -10,6 +10,15 @@ export module pchat.test.m357_m358;
 
 import std;
 
+namespace {
+
+std::string read_all(const std::filesystem::path &p) {
+  std::ifstream ifs(p, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
 extern "C++" int main() {
   pchat_ios_engine_init();
 
@@ -71,6 +80,35 @@ extern "C++" int main() {
     const std::string fj(files ? files : "");
     PCHAT_EXPECT(fj.find("wave11.cc") != std::string::npos);
     std::filesystem::remove_all(ws, ec);
+  }
+
+  // 4. M359: patch navigation across agent diff bubbles + shell preview/header invariants.
+  {
+    pchat_ios_submit_input("Navigation anchor message");
+    pchat_ios_submit_input("--- a/src/ui.cc\n+++ b/src/ui.cc\n@@ -1 +1 @@\n-old\n+new\n");
+    const int first = pchat_ios_diff_nav(1);
+    PCHAT_EXPECT(first >= 0);
+    const int again = pchat_ios_diff_nav(1);
+    PCHAT_EXPECT(again == first);
+    const int back = pchat_ios_diff_nav(-1);
+    PCHAT_EXPECT(back == first);
+
+    std::error_code ec2;
+    for (const auto &cand : {std::filesystem::path("."), std::filesystem::path(".."),
+                             std::filesystem::path("../..")}) {
+      if (!std::filesystem::exists(cand / "macos" / "macos_app.m", ec2) || ec2)
+        continue;
+      const std::string ios = read_all(cand / "ios" / "ios_app.m");
+      PCHAT_EXPECT(ios.find("attachPreviewStack") != std::string::npos);
+      PCHAT_EXPECT(ios.find("onRemoveStagedAttachment:") != std::string::npos);
+      PCHAT_EXPECT(ios.find("refreshAttachmentPreviewStrip") != std::string::npos);
+      const std::string mac = read_all(cand / "macos" / "macos_app.m");
+      PCHAT_EXPECT(mac.find("jumpToPatchBubble") != std::string::npos);
+      PCHAT_EXPECT(mac.find("pchat_ios_diff_nav") != std::string::npos);
+      const std::string skia = read_all(cand / "src" / "ui" / "window.cc");
+      PCHAT_EXPECT(skia.find("room_avatar") != std::string::npos);
+      break;
+    }
   }
 
   return pchat::test::finish("m357_m358");

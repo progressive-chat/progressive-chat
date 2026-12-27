@@ -239,6 +239,7 @@ struct ios_engine {
   std::string room_header_json_cache;
   std::string quick_prompts_json_cache;
   std::string release_gate_v29_json_cache;
+  std::size_t diff_nav_cursor = 0;
   std::string quick_files_json_cache;
   std::string workbench_text_cache;
 
@@ -4907,6 +4908,32 @@ const char *pchat_ios_active_room_header_json(void) {
   return e.room_header_json_cache.c_str();
 }
 
+
+
+int pchat_ios_diff_nav(int direction) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  const auto *tl = e.store.timeline_of(rid);
+  if (!tl || tl->empty())
+    return -1;
+  std::vector<std::size_t> diffs;
+  for (std::size_t i = 0; i < tl->size(); ++i) {
+    wm::rich_canvas::native_bubble_cell cell;
+    wm::rich_canvas::extract_agent_diff_summary((*tl)[i].body, cell);
+    if (cell.has_diff_card)
+      diffs.push_back(i);
+  }
+  if (diffs.empty())
+    return -1;
+  if (e.diff_nav_cursor >= diffs.size())
+    e.diff_nav_cursor = 0;
+  if (direction > 0)
+    e.diff_nav_cursor = (e.diff_nav_cursor + 1u) % diffs.size();
+  else if (direction < 0)
+    e.diff_nav_cursor = (e.diff_nav_cursor + diffs.size() - 1u) % diffs.size();
+  return static_cast<int>(diffs[e.diff_nav_cursor]);
+}
 
 const char *pchat_ios_quick_prompts_json(void) {
   auto &e = eng();

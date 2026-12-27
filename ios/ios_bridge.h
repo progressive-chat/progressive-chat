@@ -322,6 +322,8 @@ const char *pchat_ios_agent_workbench_text(const char *tab);
 // M358: Coding Agent Studio quick prompts & workspace file chips.
 const char *pchat_ios_quick_prompts_json(void);
 const char *pchat_ios_workspace_quick_files_json(void);
+// M359: step through agent patch bubbles (-1 previous, +1 next); returns bubble index or -1.
+int pchat_ios_diff_nav(int direction);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

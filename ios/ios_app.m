@@ -1090,6 +1090,9 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 @property(strong, nonatomic) UIStackView *autocompleteStack;
 @property(strong, nonatomic) NSLayoutConstraint *autocompleteHeightConstraint;
 
+@property(strong, nonatomic) UIScrollView *attachPreviewScroll;
+@property(strong, nonatomic) UIStackView *attachPreviewStack;
+@property(strong, nonatomic) NSLayoutConstraint *attachPreviewHeightConstraint;
 @property(strong, nonatomic) UIView *composerBar;
 @property(strong, nonatomic) AVAudioPlayer *voicePlayer;
 @property(strong, nonatomic) AVAudioRecorder *voiceRecorder;
@@ -1257,6 +1260,18 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   self.autocompleteStack.spacing = 6.0;
   [self.autocompleteScroll addSubview:self.autocompleteStack];
 
+  // M359: visual staged-attachment preview strip with per-file remove buttons.
+  self.attachPreviewScroll = [[UIScrollView alloc] init];
+  self.attachPreviewScroll.translatesAutoresizingMaskIntoConstraints = NO;
+  self.attachPreviewScroll.showsHorizontalScrollIndicator = NO;
+  [self.view addSubview:self.attachPreviewScroll];
+
+  self.attachPreviewStack = [[UIStackView alloc] init];
+  self.attachPreviewStack.translatesAutoresizingMaskIntoConstraints = NO;
+  self.attachPreviewStack.axis = UILayoutConstraintAxisHorizontal;
+  self.attachPreviewStack.spacing = 8.0;
+  [self.attachPreviewScroll addSubview:self.attachPreviewStack];
+
   // M292: Live Composer Reply/Edit Context, Staged Files & Typing/Receipts Banner
   self.ctxBannerView = [[UIView alloc] init];
   self.ctxBannerView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1312,6 +1327,8 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   self.radioHeightConstraint = [self.radioCard.heightAnchor constraintEqualToConstant:0.0];
   self.autocompleteHeightConstraint =
       [self.autocompleteScroll.heightAnchor constraintEqualToConstant:0.0];
+  self.attachPreviewHeightConstraint =
+      [self.attachPreviewScroll.heightAnchor constraintEqualToConstant:0.0];
   self.ctxBannerHeightConstraint = [self.ctxBannerView.heightAnchor constraintEqualToConstant:26.0];
   self.composerBottomConstraint =
       [self.composerBar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor];
@@ -1362,7 +1379,17 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     // Autocomplete strip above composer context banner
     [self.autocompleteScroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
     [self.autocompleteScroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-    [self.autocompleteScroll.bottomAnchor constraintEqualToAnchor:self.ctxBannerView.topAnchor],
+    [self.autocompleteScroll.bottomAnchor constraintEqualToAnchor:self.attachPreviewScroll.topAnchor],
+    [self.attachPreviewScroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.attachPreviewScroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.attachPreviewScroll.bottomAnchor constraintEqualToAnchor:self.ctxBannerView.topAnchor],
+    self.attachPreviewHeightConstraint,
+    [self.attachPreviewStack.leadingAnchor constraintEqualToAnchor:self.attachPreviewScroll.leadingAnchor
+                                                          constant:10.0],
+    [self.attachPreviewStack.trailingAnchor constraintEqualToAnchor:self.attachPreviewScroll.trailingAnchor
+                                                           constant:-10.0],
+    [self.attachPreviewStack.centerYAnchor constraintEqualToAnchor:self.attachPreviewScroll.centerYAnchor],
+    [self.attachPreviewStack.heightAnchor constraintEqualToConstant:54.0],
     self.autocompleteHeightConstraint,
     [self.autocompleteStack.leadingAnchor constraintEqualToAnchor:self.autocompleteScroll.leadingAnchor constant:10.0],
     [self.autocompleteStack.trailingAnchor constraintEqualToAnchor:self.autocompleteScroll.trailingAnchor constant:-10.0],
@@ -1577,6 +1604,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     self.spaceControl.selectedSegmentIndex = 0;
   }
 
+  [self refreshAttachmentPreviewStrip:pal];
   self.ctxBannerView.backgroundColor = cSidebar;
   const char *ctxRaw = pchat_ios_composer_context_json();
   NSData *ctxData = ctxRaw ? [NSData dataWithBytes:ctxRaw length:strlen(ctxRaw)] : nil;
@@ -1606,6 +1634,94 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   [self.ctxSendStagedBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
   self.ctxCancelBtn.backgroundColor = cRaised;
   [self.ctxCancelBtn setTitleColor:cText forState:UIControlStateNormal];
+}
+
+
+// M359: staged attachment preview strip with real thumbnails and per-file removal.
+- (void)refreshAttachmentPreviewStrip:(pchat_ios_palette)pal {
+  const char *raw = pchat_ios_attachment_preview_strip_json();
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  NSArray *cards = [doc isKindOfClass:[NSDictionary class]] &&
+                           [doc[@"cards"] isKindOfClass:[NSArray class]]
+                       ? doc[@"cards"]
+                       : @[];
+  const NSUInteger n = MIN((NSUInteger)6, cards.count);
+  self.attachPreviewHeightConstraint.constant = (n > 0) ? 58.0 : 0.0;
+  self.attachPreviewScroll.hidden = (n == 0);
+  if (n > 0 && self.attachPreviewStack.arrangedSubviews.count == n)
+    return;
+  for (UIView *v in [self.attachPreviewStack.arrangedSubviews copy]) {
+    [self.attachPreviewStack removeArrangedSubview:v];
+    [v removeFromSuperview];
+  }
+  for (NSUInteger i = 0; i < n; ++i) {
+    NSDictionary *c = [cards[i] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cards[i] : @{};
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = PChatColorFromARGB(pal.toolbar);
+    card.layer.cornerRadius = 8.0;
+    [NSLayoutConstraint activateConstraints:@[
+      [card.widthAnchor constraintEqualToConstant:104.0],
+      [card.heightAnchor constraintEqualToConstant:52.0],
+    ]];
+
+    UIImageView *iv = [[UIImageView alloc] init];
+    iv.translatesAutoresizingMaskIntoConstraints = NO;
+    iv.contentMode = UIViewContentModeScaleAspectFill;
+    iv.clipsToBounds = YES;
+    iv.layer.cornerRadius = 6.0;
+    NSString *b64 = [c[@"thumb_b64"] isKindOfClass:[NSString class]] ? c[@"thumb_b64"] : @"";
+    if (b64.length > 0) {
+      NSData *td = [[NSData alloc] initWithBase64EncodedString:b64
+                                                      options:NSDataBase64DecodingIgnoreUnknownCharacters];
+      if (td)
+        iv.image = [UIImage imageWithData:td];
+    }
+    [card addSubview:iv];
+
+    UILabel *name = [[UILabel alloc] init];
+    name.translatesAutoresizingMaskIntoConstraints = NO;
+    name.font = [UIFont systemFontOfSize:9.0];
+    name.textColor = PChatColorFromARGB(pal.text_secondary);
+    name.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    name.text = [c[@"filename"] isKindOfClass:[NSString class]] ? c[@"filename"] : @"file";
+
+    UIButton *xBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    xBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [xBtn setTitle:@"x" forState:UIControlStateNormal];
+    xBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.0];
+    [xBtn setTitleColor:PChatColorFromARGB(pal.text_primary) forState:UIControlStateNormal];
+    xBtn.backgroundColor = [PChatColorFromARGB(pal.canvas) colorWithAlphaComponent:0.75];
+    xBtn.layer.cornerRadius = 8.0;
+    xBtn.tag = (NSInteger)i;
+    xBtn.accessibilityLabel = [NSString stringWithFormat:@"Remove %@", name.text];
+    [xBtn addTarget:self
+                  action:@selector(onRemoveStagedAttachment:)
+        forControlEvents:UIControlEventTouchUpInside];
+
+    [card addSubview:name];
+    [card addSubview:xBtn];
+    [NSLayoutConstraint activateConstraints:@[
+      [iv.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:3.0],
+      [iv.topAnchor constraintEqualToAnchor:card.topAnchor constant:3.0],
+      [iv.widthAnchor constraintEqualToConstant:38.0],
+      [iv.heightAnchor constraintEqualToConstant:38.0],
+      [name.leadingAnchor constraintEqualToAnchor:iv.trailingAnchor constant:4.0],
+      [name.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-4.0],
+      [name.topAnchor constraintEqualToAnchor:card.topAnchor constant:4.0],
+      [xBtn.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-2.0],
+      [xBtn.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-2.0],
+      [xBtn.widthAnchor constraintEqualToConstant:16.0],
+      [xBtn.heightAnchor constraintEqualToConstant:16.0],
+    ]];
+    [self.attachPreviewStack addArrangedSubview:card];
+  }
+}
+
+- (void)onRemoveStagedAttachment:(UIButton *)sender {
+  (void)pchat_ios_remove_dropped_file((size_t)MAX(0, sender.tag));
+  [self refreshUI];
 }
 
 - (void)syncRadioAudio {
