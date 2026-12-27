@@ -305,6 +305,7 @@ struct message_row_node : scene::Node {
   label_button edit_btn{};
   label_button thread_btn{};
   label_button pin_btn{};
+  label_button del_btn{};
   label_button spoiler_btn{};
   std::array<nodes::Box<>, 3> poll_bars = {nodes::Box<>{0u}, nodes::Box<>{0u}, nodes::Box<>{0u}};
   std::array<label_button, 3> poll_btns{};
@@ -470,8 +471,21 @@ struct message_row_node : scene::Node {
                        .width = 34.0f,
                        .height = 18.0f},
                       "Edit", pal.surface_raised, pal.thought_green, 4.0f);
+        if (box_w >= 490.0f) {
+          del_btn.sync(q, app::redact_event_req{ev.room, ev.id},
+                       {.anchor = scene::anchor::kTopRight,
+                        .origin = scene::anchor::kTopRight,
+                        .x = -196.0f,
+                        .y = 4.0f,
+                        .width = 30.0f,
+                        .height = 18.0f},
+                       "Del", pal.surface_raised, pal.highlight_bg, 4.0f);
+        } else {
+          del_btn.setVisible(false);
+        }
       } else {
         edit_btn.setVisible(false);
+        del_btn.setVisible(false);
       }
       if (ev.spoiler) {
         spoiler_btn.sync(q, app::toggle_spoiler_reveal{ev.room, ev.id},
@@ -492,6 +506,7 @@ struct message_row_node : scene::Node {
       edit_btn.setVisible(false);
       thread_btn.setVisible(false);
       pin_btn.setVisible(false);
+      del_btn.setVisible(false);
       spoiler_btn.setVisible(false);
     }
 
@@ -971,6 +986,7 @@ struct message_row_node : scene::Node {
     f(edit_btn);
     f(thread_btn);
     f(pin_btn);
+    f(del_btn);
     f(spoiler_btn);
     for (auto &pb : poll_bars)
       f(pb);
@@ -1100,6 +1116,7 @@ struct classic_composer : scene::Node {
   nodes::Box<> ctx_bar{0u};
   nodes::Text ctx_label{"", 11.5f, 0u, false};
   label_button ctx_cancel_btn{};
+  label_button ctx_send_files_btn{};
   // M209-M210: Live Attachment Staging Popover & Live Draft Preview Strip.
   nodes::Box<> attach_bg{0u};
   label_button attach_img_btn{};
@@ -1232,6 +1249,14 @@ struct classic_composer : scene::Node {
       ctx_label.setColour((canvas.composer_ctx_is_edit || showing_att_summary) ? pal.thought_green
                                                                                : pal.accent);
       if (showing_att_summary) {
+        ctx_send_files_btn.sync(q, app::send_staged_attachments_req{},
+                                {.anchor = scene::anchor::kTopRight,
+                                 .origin = scene::anchor::kTopRight,
+                                 .x = -70.0f,
+                                 .y = -25.0f,
+                                 .width = 76.0f,
+                                 .height = 22.0f},
+                                "Send Files", pal.thought_green, 0xFF000000u, 4.0f);
         ctx_cancel_btn.sync(q, app::clear_attachments_req{},
                             {.anchor = scene::anchor::kTopRight,
                              .origin = scene::anchor::kTopRight,
@@ -1241,6 +1266,7 @@ struct classic_composer : scene::Node {
                              .height = 22.0f},
                             "Clear", pal.toolbar, pal.text_secondary, 4.0f);
       } else {
+        ctx_send_files_btn.setVisible(false);
         ctx_cancel_btn.sync(q, app::cancel_composer_context{},
                             {.anchor = scene::anchor::kTopRight,
                              .origin = scene::anchor::kTopRight,
@@ -1255,6 +1281,7 @@ struct classic_composer : scene::Node {
       ctx_bar.setVisible(false);
       ctx_label.setVisible(false);
       ctx_cancel_btn.setVisible(false);
+      ctx_send_files_btn.setVisible(false);
     }
 
     // M209-M210: Interactive `+` Attachment Tray Popover & Real-Time Markdown Draft Badge.
@@ -1341,6 +1368,7 @@ struct classic_composer : scene::Node {
     f(ctx_bar);
     f(ctx_label);
     f(ctx_cancel_btn);
+    f(ctx_send_files_btn);
     f(attach_bg);
     f(attach_img_btn);
     f(attach_voice_btn);
@@ -5122,6 +5150,7 @@ struct voyage_window : scene::Node {
   label_button rooms_btn{};
   label_button room_settings_btn{};
   label_button login_btn{};
+  label_button spaces_btn{};
   label_button swarm_btn{};
   label_button e2ee_btn{};
   label_button call_btn{};
@@ -5285,18 +5314,35 @@ struct voyage_window : scene::Node {
                          "Login",
                          login_info.visible ? pal.accent_fill : pal.surface_raised,
                          login_info.visible ? pal.on_accent : pal.accent);
+          if (w >= 1315.0f) {
+            spaces_btn.sync(q, app::toggle_space_hierarchy{},
+                            {.anchor = scene::anchor::kTopRight,
+                             .origin = scene::anchor::kTopRight,
+                             .x = -1016.0f,
+                             .y = 8.0f,
+                             .width = 56.0f,
+                             .height = 28.0f},
+                            "Spaces",
+                            space_hier_info.visible ? pal.accent_fill : pal.surface_raised,
+                            space_hier_info.visible ? pal.on_accent : pal.text_primary);
+          } else {
+            spaces_btn.setVisible(false);
+          }
         } else {
           login_btn.setVisible(false);
+          spaces_btn.setVisible(false);
         }
       } else {
         room_settings_btn.setVisible(false);
         login_btn.setVisible(false);
+        spaces_btn.setVisible(false);
       }
     } else {
       keymap_btn.setVisible(false);
       voice_btn.setVisible(false);
       room_settings_btn.setVisible(false);
       login_btn.setVisible(false);
+      spaces_btn.setVisible(false);
     }
 
     if (w >= 880.0f) {
@@ -5646,6 +5692,7 @@ struct voyage_window : scene::Node {
     f(rooms_btn);
     f(room_settings_btn);
     f(login_btn);
+    f(spaces_btn);
     f(swarm_btn);
     f(e2ee_btn);
     f(call_btn);

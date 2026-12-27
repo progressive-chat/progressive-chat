@@ -48,6 +48,18 @@ constexpr int kIdVoiceBtn = 1023;
 constexpr int kIdModeBtn = 1024;
 constexpr int kIdEmojiBtn = 1025;
 constexpr int kIdAttachBtn = 1026;
+constexpr int kIdCtxLbl = 1027;
+constexpr int kIdCtxSendFiles = 1028;
+constexpr int kIdCtxCancel = 1029;
+constexpr int kIdSpaceBtn = 1030;
+constexpr int kCtxMenuReact = 3101;
+constexpr int kCtxMenuReply = 3102;
+constexpr int kCtxMenuEdit = 3103;
+constexpr int kCtxMenuThread = 3104;
+constexpr int kCtxMenuPin = 3105;
+constexpr int kCtxMenuCopy = 3106;
+constexpr int kCtxMenuSource = 3107;
+constexpr int kCtxMenuRedact = 3108;
 constexpr UINT kTrayCallbackMsg = WM_APP + 42;
 constexpr UINT kTrayIconId = 7001;
 constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
@@ -65,6 +77,11 @@ HWND g_voice_btn = nullptr;
 HWND g_mode_btn = nullptr;
 HWND g_emoji_btn = nullptr;
 HWND g_attach_btn = nullptr;
+HWND g_ctx_lbl = nullptr;
+HWND g_ctx_send_files = nullptr;
+HWND g_ctx_cancel = nullptr;
+HWND g_space_btn = nullptr;
+size_t g_space_cycle_idx = 0;
 int g_simulcast_idx = 1;
 HFONT g_ui_font = nullptr;
 HFONT g_bold_font = nullptr;
@@ -450,7 +467,53 @@ void refresh_ui(HWND hwnd) {
     ::SendMessageW(g_rooms, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
   }
   ::SendMessageW(g_rooms, LB_SETCURSEL, static_cast<WPARAM>(pchat_ios_active_room_index()), 0);
+
+  // M293: Update Space Filter button, Composer Context Strip & Typing/Receipts bar.
+  if (g_space_btn) {
+    const size_t spn = pchat_ios_space_count();
+    const char *sl = spn > 0 ? pchat_ios_space_label(g_space_cycle_idx % spn) : "All";
+    const std::string slbl = std::string("Space: ") + (sl && *sl ? sl : "All");
+    ::SetWindowTextW(g_space_btn, utf8_to_wide(slbl.c_str()).c_str());
+  }
+  if (g_ctx_lbl) {
+    const std::string ctx_json = pchat_ios_composer_context_json();
+    const bool ctx_active = json_extract_bool(ctx_json, "active");
+    const std::string ctx_banner = json_extract_string(ctx_json, "banner");
+    const bool has_drop = !drop_sum.empty();
+    if (ctx_active && !ctx_banner.empty()) {
+      ::SetWindowTextW(g_ctx_lbl, utf8_to_wide(ctx_banner.c_str()).c_str());
+      if (g_ctx_cancel) ::ShowWindow(g_ctx_cancel, SW_SHOW);
+      if (g_ctx_send_files) ::ShowWindow(g_ctx_send_files, has_drop ? SW_SHOW : SW_HIDE);
+    } else if (has_drop) {
+      ::SetWindowTextW(g_ctx_lbl, utf8_to_wide(drop_sum.c_str()).c_str());
+      if (g_ctx_cancel) ::ShowWindow(g_ctx_cancel, SW_SHOW);
+      if (g_ctx_send_files) ::ShowWindow(g_ctx_send_files, SW_SHOW);
+    } else {
+      const char *tb = pchat_ios_typing_receipts_bar();
+      ::SetWindowTextW(g_ctx_lbl, utf8_to_wide(tb ? tb : "").c_str());
+      if (g_ctx_cancel) ::ShowWindow(g_ctx_cancel, SW_HIDE);
+      if (g_ctx_send_files) ::ShowWindow(g_ctx_send_files, SW_HIDE);
+    }
+  }
   ::InvalidateRect(hwnd, nullptr, TRUE);
+}
+
+void copy_text_to_win32_clipboard(HWND hwnd, const std::string &utf8) {
+  const std::wstring w = utf8_to_wide(utf8.c_str());
+  if (w.empty() || !::OpenClipboard(hwnd))
+    return;
+  ::EmptyClipboard();
+  const SIZE_T bytes = (w.size() + 1u) * sizeof(wchar_t);
+  HGLOBAL hmem = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+  if (hmem) {
+    void *ptr = ::GlobalLock(hmem);
+    if (ptr) {
+      std::memcpy(ptr, w.c_str(), bytes);
+      ::GlobalUnlock(hmem);
+      ::SetClipboardData(CF_UNICODETEXT, hmem);
+    }
+  }
+  ::CloseClipboard();
 }
 
 void submit_composer(HWND hwnd) {
@@ -482,7 +545,7 @@ void layout_controls(HWND hwnd) {
   const int h = rc.bottom - rc.top;
   const int side_w = 250;
   const int top_h = 74;
-  const int bottom_h = 46;
+  const int bottom_h = 74;
   const int body_h = (h - top_h - bottom_h > 100) ? (h - top_h - bottom_h) : 100;
 
   ::MoveWindow(g_status, 12, 8, (w > 670 ? w - 658 : 120), 24, TRUE);
@@ -495,14 +558,22 @@ void layout_controls(HWND hwnd) {
   ::MoveWindow(::GetDlgItem(hwnd, kIdProxyBtn), w - 256, 38, 64, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdSasBtn), w - 186, 38, 54, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdAgentsBtn), w - 126, 38, 114, 26, TRUE);
-  ::MoveWindow(g_rooms, 8, top_h, side_w, body_h, TRUE);
+  ::MoveWindow(g_rooms, 8, top_h + 28, side_w, (body_h > 28 ? body_h - 28 : 40), TRUE);
+  if (g_space_btn)
+    ::MoveWindow(g_space_btn, 8, top_h, side_w, 24, TRUE);
   ::MoveWindow(g_timeline, side_w + 16, top_h, (w - side_w - 24 > 120 ? w - side_w - 24 : 120),
                body_h, TRUE);
-  ::MoveWindow(g_attach_btn, 8, top_h + body_h + 8, 30, 30, TRUE);
-  ::MoveWindow(g_voice_btn, 42, top_h + body_h + 8, 48, 30, TRUE);
-  ::MoveWindow(g_emoji_btn, 94, top_h + body_h + 8, 38, 30, TRUE);
-  ::MoveWindow(g_composer, 138, top_h + body_h + 8, (w - 238 > 120 ? w - 238 : 120), 30, TRUE);
-  ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 8, 84, 30, TRUE);
+  if (g_ctx_lbl)
+    ::MoveWindow(g_ctx_lbl, 8, top_h + body_h + 6, (w > 220 ? w - 208 : 100), 20, TRUE);
+  if (g_ctx_send_files)
+    ::MoveWindow(g_ctx_send_files, w - 192, top_h + body_h + 4, 92, 24, TRUE);
+  if (g_ctx_cancel)
+    ::MoveWindow(g_ctx_cancel, w - 92, top_h + body_h + 4, 84, 24, TRUE);
+  ::MoveWindow(g_attach_btn, 8, top_h + body_h + 36, 30, 30, TRUE);
+  ::MoveWindow(g_voice_btn, 42, top_h + body_h + 36, 48, 30, TRUE);
+  ::MoveWindow(g_emoji_btn, 94, top_h + body_h + 36, 38, 30, TRUE);
+  ::MoveWindow(g_composer, 138, top_h + body_h + 36, (w - 238 > 120 ? w - 238 : 120), 30, TRUE);
+  ::MoveWindow(::GetDlgItem(hwnd, kIdSendBtn), w - 92, top_h + body_h + 36, 84, 30, TRUE);
   ::MoveWindow(g_mode_btn, w - 634, 6, 66, 26, TRUE);
   ::MoveWindow(g_keymap_btn, w - 562, 6, 68, 26, TRUE);
   ::MoveWindow(::GetDlgItem(hwnd, kIdPqBtn), w - 488, 6, 62, 26, TRUE);
@@ -795,11 +866,19 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       mk(L"BUTTON", L"SAS", BS_PUSHBUTTON, 934, 38, 54, 26, kIdSasBtn, g_ui_font);
       mk(L"BUTTON", L"AGENTS.md", BS_PUSHBUTTON, 994, 38, 114, 26, kIdAgentsBtn, g_ui_font);
 
-      g_rooms = mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 8, 74, 250, 560,
+      g_space_btn = mk(L"BUTTON", L"Space: All", BS_PUSHBUTTON, 8, 74, 250, 24, kIdSpaceBtn, g_ui_font);
+      g_rooms = mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 8, 102, 250, 504,
                    kIdRoomList, g_ui_font);
       g_timeline = mk(L"LISTBOX", L"",
                       WS_BORDER | WS_VSCROLL | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOTIFY,
-                      266, 74, 830, 560, kIdTimeline, g_ui_font);
+                      266, 74, 830, 532, kIdTimeline, g_ui_font);
+      g_ctx_lbl = mk(L"STATIC", L"", SS_LEFT, 8, 612, 860, 20, kIdCtxLbl, g_ui_font);
+      g_ctx_send_files =
+          mk(L"BUTTON", L"Send Files", BS_PUSHBUTTON, 880, 610, 92, 24, kIdCtxSendFiles, g_ui_font);
+      g_ctx_cancel =
+          mk(L"BUTTON", L"Cancel", BS_PUSHBUTTON, 980, 610, 84, 24, kIdCtxCancel, g_ui_font);
+      ::ShowWindow(g_ctx_send_files, SW_HIDE);
+      ::ShowWindow(g_ctx_cancel, SW_HIDE);
       g_attach_btn = mk(L"BUTTON", L"+", BS_PUSHBUTTON, 8, 642, 30, 30, kIdAttachBtn, g_ui_font);
       g_voice_btn = mk(L"BUTTON", L"Mic", BS_PUSHBUTTON, 42, 642, 48, 30, kIdVoiceBtn, g_ui_font);
       g_emoji_btn = mk(L"BUTTON", L":)", BS_PUSHBUTTON, 94, 642, 38, 30, kIdEmojiBtn, g_ui_font);
@@ -819,6 +898,58 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       handle_win32_drop_files(hwnd, reinterpret_cast<HDROP>(wp));
       refresh_ui(hwnd);
       return 0;
+    }
+    case WM_CONTEXTMENU: {
+      if (reinterpret_cast<HWND>(wp) == g_timeline && !g_bubbles.empty()) {
+        LRESULT sel = ::SendMessageW(g_timeline, LB_GETCURSEL, 0, 0);
+        if (sel < 0)
+          sel = static_cast<LRESULT>(g_bubbles.size() - 1u);
+        POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        if (pt.x == -1 && pt.y == -1)
+          ::GetCursorPos(&pt);
+        HMENU pop = ::CreatePopupMenu();
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuReact, L"React +1");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuReply, L"Reply");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuEdit, L"Edit Message");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuThread, L"Open Thread");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuPin, L"Pin Event");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuCopy, L"Copy Text");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuSource, L"View Event JSON");
+        ::AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuRedact, L"Redact Message");
+        const UINT cmd = static_cast<UINT>(
+            ::TrackPopupMenu(pop, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr));
+        ::DestroyMenu(pop);
+        const size_t idx = static_cast<size_t>(sel);
+        if (cmd == kCtxMenuReact) {
+          (void)pchat_ios_bubble_action(idx, "react_plus1");
+        } else if (cmd == kCtxMenuReply) {
+          (void)pchat_ios_bubble_action(idx, "reply");
+        } else if (cmd == kCtxMenuEdit) {
+          (void)pchat_ios_bubble_action(idx, "edit");
+          const char *orig = pchat_ios_bubble_action(idx, "copy_body");
+          if (orig && *orig)
+            ::SetWindowTextW(g_composer, utf8_to_wide(orig).c_str());
+        } else if (cmd == kCtxMenuThread) {
+          (void)pchat_ios_bubble_action(idx, "open_thread");
+        } else if (cmd == kCtxMenuPin) {
+          (void)pchat_ios_bubble_action(idx, "pin");
+        } else if (cmd == kCtxMenuCopy) {
+          const char *txt = pchat_ios_bubble_action(idx, "copy_body");
+          if (txt && *txt)
+            copy_text_to_win32_clipboard(hwnd, txt);
+        } else if (cmd == kCtxMenuSource) {
+          const char *src = pchat_ios_bubble_action(idx, "view_source");
+          ::MessageBoxW(hwnd, utf8_to_wide(src ? src : "{}").c_str(),
+                        L"Matrix Event Source JSON", MB_OK);
+        } else if (cmd == kCtxMenuRedact) {
+          (void)pchat_ios_bubble_action(idx, "redact");
+        }
+        if (cmd != 0)
+          refresh_ui(hwnd);
+        return 0;
+      }
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
     }
     case WM_MEASUREITEM: {
       auto *mis = reinterpret_cast<MEASUREITEMSTRUCT *>(lp);
@@ -1065,6 +1196,20 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         (void)pchat_ios_stage_attachment("capture_win32.png", 58000, 1);
         const std::wstring tray = utf8_to_wide(pchat_ios_attachment_tray_json());
         ::MessageBoxW(hwnd, tray.c_str(), L"E2EE Attachment Staging Tray (Ctrl+U)", MB_OK);
+        refresh_ui(hwnd);
+      } else if (id == kIdCtxSendFiles) {
+        (void)pchat_ios_send_staged_files("");
+        refresh_ui(hwnd);
+      } else if (id == kIdCtxCancel) {
+        pchat_ios_cancel_composer_context();
+        pchat_ios_clear_dropped_files();
+        refresh_ui(hwnd);
+      } else if (id == kIdSpaceBtn) {
+        const size_t spn = pchat_ios_space_count();
+        if (spn > 0) {
+          g_space_cycle_idx = (g_space_cycle_idx + 1u) % spn;
+          pchat_ios_select_space(g_space_cycle_idx);
+        }
         refresh_ui(hwnd);
       }
       return 0;

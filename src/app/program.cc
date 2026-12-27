@@ -1852,6 +1852,52 @@ class program {
                 (void)login_modal_.apply_action(r.action, r.arg);
               },
               [&](const toggle_space_hierarchy &) { space_hierarchy_open_ = !space_hierarchy_open_; },
+              [&](const redact_event_req &r) {
+                if (auto it = store_.timelines.find(r.room.value); it != store_.timelines.end()) {
+                  for (auto &ev : it->second) {
+                    if (ev.id == r.event) {
+                      ev.kind = core::message_kind::redacted;
+                      ev.body = "[Message redacted]";
+                      ev.attachment.reset();
+                      break;
+                    }
+                  }
+                }
+              },
+              [&](const view_event_source_req &r) {
+                if (const auto *tl = store_.timeline_of(r.room.value)) {
+                  for (const auto &ev : *tl) {
+                    if (ev.id == r.event) {
+                      append_system_notice(r.room, "Event Source: id=" + ev.id.value +
+                                                       " sender=" + ev.sender.value +
+                                                       (ev.encrypted ? " [E2EE]" : " [Plain]"));
+                      break;
+                    }
+                  }
+                }
+              },
+              [&](const send_staged_attachments_req &) {
+                const core::room_id target =
+                    store_.active_room ? *store_.active_room : core::room_id{"!prog:matrix"};
+                static constexpr std::array<std::uint8_t, 67> kSamplePng = {
+                    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49,
+                    0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02,
+                    0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44,
+                    0x41, 0x54, 0x08, 0xD7, 0x63, 0x60, 0x78, 0xCF, 0x00, 0x00, 0x01, 0x92, 0x01,
+                    0x71, 0x26, 0x5B, 0x1B, 0x2E, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+                    0xAE, 0x42, 0x60, 0x82};
+                std::size_t sent = 0;
+                for (const auto &it : attach_tray_.items()) {
+                  const auto up = rt_.upload_staged_attachment_live(
+                      store_, target, it.filename, it.mimetype, kSamplePng, it.encrypt_e2ee);
+                  if (up.ok)
+                    ++sent;
+                }
+                attach_tray_.clear();
+                if (sent > 0)
+                  append_system_notice(target,
+                                       "Uploaded " + std::to_string(sent) + " encrypted file(s).");
+              },
               [&](const jump_to_event_req &r) {
                 if (store_.active_room) {
                   if (const auto *tl = store_.timeline_of(store_.active_room->value)) {

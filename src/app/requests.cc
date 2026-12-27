@@ -332,6 +332,15 @@ struct login_modal_action_req {
   std::string arg;
 };
 struct toggle_space_hierarchy {};
+struct redact_event_req {
+  core::room_id room;
+  core::event_id event;
+};
+struct view_event_source_req {
+  core::room_id room;
+  core::event_id event;
+};
+struct send_staged_attachments_req {};
 
 using request = spl::variant<select_space, select_room, send_message, toggle_drawer,
                              toggle_e2ee_panel, e2ee_rotate_keys, e2ee_run_self_test,
@@ -379,7 +388,8 @@ using request = spl::variant<select_space, select_room, send_message, toggle_dra
                              toggle_room_settings, room_settings_action_req,
                              call_ratchet_sframe, sas_apply_recovery_key_req,
                              toggle_login_modal, login_modal_action_req,
-                             toggle_space_hierarchy>;
+                             toggle_space_hierarchy, redact_event_req,
+                             view_event_source_req, send_staged_attachments_req>;
 
 class request_queue {
  public:
