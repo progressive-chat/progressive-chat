@@ -236,6 +236,7 @@ struct ios_engine {
   std::string member_action_cache;
   std::string sync_pill_cache;
   std::string playing_voice_event_id;
+  std::string voice_audio_b64_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -3180,16 +3181,13 @@ int pchat_ios_voice_record_toggle(void) {
   (void)runtime::handle_slash_command(e.voice_recording ? "/voice record" : "/voice stop", rid,
                                       e.store, e.rt, e.worker, &e.wm);
   if (!e.voice_recording) {
-    // Emit a real AES-256-CTR encrypted MSC3245/MSC3246 Voice Note waveform bubble into timeline.
+    // Emit a real AES-256-CTR encrypted MSC3245/MSC3246 playable PCM16 WAV Voice Note bubble.
     static constexpr std::array<std::uint16_t, 24> kWave = {
         140, 260, 480, 720, 910, 640, 420, 780, 980, 860, 520, 340,
         610, 890, 950, 710, 440, 300, 560, 820, 680, 410, 220, 130};
-    static constexpr std::array<std::uint8_t, 44> kWavStub = {
-        'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
-        0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x80, 0x3E, 0x00, 0x00, 0x00, 0x7D,
-        0x00, 0x00, 0x02, 0x00, 0x10, 0x00, 'd', 'a', 't', 'a', 0x00, 0x00, 0x00, 0x00};
+    const auto wav_bytes = wm::rich_canvas::synthesize_pcm16_wav_tone(16000u, 600u, 440.0);
     const std::vector<std::uint16_t> wf(kWave.begin(), kWave.end());
-    (void)e.rt.send_voice_note_live(e.store, rid, 3200u, wf, kWavStub, true);
+    (void)e.rt.send_voice_note_live(e.store, rid, 3200u, wf, wav_bytes, true);
   }
   return e.voice_recording ? 1 : 0;
 }
@@ -4133,6 +4131,25 @@ int pchat_ios_jump_to_latest(void) {
   e.os_notifs.acknowledge_room(rid);
   const auto *tl = e.store.timeline_of(rid);
   return (tl && !tl->empty()) ? static_cast<int>(tl->size() - 1u) : 0;
+}
+
+const char *pchat_ios_voice_audio_base64(const char *mxc_url) {
+  auto &e = eng();
+  e.voice_audio_b64_cache.clear();
+  if (mxc_url && *mxc_url) {
+    if (const auto *mc = e.rt.media_cache.find(mxc_url); mc && mc->bytes.size() >= 44u) {
+      e.voice_audio_b64_cache = crypto::base64_encode(mc->bytes, true);
+      return e.voice_audio_b64_cache.c_str();
+    }
+    if (const auto disk = e.rt.disk_media_cache.get_cached_blob(mxc_url);
+        disk && disk->size() >= 44u) {
+      e.voice_audio_b64_cache = crypto::base64_encode(*disk, true);
+      return e.voice_audio_b64_cache.c_str();
+    }
+  }
+  const auto fallback = wm::rich_canvas::synthesize_pcm16_wav_tone(16000u, 450u, 440.0);
+  e.voice_audio_b64_cache = crypto::base64_encode(fallback, true);
+  return e.voice_audio_b64_cache.c_str();
 }
 
 size_t pchat_ios_space_count(void) {

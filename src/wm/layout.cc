@@ -4168,6 +4168,18 @@ class rtc_call_bar_model {
   void toggle_mute() noexcept { muted_ = !muted_; }
   void toggle_camera() noexcept { camera_on_ = !camera_on_; }
   void toggle_screen_share() noexcept { screen_sharing_ = !screen_sharing_; }
+  void toggle_deafen() noexcept {
+    deafened_ = !deafened_;
+    if (deafened_)
+      muted_ = true;
+  }
+  void set_simulcast_layer(std::string_view layer) {
+    if (layer == "q" || layer == "h" || layer == "f")
+      simulcast_layer_ = std::string(layer);
+  }
+  void update_mic_level(std::uint32_t pct) noexcept {
+    mic_level_pct_ = pct > 100u ? 100u : pct;
+  }
 
   std::uint32_t ratchet_sframe_epoch() noexcept {
     if (active_)
@@ -4178,8 +4190,10 @@ class rtc_call_bar_model {
   void leave_call() {
     active_ = false;
     muted_ = false;
+    deafened_ = false;
     camera_on_ = false;
     screen_sharing_ = false;
+    mic_level_pct_ = 0u;
     participants_.clear();
   }
 
@@ -4196,12 +4210,25 @@ class rtc_call_bar_model {
       toggle_mute();
       return true;
     }
+    if (action == "toggle_deafen") {
+      toggle_deafen();
+      return true;
+    }
     if (action == "toggle_camera") {
       toggle_camera();
       return true;
     }
     if (action == "toggle_screen") {
       toggle_screen_share();
+      return true;
+    }
+    if (action == "simulcast" && !arg.empty()) {
+      set_simulcast_layer(arg);
+      return true;
+    }
+    if (action == "mic_level" && !arg.empty()) {
+      const unsigned long v = std::strtoul(std::string(arg).c_str(), nullptr, 10);
+      update_mic_level(static_cast<std::uint32_t>(v));
       return true;
     }
     if (action == "ratchet") {
@@ -4222,8 +4249,11 @@ class rtc_call_bar_model {
   [[nodiscard]] const std::string &room_id() const noexcept { return room_id_; }
   [[nodiscard]] const std::string &call_id() const noexcept { return call_id_; }
   [[nodiscard]] bool muted() const noexcept { return muted_; }
+  [[nodiscard]] bool deafened() const noexcept { return deafened_; }
   [[nodiscard]] bool camera_on() const noexcept { return camera_on_; }
   [[nodiscard]] bool screen_sharing() const noexcept { return screen_sharing_; }
+  [[nodiscard]] const std::string &simulcast_layer() const noexcept { return simulcast_layer_; }
+  [[nodiscard]] std::uint32_t mic_level_pct() const noexcept { return mic_level_pct_; }
   [[nodiscard]] std::uint32_t sframe_epoch() const noexcept { return sframe_epoch_; }
   [[nodiscard]] const std::vector<rtc_bar_participant> &participants() const noexcept {
     return participants_;
@@ -4234,7 +4264,8 @@ class rtc_call_bar_model {
       return "No active MatrixRTC call";
     return "[E2EE SFrame #" + std::to_string(sframe_epoch_) + "] " + room_id_ + " | " +
            std::to_string(participants_.size()) + " peer(s) | " +
-           (muted_ ? "Mic MUTED" : "Mic ON") + " | " + (camera_on_ ? "Cam ON" : "Cam OFF") +
+           (deafened_ ? "Deafened" : (muted_ ? "Mic MUTED" : "Mic ON")) + " | " +
+           (camera_on_ ? "Cam ON" : "Cam OFF") + " | Sim:" + simulcast_layer_ +
            (screen_sharing_ ? " | Screen ON" : "");
   }
 
@@ -4244,8 +4275,12 @@ class rtc_call_bar_model {
     root.insert_or_assign("room_id", core::json::value(room_id_));
     root.insert_or_assign("call_id", core::json::value(call_id_));
     root.insert_or_assign("muted", core::json::value(muted_));
+    root.insert_or_assign("deafened", core::json::value(deafened_));
     root.insert_or_assign("camera_on", core::json::value(camera_on_));
     root.insert_or_assign("screen_sharing", core::json::value(screen_sharing_));
+    root.insert_or_assign("simulcast_layer", core::json::value(simulcast_layer_));
+    root.insert_or_assign("mic_level_pct",
+                          core::json::value(static_cast<std::int64_t>(mic_level_pct_)));
     root.insert_or_assign("sframe_epoch",
                           core::json::value(static_cast<std::int64_t>(sframe_epoch_)));
     root.insert_or_assign("participant_count",
@@ -4269,8 +4304,11 @@ class rtc_call_bar_model {
   std::string room_id_;
   std::string call_id_;
   bool muted_ = false;
+  bool deafened_ = false;
   bool camera_on_ = false;
   bool screen_sharing_ = false;
+  std::string simulcast_layer_ = "h";
+  std::uint32_t mic_level_pct_ = 42u;
   std::uint32_t sframe_epoch_ = 0u;
   std::vector<rtc_bar_participant> participants_;
 };
@@ -5385,6 +5423,54 @@ struct room_member_action_result {
   }
   res.detail = "Unknown member action";
   return res;
+}
+
+// M305: Pure C++26 RIFF/WAVE 16-bit mono PCM synthesizer for real audible OS playback
+// (AVAudioPlayer on macOS/iOS, dynamic winmm.dll PlaySoundW on Win32, SDL3 on Linux).
+[[nodiscard]] inline std::vector<std::uint8_t> synthesize_pcm16_wav_tone(
+    std::uint32_t sample_rate = 16000u, std::uint32_t duration_ms = 600u,
+    double base_freq_hz = 440.0) {
+  const std::uint32_t num_samples =
+      std::max<std::uint32_t>(160u, (sample_rate * std::min<std::uint32_t>(duration_ms, 5000u)) / 1000u);
+  const std::uint32_t data_bytes = num_samples * 2u;
+  const std::uint32_t riff_size = 36u + data_bytes;
+  std::vector<std::uint8_t> wav;
+  wav.reserve(44u + data_bytes);
+  auto put_u32 = [&](std::uint32_t v) {
+    wav.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+  };
+  auto put_u16 = [&](std::uint16_t v) {
+    wav.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    wav.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+  };
+  wav.insert(wav.end(), {'R', 'I', 'F', 'F'});
+  put_u32(riff_size);
+  wav.insert(wav.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+  put_u32(16u);
+  put_u16(1u);  // PCM
+  put_u16(1u);  // Mono
+  put_u32(sample_rate);
+  put_u32(sample_rate * 2u);
+  put_u16(2u);
+  put_u16(16u);
+  wav.insert(wav.end(), {'d', 'a', 't', 'a'});
+  put_u32(data_bytes);
+  constexpr double kTwoPi = 6.283185307179586;
+  for (std::uint32_t i = 0; i < num_samples; ++i) {
+    const double t = static_cast<double>(i) / static_cast<double>(sample_rate);
+    const double env = (i < 400u) ? (static_cast<double>(i) / 400.0)
+                                  : ((num_samples - i < 400u)
+                                         ? (static_cast<double>(num_samples - i) / 400.0)
+                                         : 1.0);
+    const double s =
+        0.35 * env * std::sin(kTwoPi * base_freq_hz * t) * (0.7 + 0.3 * std::sin(kTwoPi * 4.0 * t));
+    const auto sample = static_cast<std::int16_t>(std::clamp(s * 32767.0, -32767.0, 32767.0));
+    put_u16(static_cast<std::uint16_t>(sample));
+  }
+  return wav;
 }
 
 }  // namespace pchat::wm::rich_canvas

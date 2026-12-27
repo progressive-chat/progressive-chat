@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Native iOS/iPadOS 15+ Voyage multi-protocol chat, agentic workspace &
 // Progressive Radio host (pure Objective-C UIKit calling pure C++26 engine).
+#import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #include <string.h>
 #include "ios_bridge.h"
@@ -456,6 +457,7 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
 @property(strong, nonatomic) NSLayoutConstraint *autocompleteHeightConstraint;
 
 @property(strong, nonatomic) UIView *composerBar;
+@property(strong, nonatomic) AVAudioPlayer *voicePlayer;
 @property(strong, nonatomic) UIButton *attachBtn;
 @property(strong, nonatomic) UIButton *findBtn;
 @property(strong, nonatomic) UIButton *voiceBtn;
@@ -2092,13 +2094,33 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                               }]];
     }
     if ([b[@"is_voice_note"] boolValue]) {
-      [sheet addAction:[UIAlertAction actionWithTitle:@"Play / Pause Voice Note"
-                                                style:UIAlertActionStyleDefault
-                                              handler:^(UIAlertAction *a) {
-                                                (void)a;
-                                                (void)pchat_ios_bubble_action(idx, "play_voice");
-                                                [self refreshUI];
-                                              }]];
+      [sheet addAction:[UIAlertAction
+                           actionWithTitle:@"Play / Pause Voice Note"
+                                     style:UIAlertActionStyleDefault
+                                   handler:^(UIAlertAction *a) {
+                                     (void)a;
+                                     const char *st = pchat_ios_bubble_action(idx, "play_voice");
+                                     if (st && strncmp(st, "playing:", 8) == 0) {
+                                       const char *b64 = pchat_ios_voice_audio_base64(st + 8);
+                                       if (b64 && *b64) {
+                                         NSData *wav = [[NSData alloc]
+                                             initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
+                                                                 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+                                         if (wav) {
+                                           [[AVAudioSession sharedInstance]
+                                               setCategory:AVAudioSessionCategoryPlayback
+                                                     error:nil];
+                                           [[AVAudioSession sharedInstance] setActive:YES error:nil];
+                                           self.voicePlayer =
+                                               [[AVAudioPlayer alloc] initWithData:wav error:nil];
+                                           [self.voicePlayer play];
+                                         }
+                                       }
+                                     } else if (self.voicePlayer) {
+                                       [self.voicePlayer stop];
+                                     }
+                                     [self refreshUI];
+                                   }]];
     }
     if ([b[@"is_poll"] boolValue] && [b[@"poll_options"] isKindOfClass:[NSArray class]]) {
       for (NSDictionary *po in (NSArray *)b[@"poll_options"]) {

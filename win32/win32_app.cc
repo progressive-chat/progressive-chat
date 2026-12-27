@@ -120,6 +120,7 @@ struct win_bubble_row {
 };
 
 std::vector<win_bubble_row> g_bubbles;
+std::vector<uint8_t> g_active_wav_buf;
 bool g_tray_added = false;
 int g_last_tray_unread = -1;
 HWND g_login_wnd = nullptr;
@@ -574,6 +575,53 @@ void pick_win32_disk_file(HWND hwnd) {
   ::FreeLibrary(hmod);
 }
 
+std::vector<uint8_t> decode_b64_simple(const char *s) {
+  std::vector<uint8_t> out;
+  if (!s)
+    return out;
+  static constexpr const char *kTbl =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  int val = 0;
+  int valb = -8;
+  for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p) {
+    if (*p == '=')
+      break;
+    const char *f = std::strchr(kTbl, static_cast<char>(*p));
+    if (!f)
+      continue;
+    val = (val << 6) + static_cast<int>(f - kTbl);
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  return out;
+}
+
+void play_win32_wav_base64(const char *b64) {
+  HMODULE hmod = ::LoadLibraryW(L"winmm.dll");
+  if (!hmod)
+    return;
+  using play_fn = BOOL(WINAPI *)(LPCWSTR, HMODULE, DWORD);
+  auto fn = reinterpret_cast<play_fn>(::GetProcAddress(hmod, "PlaySoundW"));
+  if (fn) {
+    if (!b64 || !*b64) {
+      fn(nullptr, nullptr, 0);
+    } else {
+      g_active_wav_buf = decode_b64_simple(b64);
+      if (g_active_wav_buf.size() >= 44u) {
+        constexpr DWORD kSndAsync = 0x0001u;
+        constexpr DWORD kSndNodefault = 0x0002u;
+        constexpr DWORD kSndMemory = 0x0004u;
+        fn(reinterpret_cast<LPCWSTR>(g_active_wav_buf.data()), nullptr,
+           kSndMemory | kSndAsync | kSndNodefault);
+      }
+    }
+  }
+  ::FreeLibrary(hmod);
+}
+
 void submit_composer(HWND hwnd) {
   const int len = ::GetWindowTextLengthW(g_composer);
   if (len <= 0)
@@ -1016,7 +1064,12 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           (void)pchat_ios_create_poll("Ship Release Candidate?", "Yes, ship now",
                                       "Run extra audit", "Wait");
         } else if (cmd == kCtxMenuPlayVoice) {
-          (void)pchat_ios_bubble_action(idx, "play_voice");
+          const char *st = pchat_ios_bubble_action(idx, "play_voice");
+          if (st && std::strncmp(st, "playing:", 8) == 0) {
+            play_win32_wav_base64(pchat_ios_voice_audio_base64(st + 8));
+          } else {
+            play_win32_wav_base64(nullptr);
+          }
         } else if (cmd == kCtxMenuSource) {
           const char *src = pchat_ios_bubble_action(idx, "view_source");
           ::MessageBoxW(hwnd, utf8_to_wide(src ? src : "{}").c_str(),
@@ -1442,18 +1495,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         const std::string cur = pchat_ios_rtc_bar_json();
         const int ans = ::MessageBoxW(
             hwnd,
-            utf8_to_wide(("MatrixRTC SFrame Call Bar (Ctrl+B)\n\n" + cur.substr(0, 420) +
-                          "\n\nYes = Join / Ratchet SFrame Epoch\nNo = Leave Call")
+            utf8_to_wide(("MatrixRTC Live Call Window (Ctrl+B)\n\n" + cur.substr(0, 480) +
+                          "\n\nYes = Join / Ratchet SFrame Epoch (HD 720p)\nNo = Toggle Deafen / Leave")
                              .c_str())
                 .c_str(),
-            L"MatrixRTC Live Call Bar", MB_YESNOCANCEL | MB_ICONINFORMATION);
+            L"MatrixRTC Live E2EE SFrame Call", MB_YESNOCANCEL | MB_ICONINFORMATION);
         if (ans == IDYES) {
-          if (cur.find("\"active\":true") != std::string::npos)
+          if (cur.find("\"active\":true") != std::string::npos) {
+            (void)pchat_ios_rtc_bar_action("simulcast", "f");
             (void)pchat_ios_rtc_bar_action("ratchet", "");
-          else
+          } else {
             (void)pchat_ios_rtc_bar_action("join", "");
+          }
         } else if (ans == IDNO) {
-          (void)pchat_ios_rtc_bar_action("leave", "");
+          if (cur.find("\"deafened\":true") != std::string::npos)
+            (void)pchat_ios_rtc_bar_action("leave", "");
+          else
+            (void)pchat_ios_rtc_bar_action("toggle_deafen", "");
         }
         refresh_ui(hwnd);
         continue;

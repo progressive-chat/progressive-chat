@@ -284,6 +284,7 @@ const char *pchat_ios_sync_pill_label(void);
 int pchat_ios_trigger_live_sync_tick(void);
 int pchat_ios_auto_restore_session(const char *path, const char *passphrase);
 int pchat_ios_jump_to_latest(void);
+const char *pchat_ios_voice_audio_base64(const char *mxc_url);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

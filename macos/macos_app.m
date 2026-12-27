@@ -99,6 +99,9 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 @property(nonatomic, strong) NSButton *sendStagedBtn;
 @property(nonatomic, strong) NSButton *cancelCtxBtn;
 @property(nonatomic, strong) NSPanel *lightboxPanel;
+@property(nonatomic, strong) NSPanel *callPanel;
+@property(nonatomic, strong) NSTextField *callBannerLabel;
+@property(nonatomic, strong) AVAudioPlayer *voicePlayer;
 @property(nonatomic, strong) NSButton *voiceButton;
 @property(nonatomic, strong) NSTextField *composerField;
 @property(nonatomic, strong) NSTimer *pollTimer;
@@ -484,6 +487,11 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                                              keyEquivalent:@"j"];
   jumpItem.target = self;
   [appMenu addItem:jumpItem];
+  NSMenuItem *callWinItem = [[NSMenuItem alloc] initWithTitle:@"MatrixRTC Live Call Window..."
+                                                       action:@selector(onOpenCallWindow:)
+                                                keyEquivalent:@"C"];
+  callWinItem.target = self;
+  [appMenu addItem:callWinItem];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Progressive Chat"
                      action:@selector(terminate:)
@@ -1444,9 +1452,84 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 - (void)onBubbleVoicePlay:(NSButton *)sender {
   NSInteger r = sender.tag;
   if (r >= 0) {
-    (void)pchat_ios_bubble_action((size_t)r, "play_voice");
+    const char *st = pchat_ios_bubble_action((size_t)r, "play_voice");
+    if (st && strncmp(st, "playing:", 8) == 0) {
+      const char *b64 = pchat_ios_voice_audio_base64(st + 8);
+      if (b64 && *b64) {
+        NSData *wav = [[NSData alloc]
+            initWithBase64EncodedString:[NSString stringWithUTF8String:b64]
+                                options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        if (wav) {
+          self.voicePlayer = [[AVAudioPlayer alloc] initWithData:wav error:nil];
+          [self.voicePlayer play];
+        }
+      }
+    } else if (self.voicePlayer) {
+      [self.voicePlayer stop];
+    }
     [self refreshUI];
   }
+}
+
+- (void)refreshCallWindow {
+  if (!self.callBannerLabel)
+    return;
+  const char *raw = pchat_ios_rtc_bar_json();
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  NSDictionary *doc = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+  NSString *banner = [doc[@"banner"] isKindOfClass:[NSString class]] ? doc[@"banner"] : @"Call idle";
+  NSInteger mic = [doc[@"mic_level_pct"] integerValue];
+  self.callBannerLabel.stringValue =
+      [NSString stringWithFormat:@"%@\nMic Level: %ld%%", banner, (long)mic];
+}
+
+- (void)onCallWindowAction:(NSButton *)sender {
+  NSString *act = sender.identifier ?: @"";
+  if ([act isEqualToString:@"sim_h"]) {
+    (void)pchat_ios_rtc_bar_action("simulcast", "h");
+  } else if ([act isEqualToString:@"sim_f"]) {
+    (void)pchat_ios_rtc_bar_action("simulcast", "f");
+  } else if (act.length > 0) {
+    (void)pchat_ios_rtc_bar_action(act.UTF8String, "");
+  }
+  [self refreshCallWindow];
+  [self refreshUI];
+}
+
+- (void)onOpenCallWindow:(id)sender {
+  (void)sender;
+  if (!self.callPanel) {
+    self.callPanel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(260, 240, 520, 210)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    self.callPanel.title = @"MatrixRTC Live E2EE SFrame Call";
+    NSView *cv = self.callPanel.contentView;
+    self.callBannerLabel = [NSTextField wrappingLabelWithString:@""];
+    self.callBannerLabel.frame = NSMakeRect(16, 118, 488, 72);
+    self.callBannerLabel.font = [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightMedium];
+    [cv addSubview:self.callBannerLabel];
+
+    NSArray<NSArray<NSString *> *> *btns = @[
+      @[ @"Join", @"join" ], @[ @"Leave", @"leave" ], @[ @"Mute", @"toggle_mute" ],
+      @[ @"Deafen", @"toggle_deafen" ], @[ @"Cam", @"toggle_camera" ],
+      @[ @"Screen", @"toggle_screen" ], @[ @"Rekey", @"ratchet" ], @[ @"HD 720p", @"sim_f" ]
+    ];
+    for (NSUInteger i = 0; i < btns.count; ++i) {
+      CGFloat col = (CGFloat)(i % 4u);
+      CGFloat row = (CGFloat)(i / 4u);
+      NSButton *b = [NSButton buttonWithTitle:btns[i][0]
+                                       target:self
+                                       action:@selector(onCallWindowAction:)];
+      b.identifier = btns[i][1];
+      b.frame = NSMakeRect(16.0 + col * 122.0, 62.0 - row * 38.0, 114.0, 28.0);
+      [cv addSubview:b];
+    }
+  }
+  [self refreshCallWindow];
+  [self.callPanel makeKeyAndOrderFront:nil];
 }
 
 - (void)onJumpToLatest:(id)sender {
