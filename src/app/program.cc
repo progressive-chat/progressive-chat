@@ -2406,6 +2406,18 @@ class program {
     ts_view.syntax_palette = std::string(rt_.rich_canvas.palette_name());
     ts_view.keymap_label = cnv_view.keymap_label;
 
+    ui::sticker_picker_view stk_view;
+    stk_view.visible = sticker_picker_open_;
+    if (stk_view.visible) {
+      stk_view.items.push_back({"party", "Party", "Stickers"});
+      stk_view.items.push_back({"rocket", "Rocket", "Stickers"});
+      stk_view.items.push_back({"approved", "Approved", "Stickers"});
+      stk_view.items.push_back({"bugfix", "Bugfix", "Stickers"});
+      stk_view.items.push_back({"shipit", "Ship It", "Stickers"});
+      stk_view.items.push_back({"coffee", "Coffee", "Stickers"});
+      stk_view.items.push_back({"spark", "Spark", "Stickers"});
+      stk_view.items.push_back({"shield", "Shield", "Stickers"});
+    }
     ui::emoji_picker_view ep_view;
     ep_view.visible = emoji_picker_open_;
     ep_view.active_category = emoji_category_;
@@ -2539,7 +2551,7 @@ class program {
                        ts_view, ep_view, mbr_view, lb_view, cw_view, media_badges,
                        decoded_media_images_, rt_.custom_emoji_shortcodes, agents_hint_text,
                        rt_.i18n, drawer_open_, width_, height_, &requests_, rs_view, td_view,
-                       ml_view, sh_view, more_tools_open_);
+                       ml_view, sh_view, more_tools_open_, stk_view);
   }
 };
 

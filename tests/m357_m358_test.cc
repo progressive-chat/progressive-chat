@@ -141,6 +141,8 @@ extern "C++" int main() {
       PCHAT_EXPECT(skia.find("store_composer_draft") != std::string::npos);
       const std::string prog_src = read_all(cand / "src" / "app" / "program.cc");
       PCHAT_EXPECT(prog_src.find("composer_drafts_") != std::string::npos);
+      PCHAT_EXPECT(skia.find("sticker_picker_overlay") != std::string::npos);
+      PCHAT_EXPECT(prog_src.find("stk_view") != std::string::npos);
       break;
     }
   }
@@ -211,11 +213,19 @@ extern "C++" int main() {
     PCHAT_EXPECT(last.find("[Sticker] Party") != std::string::npos);
     PCHAT_EXPECT(last.find("stickers/party.png") != std::string::npos);
 
-    // Slash command resolves the same built-in shortcode.
+    // Slash command resolves the same built-in shortcode (the reply notice is
+    // appended after the sticker bubble, so scan backward for the sticker itself).
     pchat_ios_submit_input("/sticker rocket Launch");
-    const std::string after = pchat_ios_bubble_json(pchat_ios_bubble_count() - 1u);
-    PCHAT_EXPECT(after.find("Sending MSC2545 sticker 'Launch'") != std::string::npos ||
-                 after.find("[Sticker]") != std::string::npos);
+    bool found_slash = false;
+    for (std::size_t i = pchat_ios_bubble_count(); i-- > 0;) {
+      const std::string cand = pchat_ios_bubble_json(i);
+      if (cand.find("[Sticker] Launch") != std::string::npos &&
+          cand.find("stickers/rocket.png") != std::string::npos) {
+        found_slash = true;
+        break;
+      }
+    }
+    PCHAT_EXPECT(found_slash);
   }
 
   return pchat::test::finish("m357_m358");

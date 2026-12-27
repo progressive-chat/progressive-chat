@@ -2635,6 +2635,81 @@ struct wm_pane_node : scene::Node {
 };
 
 // Active MatrixRTC / Element Call bar pinned cleanly under top chrome when in a call.
+struct sticker_picker_view {
+  bool visible = false;
+  std::vector<wm::rich_canvas::emoji_picker_item> items;
+};
+
+// M373: Interactive Voyage MSC2545 Sticker Grid Popover.
+struct sticker_picker_overlay : scene::Node {
+  nodes::Box<> card{0u};
+  nodes::Box<> border_top{0u};
+  nodes::Text heading{"MSC2545 Stickers", 13.0f, 0u, true};
+  std::array<label_button, 8> item_btns{};
+  label_button close_btn{};
+
+  sticker_picker_overlay() {
+    card.apply({.fill = true, .cornerRadius = 10.0f});
+    border_top.apply({.anchor = scene::anchor::kTopLeft, .fillX = true, .height = 3.0f});
+    heading.apply({.anchor = scene::anchor::kTopLeft, .x = 14.0f, .y = 10.0f});
+  }
+
+  void sync(const theme::palette &pal, const sticker_picker_view &info, float win_w,
+            app::request_queue *q) {
+    if (!info.visible) {
+      this->setVisible(false);
+      return;
+    }
+    const float pw = std::min(340.0f, std::max(280.0f, win_w - 32.0f));
+    const float ph = 168.0f;
+    this->apply({.anchor = scene::anchor::kBottomRight,
+                 .origin = scene::anchor::kBottomRight,
+                 .x = -16.0f,
+                 .y = -62.0f,
+                 .width = pw,
+                 .height = ph,
+                 .relativeSize = scene::axes::kNone,
+                 .visible = true});
+    card.setColour(pal.surface_raised);
+    border_top.setColour(pal.thought_green);
+    heading.setColour(pal.text_primary);
+    close_btn.sync(q, app::toggle_sticker_picker{},
+                   {.anchor = scene::anchor::kTopRight,
+                    .origin = scene::anchor::kTopRight,
+                    .x = -10.0f,
+                    .y = 8.0f,
+                    .width = 48.0f,
+                    .height = 20.0f},
+                   "Close", pal.toolbar, pal.text_secondary, 4.0f);
+
+    for (std::size_t i = 0; i < 8u; ++i) {
+      if (i < info.items.size()) {
+        const float col = static_cast<float>(i % 4u);
+        const float row = static_cast<float>(i / 4u);
+        const std::string lbl = info.items[i].label;
+        item_btns[i].sync(q, app::send_sticker_req{info.items[i].shortcode, lbl},
+                          {.anchor = scene::anchor::kTopLeft,
+                           .x = 10.0f + col * 80.0f,
+                           .y = 40.0f + row * 56.0f,
+                           .width = 74.0f,
+                           .height = 50.0f},
+                          lbl, pal.toolbar, pal.thought_green, 6.0f);
+      } else {
+        item_btns[i].setVisible(false);
+      }
+    }
+  }
+
+  void forEachChild(auto &&f) {
+    f(card);
+    f(border_top);
+    f(heading);
+    for (auto &b : item_btns)
+      f(b);
+    f(close_btn);
+  }
+};
+
 struct call_status_bar : scene::Node {
   nodes::Box<> bg{0u};
   nodes::Text summary{"", 12.0f, 0u, true};
@@ -5495,6 +5570,7 @@ struct voyage_window : scene::Node {
   e2ee_inspector_overlay e2ee_overlay{};
   theme_studio_overlay theme_overlay{};
   emoji_picker_overlay emoji_overlay{};
+  sticker_picker_overlay sticker_overlay{};
   members_roster_overlay members_overlay{};
   media_lightbox_overlay lightbox_overlay{};
   call_grid_overlay call_grid_view{};
@@ -5534,7 +5610,8 @@ struct voyage_window : scene::Node {
             const thread_drawer_view &thread_info = {},
             const matrix_login_view &login_info = {},
             const space_hierarchy_view &space_hier_info = {},
-            bool more_tools_open = false) {
+            bool more_tools_open = false,
+            const sticker_picker_view &sticker_info = {}) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -5948,6 +6025,7 @@ struct voyage_window : scene::Node {
     e2ee_overlay.sync(pal, e2ee_info, w, q);
     theme_overlay.sync(pal, theme_info, w, q);
     emoji_overlay.sync(pal, emoji_info, w, q);
+    sticker_overlay.sync(pal, sticker_info, w, q);
     members_overlay.sync(pal, members_info, w, q);
     lightbox_overlay.sync(pal, lightbox_info, decoded_images, w, h, q);
     call_grid_view.sync(pal, call_info, w, h, q);
@@ -6021,6 +6099,7 @@ struct voyage_window : scene::Node {
     f(e2ee_overlay);
     f(theme_overlay);
     f(emoji_overlay);
+    f(sticker_overlay);
     f(members_overlay);
     f(lightbox_overlay);
     f(call_grid_view);
