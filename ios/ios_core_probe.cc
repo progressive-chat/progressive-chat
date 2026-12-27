@@ -241,6 +241,7 @@ struct ios_engine {
   std::string release_gate_v29_json_cache;
   std::size_t diff_nav_cursor = 0;
   std::string context_meter_json_cache;
+  std::string draft_text_cache;
   std::string quick_files_json_cache;
   std::string workbench_text_cache;
 
@@ -4911,6 +4912,26 @@ const char *pchat_ios_active_room_header_json(void) {
 
 
 
+
+
+const char *pchat_ios_active_room_id(void) {
+  auto &e = eng();
+  return e.store.active_room ? e.store.active_room->value.c_str() : "";
+}
+
+const char *pchat_ios_draft_for_room(const char *room_id) {
+  auto &e = eng();
+  const std::string_view rid = room_id ? std::string_view(room_id) : std::string_view{};
+  e.draft_text_cache = rid.empty() ? std::string{} : std::string(e.store.draft_of(rid));
+  return e.draft_text_cache.c_str();
+}
+
+void pchat_ios_store_draft(const char *room_id, const char *text) {
+  auto &e = eng();
+  if (!room_id || !*room_id)
+    return;
+  e.store.set_draft(std::string_view(room_id), text ? std::string_view(text) : std::string_view{});
+}
 
 const char *pchat_ios_context_meter_json(void) {
   auto &e = eng();

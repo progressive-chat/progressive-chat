@@ -183,6 +183,8 @@ struct room_row_node : scene::Node {
     title.setColour(pal.text_primary);
 
     std::string sub = room.last_preview.empty() ? room.topic_plain : room.last_preview;
+    if (room.has_draft)
+      sub = "Draft: " + sub;
     sub = theme::sanitize_bidi_overrides(sub);
     if (sub.size() > 30)
       sub = sub.substr(0, 29) + "...";

@@ -136,5 +136,17 @@ extern "C++" int main() {
     }
   }
 
+  // 5. M367: per-room composer drafts round-trip through the engine and room rows.
+  {
+    const char *rid = pchat_ios_active_room_id();
+    PCHAT_EXPECT(rid != nullptr && *rid);
+    pchat_ios_store_draft(rid, "half-written reply");
+    PCHAT_EXPECT(std::string(pchat_ios_draft_for_room(rid)) == "half-written reply");
+    const std::string row = pchat_ios_room_row_json(0u);
+    PCHAT_EXPECT(row.find("\"has_draft\":") != std::string::npos);
+    pchat_ios_store_draft(rid, "");
+    PCHAT_EXPECT(std::string(pchat_ios_draft_for_room(rid)).empty());
+  }
+
   return pchat::test::finish("m357_m358");
 }

@@ -1131,6 +1131,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 @property(strong, nonatomic) UIButton *voiceBtn;
 @property(strong, nonatomic) UIButton *emojiBtn;
 @property(strong, nonatomic) UITextField *composerField;
+@property(copy, nonatomic) NSString *draftRoomId;
 @property(strong, nonatomic) UIButton *sendBtn;
 
 @property(strong, nonatomic) NSLayoutConstraint *sidebarWidthConstraint;
@@ -1530,6 +1531,19 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     if ([hdrDoc[@"e2ee_state"] isKindOfClass:[NSString class]] &&
         [hdrDoc[@"e2ee_state"] isEqualToString:@"verified"]) {
       self.statusLabel.textColor = cGreen;
+    }
+  }
+  // M367: per-room composer drafts survive room switches and app restarts.
+  {
+    const char *ridRaw = pchat_ios_active_room_id();
+    NSString *ridNow = ridRaw ? [NSString stringWithUTF8String:ridRaw] : @"";
+    if (![ridNow isEqualToString:self.draftRoomId ?: @""]) {
+      if ((self.draftRoomId ?: @"").length > 0)
+        pchat_ios_store_draft(self.draftRoomId.UTF8String,
+                             (self.composerField.text ?: @"").UTF8String);
+      const char *saved = pchat_ios_draft_for_room(ridNow.UTF8String);
+      self.composerField.text = (saved && *saved) ? [NSString stringWithUTF8String:saved] : @"";
+      self.draftRoomId = ridNow;
     }
   }
   const char *um = pchat_ios_ui_mode();
@@ -2863,6 +2877,11 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 - (void)onComposerChanged {
   NSString *txt = self.composerField.text ?: @"";
+  {
+    const char *rid = pchat_ios_active_room_id();
+    if (rid && *rid)
+      pchat_ios_store_draft(rid, txt.UTF8String);
+  }
   static NSTimeInterval sLastTypingAt = 0;
   NSTimeInterval now = [NSDate date].timeIntervalSince1970;
   if (txt.length > 0 && (now - sLastTypingAt) > 4.0) {
@@ -2930,6 +2949,11 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   pchat_ios_haptic_light();
   pchat_ios_submit_input(txt.UTF8String);
   self.composerField.text = @"";
+  {
+    const char *rid = pchat_ios_active_room_id();
+    if (rid && *rid)
+      pchat_ios_store_draft(rid, "");
+  }
   self.autocompleteHeightConstraint.constant = 0.0;
   self.forceScrollBottom = YES;
   [self refreshUI];

@@ -5509,6 +5509,7 @@ struct native_room_row_cell {
   std::uint32_t unread_count = 0;
   std::uint32_t highlight_count = 0;
   bool active = false;
+  bool has_draft = false;
 };
 
 [[nodiscard]] inline std::vector<native_room_row_cell> build_native_room_row_cells(
@@ -5530,6 +5531,7 @@ struct native_room_row_cell {
     r.unread_count = rm.unread_count;
     r.highlight_count = rm.highlight_count;
     r.active = (store.active_room && *store.active_room == rm.id);
+    r.has_draft = rm.has_draft;
     r.last_preview = rm.last_preview;
     core::moment ts = rm.last_activity_ts;
     if (const auto *tl = store.timeline_of(rm.id.value); tl && !tl->empty()) {
@@ -5566,6 +5568,7 @@ struct native_room_row_cell {
   o.insert_or_assign("highlight_count",
                      core::json::value(static_cast<std::int64_t>(r.highlight_count)));
   o.insert_or_assign("active", core::json::value(r.active));
+  o.insert_or_assign("has_draft", core::json::value(r.has_draft));
   return core::json::dump_canonical(core::json::value(std::move(o)));
 }
 

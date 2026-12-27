@@ -326,6 +326,10 @@ const char *pchat_ios_workspace_quick_files_json(void);
 int pchat_ios_diff_nav(int direction);
 // M362: live agent context-window meter {used, limit, pct, available}.
 const char *pchat_ios_context_meter_json(void);
+// M367: per-room composer drafts (persisted through the session vault).
+const char *pchat_ios_active_room_id(void);
+const char *pchat_ios_draft_for_room(const char *room_id);
+void pchat_ios_store_draft(const char *room_id, const char *text);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

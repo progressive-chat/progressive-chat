@@ -262,6 +262,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 @property(nonatomic, copy) NSString *voiceCapturePath;
 @property(nonatomic, strong) NSButton *voiceButton;
 @property(nonatomic, strong) NSTextField *composerField;
+@property(copy, nonatomic) NSString *draftRoomId;
 @property(nonatomic, strong) NSTimer *pollTimer;
 @property(nonatomic, strong) AVPlayer *radioPlayer;
 @property(nonatomic, strong) AVPlayerItemMetadataOutput *metadataOutput;
@@ -924,6 +925,20 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [NSApp dockTile].badgeLabel =
       (unreadNotifs > 0) ? [NSString stringWithFormat:@"%ld", (long)unreadNotifs] : nil;
 
+  // M367: keep a per-room draft so switching chats never loses what you typed.
+  {
+    const char *ridRaw = pchat_ios_active_room_id();
+    NSString *ridNow = ridRaw ? [NSString stringWithUTF8String:ridRaw] : @"";
+    if (![ridNow isEqualToString:self.draftRoomId ?: @""]) {
+      if ((self.draftRoomId ?: @"").length > 0)
+        pchat_ios_store_draft(self.draftRoomId.UTF8String,
+                             (self.composerField.stringValue ?: @"").UTF8String);
+      const char *saved = pchat_ios_draft_for_room(ridNow.UTF8String);
+      self.composerField.stringValue = (saved && *saved) ? [NSString stringWithUTF8String:saved] : @"";
+      self.draftRoomId = ridNow;
+    }
+  }
+
   // Sync Clean / Pro / Agent UI mode, on-demand Radio bar & Split geometry.
   const char *uim = pchat_ios_ui_mode();
   BOOL isClean = (!uim || strcmp(uim, "clean") == 0);
@@ -1191,6 +1206,11 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     return;
   pchat_ios_submit_input(text.UTF8String);
   self.composerField.stringValue = @"";
+  {
+    const char *rid = pchat_ios_active_room_id();
+    if (rid && *rid)
+      pchat_ios_store_draft(rid, "");
+  }
   self.autocompleteBar.hidden = YES;
   self.forceScrollBottom = YES;
   [self refreshUI];
@@ -1466,6 +1486,11 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   }
   if (obj.object != self.composerField)
     return;
+  {
+    const char *rid = pchat_ios_active_room_id();
+    if (rid && *rid)
+      pchat_ios_store_draft(rid, (self.composerField.stringValue ?: @"").UTF8String);
+  }
   [self refreshAutocompleteBar];
   static NSTimeInterval sLastTypingAt = 0;
   NSTimeInterval now = [NSDate date].timeIntervalSince1970;
@@ -2950,6 +2975,8 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
       [rcell addSubview:tLbl];
     }
 
+    if ([r[@"has_draft"] boolValue])
+      preview = [@"Draft: " stringByAppendingString:preview];
     NSTextField *prevLbl = [NSTextField labelWithString:preview.length > 0 ? preview : @"No messages yet"];
     prevLbl.font = [NSFont systemFontOfSize:11.5];
     prevLbl.textColor = pchat_mac_color(pal.text_secondary);

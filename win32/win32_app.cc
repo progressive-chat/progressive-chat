@@ -934,6 +934,11 @@ void submit_composer(HWND hwnd) {
   }
   pchat_ios_submit_input(utf8.c_str());
   ::SetWindowTextW(g_composer, L"");
+  {
+    const char *rid_now = pchat_ios_active_room_id();
+    if (rid_now && *rid_now)
+      pchat_ios_store_draft(rid_now, "");
+  }
   g_force_scroll_bottom = true;
   refresh_ui(hwnd);
 }
@@ -2509,6 +2514,20 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           s_last_typing = now;
           (void)pchat_ios_send_typing(1);
         }
+        {
+          const char *rid_now = pchat_ios_active_room_id();
+          if (rid_now && *rid_now) {
+            const int dlen = ::GetWindowTextLengthW(g_composer);
+            std::string draft_text;
+            if (dlen > 0) {
+              std::wstring db(static_cast<std::size_t>(dlen) + 1u, L'\0');
+              ::GetWindowTextW(g_composer, db.data(), dlen + 1);
+              db.resize(static_cast<std::size_t>(dlen));
+              draft_text = wide_to_utf8(db);
+            }
+            pchat_ios_store_draft(rid_now, draft_text.c_str());
+          }
+        }
         refresh_ac_chips(hwnd);
       } else if (id == kIdRoomFilterEdit && code == EN_CHANGE) {
         const int flen = ::GetWindowTextLengthW(g_room_filter);
@@ -2524,7 +2543,23 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == kIdRoomList && code == LBN_SELCHANGE) {
         const LRESULT idx = ::SendMessageW(g_rooms, LB_GETCURSEL, 0, 0);
         if (idx >= 0) {
+          // M367: persist the draft of the room we are leaving, restore the new one.
+          const char *prev_rid = pchat_ios_active_room_id();
+          if (prev_rid && *prev_rid) {
+            const int clen = ::GetWindowTextLengthW(g_composer);
+            std::string prev_text;
+            if (clen > 0) {
+              std::wstring cb(static_cast<std::size_t>(clen) + 1u, L'\0');
+              ::GetWindowTextW(g_composer, cb.data(), clen + 1);
+              cb.resize(static_cast<std::size_t>(clen));
+              prev_text = wide_to_utf8(cb);
+            }
+            pchat_ios_store_draft(prev_rid, prev_text.c_str());
+          }
           pchat_ios_select_room(static_cast<size_t>(idx));
+          const char *new_rid = pchat_ios_active_room_id();
+          const char *saved = (new_rid && *new_rid) ? pchat_ios_draft_for_room(new_rid) : "";
+          ::SetWindowTextW(g_composer, utf8_to_wide(saved ? saved : "").c_str());
           g_force_scroll_bottom = true;
           refresh_ui(hwnd);
         }
