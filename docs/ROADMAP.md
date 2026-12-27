@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M336`, 176 CTest Suites, 143.9K+ LOC, Daily-Driver Final Wave 8)
+## Delivered Incremental Milestones (`M0`--`M344`, 180 CTest Suites, 145.2K+ LOC, Battle-Tested Interop Wave 9)
 
-Continuous pure C++26 delivery has surpassed **143,900 lines of pure C++26/ObjC** across **336 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **176 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **145,200 lines of pure C++26/ObjC** across **344 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **180 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 16-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M343--M344 (Battle-Tested Interop Wave 9 Parity & 116-Pillar Gate v27)**: **116-Pillar Battle-Tested Interop Wave 9 Release Gate v27** (`/release-gate v27 [json]`, `/release-report v27 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v27_json`, single-pass O(N) inspector slicing, **180th CTest**).
+
+- **M341--M342 (CI Concurrency Hygiene & Fast Single-Pass Gate Performance Guard)**: **Enabled `cancel-in-progress: true` across all GitHub Actions workflows (`check.yml`, `windows.yml`, `web.yml`, `desktop.yml`, `android.yml`, `matrix-interop.yml`) and added a wall-clock single-pass O(N) performance guard + `async_gui_sync_scheduler` backoff/dedup & zero-JSON summary invariant suite** (**179th CTest**).
+
+- **M339--M340 (Live Sandboxed Agent Worktree Diff Apply & Lossless Rollback)**: **Added `apply_unified_diff_to_workspace` & `rollback_unified_diff_backup` with strict sandbox traversal/absolute/drive-letter enforcement (`resolve_diff_sandbox_path`), `pchat_ios_set_workspace_root`, and real disk mutation + lossless rollback wired to `diff_apply`/`diff_discard` bubble actions** (**178th CTest**).
+
+- **M337--M338 (16-Step Alice <-> Bob Live Tuwunel E2EE Interop & Loopback Suite)**: **Expanded the real Docker Tuwunel Matrix homeserver interop test (`tests/m247_m248_test.cc`) to 16 steps covering live 2-user GUI wire ops (`react`/`edit`/`typing`/`receipt`), EXIF-stripped AES-256-CTR PNG & PCM16 voice upload -> independent Bob MSC3916 byte-exact decrypt, and backward `/messages?dir=b` history pagination, plus a dedicated cross-platform loopback 2-user E2EE suite** (**177th CTest**).
 
 - **M335--M336 (Daily-Driver Final Wave 8 Parity & 112-Pillar Gate v26)**: **112-Pillar Daily-Driver Final Wave 8 Release Gate v26** (`/release-gate v26 [json]`, `/release-report v26 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v26_json`, **176th CTest**).
 
