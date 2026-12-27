@@ -3940,6 +3940,28 @@ class room_settings_drawer_model {
     return devices_;
   }
 
+  [[nodiscard]] std::string format_human_summary() const {
+    std::size_t ver = 0, unver = 0, blk = 0;
+    for (const auto &d : devices_) {
+      if (d.shield == "verified") ++ver;
+      else if (d.shield == "blacklisted") ++blk;
+      else ++unver;
+    }
+    std::string out = "Room: " + (name_.empty() ? room_id_ : name_) + " (" + room_id_ + ")\n";
+    if (!rich_topic_.empty())
+      out += "Topic: " + rich_topic_ + "\n";
+    out += "E2EE: " + std::string(e2ee_enabled_ ? "Enabled (Megolm)" : "Plaintext") +
+           " | MSC3414 Encrypted State: " + std::string(encrypted_state_ ? "ON" : "OFF") + "\n";
+    out += "Join Rule: " + join_rule_ + " | History: " + history_vis_ +
+           " | Retention: " +
+           (retention_days_ == 0u ? std::string("Unlimited")
+                                  : (std::to_string(retention_days_) + " days")) +
+           "\n";
+    out += "Device Shield: " + std::to_string(ver) + " verified, " + std::to_string(unver) +
+           " unverified, " + std::to_string(blk) + " blacklisted";
+    return out;
+  }
+
   [[nodiscard]] std::string serialize_json() const {
     std::size_t ver = 0, unver = 0, blk = 0;
     for (const auto &d : devices_) {
@@ -5523,6 +5545,18 @@ class pinned_messages_bar_model {
            ") " + cur.sender + ": " + cur.preview;
   }
 
+  [[nodiscard]] std::string format_human_summary() const {
+    if (entries_.empty())
+      return "Pinned Messages: none in this room.";
+    std::string out = "Pinned Messages (" + std::to_string(entries_.size()) + "):\n";
+    const std::size_t cap = std::min<std::size_t>(entries_.size(), 6u);
+    for (std::size_t i = 0; i < cap; ++i) {
+      out += (i == active_idx_ ? "  > " : "  * ") + entries_[i].sender + ": " +
+             entries_[i].preview + "\n";
+    }
+    return out;
+  }
+
   [[nodiscard]] std::string serialize_json() const {
     core::json::object root;
     root.insert_or_assign("room_id", core::json::value(room_id_));
@@ -5770,6 +5804,34 @@ class multi_protocol_connect_form {
 
   [[nodiscard]] const std::string &last_status() const noexcept { return last_status_; }
 
+  [[nodiscard]] std::string format_human_summary() const {
+    std::string out;
+    out += "IRCv3: " +
+           (irc_host_.empty()
+                ? std::string("Not configured")
+                : (irc_nick_ + "@" + irc_host_ + " (" + irc_channel_ + ")" +
+                   (irc_sasl_configured_ ? " [SASL key set]" : ""))) +
+           "\n";
+    out += "XMPP: " +
+           (xmpp_jid_.empty()
+                ? std::string("Not configured")
+                : (xmpp_jid_ + (xmpp_muc_.empty() ? std::string{} : (" | MUC: " + xmpp_muc_)) +
+                   (xmpp_omemo2_ ? " [OMEMO 2]" : ""))) +
+           "\n";
+    out += "AI Provider: " +
+           (ai_kind_.empty()
+                ? std::string("Not configured")
+                : (ai_kind_ + " / " + ai_model_ +
+                   (ai_key_set_ ? " [API key stored]" : " [No key]"))) +
+           "\n";
+    out += "Proxy: " + proxy_kind_ +
+           (proxy_host_.empty() ? std::string{}
+                                : (" " + proxy_host_ + ":" + std::to_string(proxy_port_))) +
+           "\n";
+    out += "Status: " + last_status_;
+    return out;
+  }
+
   [[nodiscard]] std::string serialize_json() const {
     core::json::object root;
     root.insert_or_assign("irc_host", core::json::value(irc_host_));
@@ -5873,6 +5935,19 @@ class native_preferences_model {
   [[nodiscard]] bool auto_encrypt_dms() const noexcept { return auto_encrypt_dms_; }
   [[nodiscard]] bool block_unverified() const noexcept { return block_unverified_; }
 
+  [[nodiscard]] std::string format_human_summary() const {
+    std::string out;
+    out += "Appearance: Theme=" + surface_mode_ + " | Keymap=" + keymap_ + "\n";
+    out += "Privacy & Media: Strip EXIF/GPS=" + std::string(strip_exif_ ? "ON" : "OFF") +
+           " | Read Receipts=" + read_receipt_mode_ +
+           " | Link Previews=" + std::string(link_previews_ ? "ON" : "OFF") + "\n";
+    out += "E2EE Security: Auto-Encrypt DMs=" + std::string(auto_encrypt_dms_ ? "ON" : "OFF") +
+           " | Block Unverified=" + std::string(block_unverified_ ? "ON" : "OFF") + "\n";
+    out += "Notifications: Do Not Disturb=" + std::string(dnd_ ? "ON" : "OFF") +
+           " | Desktop Sounds=" + std::string(desktop_sounds_ ? "ON" : "OFF");
+    return out;
+  }
+
   [[nodiscard]] std::string serialize_json() const {
     core::json::object root;
     root.insert_or_assign("surface_mode", core::json::value(surface_mode_));
@@ -5898,5 +5973,87 @@ class native_preferences_model {
   bool link_previews_ = true;
   bool desktop_sounds_ = true;
 };
+
+// ============================================================================
+// M317: Voyage Skia Top-Bar Diet Spec & Clipboard PNG Image Staging Helper
+// ============================================================================
+
+struct top_bar_diet_spec {
+  std::size_t primary_visible_count = 0;
+  bool show_cmd_k = false;
+  bool show_find = false;
+  bool show_call = false;
+  bool show_e2ee = false;
+  bool show_more = true;
+  bool show_theme = true;
+  bool tray_visible = false;
+  float tray_x = 0.0f;
+  float tray_y = 46.0f;
+  float tray_w = 0.0f;
+  float tray_h = 74.0f;
+};
+
+[[nodiscard]] inline top_bar_diet_spec compute_top_bar_diet(float viewport_w, bool more_open) {
+  top_bar_diet_spec s;
+  s.show_theme = true;
+  s.show_more = true;
+  s.show_e2ee = (viewport_w >= 390.0f);
+  s.show_call = (viewport_w >= 460.0f);
+  s.show_find = (viewport_w >= 540.0f);
+  s.show_cmd_k = (viewport_w >= 620.0f);
+  s.primary_visible_count = static_cast<std::size_t>(s.show_theme) +
+                            static_cast<std::size_t>(s.show_more) +
+                            static_cast<std::size_t>(s.show_e2ee) +
+                            static_cast<std::size_t>(s.show_call) +
+                            static_cast<std::size_t>(s.show_find) +
+                            static_cast<std::size_t>(s.show_cmd_k);
+  s.tray_visible = more_open;
+  s.tray_w = std::min(560.0f, std::max(300.0f, viewport_w - 24.0f));
+  s.tray_x = std::max(12.0f, viewport_w - s.tray_w - 12.0f);
+  s.tray_y = 46.0f;
+  s.tray_h = 74.0f;
+  return s;
+}
+
+[[nodiscard]] inline std::string stage_clipboard_png_bytes(
+    std::span<const std::uint8_t> png_bytes, std::string_view temp_dir, std::string_view filename,
+    drag_drop_staging_model &tray) {
+  static constexpr std::array<std::uint8_t, 8> kPngSig = {
+      0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+  if (png_bytes.size() < 24u || png_bytes.size() > 25u * 1024u * 1024u)
+    return {};
+  for (std::size_t i = 0; i < kPngSig.size(); ++i) {
+    if (png_bytes[i] != kPngSig[i])
+      return {};
+  }
+  std::string clean_name;
+  for (const char c : filename) {
+    if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')
+      clean_name.push_back(c);
+  }
+  if (clean_name.empty() || clean_name.find("..") != std::string::npos)
+    clean_name = "clipboard_paste.png";
+  if (clean_name.size() < 4u || clean_name.substr(clean_name.size() - 4u) != ".png")
+    clean_name += ".png";
+  std::error_code ec;
+  std::filesystem::path dir =
+      temp_dir.empty() ? std::filesystem::temp_directory_path(ec) : std::filesystem::path(temp_dir);
+  if (ec || dir.empty())
+    return {};
+  std::filesystem::create_directories(dir, ec);
+  const std::filesystem::path out_path = dir / clean_name;
+  std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+  if (!ofs.is_open())
+    return {};
+  ofs.write(reinterpret_cast<const char *>(png_bytes.data()),
+            static_cast<std::streamsize>(png_bytes.size()));
+  ofs.close();
+  if (!ofs)
+    return {};
+  const std::string full = out_path.string();
+  if (!tray.drop_file(full, png_bytes.size(), true))
+    return {};
+  return full;
+}
 
 }  // namespace pchat::wm::rich_canvas

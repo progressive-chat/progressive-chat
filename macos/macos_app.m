@@ -557,6 +557,16 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
                                               keyEquivalent:@","];
   prefsItem.target = self;
   [appMenu addItem:prefsItem];
+  NSMenuItem *pasteImgItem = [[NSMenuItem alloc] initWithTitle:@"Paste Clipboard Image (E2EE)"
+                                                        action:@selector(onPasteClipboardImage:)
+                                                 keyEquivalent:@"V"];
+  pasteImgItem.target = self;
+  [appMenu addItem:pasteImgItem];
+  NSMenuItem *olderItem = [[NSMenuItem alloc] initWithTitle:@"Load Older Messages"
+                                                     action:@selector(onLoadOlderMessages:)
+                                              keyEquivalent:@"O"];
+  olderItem.target = self;
+  [appMenu addItem:olderItem];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Progressive Chat"
                      action:@selector(terminate:)
@@ -784,6 +794,11 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   (void)control;
   (void)textView;
   if (sel == @selector(insertNewline:)) {
+    NSEvent *ev = [NSApp currentEvent];
+    if (ev && (ev.modifierFlags & NSEventModifierFlagShift) != 0) {
+      [textView insertNewlineIgnoringFieldEditor:nil];
+      return YES;
+    }
     [self onSend:nil];
     return YES;
   }
@@ -806,6 +821,48 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     }
   }
   return NO;
+}
+
+- (void)controlTextDidChange:(NSNotification *)obj {
+  if (obj.object != self.composerField)
+    return;
+  static NSTimeInterval sLastTypingAt = 0;
+  NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+  if (self.composerField.stringValue.length > 0 && (now - sLastTypingAt) > 4.0) {
+    sLastTypingAt = now;
+    (void)pchat_ios_send_typing(1);
+  }
+}
+
+- (void)onPasteClipboardImage:(id)sender {
+  (void)sender;
+  NSPasteboard *pb = [NSPasteboard generalPasteboard];
+  NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+  if (!pngData) {
+    NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+    if (tiffData) {
+      NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+      if (rep)
+        pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    }
+  }
+  if (pngData.length > 0) {
+    NSString *b64 = [pngData base64EncodedStringWithOptions:0];
+    if (pchat_ios_stage_clipboard_png_base64(b64.UTF8String, "clipboard_macos.png")) {
+      [self refreshUI];
+      return;
+    }
+  }
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Clipboard Image Paste";
+  al.informativeText = @"No PNG or image found on the macOS clipboard.";
+  [al runModal];
+}
+
+- (void)onLoadOlderMessages:(id)sender {
+  (void)sender;
+  (void)pchat_ios_load_older_messages(30);
+  [self refreshUI];
 }
 
 - (void)onE2EE:(id)sender {
@@ -898,14 +955,13 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
 - (void)onMatrixSotaSheet:(id)sender {
   (void)sender;
-  const char *rs = pchat_ios_room_settings_json("");
-  const char *rtc = pchat_ios_rtc_bar_json();
-  const char *sp = pchat_ios_space_hierarchy_json();
+  const char *rs = pchat_ios_human_summary("room_settings");
+  const char *rtc = pchat_ios_human_summary("call");
+  const char *rtcRaw = pchat_ios_rtc_bar_json();
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Matrix SOTA Controls (Room Shield | RTC Call | Spaces | Login)";
+  alert.messageText = @"Matrix SOTA Controls (Room Shield | RTC Call | Login)";
   alert.informativeText = [NSString
-      stringWithFormat:@"Room Settings:\n%.240s\n\nRTC Call Bar:\n%.220s\n\nSpaces:\n%.220s",
-                       rs ? rs : "{}", rtc ? rtc : "{}", sp ? sp : "{}"];
+      stringWithFormat:@"%s\n\nLive Call:\n%s", rs ? rs : "", rtc ? rtc : ""];
   [alert addButtonWithTitle:@"Join/Rekey RTC Call"];
   [alert addButtonWithTitle:@"Toggle EncState"];
   [alert addButtonWithTitle:@"Open Thread"];
@@ -913,7 +969,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [alert addButtonWithTitle:@"Close"];
   NSModalResponse resp = [alert runModal];
   if (resp == NSAlertFirstButtonReturn) {
-    if (rtc && strstr(rtc, "\"active\":true") != NULL)
+    if (rtcRaw && strstr(rtcRaw, "\"active\":true") != NULL)
       (void)pchat_ios_rtc_bar_action("ratchet", "");
     else
       (void)pchat_ios_rtc_bar_action("join", "");
@@ -1080,11 +1136,12 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
 - (void)onAttachStage:(id)sender {
   (void)sender;
-  const char *tray = pchat_ios_attachment_tray_json();
+  const char *tray = pchat_ios_human_summary("attachments");
   NSAlert *alert = [[NSAlert alloc] init];
   alert.messageText = @"E2EE Attachment & Poll Composer (Cmd+U)";
-  alert.informativeText = [NSString stringWithUTF8String:(tray && *tray) ? tray : "{}"];
+  alert.informativeText = [NSString stringWithUTF8String:(tray && *tray) ? tray : ""];
   [alert addButtonWithTitle:@"Choose File from Disk..."];
+  [alert addButtonWithTitle:@"Paste Clipboard Image"];
   [alert addButtonWithTitle:@"+ Create Quick Poll"];
   [alert addButtonWithTitle:@"Clear Staged"];
   [alert addButtonWithTitle:@"Cancel"];
@@ -1105,9 +1162,12 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
       }
     }
   } else if (resp == NSAlertSecondButtonReturn) {
+    [self onPasteClipboardImage:nil];
+    return;
+  } else if (resp == NSAlertThirdButtonReturn) {
     (void)pchat_ios_create_poll("Ship Release Candidate?", "Yes, ship now", "Run extra audit",
                                 "Wait for tomorrow");
-  } else if (resp == NSAlertThirdButtonReturn) {
+  } else if (resp == NSAlertThirdButtonReturn + 1) {
     pchat_ios_clear_dropped_files();
   }
   [self refreshUI];
@@ -1137,10 +1197,10 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
 - (void)onConnectWizard:(id)sender {
   (void)sender;
-  const char *wiz = pchat_ios_multi_connect_json();
+  const char *wiz = pchat_ios_human_summary("connect");
   NSAlert *alert = [[NSAlert alloc] init];
   alert.messageText = @"Multi-Protocol Live Connect (IRCv3 / XMPP / AI / Tor | Cmd+N)";
-  alert.informativeText = [NSString stringWithUTF8String:(wiz && *wiz) ? wiz : "{}"];
+  alert.informativeText = [NSString stringWithUTF8String:(wiz && *wiz) ? wiz : ""];
   [alert addButtonWithTitle:@"IRCv3 Libera TLS"];
   [alert addButtonWithTitle:@"XMPP OMEMO 2"];
   [alert addButtonWithTitle:@"AI Provider (OpenAI)"];
@@ -1602,8 +1662,8 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 - (void)refreshPrefsPanel {
   if (!self.prefsLabel)
     return;
-  const char *raw = pchat_ios_preferences_json();
-  self.prefsLabel.stringValue = raw ? [NSString stringWithUTF8String:raw] : @"{}";
+  const char *raw = pchat_ios_human_summary("preferences");
+  self.prefsLabel.stringValue = raw ? [NSString stringWithUTF8String:raw] : @"";
 }
 
 - (void)onPrefsAction:(NSButton *)sender {
@@ -1795,13 +1855,10 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
 - (void)onPinnedAndMembers:(id)sender {
   (void)sender;
-  const char *pins = pchat_ios_pinned_bar_json();
-  const char *roster = pchat_ios_room_roster_json("");
+  const char *summary = pchat_ios_human_summary("pinned_members");
   NSAlert *al = [[NSAlert alloc] init];
   al.messageText = @"Pinned Messages & Room Members Moderation (Cmd+I)";
-  al.informativeText =
-      [NSString stringWithFormat:@"Pinned Bar:\n%s\n\nMembers:\n%s", pins ? pins : "{}",
-                                 roster ? roster : "{}"];
+  al.informativeText = [NSString stringWithUTF8String:(summary && *summary) ? summary : ""];
   [al addButtonWithTitle:@"Cycle Pin"];
   [al addButtonWithTitle:@"Unpin Current"];
   [al addButtonWithTitle:@"Verify Peer SAS"];

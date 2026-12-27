@@ -1480,10 +1480,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == 'N') {
-        const std::string wiz = pchat_ios_multi_connect_json();
+        const std::string wiz = pchat_ios_human_summary("connect");
         const int ans = ::MessageBoxW(
             hwnd,
-            utf8_to_wide(("Multi-Protocol Live Connect (Ctrl+N)\n\n" + wiz.substr(0, 460) +
+            utf8_to_wide(("Multi-Protocol Live Connect (Ctrl+N)\n\n" + wiz +
                           "\n\nYes = Connect IRCv3 Libera + XMPP OMEMO 2\nNo = Configure OpenAI + Tor Proxy")
                              .c_str())
                 .c_str(),
@@ -1513,10 +1513,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == 'R') {
-        const std::string rs = pchat_ios_room_settings_json("");
+        const std::string rs = pchat_ios_human_summary("room_settings");
         const int ans = ::MessageBoxW(
             hwnd,
-            utf8_to_wide(("Room Settings & E2EE Shield (Ctrl+R)\n\n" + rs.substr(0, 420) +
+            utf8_to_wide(("Room Settings & E2EE Shield (Ctrl+R)\n\n" + rs +
                           "\n\nYes = Toggle MSC3414 Encrypted State\nNo = Cycle Join Rule")
                              .c_str())
                 .c_str(),
@@ -1530,9 +1530,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
       }
       if (msg.wParam == 'B') {
         const std::string cur = pchat_ios_rtc_bar_json();
+        const std::string call_sum = pchat_ios_human_summary("call");
         const int ans = ::MessageBoxW(
             hwnd,
-            utf8_to_wide(("MatrixRTC Live Call Window (Ctrl+B)\n\n" + cur.substr(0, 480) +
+            utf8_to_wide(("MatrixRTC Live Call Window (Ctrl+B)\n\n" + call_sum +
                           "\n\nYes = Join / Ratchet SFrame Epoch (HD 720p)\nNo = Toggle Deafen / Leave")
                              .c_str())
                 .c_str(),
@@ -1579,13 +1580,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == 'P') {
-        const std::string pins = pchat_ios_pinned_bar_json();
-        const std::string roster = pchat_ios_room_roster_json("");
+        const std::string pm_sum = pchat_ios_human_summary("pinned_members");
         const int ans = ::MessageBoxW(
             hwnd,
-            utf8_to_wide(("Pinned Bar (Ctrl+P):\n" + pins.substr(0, 260) + "\n\nMembers:\n" +
-                          roster.substr(0, 260) +
-                          "\n\nYes = Cycle Pin\nNo = Start SAS Verification with Peer")
+            utf8_to_wide((pm_sum +
+                          "\nYes = Cycle Pin\nNo = Start SAS Verification with Peer")
                              .c_str())
                 .c_str(),
             L"Pinned Messages & Room Members", MB_YESNOCANCEL | MB_ICONINFORMATION);
@@ -1603,11 +1602,46 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
           ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(last_row), 0);
         continue;
       }
+      if (msg.wParam == VK_PRIOR) {
+        (void)pchat_ios_load_older_messages(30);
+        refresh_ui(hwnd);
+        continue;
+      }
+      if (msg.wParam == 'V' && (::GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+        const UINT cf_png = ::RegisterClipboardFormatW(L"PNG");
+        if (cf_png && ::IsClipboardFormatAvailable(cf_png) && ::OpenClipboard(hwnd)) {
+          if (HANDLE h = ::GetClipboardData(cf_png)) {
+            const SIZE_T sz = ::GlobalSize(h);
+            const auto *ptr = static_cast<const unsigned char *>(::GlobalLock(h));
+            if (ptr && sz >= 24 && sz <= 25u * 1024u * 1024u) {
+              static constexpr char kB64[] =
+                  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+              std::string b64;
+              b64.reserve(((sz + 2u) / 3u) * 4u);
+              for (SIZE_T i = 0; i < sz; i += 3u) {
+                const unsigned v = (static_cast<unsigned>(ptr[i]) << 16) |
+                                   (i + 1u < sz ? static_cast<unsigned>(ptr[i + 1u]) << 8 : 0u) |
+                                   (i + 2u < sz ? static_cast<unsigned>(ptr[i + 2u]) : 0u);
+                b64.push_back(kB64[(v >> 18) & 63u]);
+                b64.push_back(kB64[(v >> 12) & 63u]);
+                b64.push_back(i + 1u < sz ? kB64[(v >> 6) & 63u] : '=');
+                b64.push_back(i + 2u < sz ? kB64[v & 63u] : '=');
+              }
+              (void)pchat_ios_stage_clipboard_png_base64(b64.c_str(), "clipboard_win32.png");
+            }
+            if (ptr)
+              ::GlobalUnlock(h);
+          }
+          ::CloseClipboard();
+          refresh_ui(hwnd);
+        }
+        continue;
+      }
       if (msg.wParam == VK_OEM_COMMA) {
-        const std::string pj = pchat_ios_preferences_json();
+        const std::string pj = pchat_ios_human_summary("preferences");
         const int ans = ::MessageBoxW(
             hwnd,
-            utf8_to_wide(("Preferences & Privacy (Ctrl+,)\n\n" + pj.substr(0, 480) +
+            utf8_to_wide(("Preferences & Privacy (Ctrl+,)\n\n" + pj +
                           "\n\nYes = Toggle EXIF/GPS Stripping\nNo = Toggle Do-Not-Disturb (DND)")
                              .c_str())
                 .c_str(),

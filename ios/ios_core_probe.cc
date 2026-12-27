@@ -243,6 +243,7 @@ struct ios_engine {
   std::string multi_connect_json_cache;
   std::string prefs_json_cache;
   std::string room_row_json_cache;
+  std::string human_summary_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -4417,6 +4418,101 @@ const char *pchat_ios_typing_receipts_bar(void) {
   }
   e.typing_receipts_cache = std::move(bar);
   return e.typing_receipts_cache.c_str();
+}
+
+const char *pchat_ios_human_summary(const char *panel_kind) {
+  auto &e = eng();
+  const std::string_view kind = panel_kind ? std::string_view(panel_kind) : std::string_view{};
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+
+  if (kind == "preferences") {
+    (void)e.prefs.apply_setting("strip_exif", e.rt.strip_media_exif ? "true" : "false");
+    (void)e.prefs.apply_setting("read_receipt_mode", e.rt.read_receipt_mode);
+    (void)e.prefs.apply_setting("dnd", e.os_notifs.dnd() ? "true" : "false");
+    e.human_summary_cache = e.prefs.format_human_summary();
+  } else if (kind == "connect") {
+    e.human_summary_cache = e.multi_connect.format_human_summary();
+  } else if (kind == "room_settings") {
+    const auto *rs = e.store.find_room(rid);
+    if (!e.room_settings.is_open() || e.room_settings.room_id() != rid) {
+      e.room_settings.open_for_room(
+          rid, rs ? rs->name : rid, rs ? rs->topic_plain : std::string{},
+          rs ? (rs->encryption != core::encryption_state::none) : true,
+          e.room_settings.encrypted_state());
+    }
+    e.human_summary_cache = e.room_settings.format_human_summary();
+  } else if (kind == "call") {
+    std::string out = e.rtc_bar.compact_banner();
+    out += "\nSimulcast Layer: " + e.rtc_bar.simulcast_layer() +
+           " | Mic Level: " + std::to_string(e.rtc_bar.mic_level_pct()) + "%";
+    if (!e.rtc_bar.participants().empty()) {
+      out += "\nParticipants (" + std::to_string(e.rtc_bar.participants().size()) + "):";
+      for (const auto &p : e.rtc_bar.participants()) {
+        out += "\n  * " + p.user_id + " (" + p.device_id + ")" +
+               (p.muted ? " [Muted]" : " [Live]");
+      }
+    }
+    e.human_summary_cache = std::move(out);
+  } else if (kind == "pinned_members") {
+    e.pinned_bar.rebuild(e.store, rid);
+    std::string out = e.pinned_bar.format_human_summary();
+    const auto *rs = e.store.find_room(rid);
+    out += "\nRoom Members";
+    if (rs && !rs->members.empty()) {
+      out += " (" + std::to_string(rs->members.size()) + "):\n";
+      std::size_t shown = 0;
+      for (const auto &[uid, dname] : rs->members) {
+        if (shown++ >= 8u) {
+          out += "  ... +" + std::to_string(rs->members.size() - 8u) + " more\n";
+          break;
+        }
+        out += "  * " + (dname.empty() ? uid : (dname + " (" + uid + ")")) + "\n";
+      }
+    } else {
+      out += ": Active room " + (rs ? rs->name : rid) +
+             " (v" + (rs ? rs->room_version : std::string("11")) + ")\n";
+    }
+    if (rs && !rs->banned_users.empty())
+      out += "Banned: " + std::to_string(rs->banned_users.size()) + " user(s)\n";
+    e.human_summary_cache = std::move(out);
+  } else if (kind == "attachments") {
+    std::string out;
+    if (e.drag_drop.count() == 0u && e.attach_tray.items().empty()) {
+      out = "No files staged yet.\nDrop files here, choose from disk, or paste a clipboard image "
+            "(Cmd+Shift+V / Ctrl+Shift+V).\nEXIF/GPS stripping: " +
+            std::string(e.rt.strip_media_exif ? "ON (lossless)" : "OFF");
+    } else {
+      out = "Staged Attachments (AES-256-CTR E2EE):\n";
+      for (const auto &it : e.drag_drop.items()) {
+        out += "  * " + it.filename + " (" + it.mimetype + ", " +
+               std::to_string((it.size_bytes + 1023u) / 1024u) + " KiB)\n";
+      }
+      for (const auto &it : e.attach_tray.items()) {
+        out += "  * " + it.filename + " (" + it.mimetype + ", " +
+               std::to_string((it.size_bytes + 1023u) / 1024u) + " KiB)\n";
+      }
+      out += "EXIF/GPS stripping: " + std::string(e.rt.strip_media_exif ? "ON" : "OFF");
+    }
+    e.human_summary_cache = std::move(out);
+  } else {
+    e.human_summary_cache = "Progressive Chat (" + e.rt.sync_status_pill() + ")";
+  }
+  return e.human_summary_cache.c_str();
+}
+
+int pchat_ios_stage_clipboard_png_base64(const char *png_b64, const char *filename) {
+  if (!png_b64 || !*png_b64)
+    return 0;
+  auto &e = eng();
+  const auto decoded = crypto::base64_decode(std::string_view(png_b64));
+  if (!decoded || decoded->size() < 24u)
+    return 0;
+  const std::string fname =
+      (filename && *filename) ? std::string(filename) : std::string("clipboard_image.png");
+  const std::string staged =
+      wm::rich_canvas::stage_clipboard_png_bytes(*decoded, {}, fname, e.drag_drop);
+  return staged.empty() ? 0 : 1;
 }
 
 }  // extern "C"

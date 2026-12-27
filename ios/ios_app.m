@@ -1306,11 +1306,8 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) {
                                              (void)action;
-                                             const char *pins = pchat_ios_pinned_bar_json();
-                                             const char *roster = pchat_ios_room_roster_json("");
-                                             NSString *info = [NSString stringWithFormat:@"Pinned:\n%s\n\nRoster:\n%s",
-                                                                                         pins ? pins : "{}",
-                                                                                         roster ? roster : "{}"];
+                                             const char *summary = pchat_ios_human_summary("pinned_members");
+                                             NSString *info = [NSString stringWithUTF8String:(summary && *summary) ? summary : ""];
                                              UIAlertController *pm =
                                                  [UIAlertController alertControllerWithTitle:@"Pinned & Members"
                                                                                      message:info
@@ -1338,10 +1335,10 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) {
                                              (void)action;
-                                             const char *pj = pchat_ios_preferences_json();
+                                             const char *pj = pchat_ios_human_summary("preferences");
                                              UIAlertController *pr =
                                                  [UIAlertController alertControllerWithTitle:@"Preferences & Privacy"
-                                                                                     message:pj ? [NSString stringWithUTF8String:pj] : @"{}"
+                                                                                     message:pj ? [NSString stringWithUTF8String:pj] : @""
                                                                               preferredStyle:UIAlertControllerStyleAlert];
                                              [pr addAction:[UIAlertAction actionWithTitle:@"Toggle EXIF Strip"
                                                                                     style:UIAlertActionStyleDefault
@@ -1616,14 +1613,34 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 - (void)onAttachTray {
   pchat_ios_haptic_light();
-  const char *trayJson = pchat_ios_attachment_tray_json();
-  NSString *msg = trayJson ? [NSString stringWithUTF8String:trayJson] : @"{}";
-  if (msg.length > 260)
-    msg = [[msg substringToIndex:257] stringByAppendingString:@"..."];
+  const char *traySummary = pchat_ios_human_summary("attachments");
+  NSString *msg = traySummary ? [NSString stringWithUTF8String:traySummary] : @"";
   UIAlertController *sheet =
       [UIAlertController alertControllerWithTitle:@"E2EE Attachment Staging Tray"
                                           message:msg
                                    preferredStyle:UIAlertControllerStyleActionSheet];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Paste Clipboard Image (E2EE)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            UIImage *img = [UIPasteboard generalPasteboard].image;
+                                            if (img) {
+                                              NSData *png = UIImagePNGRepresentation(img);
+                                              if (png.length > 0) {
+                                                NSString *b64 = [png base64EncodedStringWithOptions:0];
+                                                (void)pchat_ios_stage_clipboard_png_base64(
+                                                    b64.UTF8String, "clipboard_ios.png");
+                                              }
+                                            }
+                                            [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Load Older Messages (Paginate)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            (void)pchat_ios_load_older_messages(30);
+                                            [self refreshUI];
+                                          }]];
   [sheet addAction:[UIAlertAction actionWithTitle:@"+ Stage Photo (BlurHash + E2EE)"
                                             style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
@@ -1774,10 +1791,10 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 - (void)onMatrixSotaSheet {
   pchat_ios_haptic_light();
-  const char *rs = pchat_ios_room_settings_json("");
-  const char *rtc = pchat_ios_rtc_bar_json();
-  NSString *body = [NSString stringWithFormat:@"Room: %.180s\n\nRTC: %.180s",
-                                              rs ? rs : "{}", rtc ? rtc : "{}"];
+  const char *rs = pchat_ios_human_summary("room_settings");
+  const char *rtc = pchat_ios_human_summary("call");
+  NSString *body = [NSString stringWithFormat:@"%s\n\nLive Call:\n%s",
+                                              rs ? rs : "", rtc ? rtc : ""];
   UIAlertController *sheet =
       [UIAlertController alertControllerWithTitle:@"Matrix SOTA Controls"
                                           message:body
@@ -1832,10 +1849,8 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 - (void)onConnectWizard {
   pchat_ios_haptic_light();
-  const char *wiz = pchat_ios_connect_wizard_json("matrix");
-  NSString *msg = wiz ? [NSString stringWithUTF8String:wiz] : @"{}";
-  if (msg.length > 260)
-    msg = [[msg substringToIndex:257] stringByAppendingString:@"..."];
+  const char *wiz = pchat_ios_human_summary("connect");
+  NSString *msg = wiz ? [NSString stringWithUTF8String:wiz] : @"";
   UIAlertController *sheet =
       [UIAlertController alertControllerWithTitle:@"Connect Wizard (Cmd+N)"
                                           message:msg
@@ -1919,6 +1934,12 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 - (void)onComposerChanged {
   NSString *txt = self.composerField.text ?: @"";
+  static NSTimeInterval sLastTypingAt = 0;
+  NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+  if (txt.length > 0 && (now - sLastTypingAt) > 4.0) {
+    sLastTypingAt = now;
+    (void)pchat_ios_send_typing(1);
+  }
   for (UIView *v in [self.autocompleteStack.arrangedSubviews copy]) {
     [self.autocompleteStack removeArrangedSubview:v];
     [v removeFromSuperview];

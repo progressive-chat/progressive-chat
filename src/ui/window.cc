@@ -5159,6 +5159,8 @@ struct voyage_window : scene::Node {
   label_button preset_chat_btn{};
   label_button preset_tri_btn{};
   icon_button theme_btn{icons::theme_toggle()};
+  label_button more_tools_btn{};
+  nodes::Box<> more_tools_tray{0u};
   label_button accent_btn{};
 
   nodes::Box<> spaces_rail{0u};
@@ -5230,7 +5232,8 @@ struct voyage_window : scene::Node {
             const room_settings_view &room_settings_info = {},
             const thread_drawer_view &thread_info = {},
             const matrix_login_view &login_info = {},
-            const space_hierarchy_view &space_hier_info = {}) {
+            const space_hierarchy_view &space_hier_info = {},
+            bool more_tools_open = false) {
     const float w = std::max(width, 320.0f);
     const float h = std::max(height, 320.0f);
     const float top_h = 44.0f;
@@ -5258,11 +5261,14 @@ struct voyage_window : scene::Node {
                   {.anchor = scene::anchor::kTopLeft, .x = 6.0f, .y = 6.0f, .width = 32.0f, .height = 32.0f},
                   0u, pal.accent);
 
-    if (w >= 950.0f) {
+    // M317: Voyage Top-Bar Diet -- max 6 clean primary buttons in the 44px top strip,
+    // collapsing secondary studio/WM/account tools into an on-demand 2-row Voyage Tools Tray.
+    const auto diet = wm::rich_canvas::compute_top_bar_diet(w, more_tools_open);
+    if (diet.show_cmd_k) {
       qs_btn.sync(q, app::toggle_quick_switcher{},
                   {.anchor = scene::anchor::kTopRight,
                    .origin = scene::anchor::kTopRight,
-                   .x = -718.0f,
+                   .x = -286.0f,
                    .y = 8.0f,
                    .width = 56.0f,
                    .height = 28.0f},
@@ -5272,84 +5278,11 @@ struct voyage_window : scene::Node {
     } else {
       qs_btn.setVisible(false);
     }
-
-    if (w >= 1120.0f) {
-      keymap_btn.sync(q, app::cycle_keymap_profile{},
-                      {.anchor = scene::anchor::kTopRight,
-                       .origin = scene::anchor::kTopRight,
-                       .x = -780.0f,
-                       .y = 8.0f,
-                       .width = 64.0f,
-                       .height = 28.0f},
-                      canvas_info.keymap_label, pal.surface_raised, pal.thought_green);
-      voice_btn.sync(q, app::voice_toggle_record{},
-                     {.anchor = scene::anchor::kTopRight,
-                      .origin = scene::anchor::kTopRight,
-                      .x = -850.0f,
-                      .y = 8.0f,
-                      .width = 48.0f,
-                      .height = 28.0f},
-                     canvas_info.voice_recording ? "REC" : "Mic",
-                     canvas_info.voice_recording ? pal.highlight_bg : pal.surface_raised,
-                     canvas_info.voice_recording ? 0xFFFFFFFFu : pal.text_primary);
-      if (w >= 1190.0f) {
-        room_settings_btn.sync(q, app::toggle_room_settings{},
-                               {.anchor = scene::anchor::kTopRight,
-                                .origin = scene::anchor::kTopRight,
-                                .x = -904.0f,
-                                .y = 8.0f,
-                                .width = 50.0f,
-                                .height = 28.0f},
-                               "Room",
-                               room_settings_info.visible ? pal.accent_fill : pal.surface_raised,
-                               room_settings_info.visible ? pal.on_accent : pal.thought_green);
-        if (w >= 1250.0f) {
-          login_btn.sync(q, app::toggle_login_modal{},
-                         {.anchor = scene::anchor::kTopRight,
-                          .origin = scene::anchor::kTopRight,
-                          .x = -960.0f,
-                          .y = 8.0f,
-                          .width = 50.0f,
-                          .height = 28.0f},
-                         "Login",
-                         login_info.visible ? pal.accent_fill : pal.surface_raised,
-                         login_info.visible ? pal.on_accent : pal.accent);
-          if (w >= 1315.0f) {
-            spaces_btn.sync(q, app::toggle_space_hierarchy{},
-                            {.anchor = scene::anchor::kTopRight,
-                             .origin = scene::anchor::kTopRight,
-                             .x = -1016.0f,
-                             .y = 8.0f,
-                             .width = 56.0f,
-                             .height = 28.0f},
-                            "Spaces",
-                            space_hier_info.visible ? pal.accent_fill : pal.surface_raised,
-                            space_hier_info.visible ? pal.on_accent : pal.text_primary);
-          } else {
-            spaces_btn.setVisible(false);
-          }
-        } else {
-          login_btn.setVisible(false);
-          spaces_btn.setVisible(false);
-        }
-      } else {
-        room_settings_btn.setVisible(false);
-        login_btn.setVisible(false);
-        spaces_btn.setVisible(false);
-      }
-    } else {
-      keymap_btn.setVisible(false);
-      voice_btn.setVisible(false);
-      room_settings_btn.setVisible(false);
-      login_btn.setVisible(false);
-      spaces_btn.setVisible(false);
-    }
-
-    if (w >= 880.0f) {
+    if (diet.show_find) {
       search_btn.sync(q, app::toggle_search_panel{},
                       {.anchor = scene::anchor::kTopRight,
                        .origin = scene::anchor::kTopRight,
-                       .x = -664.0f,
+                       .x = -232.0f,
                        .y = 8.0f,
                        .width = 48.0f,
                        .height = 28.0f},
@@ -5359,107 +5292,44 @@ struct voyage_window : scene::Node {
     } else {
       search_btn.setVisible(false);
     }
-
-    if (w >= 820.0f) {
-      accounts_btn.sync(q, app::toggle_accounts_panel{},
-                        {.anchor = scene::anchor::kTopRight,
-                         .origin = scene::anchor::kTopRight,
-                         .x = -608.0f,
-                         .y = 8.0f,
-                         .width = 52.0f,
-                         .height = 28.0f},
-                        "Accts",
-                        accounts_info.visible ? pal.accent_fill : pal.surface_raised,
-                        accounts_info.visible ? pal.on_accent : pal.text_primary);
-    } else {
-      accounts_btn.setVisible(false);
-    }
-
-    if (w >= 760.0f) {
-      rooms_btn.sync(q, app::toggle_rooms_panel{},
-                     {.anchor = scene::anchor::kTopRight,
-                      .origin = scene::anchor::kTopRight,
-                      .x = -550.0f,
-                      .y = 8.0f,
-                      .width = 52.0f,
-                      .height = 28.0f},
-                     "Rooms",
-                     rooms_info.visible ? pal.badge_matrix : pal.surface_raised,
-                     rooms_info.visible ? 0xFF000000u : pal.text_primary);
-    } else {
-      rooms_btn.setVisible(false);
-    }
-
-    swarm_btn.sync(q, app::toggle_swarm_panel{},
-                   {.anchor = scene::anchor::kTopRight,
-                    .origin = scene::anchor::kTopRight,
-                    .x = -492.0f,
-                    .y = 8.0f,
-                    .width = 52.0f,
-                    .height = 28.0f},
-                   "Swarm",
-                   swarm_info.visible ? pal.badge_agent : pal.surface_raised,
-                   swarm_info.visible ? 0xFFFFFFFFu : pal.text_primary);
-    e2ee_btn.sync(q, app::toggle_e2ee_panel{},
-                  {.anchor = scene::anchor::kTopRight,
-                   .origin = scene::anchor::kTopRight,
-                   .x = -436.0f,
-                   .y = 8.0f,
-                   .width = 50.0f,
-                   .height = 28.0f},
-                  i18n.tr("btn.e2ee", "E2EE"),
-                  e2ee_info.visible ? pal.accent_fill : pal.surface_raised,
-                  e2ee_info.visible ? pal.on_accent : pal.thought_green);
-    call_btn.sync(q, app::call_toggle_join{},
-                  {.anchor = scene::anchor::kTopRight,
-                   .origin = scene::anchor::kTopRight,
-                   .x = -386.0f,
-                   .y = 8.0f,
-                   .width = 44.0f,
-                   .height = 28.0f},
-                  i18n.tr("btn.call", "Call"),
-                  call_info.active ? pal.thought_green : pal.surface_raised,
-                  call_info.active ? 0xFF000000u : pal.text_primary);
-    pip_btn.sync(q, app::wm_toggle_radio_pip{},
-                 {.anchor = scene::anchor::kTopRight,
-                  .origin = scene::anchor::kTopRight,
-                  .x = -342.0f,
-                  .y = 8.0f,
-                  .width = 38.0f,
-                  .height = 28.0f},
-                 i18n.tr("btn.pip", "PiP"), pal.surface_raised, pal.accent);
-    eq_btn.sync(q, app::wm_equalize{},
-                {.anchor = scene::anchor::kTopRight,
-                 .origin = scene::anchor::kTopRight,
-                 .x = -300.0f,
-                 .y = 8.0f,
-                 .width = 36.0f,
-                 .height = 28.0f},
-                i18n.tr("btn.eq", "Eq"), pal.surface_raised, pal.text_secondary);
-    preset_chat_btn.sync(q, app::wm_apply_preset{0},
-                         {.anchor = scene::anchor::kTopRight,
-                          .origin = scene::anchor::kTopRight,
-                          .x = -228.0f,
-                          .y = 8.0f,
-                          .width = 66.0f,
-                          .height = 28.0f},
-                         i18n.tr("btn.voyage", "Voyage"), pal.surface_raised, pal.text_primary);
-    preset_tri_btn.sync(q, app::wm_apply_preset{1},
-                        {.anchor = scene::anchor::kTopRight,
-                         .origin = scene::anchor::kTopRight,
-                         .x = -118.0f,
-                         .y = 8.0f,
-                         .width = 104.0f,
-                         .height = 28.0f},
-                        i18n.tr("btn.tri_preset", "Chat+AI+Radio"), pal.surface_raised, pal.accent);
-    accent_btn.sync(q, app::toggle_theme_studio{},
+    if (diet.show_call) {
+      call_btn.sync(q, app::call_toggle_join{},
                     {.anchor = scene::anchor::kTopRight,
                      .origin = scene::anchor::kTopRight,
-                     .x = -48.0f,
+                     .x = -182.0f,
                      .y = 8.0f,
-                     .width = 64.0f,
+                     .width = 44.0f,
                      .height = 28.0f},
-                    i18n.tr("btn.accent", "Studio"), pal.accent_fill, pal.on_accent);
+                    i18n.tr("btn.call", "Call"),
+                    call_info.active ? pal.thought_green : pal.surface_raised,
+                    call_info.active ? 0xFF000000u : pal.text_primary);
+    } else {
+      call_btn.setVisible(false);
+    }
+    if (diet.show_e2ee) {
+      e2ee_btn.sync(q, app::toggle_e2ee_panel{},
+                    {.anchor = scene::anchor::kTopRight,
+                     .origin = scene::anchor::kTopRight,
+                     .x = -126.0f,
+                     .y = 8.0f,
+                     .width = 50.0f,
+                     .height = 28.0f},
+                    i18n.tr("btn.e2ee", "E2EE"),
+                    e2ee_info.visible ? pal.accent_fill : pal.surface_raised,
+                    e2ee_info.visible ? pal.on_accent : pal.thought_green);
+    } else {
+      e2ee_btn.setVisible(false);
+    }
+    more_tools_btn.sync(q, app::toggle_more_tools{},
+                        {.anchor = scene::anchor::kTopRight,
+                         .origin = scene::anchor::kTopRight,
+                         .x = -48.0f,
+                         .y = 8.0f,
+                         .width = 72.0f,
+                         .height = 28.0f},
+                        more_tools_open ? "Tools v" : "Tools...",
+                        more_tools_open ? pal.accent_fill : pal.surface_raised,
+                        more_tools_open ? pal.on_accent : pal.text_primary);
     theme_btn.sync(q, app::cycle_surface_mode{},
                    {.anchor = scene::anchor::kTopRight,
                     .origin = scene::anchor::kTopRight,
@@ -5468,6 +5338,89 @@ struct voyage_window : scene::Node {
                     .width = 32.0f,
                     .height = 32.0f},
                    0u, pal.text_primary);
+
+    more_tools_tray.apply({.anchor = scene::anchor::kTopLeft,
+                           .x = diet.tray_x,
+                           .y = diet.tray_y,
+                           .width = diet.tray_w,
+                           .height = diet.tray_h,
+                           .relativeSize = scene::axes::kNone,
+                           .cornerRadius = 10.0f,
+                           .background = pal.surface_raised,
+                           .visible = diet.tray_visible});
+    if (diet.tray_visible) {
+      const float tx = diet.tray_x + 10.0f;
+      const float r1y = diet.tray_y + 8.0f;
+      const float r2y = diet.tray_y + 40.0f;
+      room_settings_btn.sync(q, app::toggle_room_settings{},
+                             {.anchor = scene::anchor::kTopLeft, .x = tx, .y = r1y, .width = 54.0f, .height = 26.0f},
+                             "Room",
+                             room_settings_info.visible ? pal.accent_fill : pal.toolbar,
+                             room_settings_info.visible ? pal.on_accent : pal.thought_green);
+      login_btn.sync(q, app::toggle_login_modal{},
+                     {.anchor = scene::anchor::kTopLeft, .x = tx + 60.0f, .y = r1y, .width = 54.0f, .height = 26.0f},
+                     "Login",
+                     login_info.visible ? pal.accent_fill : pal.toolbar,
+                     login_info.visible ? pal.on_accent : pal.accent);
+      spaces_btn.sync(q, app::toggle_space_hierarchy{},
+                      {.anchor = scene::anchor::kTopLeft, .x = tx + 120.0f, .y = r1y, .width = 62.0f, .height = 26.0f},
+                      "Spaces",
+                      space_hier_info.visible ? pal.accent_fill : pal.toolbar,
+                      space_hier_info.visible ? pal.on_accent : pal.text_primary);
+      accounts_btn.sync(q, app::toggle_accounts_panel{},
+                        {.anchor = scene::anchor::kTopLeft, .x = tx + 188.0f, .y = r1y, .width = 56.0f, .height = 26.0f},
+                        "Accts",
+                        accounts_info.visible ? pal.accent_fill : pal.toolbar,
+                        accounts_info.visible ? pal.on_accent : pal.text_primary);
+      rooms_btn.sync(q, app::toggle_rooms_panel{},
+                     {.anchor = scene::anchor::kTopLeft, .x = tx + 250.0f, .y = r1y, .width = 56.0f, .height = 26.0f},
+                     "Rooms",
+                     rooms_info.visible ? pal.badge_matrix : pal.toolbar,
+                     rooms_info.visible ? 0xFF000000u : pal.text_primary);
+      swarm_btn.sync(q, app::toggle_swarm_panel{},
+                     {.anchor = scene::anchor::kTopLeft, .x = tx + 312.0f, .y = r1y, .width = 58.0f, .height = 26.0f},
+                     "Swarm",
+                     swarm_info.visible ? pal.badge_agent : pal.toolbar,
+                     swarm_info.visible ? 0xFFFFFFFFu : pal.text_primary);
+      accent_btn.sync(q, app::toggle_theme_studio{},
+                      {.anchor = scene::anchor::kTopLeft, .x = tx + 376.0f, .y = r1y, .width = 64.0f, .height = 26.0f},
+                      i18n.tr("btn.accent", "Studio"), pal.accent_fill, pal.on_accent);
+      voice_btn.sync(q, app::voice_toggle_record{},
+                     {.anchor = scene::anchor::kTopLeft, .x = tx + 446.0f, .y = r1y, .width = 52.0f, .height = 26.0f},
+                     canvas_info.voice_recording ? "REC" : "Mic",
+                     canvas_info.voice_recording ? pal.highlight_bg : pal.toolbar,
+                     canvas_info.voice_recording ? 0xFFFFFFFFu : pal.text_primary);
+
+      keymap_btn.sync(q, app::cycle_keymap_profile{},
+                      {.anchor = scene::anchor::kTopLeft, .x = tx, .y = r2y, .width = 72.0f, .height = 26.0f},
+                      canvas_info.keymap_label, pal.toolbar, pal.thought_green);
+      pip_btn.sync(q, app::wm_toggle_radio_pip{},
+                   {.anchor = scene::anchor::kTopLeft, .x = tx + 78.0f, .y = r2y, .width = 44.0f, .height = 26.0f},
+                   i18n.tr("btn.pip", "PiP"), pal.toolbar, pal.accent);
+      eq_btn.sync(q, app::wm_equalize{},
+                  {.anchor = scene::anchor::kTopLeft, .x = tx + 128.0f, .y = r2y, .width = 40.0f, .height = 26.0f},
+                  i18n.tr("btn.eq", "Eq"), pal.toolbar, pal.text_secondary);
+      preset_chat_btn.sync(q, app::wm_apply_preset{0},
+                           {.anchor = scene::anchor::kTopLeft, .x = tx + 174.0f, .y = r2y, .width = 68.0f, .height = 26.0f},
+                           i18n.tr("btn.voyage", "Voyage"), pal.toolbar, pal.text_primary);
+      preset_tri_btn.sync(q, app::wm_apply_preset{1},
+                          {.anchor = scene::anchor::kTopLeft, .x = tx + 248.0f, .y = r2y, .width = 108.0f, .height = 26.0f},
+                          i18n.tr("btn.tri_preset", "Chat+AI+Radio"), pal.toolbar, pal.accent);
+    } else {
+      keymap_btn.setVisible(false);
+      voice_btn.setVisible(false);
+      room_settings_btn.setVisible(false);
+      login_btn.setVisible(false);
+      spaces_btn.setVisible(false);
+      accounts_btn.setVisible(false);
+      rooms_btn.setVisible(false);
+      swarm_btn.setVisible(false);
+      pip_btn.setVisible(false);
+      eq_btn.setVisible(false);
+      preset_chat_btn.setVisible(false);
+      preset_tri_btn.setVisible(false);
+      accent_btn.setVisible(false);
+    }
 
     // Spaces rail + Room list
     spaces_rail.apply({.anchor = scene::anchor::kTopLeft,
@@ -5685,23 +5638,25 @@ struct voyage_window : scene::Node {
     f(brand_title);
     f(status_pill);
     f(qs_btn);
+    f(search_btn);
+    f(call_btn);
+    f(e2ee_btn);
+    f(more_tools_btn);
+    f(theme_btn);
+    f(more_tools_tray);
     f(keymap_btn);
     f(voice_btn);
-    f(search_btn);
     f(accounts_btn);
     f(rooms_btn);
     f(room_settings_btn);
     f(login_btn);
     f(spaces_btn);
     f(swarm_btn);
-    f(e2ee_btn);
-    f(call_btn);
     f(pip_btn);
     f(eq_btn);
     f(preset_chat_btn);
     f(preset_tri_btn);
     f(accent_btn);
-    f(theme_btn);
     f(pip_card);
     f(call_pip);
     f(approval_overlay);

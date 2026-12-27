@@ -169,6 +169,7 @@ class program {
   wm::rich_canvas::thread_drawer_model thread_drawer_{};
   wm::rich_canvas::matrix_login_modal_model login_modal_{};
   bool space_hierarchy_open_ = false;
+  bool more_tools_open_ = false;
   wm::rich_canvas::pinned_messages_bar_model pinned_bar_{};
   std::string emoji_category_ = "Reactions";
   wm::rich_canvas::emoji_picker_model emoji_picker_{};
@@ -1853,6 +1854,7 @@ class program {
                 (void)login_modal_.apply_action(r.action, r.arg);
               },
               [&](const toggle_space_hierarchy &) { space_hierarchy_open_ = !space_hierarchy_open_; },
+              [&](const toggle_more_tools &) { more_tools_open_ = !more_tools_open_; },
               [&](const redact_event_req &r) {
                 if (auto it = store_.timelines.find(r.room.value); it != store_.timelines.end()) {
                   for (auto &ev : it->second) {
@@ -2456,7 +2458,7 @@ class program {
                        ts_view, ep_view, mbr_view, lb_view, cw_view, media_badges,
                        decoded_media_images_, rt_.custom_emoji_shortcodes, agents_hint_text,
                        rt_.i18n, drawer_open_, width_, height_, &requests_, rs_view, td_view,
-                       ml_view, sh_view);
+                       ml_view, sh_view, more_tools_open_);
   }
 };
 

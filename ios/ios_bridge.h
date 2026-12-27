@@ -295,6 +295,8 @@ const char *pchat_ios_preferences_set(const char *key, const char *value);
 int pchat_ios_send_typing(int is_typing);
 int pchat_ios_load_older_messages(int limit);
 const char *pchat_ios_room_row_json(size_t idx);
+const char *pchat_ios_human_summary(const char *panel_kind);
+int pchat_ios_stage_clipboard_png_base64(const char *png_b64, const char *filename);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);
