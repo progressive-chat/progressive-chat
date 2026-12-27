@@ -169,6 +169,14 @@ std::vector<std::string> g_pal_targets;
 constexpr int kPalEdit = 2501;
 constexpr int kPalList = 2502;
 constexpr int kPalJumpBtn = 2503;
+HWND g_rtools_wnd = nullptr;
+HWND g_rtools_lbl = nullptr;
+constexpr int kRtCyclePinBtn = 2601;
+constexpr int kRtUnpinBtn = 2602;
+constexpr int kRtVerifySasBtn = 2603;
+constexpr int kRtEncStateBtn = 2604;
+constexpr int kRtJoinRuleBtn = 2605;
+constexpr int kRtCallBtn = 2606;
 
 std::string json_extract_string(const std::string &json, const std::string &key) {
   const std::string pat = "\"" + key + "\":\"";
@@ -1284,6 +1292,93 @@ void show_palette_dialog(HWND owner) {
   ::SetFocus(g_pal_edit);
 }
 
+// M334: Real non-blocking Win32 Room Tools window (Pinned/Members + Room Settings + RTC Call).
+void sync_room_tools_dialog() {
+  if (!g_rtools_lbl)
+    return;
+  const std::string body = std::string(pchat_ios_human_summary("room_settings")) + "\n\n" +
+                           pchat_ios_human_summary("pinned_members");
+  ::SetWindowTextW(g_rtools_lbl, utf8_to_wide(body.c_str()).c_str());
+}
+
+LRESULT CALLBACK room_tools_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      auto mk = [&](const wchar_t *cls, const wchar_t *txt, DWORD st, int x, int y, int w, int h,
+                    int id) {
+        HWND c = ::CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | st, x, y, w, h, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr,
+                                   nullptr);
+        if (g_ui_font)
+          ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+        return c;
+      };
+      g_rtools_lbl = mk(L"STATIC", L"", SS_LEFT, 14, 12, 480, 176, 0);
+      mk(L"BUTTON", L"Cycle Pin", BS_PUSHBUTTON, 14, 198, 112, 28, kRtCyclePinBtn);
+      mk(L"BUTTON", L"Unpin", BS_PUSHBUTTON, 134, 198, 112, 28, kRtUnpinBtn);
+      mk(L"BUTTON", L"Verify Peer SAS", BS_PUSHBUTTON, 254, 198, 120, 28, kRtVerifySasBtn);
+      mk(L"BUTTON", L"MSC3414 Enc", BS_PUSHBUTTON, 14, 234, 112, 28, kRtEncStateBtn);
+      mk(L"BUTTON", L"Cycle Join Rule", BS_PUSHBUTTON, 134, 234, 112, 28, kRtJoinRuleBtn);
+      mk(L"BUTTON", L"Join/Rekey Call", BS_PUSHBUTTON, 254, 234, 120, 28, kRtCallBtn);
+      sync_room_tools_dialog();
+      return 0;
+    }
+    case WM_COMMAND: {
+      const int id = LOWORD(wp);
+      if (id == kRtCyclePinBtn) {
+        (void)pchat_ios_pinned_bar_action("cycle", "");
+      } else if (id == kRtUnpinBtn) {
+        (void)pchat_ios_pinned_bar_action("unpin", "");
+      } else if (id == kRtVerifySasBtn) {
+        (void)pchat_ios_member_action("@peer:matrix.org", "verify_sas");
+      } else if (id == kRtEncStateBtn) {
+        (void)pchat_ios_room_settings_action("toggle_enc_state", "");
+      } else if (id == kRtJoinRuleBtn) {
+        (void)pchat_ios_room_settings_action("cycle_join_rule", "");
+      } else if (id == kRtCallBtn) {
+        const std::string cur = pchat_ios_rtc_bar_json();
+        if (cur.find("\"active\":true") != std::string::npos)
+          (void)pchat_ios_rtc_bar_action("ratchet", "");
+        else
+          (void)pchat_ios_rtc_bar_action("join", "");
+      }
+      sync_room_tools_dialog();
+      if (g_main_hwnd)
+        refresh_ui(g_main_hwnd);
+      return 0;
+    }
+    case WM_CLOSE:
+      ::ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    default:
+      return ::DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+void show_room_tools_dialog(HWND owner) {
+  static bool reg = false;
+  if (!reg) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = room_tools_wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"ProgressiveChatRoomToolsWin32";
+    ::RegisterClassW(&wc);
+    reg = true;
+  }
+  if (!g_rtools_wnd) {
+    g_rtools_wnd = ::CreateWindowExW(
+        0, L"ProgressiveChatRoomToolsWin32",
+        L"Pinned Messages, Members & Room Settings (Ctrl+P / Ctrl+R)",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 514, 312, owner,
+        nullptr, ::GetModuleHandleW(nullptr), nullptr);
+  }
+  sync_room_tools_dialog();
+  ::ShowWindow(g_rtools_wnd, SW_SHOW);
+  ::SetForegroundWindow(g_rtools_wnd);
+}
+
 LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
@@ -1964,19 +2059,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == 'R') {
-        const std::string rs = pchat_ios_human_summary("room_settings");
-        const int ans = ::MessageBoxW(
-            hwnd,
-            utf8_to_wide(("Room Settings & E2EE Shield (Ctrl+R)\n\n" + rs +
-                          "\n\nYes = Toggle MSC3414 Encrypted State\nNo = Cycle Join Rule")
-                             .c_str())
-                .c_str(),
-            L"Matrix Room Settings & E2EE Shield", MB_YESNOCANCEL | MB_ICONINFORMATION);
-        if (ans == IDYES)
-          (void)pchat_ios_room_settings_action("toggle_enc_state", "");
-        else if (ans == IDNO)
-          (void)pchat_ios_room_settings_action("cycle_join_rule", "");
-        refresh_ui(hwnd);
+        show_room_tools_dialog(hwnd);
         continue;
       }
       if (msg.wParam == 'B') {
@@ -2031,19 +2114,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         continue;
       }
       if (msg.wParam == 'P') {
-        const std::string pm_sum = pchat_ios_human_summary("pinned_members");
-        const int ans = ::MessageBoxW(
-            hwnd,
-            utf8_to_wide((pm_sum +
-                          "\nYes = Cycle Pin\nNo = Start SAS Verification with Peer")
-                             .c_str())
-                .c_str(),
-            L"Pinned Messages & Room Members", MB_YESNOCANCEL | MB_ICONINFORMATION);
-        if (ans == IDYES)
-          (void)pchat_ios_pinned_bar_action("cycle", "");
-        else if (ans == IDNO)
-          (void)pchat_ios_member_action("@peer:matrix.org", "verify_sas");
-        refresh_ui(hwnd);
+        show_room_tools_dialog(hwnd);
         continue;
       }
       if (msg.wParam == VK_END) {

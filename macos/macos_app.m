@@ -179,6 +179,11 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 @property(nonatomic, strong) NSSecureTextField *connectSecretField;
 @property(nonatomic, strong) NSTextField *connectExtraField;
 @property(nonatomic, strong) NSTextField *connectStatusLabel;
+@property(nonatomic, strong) NSPanel *pinnedMembersPanel;
+@property(nonatomic, strong) NSTextField *pinnedMembersLabel;
+@property(nonatomic, strong) NSTextField *memberTargetField;
+@property(nonatomic, strong) NSPanel *roomSettingsPanel;
+@property(nonatomic, strong) NSTextField *roomSettingsLabel;
 @property(nonatomic, strong) AVAudioPlayer *voicePlayer;
 @property(nonatomic, strong) AVAudioRecorder *voiceRecorder;
 @property(nonatomic, copy) NSString *voiceCapturePath;
@@ -1020,34 +1025,73 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [self refreshUI];
 }
 
-- (void)onMatrixSotaSheet:(id)sender {
-  (void)sender;
+- (void)refreshRoomSettingsPanel {
+  if (!self.roomSettingsLabel)
+    return;
   const char *rs = pchat_ios_human_summary("room_settings");
   const char *rtc = pchat_ios_human_summary("call");
-  const char *rtcRaw = pchat_ios_rtc_bar_json();
-  NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"Matrix SOTA Controls (Room Shield | RTC Call | Login)";
-  alert.informativeText = [NSString
-      stringWithFormat:@"%s\n\nLive Call:\n%s", rs ? rs : "", rtc ? rtc : ""];
-  [alert addButtonWithTitle:@"Join/Rekey RTC Call"];
-  [alert addButtonWithTitle:@"Toggle EncState"];
-  [alert addButtonWithTitle:@"Open Thread"];
-  [alert addButtonWithTitle:@"Matrix Login..."];
-  [alert addButtonWithTitle:@"Close"];
-  NSModalResponse resp = [alert runModal];
-  if (resp == NSAlertFirstButtonReturn) {
+  self.roomSettingsLabel.stringValue =
+      [NSString stringWithFormat:@"%s\n\nLive Call:\n%s", rs ? rs : "", rtc ? rtc : ""];
+}
+
+- (void)onRoomSettingsPanelAction:(NSButton *)sender {
+  NSString *act = sender.identifier ?: @"";
+  if ([act isEqualToString:@"rtc"]) {
+    const char *rtcRaw = pchat_ios_rtc_bar_json();
     if (rtcRaw && strstr(rtcRaw, "\"active\":true") != NULL)
       (void)pchat_ios_rtc_bar_action("ratchet", "");
     else
       (void)pchat_ios_rtc_bar_action("join", "");
-  } else if (resp == NSAlertSecondButtonReturn) {
+  } else if ([act isEqualToString:@"enc"]) {
     (void)pchat_ios_room_settings_action("toggle_enc_state", "");
-  } else if (resp == NSAlertThirdButtonReturn) {
+  } else if ([act isEqualToString:@"join"]) {
+    (void)pchat_ios_room_settings_action("cycle_join_rule", "");
+  } else if ([act isEqualToString:@"thread"]) {
     (void)pchat_ios_open_thread("", "$root");
-  } else if (resp == NSAlertThirdButtonReturn + 1) {
+  } else if ([act isEqualToString:@"login"]) {
     [self onMatrixLoginDialog:nil];
+    return;
   }
+  [self refreshRoomSettingsPanel];
   [self refreshUI];
+}
+
+- (void)onMatrixSotaSheet:(id)sender {
+  (void)sender;
+  if (!self.roomSettingsPanel) {
+    self.roomSettingsPanel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(250, 220, 560, 290)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    self.roomSettingsPanel.title = @"Matrix Room Settings & E2EE Shield (Cmd+M)";
+    self.roomSettingsPanel.releasedWhenClosed = NO;
+    NSView *cv = self.roomSettingsPanel.contentView;
+
+    self.roomSettingsLabel = [NSTextField wrappingLabelWithString:@""];
+    self.roomSettingsLabel.frame = NSMakeRect(16, 118, 528, 154);
+    self.roomSettingsLabel.font =
+        [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+    [cv addSubview:self.roomSettingsLabel];
+
+    NSArray<NSArray<NSString *> *> *btns = @[
+      @[ @"Toggle MSC3414", @"enc" ], @[ @"Cycle Join Rule", @"join" ],
+      @[ @"Join/Rekey Call", @"rtc" ], @[ @"Open Thread", @"thread" ],
+      @[ @"Matrix Login...", @"login" ]
+    ];
+    for (NSUInteger i = 0; i < btns.count; ++i) {
+      CGFloat col = (CGFloat)(i % 3u);
+      CGFloat row = (CGFloat)(i / 3u);
+      NSButton *b = [NSButton buttonWithTitle:btns[i][0]
+                                       target:self
+                                       action:@selector(onRoomSettingsPanelAction:)];
+      b.identifier = btns[i][1];
+      b.frame = NSMakeRect(16.0 + col * 176.0, 68.0 - row * 38.0, 168.0, 28.0);
+      [cv addSubview:b];
+    }
+  }
+  [self refreshRoomSettingsPanel];
+  [self.roomSettingsPanel makeKeyAndOrderFront:nil];
 }
 
 - (void)onInitAgents:(id)sender {
@@ -2121,25 +2165,69 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   [self.searchPanel makeFirstResponder:self.searchField];
 }
 
+- (void)refreshPinnedMembersPanel {
+  if (!self.pinnedMembersLabel)
+    return;
+  const char *summary = pchat_ios_human_summary("pinned_members");
+  self.pinnedMembersLabel.stringValue =
+      [NSString stringWithUTF8String:(summary && *summary) ? summary : ""];
+}
+
+- (void)onPinnedMembersAction:(NSButton *)sender {
+  NSString *act = sender.identifier ?: @"";
+  NSString *target = self.memberTargetField.stringValue.length > 0
+                         ? self.memberTargetField.stringValue
+                         : @"@peer:matrix.org";
+  if ([act isEqualToString:@"cycle"]) {
+    (void)pchat_ios_pinned_bar_action("cycle", "");
+  } else if ([act isEqualToString:@"unpin"]) {
+    (void)pchat_ios_pinned_bar_action("unpin", "");
+  } else if ([act isEqualToString:@"verify_sas"] || [act isEqualToString:@"kick"] ||
+             [act isEqualToString:@"ban"]) {
+    (void)pchat_ios_member_action(target.UTF8String, act.UTF8String);
+  }
+  [self refreshPinnedMembersPanel];
+  [self refreshUI];
+}
+
 - (void)onPinnedAndMembers:(id)sender {
   (void)sender;
-  const char *summary = pchat_ios_human_summary("pinned_members");
-  NSAlert *al = [[NSAlert alloc] init];
-  al.messageText = @"Pinned Messages & Room Members Moderation (Cmd+I)";
-  al.informativeText = [NSString stringWithUTF8String:(summary && *summary) ? summary : ""];
-  [al addButtonWithTitle:@"Cycle Pin"];
-  [al addButtonWithTitle:@"Unpin Current"];
-  [al addButtonWithTitle:@"Verify Peer SAS"];
-  [al addButtonWithTitle:@"Close"];
-  NSModalResponse resp = [al runModal];
-  if (resp == NSAlertFirstButtonReturn) {
-    (void)pchat_ios_pinned_bar_action("cycle", "");
-  } else if (resp == NSAlertSecondButtonReturn) {
-    (void)pchat_ios_pinned_bar_action("unpin", "");
-  } else if (resp == NSAlertThirdButtonReturn) {
-    (void)pchat_ios_member_action("@peer:matrix.org", "verify_sas");
+  if (!self.pinnedMembersPanel) {
+    self.pinnedMembersPanel = [[NSPanel alloc]
+        initWithContentRect:NSMakeRect(270, 220, 560, 310)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    self.pinnedMembersPanel.title = @"Pinned Messages & Room Members Moderation (Cmd+I)";
+    self.pinnedMembersPanel.releasedWhenClosed = NO;
+    NSView *cv = self.pinnedMembersPanel.contentView;
+
+    self.pinnedMembersLabel = [NSTextField wrappingLabelWithString:@""];
+    self.pinnedMembersLabel.frame = NSMakeRect(16, 134, 528, 160);
+    self.pinnedMembersLabel.font =
+        [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+    [cv addSubview:self.pinnedMembersLabel];
+
+    self.memberTargetField = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 94, 528, 26)];
+    self.memberTargetField.stringValue = @"@peer:matrix.org";
+    self.memberTargetField.placeholderString = @"Target Matrix User ID (e.g. @peer:matrix.org)";
+    [cv addSubview:self.memberTargetField];
+
+    NSArray<NSArray<NSString *> *> *btns = @[
+      @[ @"Cycle Pin", @"cycle" ], @[ @"Unpin Current", @"unpin" ],
+      @[ @"Verify SAS", @"verify_sas" ], @[ @"Kick User", @"kick" ], @[ @"Ban User", @"ban" ]
+    ];
+    for (NSUInteger i = 0; i < btns.count; ++i) {
+      NSButton *b = [NSButton buttonWithTitle:btns[i][0]
+                                       target:self
+                                       action:@selector(onPinnedMembersAction:)];
+      b.identifier = btns[i][1];
+      b.frame = NSMakeRect(16.0 + (CGFloat)i * 106.0, 44.0, 100.0, 28.0);
+      [cv addSubview:b];
+    }
   }
-  [self refreshUI];
+  [self refreshPinnedMembersPanel];
+  [self.pinnedMembersPanel makeKeyAndOrderFront:nil];
 }
 
 - (NSDictionary *)bubbleDictForRow:(NSInteger)row {

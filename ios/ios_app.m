@@ -700,6 +700,117 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 }
 @end
 
+// M334: Native UIKit Room Tools Sheet (Pinned Messages, Members Moderation & MSC3414 Settings).
+@interface PChatRoomToolsSheetController : UITableViewController
+@property(copy, nonatomic) void (^onDismiss)(void);
+@property(strong, nonatomic) NSDictionary *rsDoc;
+@end
+
+@implementation PChatRoomToolsSheetController
+- (void)reloadRoomDoc {
+  const char *raw = pchat_ios_room_settings_json("");
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  self.rsDoc = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+}
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"Pinned, Members & Room Shield";
+  self.navigationItem.rightBarButtonItem =
+      [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                    target:self
+                                                    action:@selector(onDoneTapped)];
+  [self reloadRoomDoc];
+}
+
+- (void)onDoneTapped {
+  [self dismissViewControllerAnimated:YES completion:self.onDismiss];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+  (void)tableView;
+  return 2;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+  (void)tableView;
+  return section == 0 ? @"Pinned Messages & Moderation" : @"Room Security & MatrixRTC";
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+  (void)tableView;
+  return section == 0 ? 3 : 3;
+}
+
+- (void)onEncStateSwitch:(UISwitch *)sw {
+  (void)sw;
+  (void)pchat_ios_room_settings_action("toggle_enc_state", "");
+  [self reloadRoomDoc];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                 reuseIdentifier:nil];
+  if (indexPath.section == 0) {
+    if (indexPath.row == 0) {
+      cell.textLabel.text = @"Cycle Pinned Message";
+      const char *sum = pchat_ios_human_summary("pinned_members");
+      cell.detailTextLabel.text = sum ? [NSString stringWithUTF8String:sum] : @"";
+    } else if (indexPath.row == 1) {
+      cell.textLabel.text = @"Verify Peer SAS (@peer:matrix.org)";
+      cell.detailTextLabel.text = @"Start 7-Emoji Matrix SAS v1 cross-signing";
+    } else {
+      cell.textLabel.text = @"Kick Peer (MSC4289 Creator-Safe)";
+      cell.detailTextLabel.text = @"Enforces Hydra v12 creator immutability";
+    }
+  } else {
+    if (indexPath.row == 0) {
+      cell.textLabel.text = @"MSC3414 Encrypted State";
+      cell.selectionStyle = UITableViewCellSelectionStyleNone;
+      UISwitch *sw = [[UISwitch alloc] init];
+      sw.on = [self.rsDoc[@"msc3414_encrypted_state"] boolValue];
+      [sw addTarget:self action:@selector(onEncStateSwitch:) forControlEvents:UIControlEventValueChanged];
+      cell.accessoryView = sw;
+    } else if (indexPath.row == 1) {
+      cell.textLabel.text = @"Cycle Join Rule";
+      cell.detailTextLabel.text =
+          [NSString stringWithFormat:@"Current: %@", self.rsDoc[@"join_rule"] ?: @"invite"];
+    } else {
+      cell.textLabel.text = @"Join / Ratchet MatrixRTC Call";
+      const char *cs = pchat_ios_human_summary("call");
+      cell.detailTextLabel.text = cs ? [NSString stringWithUTF8String:cs] : @"";
+    }
+  }
+  return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+  [tableView deselectRowAtIndexPath:indexPath animated:YES];
+  if (indexPath.section == 0) {
+    if (indexPath.row == 0)
+      (void)pchat_ios_pinned_bar_action("cycle", "");
+    else if (indexPath.row == 1)
+      (void)pchat_ios_member_action("@peer:matrix.org", "verify_sas");
+    else
+      (void)pchat_ios_member_action("@peer:matrix.org", "kick");
+  } else {
+    if (indexPath.row == 1) {
+      (void)pchat_ios_room_settings_action("cycle_join_rule", "");
+    } else if (indexPath.row == 2) {
+      const char *cur = pchat_ios_rtc_bar_json();
+      if (cur && strstr(cur, "\"active\":true") != NULL)
+        (void)pchat_ios_rtc_bar_action("ratchet", "");
+      else
+        (void)pchat_ios_rtc_bar_action("join", "");
+    }
+  }
+  [self reloadRoomDoc];
+  [self.tableView reloadData];
+}
+@end
+
 @interface PChatViewController
     : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate,
                         UIDocumentPickerDelegate>
@@ -1506,34 +1617,20 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                                  [[UINavigationController alloc] initWithRootViewController:sc];
                                              [self presentViewController:nav animated:YES completion:nil];
                                            }]];
-  [prompt addAction:[UIAlertAction actionWithTitle:@"Pinned Bar & Members"
+  [prompt addAction:[UIAlertAction actionWithTitle:@"Pinned Bar, Members & Room Shield"
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) {
                                              (void)action;
-                                             const char *summary = pchat_ios_human_summary("pinned_members");
-                                             NSString *info = [NSString stringWithUTF8String:(summary && *summary) ? summary : ""];
-                                             UIAlertController *pm =
-                                                 [UIAlertController alertControllerWithTitle:@"Pinned & Members"
-                                                                                     message:info
-                                                                              preferredStyle:UIAlertControllerStyleAlert];
-                                             [pm addAction:[UIAlertAction actionWithTitle:@"Cycle Pin"
-                                                                                    style:UIAlertActionStyleDefault
-                                                                                  handler:^(UIAlertAction *a) {
-                                                                                    (void)a;
-                                                                                    (void)pchat_ios_pinned_bar_action("cycle", "");
-                                                                                    [self refreshUI];
-                                                                                  }]];
-                                             [pm addAction:[UIAlertAction actionWithTitle:@"Verify Peer SAS"
-                                                                                    style:UIAlertActionStyleDefault
-                                                                                  handler:^(UIAlertAction *a) {
-                                                                                    (void)a;
-                                                                                    (void)pchat_ios_member_action("@peer:matrix.org", "verify_sas");
-                                                                                    [self refreshUI];
-                                                                                  }]];
-                                             [pm addAction:[UIAlertAction actionWithTitle:@"Close"
-                                                                                    style:UIAlertActionStyleCancel
-                                                                                  handler:nil]];
-                                             [self presentViewController:pm animated:YES completion:nil];
+                                             PChatRoomToolsSheetController *rt =
+                                                 [[PChatRoomToolsSheetController alloc]
+                                                     initWithStyle:UITableViewStyleInsetGrouped];
+                                             __weak PChatViewController *weakSelf = self;
+                                             rt.onDismiss = ^{
+                                               [weakSelf refreshUI];
+                                             };
+                                             UINavigationController *nav =
+                                                 [[UINavigationController alloc] initWithRootViewController:rt];
+                                             [self presentViewController:nav animated:YES completion:nil];
                                            }]];
   [prompt addAction:[UIAlertAction actionWithTitle:@"Preferences & Privacy"
                                              style:UIAlertActionStyleDefault
