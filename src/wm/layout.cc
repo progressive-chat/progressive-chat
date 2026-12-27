@@ -4945,6 +4945,279 @@ inline void extract_agent_diff_summary(std::string_view body, native_bubble_cell
   }
 }
 
+// M339: Live Sandboxed Agent Worktree Unified Diff Apply & Lossless Rollback.
+struct unified_diff_apply_result {
+  bool ok = false;
+  bool sandbox_violation = false;
+  std::string target_rel_path;
+  std::size_t hunks_applied = 0;
+  bool existed_before = false;
+  std::string backup_content;
+  std::string error;
+};
+
+[[nodiscard]] inline std::optional<std::filesystem::path> resolve_diff_sandbox_path(
+    const std::filesystem::path &workspace_root, std::string_view rel_path) {
+  if (workspace_root.empty() || rel_path.empty())
+    return std::nullopt;
+  if (rel_path.find(':') != std::string_view::npos ||
+      rel_path.find('\0') != std::string_view::npos) {
+    return std::nullopt;
+  }
+  if (rel_path.front() == '/' || rel_path.front() == '\\')
+    return std::nullopt;
+
+  std::string norm(rel_path);
+  for (char &ch : norm) {
+    if (ch == '\\')
+      ch = '/';
+  }
+  std::size_t seg_pos = 0;
+  while (seg_pos <= norm.size()) {
+    const std::size_t sl = norm.find('/', seg_pos);
+    const std::string_view seg = (sl == std::string::npos)
+                                     ? std::string_view(norm).substr(seg_pos)
+                                     : std::string_view(norm).substr(seg_pos, sl - seg_pos);
+    if (seg == "..")
+      return std::nullopt;
+    if (sl == std::string::npos)
+      break;
+    seg_pos = sl + 1u;
+  }
+
+  const std::filesystem::path req(norm);
+  if (req.is_absolute() || req.has_root_path() || req.has_root_name() ||
+      req.has_root_directory()) {
+    return std::nullopt;
+  }
+
+  std::error_code ec;
+  const std::filesystem::path canon_root = std::filesystem::weakly_canonical(workspace_root, ec);
+  if (ec)
+    return std::nullopt;
+  const std::filesystem::path candidate = std::filesystem::weakly_canonical(canon_root / req, ec);
+  if (ec)
+    return std::nullopt;
+
+  auto r_it = canon_root.begin();
+  auto c_it = candidate.begin();
+  for (; r_it != canon_root.end(); ++r_it, ++c_it) {
+    if (c_it == candidate.end() || *r_it != *c_it)
+      return std::nullopt;
+  }
+  if (c_it == candidate.end())
+    return std::nullopt;
+  return candidate;
+}
+
+[[nodiscard]] inline unified_diff_apply_result apply_unified_diff_to_workspace(
+    const std::filesystem::path &workspace_root, std::string_view unified_diff) {
+  unified_diff_apply_result out;
+  auto split_diff_lines = [](std::string_view text) {
+    std::vector<std::string> lines;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+      const std::size_t nl = text.find('\n', pos);
+      std::string_view ln =
+          (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+      if (!ln.empty() && ln.back() == '\r')
+        ln.remove_suffix(1u);
+      lines.emplace_back(ln);
+      if (nl == std::string_view::npos)
+        break;
+      pos = nl + 1u;
+    }
+    return lines;
+  };
+
+  const auto diff_lines = split_diff_lines(unified_diff);
+  std::string raw_target;
+  for (const auto &ln : diff_lines) {
+    if (ln.starts_with("+++ ")) {
+      std::string_view p = std::string_view(ln).substr(4u);
+      if (const auto tab = p.find('\t'); tab != std::string_view::npos)
+        p = p.substr(0, tab);
+      while (!p.empty() && (p.back() == ' ' || p.back() == '\r'))
+        p.remove_suffix(1u);
+      if (p.starts_with("b/"))
+        p.remove_prefix(2u);
+      if (!p.empty() && p != "/dev/null") {
+        raw_target = std::string(p);
+        break;
+      }
+    }
+  }
+  if (raw_target.empty()) {
+    out.error = "missing target file path";
+    return out;
+  }
+  out.target_rel_path = raw_target;
+
+  const auto resolved = resolve_diff_sandbox_path(workspace_root, raw_target);
+  if (!resolved) {
+    out.sandbox_violation = true;
+    out.error = "sandbox path violation: " + raw_target;
+    return out;
+  }
+
+  std::error_code ec;
+  out.existed_before = std::filesystem::exists(*resolved, ec) && !ec;
+  bool had_trailing_nl = true;
+  std::vector<std::string> old_lines;
+  if (out.existed_before) {
+    std::ifstream ifs(*resolved, std::ios::binary);
+    if (!ifs.is_open()) {
+      out.error = "cannot open target file for reading";
+      return out;
+    }
+    out.backup_content.assign(std::istreambuf_iterator<char>(ifs),
+                              std::istreambuf_iterator<char>());
+    had_trailing_nl = out.backup_content.empty() || out.backup_content.back() == '\n';
+    old_lines = split_diff_lines(out.backup_content);
+  }
+
+  std::vector<std::string> new_lines;
+  std::size_t src_idx = 0;
+  std::size_t i = 0;
+  while (i < diff_lines.size()) {
+    const std::string &hdr = diff_lines[i];
+    if (!hdr.starts_with("@@ ")) {
+      ++i;
+      continue;
+    }
+    const auto minus_pos = hdr.find('-');
+    if (minus_pos == std::string::npos) {
+      out.error = "malformed hunk header";
+      return out;
+    }
+    std::size_t p = minus_pos + 1u;
+    std::size_t old_start = 0;
+    bool has_digits = false;
+    while (p < hdr.size() && hdr[p] >= '0' && hdr[p] <= '9') {
+      old_start = old_start * 10u + static_cast<std::size_t>(hdr[p] - '0');
+      has_digits = true;
+      ++p;
+    }
+    if (!has_digits) {
+      out.error = "malformed hunk old_start";
+      return out;
+    }
+    const std::size_t target_idx = (old_start > 0u) ? (old_start - 1u) : 0u;
+    if (target_idx < src_idx || target_idx > old_lines.size()) {
+      out.error = "hunk line range out of bounds";
+      return out;
+    }
+    while (src_idx < target_idx) {
+      new_lines.push_back(old_lines[src_idx++]);
+    }
+
+    ++i;
+    while (i < diff_lines.size()) {
+      const std::string &ln = diff_lines[i];
+      if (ln.starts_with("@@ ") || ln.starts_with("diff --git ") || ln.starts_with("--- ") ||
+          ln.starts_with("+++ ")) {
+        break;
+      }
+      if (ln.starts_with("\\ No newline")) {
+        ++i;
+        continue;
+      }
+      if (ln.empty()) {
+        break;
+      }
+      const char tag = ln[0];
+      const std::string payload = ln.substr(1u);
+      if (tag == ' ') {
+        if (src_idx >= old_lines.size() || old_lines[src_idx] != payload) {
+          out.error = "hunk context mismatch";
+          return out;
+        }
+        new_lines.push_back(old_lines[src_idx++]);
+      } else if (tag == '-') {
+        if (src_idx >= old_lines.size() || old_lines[src_idx] != payload) {
+          out.error = "hunk removal mismatch";
+          return out;
+        }
+        ++src_idx;
+      } else if (tag == '+') {
+        new_lines.push_back(payload);
+      } else {
+        break;
+      }
+      ++i;
+    }
+    ++out.hunks_applied;
+  }
+
+  if (out.hunks_applied == 0u) {
+    out.error = "no unified diff hunks found";
+    return out;
+  }
+  while (src_idx < old_lines.size()) {
+    new_lines.push_back(old_lines[src_idx++]);
+  }
+
+  std::string rebuilt;
+  for (std::size_t idx = 0; idx < new_lines.size(); ++idx) {
+    rebuilt += new_lines[idx];
+    if (idx + 1u < new_lines.size() || had_trailing_nl || !out.existed_before) {
+      rebuilt.push_back('\n');
+    }
+  }
+
+  if (resolved->has_parent_path()) {
+    std::filesystem::create_directories(resolved->parent_path(), ec);
+  }
+  const std::filesystem::path tmp_path = std::filesystem::path(resolved->string() + ".pchat_tmp");
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      out.error = "cannot write temporary patch file";
+      return out;
+    }
+    ofs.write(rebuilt.data(), static_cast<std::streamsize>(rebuilt.size()));
+    if (!ofs) {
+      out.error = "failed writing temporary patch file";
+      return out;
+    }
+  }
+  std::filesystem::rename(tmp_path, *resolved, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      out.error = "cannot write target file";
+      return out;
+    }
+    ofs.write(rebuilt.data(), static_cast<std::streamsize>(rebuilt.size()));
+    if (!ofs) {
+      out.error = "failed writing target file";
+      return out;
+    }
+  }
+  out.ok = true;
+  return out;
+}
+
+[[nodiscard]] inline bool rollback_unified_diff_backup(
+    const std::filesystem::path &workspace_root, std::string_view rel_path,
+    std::string_view backup_content, bool existed_before) {
+  const auto resolved = resolve_diff_sandbox_path(workspace_root, rel_path);
+  if (!resolved)
+    return false;
+  std::error_code ec;
+  if (!existed_before) {
+    (void)std::filesystem::remove(*resolved, ec);
+    return !ec;
+  }
+  std::ofstream ofs(*resolved, std::ios::binary | std::ios::trunc);
+  if (!ofs.is_open())
+    return false;
+  ofs.write(backup_content.data(), static_cast<std::streamsize>(backup_content.size()));
+  return static_cast<bool>(ofs);
+}
+
 [[nodiscard]] inline std::vector<native_bubble_cell> build_native_bubble_cells(
     const std::vector<core::timeline_event> &events,
     const std::set<std::string, std::less<>> &verified_senders = {},

@@ -225,6 +225,12 @@ struct ios_engine {
   std::string async_sync_json_cache;
   std::string attach_preview_strip_cache;
   std::map<std::string, std::string, std::less<>> diff_card_status;
+  struct diff_backup_entry {
+    std::string rel_path;
+    std::string backup_content;
+    bool existed_before = false;
+  };
+  std::map<std::string, diff_backup_entry, std::less<>> diff_backups;
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
@@ -3944,10 +3950,29 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
   } else if (act == "hitl_deny") {
     e.bubble_action_cache = pchat_ios_hitl_decide(0);
   } else if (act == "diff_apply") {
+    const auto ws = e.rt.executor.workspace();
+    if (!ws.empty() && ev.body.find("@@ ") != std::string::npos) {
+      const auto patch_res = wm::rich_canvas::apply_unified_diff_to_workspace(ws, ev.body);
+      if (patch_res.sandbox_violation) {
+        e.diff_card_status[ev.id.value] = "blocked";
+        e.bubble_action_cache = "diff:blocked";
+        return e.bubble_action_cache.c_str();
+      }
+      if (patch_res.ok) {
+        e.diff_backups[ev.id.value] = ios_engine::diff_backup_entry{
+            patch_res.target_rel_path, patch_res.backup_content, patch_res.existed_before};
+      }
+    }
     e.diff_card_status[ev.id.value] = "applied";
     (void)runtime::handle_slash_command("/worktree apply", ev.room, e.store, e.rt, e.worker, &e.wm);
     e.bubble_action_cache = "diff:applied";
   } else if (act == "diff_discard") {
+    if (auto bit = e.diff_backups.find(ev.id.value); bit != e.diff_backups.end()) {
+      (void)wm::rich_canvas::rollback_unified_diff_backup(
+          e.rt.executor.workspace(), bit->second.rel_path, bit->second.backup_content,
+          bit->second.existed_before);
+      e.diff_backups.erase(bit);
+    }
     e.diff_card_status[ev.id.value] = "discarded";
     (void)runtime::handle_slash_command("/worktree discard", ev.room, e.store, e.rt, e.worker,
                                         &e.wm);
@@ -4673,6 +4698,18 @@ int pchat_ios_send_recorded_pcm16_samples(const int16_t *samples, size_t sample_
       e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
   const auto res = e.rt.send_voice_note_live(e.store, rid, dur_ms, wf, wav, true);
   return res.ok ? 1 : 0;
+}
+
+int pchat_ios_set_workspace_root(const char *dir_path) {
+  auto &e = eng();
+  if (!dir_path || !*dir_path)
+    return 0;
+  std::error_code ec;
+  const std::filesystem::path p(dir_path);
+  if (!std::filesystem::exists(p, ec) || !std::filesystem::is_directory(p, ec))
+    return 0;
+  e.rt.executor.set_workspace(p);
+  return 1;
 }
 
 }  // extern "C"

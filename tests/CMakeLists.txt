@@ -683,5 +683,7 @@ target_link_libraries(pchat-m337_m338-test PRIVATE pchat_crypto pchat_proto pcha
 if(WIN32)
   target_link_libraries(pchat-m337_m338-test PRIVATE ws2_32)
 endif()
+pchat_add_test(m339_m340 pchat_core)
+target_link_libraries(pchat-m339_m340-test PRIVATE pchat_wm pchat_ios_probe_lib)
 pchat_add_test(wm pchat_wm)
 pchat_add_test(theme pchat_theme)
