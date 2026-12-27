@@ -3068,8 +3068,25 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                                                    (size_t)row, "open_thread");
                                                                [weakCtxSelf refreshUI];
                                                              }];
+                     UIAction *patchAct = [UIAction actionWithTitle:@"Next Patch"
+                                                             image:nil
+                                                        identifier:nil
+                                                           handler:^(UIAction *a) {
+                                                             (void)a;
+                                                             const int idx = pchat_ios_diff_nav(1);
+                                                             if (idx >= 0)
+                                                               [weakCtxSelf.timelineTable
+                                                                   scrollToRowAtIndexPath:
+                                                                       [NSIndexPath indexPathForRow:idx
+                                                                                          inSection:0]
+                                                                         atScrollPosition:
+                                                                             UITableViewScrollPositionMiddle
+                                                                                 animated:YES];
+                                                             [weakCtxSelf refreshUI];
+                                                           }];
                      return [UIMenu menuWithTitle:@""
-                                         children:@[ replyAct, reactAct, copyAct, threadAct ]];
+                                         children:@[ replyAct, reactAct, copyAct, threadAct,
+                                                     patchAct ]];
                    }];
 }
 

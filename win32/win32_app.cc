@@ -1151,6 +1151,9 @@ constexpr int kInspSnapshot = 2113;
 constexpr int kInspRefresh = 2114;
 constexpr int kInspClose = 2115;
 constexpr int kInspQuickSwitch = 2116;
+// M360: patch navigation inside the Coding Agent Workbench.
+constexpr int kWbPrevPatchBtn = 2120;
+constexpr int kWbNextPatchBtn = 2121;
 
 void refresh_inspector_body() {
   if (!g_inspector_edit)
@@ -1900,12 +1903,13 @@ LRESULT CALLBACK workbench_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           10, 46, 520, 340, hwnd, nullptr, nullptr, nullptr);
       if (g_mono_font) ::SendMessageW(g_wb_edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_mono_font), TRUE);
       struct wb_btn { int id; const wchar_t *lbl; };
-      static constexpr wb_btn kB[4] = {
+      static constexpr wb_btn kB[6] = {
           {kWbApproveBtn, L"Approve HITL"}, {kWbAlwaysBtn, L"Always"},
-          {kWbDenyBtn, L"Deny HITL"},       {kWbRefreshBtn, L"Refresh"}};
-      for (int i = 0; i < 4; ++i) {
+          {kWbDenyBtn, L"Deny HITL"},       {kWbRefreshBtn, L"Refresh"},
+          {kWbPrevPatchBtn, L"< Patch"},    {kWbNextPatchBtn, L"Patch >"}};
+      for (int i = 0; i < 6; ++i) {
         HWND b = ::CreateWindowExW(0, L"BUTTON", kB[i].lbl, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                   10 + i * 124, 396, 118, 28, hwnd,
+                                   10 + i * 86, 396, 80, 28, hwnd,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kB[i].id)),
                                    nullptr, nullptr);
         if (g_ui_font) ::SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
@@ -1923,6 +1927,14 @@ LRESULT CALLBACK workbench_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         (void)pchat_ios_hitl_decide(2);
       } else if (id == kWbDenyBtn) {
         (void)pchat_ios_hitl_decide(0);
+      } else if (id == kWbPrevPatchBtn || id == kWbNextPatchBtn) {
+        const int patch_idx = pchat_ios_diff_nav(id == kWbNextPatchBtn ? 1 : -1);
+        g_wb_tab = 1;
+        if (patch_idx >= 0 && g_main_hwnd) {
+          ::SendMessageW(g_timeline, LB_SETCURSEL, static_cast<WPARAM>(patch_idx), 0);
+          ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(patch_idx), 0);
+          refresh_ui(g_main_hwnd);
+        }
       }
       refresh_workbench_dialog();
       if (g_main_hwnd) refresh_ui(g_main_hwnd);

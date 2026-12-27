@@ -106,6 +106,12 @@ extern "C++" int main() {
       PCHAT_EXPECT(ios.find("attachPreviewStack") != std::string::npos);
       PCHAT_EXPECT(ios.find("onRemoveStagedAttachment:") != std::string::npos);
       PCHAT_EXPECT(ios.find("refreshAttachmentPreviewStrip") != std::string::npos);
+      const std::string win = read_all(cand / "win32" / "win32_app.cc");
+      PCHAT_EXPECT(win.find("kWbPrevPatchBtn") != std::string::npos);
+      PCHAT_EXPECT(win.find("pchat_ios_diff_nav") != std::string::npos);
+      PCHAT_EXPECT(ios.find("Next Patch") != std::string::npos);
+      const std::string desktop_wf = read_all(cand / ".github" / "workflows" / "desktop.yml");
+      PCHAT_EXPECT(desktop_wf.find("'ios/**'") != std::string::npos);
       const std::string mac = read_all(cand / "macos" / "macos_app.m");
       PCHAT_EXPECT(mac.find("jumpToPatchBubble") != std::string::npos);
       PCHAT_EXPECT(mac.find("pchat_ios_diff_nav") != std::string::npos);
