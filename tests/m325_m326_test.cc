@@ -56,7 +56,7 @@ extern "C++" int main() {
     st.timelines[rm.id.value] = {e1, e2};
 
     const auto cells = wm::rich_canvas::build_native_bubble_cells(
-        st, rm.id.value, {}, {}, {}, rm.fully_read_event_id->value, kDay2);
+        st.timelines[rm.id.value], {}, {}, 300'000, rm.fully_read_event_id->value, kDay2);
     PCHAT_EXPECT(cells.size() == 2u);
     PCHAT_EXPECT(cells[0].date_divider == "Yesterday");
     PCHAT_EXPECT(!cells[0].unread_divider_before);
