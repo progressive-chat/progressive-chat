@@ -6,6 +6,10 @@ on:
   schedule:
     - cron: '0 4 * * 0'
 
+concurrency:
+  group: matrix-interop-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
