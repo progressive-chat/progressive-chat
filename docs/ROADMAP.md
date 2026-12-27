@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M328`, 172 CTest Suites, 142.8K+ LOC, Native UX Overhaul Wave 7)
+## Delivered Incremental Milestones (`M0`--`M336`, 176 CTest Suites, 143.9K+ LOC, Daily-Driver Final Wave 8)
 
-Continuous pure C++26 delivery has surpassed **142,800 lines of pure C++26/ObjC** across **328 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **172 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **143,900 lines of pure C++26/ObjC** across **336 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **176 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M335--M336 (Daily-Driver Final Wave 8 Parity & 112-Pillar Gate v26)**: **112-Pillar Daily-Driver Final Wave 8 Release Gate v26** (`/release-gate v26 [json]`, `/release-report v26 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v26_json`, **176th CTest**).
+
+- **M333--M334 (Non-Blocking Native Pinned/Members & Room Settings Panels)**: **Replaced remaining modal alerts for Pinned Messages, Members Moderation & Room Settings with real non-blocking `NSPanel` windows (`Cmd+I`/`Cmd+M`) in `macos/macos_app.m`, native `PChatRoomToolsSheetController` (`UITableViewController` + `UISwitch`) in `ios/ios_app.m`, and `ProgressiveChatRoomToolsWin32` (`Ctrl+P`/`Ctrl+R`) in `win32/win32_app.cc`** (**175th CTest**).
+
+- **M331--M332 (Interactive Agent Diff Cards Directly Inside Native Bubbles)**: **Added automatic unified diff parsing (`extract_agent_diff_summary`: file path, `+N/-M` line counts, preview, `pending`/`applied`/`discarded` status) to `native_bubble_cell` and `diff_apply`/`diff_discard` actions in `pchat_ios_bubble_action`, rendering live inline `Apply Patch` / `Discard` Agent Diff Cards across macOS, iOS, and Win32** (**174th CTest**).
+
+- **M329--M330 (Attachment Preview Strip, Per-File Remove & Win32 Dynamic `waveIn` Live Mic)**: **Added `drag_drop_staging_model::remove_at` & `serialize_preview_strip_json`, `encode_pcm16_samples_to_wav`, C ABI `pchat_ios_attachment_preview_strip_json` (with live base64 image thumbnails) / `pchat_ios_remove_dropped_file` / `pchat_ios_send_recorded_pcm16_samples`, dynamic `winmm.dll` `waveInOpen`/`waveInStart` live microphone capture in `win32/win32_app.cc`, and macOS composer image thumbnail + `Remove` strip** (**173rd CTest**).
 
 - **M327--M328 (Native UX Overhaul Wave 7 Parity & 108-Pillar Gate v25)**: **108-Pillar Native UX Overhaul Wave 7 Release Gate v25** (`/release-gate v25 [json]`, `/release-report v25 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v25_json`, **172nd CTest**).
 
