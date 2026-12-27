@@ -1198,21 +1198,31 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     tf.placeholder = @"Search query (blank = all)";
   }];
   __weak UIAlertController *weakPrompt = prompt;
-  [prompt addAction:[UIAlertAction actionWithTitle:@"Search"
+  [prompt addAction:[UIAlertAction actionWithTitle:@"Search & Jump"
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) {
                                              (void)action;
                                              NSString *q = weakPrompt.textFields.firstObject.text ?: @"";
-                                             const char *json = pchat_ios_search_timeline_json(q.UTF8String);
+                                             const char *json =
+                                                 pchat_ios_search_global_json(q.UTF8String, 0);
                                              NSData *d = json ? [NSData dataWithBytes:json length:strlen(json)] : nil;
                                              NSDictionary *doc = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
                                              NSArray *hits = [doc isKindOfClass:[NSDictionary class]] ? doc[@"hits"] : @[];
                                              NSMutableString *body = [NSMutableString stringWithFormat:@"Matches: %lu\n\n", (unsigned long)hits.count];
                                              NSUInteger shown = 0;
+                                             NSInteger jumpRow = -1;
                                              for (NSDictionary *h in hits) {
+                                               if (jumpRow < 0)
+                                                 jumpRow = [h[@"bubble_index"] integerValue];
                                                if (shown++ >= 6)
                                                  break;
-                                               [body appendFormat:@"%@: %@\n", h[@"sender"] ?: @"", h[@"body"] ?: @""];
+                                               [body appendFormat:@"%@: %@\n", h[@"sender"] ?: @"", h[@"snippet"] ?: @""];
+                                             }
+                                             if (jumpRow >= 0 && jumpRow < (NSInteger)pchat_ios_bubble_count()) {
+                                               NSIndexPath *jp = [NSIndexPath indexPathForRow:jumpRow inSection:0];
+                                               [self.timelineTable scrollToRowAtIndexPath:jp
+                                                                         atScrollPosition:UITableViewScrollPositionMiddle
+                                                                                 animated:YES];
                                              }
                                              UIAlertController *res =
                                                  [UIAlertController alertControllerWithTitle:@"Search Results"
@@ -1222,6 +1232,38 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                                                                      style:UIAlertActionStyleCancel
                                                                                    handler:nil]];
                                              [self presentViewController:res animated:YES completion:nil];
+                                           }]];
+  [prompt addAction:[UIAlertAction actionWithTitle:@"Pinned Bar & Members"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+                                             (void)action;
+                                             const char *pins = pchat_ios_pinned_bar_json();
+                                             const char *roster = pchat_ios_room_roster_json("");
+                                             NSString *info = [NSString stringWithFormat:@"Pinned:\n%s\n\nRoster:\n%s",
+                                                                                         pins ? pins : "{}",
+                                                                                         roster ? roster : "{}"];
+                                             UIAlertController *pm =
+                                                 [UIAlertController alertControllerWithTitle:@"Pinned & Members"
+                                                                                     message:info
+                                                                              preferredStyle:UIAlertControllerStyleAlert];
+                                             [pm addAction:[UIAlertAction actionWithTitle:@"Cycle Pin"
+                                                                                    style:UIAlertActionStyleDefault
+                                                                                  handler:^(UIAlertAction *a) {
+                                                                                    (void)a;
+                                                                                    (void)pchat_ios_pinned_bar_action("cycle", "");
+                                                                                    [self refreshUI];
+                                                                                  }]];
+                                             [pm addAction:[UIAlertAction actionWithTitle:@"Verify Peer SAS"
+                                                                                    style:UIAlertActionStyleDefault
+                                                                                  handler:^(UIAlertAction *a) {
+                                                                                    (void)a;
+                                                                                    (void)pchat_ios_member_action("@peer:matrix.org", "verify_sas");
+                                                                                    [self refreshUI];
+                                                                                  }]];
+                                             [pm addAction:[UIAlertAction actionWithTitle:@"Close"
+                                                                                    style:UIAlertActionStyleCancel
+                                                                                  handler:nil]];
+                                             [self presentViewController:pm animated:YES completion:nil];
                                            }]];
   [prompt addAction:[UIAlertAction actionWithTitle:@"Export TXT"
                                              style:UIAlertActionStyleDefault

@@ -5025,4 +5025,366 @@ class native_notification_queue {
   std::vector<native_os_notification> items_;
 };
 
+// ============================================================================
+// M299: Live Multi-Room Ranked Search, Pinned Messages Bar & Room Members Ops
+// ============================================================================
+
+struct live_search_hit {
+  std::string room_id;
+  std::string event_id;
+  std::size_t bubble_index = 0;
+  std::string sender;
+  std::string snippet;
+  double score = 0.0;
+};
+
+class live_search_model {
+ public:
+  void run_query(const core::chat_store &store, std::string_view active_room_id,
+                 std::string_view raw_query, bool all_rooms = false) {
+    last_query_ = std::string(raw_query);
+    all_rooms_ = all_rooms;
+    hits_.clear();
+
+    std::string sender_filter;
+    bool need_media = false;
+    bool need_e2ee = false;
+    bool need_poll = false;
+    bool need_code = false;
+    std::vector<std::string> terms;
+
+    auto to_lower = [](std::string_view sv) {
+      std::string s;
+      s.reserve(sv.size());
+      for (const char ch : sv)
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+      return s;
+    };
+
+    std::size_t pos = 0;
+    while (pos < raw_query.size()) {
+      while (pos < raw_query.size() && raw_query[pos] == ' ')
+        ++pos;
+      if (pos >= raw_query.size())
+        break;
+      std::size_t end = raw_query.find(' ', pos);
+      if (end == std::string_view::npos)
+        end = raw_query.size();
+      const std::string tok = to_lower(raw_query.substr(pos, end - pos));
+      pos = end;
+      if (tok.starts_with("sender:"))
+        sender_filter = tok.substr(7u);
+      else if (tok.starts_with("from:"))
+        sender_filter = tok.substr(5u);
+      else if (tok == "has:media")
+        need_media = true;
+      else if (tok == "has:e2ee")
+        need_e2ee = true;
+      else if (tok == "has:poll")
+        need_poll = true;
+      else if (tok == "has:code")
+        need_code = true;
+      else if (!tok.empty())
+        terms.push_back(tok);
+    }
+
+    auto scan_room = [&](const std::string &rid, const std::vector<core::timeline_event> &tl) {
+      for (std::size_t i = 0; i < tl.size(); ++i) {
+        const auto &ev = tl[i];
+        if (ev.kind == core::message_kind::redacted)
+          continue;
+        if (need_media && !ev.attachment.has_value())
+          continue;
+        if (need_e2ee && !ev.encrypted)
+          continue;
+        if (need_poll && !ev.poll.has_value())
+          continue;
+        if (need_code && ev.body.find("```") == std::string::npos)
+          continue;
+        const std::string sender_l = to_lower(ev.sender.value + " " + ev.sender_display_name);
+        if (!sender_filter.empty() && sender_l.find(sender_filter) == std::string::npos)
+          continue;
+        const std::string body_l = to_lower(ev.body);
+        double score = 1.0;
+        bool matched_all = true;
+        for (const auto &t : terms) {
+          const std::size_t p = body_l.find(t);
+          if (p == std::string::npos && sender_l.find(t) == std::string::npos) {
+            matched_all = false;
+            break;
+          }
+          score += (p == 0u) ? 4.0 : 2.0;
+        }
+        if (!matched_all)
+          continue;
+        score += static_cast<double>(i) * 0.01;  // Slight recency boost.
+        std::string snip = ev.body;
+        if (snip.size() > 120u)
+          snip = snip.substr(0, 117u) + "...";
+        hits_.push_back({rid, ev.id.value, i,
+                         ev.sender_display_name.empty() ? ev.sender.value : ev.sender_display_name,
+                         std::move(snip), score});
+      }
+    };
+
+    if (all_rooms) {
+      for (const auto &[rid, tl] : store.timelines)
+        scan_room(rid, tl);
+    } else if (const auto *tl = store.timeline_of(active_room_id)) {
+      scan_room(std::string(active_room_id), *tl);
+    }
+
+    std::sort(hits_.begin(), hits_.end(),
+              [](const live_search_hit &a, const live_search_hit &b) { return a.score > b.score; });
+    if (hits_.size() > 50u)
+      hits_.resize(50u);
+  }
+
+  [[nodiscard]] const std::vector<live_search_hit> &hits() const noexcept { return hits_; }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("query", core::json::value(last_query_));
+    root.insert_or_assign("all_rooms", core::json::value(all_rooms_));
+    root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(hits_.size())));
+    core::json::array arr;
+    for (const auto &h : hits_) {
+      core::json::object o;
+      o.insert_or_assign("room_id", core::json::value(h.room_id));
+      o.insert_or_assign("event_id", core::json::value(h.event_id));
+      o.insert_or_assign("bubble_index",
+                         core::json::value(static_cast<std::int64_t>(h.bubble_index)));
+      o.insert_or_assign("sender", core::json::value(h.sender));
+      o.insert_or_assign("snippet", core::json::value(h.snippet));
+      arr.push_back(core::json::value(std::move(o)));
+    }
+    root.insert_or_assign("hits", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::string last_query_;
+  bool all_rooms_ = false;
+  std::vector<live_search_hit> hits_;
+};
+
+struct pinned_bar_entry {
+  std::string event_id;
+  std::size_t bubble_index = 0;
+  std::string sender;
+  std::string preview;
+};
+
+class pinned_messages_bar_model {
+ public:
+  void rebuild(const core::chat_store &store, std::string_view room_id) {
+    room_id_ = std::string(room_id);
+    entries_.clear();
+    const auto *rs = store.find_room(room_id);
+    if (!rs) {
+      active_idx_ = 0;
+      return;
+    }
+    const auto *tl = store.timeline_of(room_id);
+    for (const auto &pid : rs->pinned_events) {
+      pinned_bar_entry e;
+      e.event_id = pid.value;
+      e.sender = "Pinned";
+      e.preview = pid.value;
+      if (tl) {
+        for (std::size_t i = 0; i < tl->size(); ++i) {
+          if ((*tl)[i].id == pid) {
+            e.bubble_index = i;
+            e.sender = (*tl)[i].sender_display_name.empty() ? (*tl)[i].sender.value
+                                                            : (*tl)[i].sender_display_name;
+            e.preview = (*tl)[i].body.size() > 80u ? ((*tl)[i].body.substr(0, 77u) + "...")
+                                                   : (*tl)[i].body;
+            break;
+          }
+        }
+      }
+      entries_.push_back(std::move(e));
+    }
+    if (active_idx_ >= entries_.size())
+      active_idx_ = 0;
+  }
+
+  void cycle_next() {
+    if (!entries_.empty())
+      active_idx_ = (active_idx_ + 1u) % entries_.size();
+  }
+
+  bool unpin(core::chat_store &store, std::string_view room_id, std::string_view event_id) {
+    auto *rs = store.find_room(room_id);
+    if (!rs)
+      return false;
+    const auto it = std::find_if(rs->pinned_events.begin(), rs->pinned_events.end(),
+                                 [&](const core::event_id &id) { return id.value == event_id; });
+    if (it == rs->pinned_events.end())
+      return false;
+    rs->pinned_events.erase(it);
+    rebuild(store, room_id);
+    return true;
+  }
+
+  [[nodiscard]] std::size_t count() const noexcept { return entries_.size(); }
+  [[nodiscard]] std::size_t active_index() const noexcept { return active_idx_; }
+  [[nodiscard]] const pinned_bar_entry *current() const noexcept {
+    return active_idx_ < entries_.size() ? &entries_[active_idx_] : nullptr;
+  }
+
+  [[nodiscard]] std::string banner_text() const {
+    if (entries_.empty())
+      return {};
+    const auto &cur = entries_[active_idx_];
+    return "Pinned (" + std::to_string(active_idx_ + 1u) + "/" + std::to_string(entries_.size()) +
+           ") " + cur.sender + ": " + cur.preview;
+  }
+
+  [[nodiscard]] std::string serialize_json() const {
+    core::json::object root;
+    root.insert_or_assign("room_id", core::json::value(room_id_));
+    root.insert_or_assign("count", core::json::value(static_cast<std::int64_t>(entries_.size())));
+    root.insert_or_assign("active_index",
+                          core::json::value(static_cast<std::int64_t>(active_idx_)));
+    root.insert_or_assign("banner", core::json::value(banner_text()));
+    if (const auto *cur = current()) {
+      root.insert_or_assign("current_event_id", core::json::value(cur->event_id));
+      root.insert_or_assign("current_bubble_index",
+                            core::json::value(static_cast<std::int64_t>(cur->bubble_index)));
+    }
+    core::json::array arr;
+    for (const auto &e : entries_) {
+      core::json::object o;
+      o.insert_or_assign("event_id", core::json::value(e.event_id));
+      o.insert_or_assign("bubble_index",
+                         core::json::value(static_cast<std::int64_t>(e.bubble_index)));
+      o.insert_or_assign("sender", core::json::value(e.sender));
+      o.insert_or_assign("preview", core::json::value(e.preview));
+      arr.push_back(core::json::value(std::move(o)));
+    }
+    root.insert_or_assign("pins", core::json::value(std::move(arr)));
+    return core::json::dump_canonical(core::json::value(std::move(root)));
+  }
+
+ private:
+  std::string room_id_;
+  std::size_t active_idx_ = 0;
+  std::vector<pinned_bar_entry> entries_;
+};
+
+struct room_member_action_result {
+  bool ok = false;
+  std::string action;
+  std::string target_user;
+  std::int32_t new_power_level = 0;
+  std::string dm_room_id;
+  std::string detail;
+};
+
+[[nodiscard]] inline room_member_action_result apply_room_member_action(
+    core::chat_store &store, std::string_view room_id, std::string_view actor,
+    std::string_view target_user, std::string_view action) {
+  room_member_action_result res;
+  res.action = std::string(action);
+  res.target_user = std::string(target_user);
+  if (target_user.empty()) {
+    res.detail = "Target user ID is required";
+    return res;
+  }
+  auto *rs = store.find_room(room_id);
+  if (!rs) {
+    res.detail = "Room not found";
+    return res;
+  }
+  const std::string tgt(target_user);
+
+  if (action == "verify_sas") {
+    res.ok = true;
+    res.new_power_level = rs->powers.level_of(tgt);
+    res.detail = "Started SAS emoji verification with " + tgt;
+    return res;
+  }
+  if (action == "start_dm") {
+    const std::string dm_id = "!dm-" + tgt;
+    if (!store.find_room(dm_id)) {
+      core::room_summary dm;
+      dm.id = core::room_id{dm_id};
+      dm.name = "DM " + tgt;
+      dm.kind = core::room_kind::direct;
+      dm.encryption = core::encryption_state::e2ee_verified;
+      dm.members[tgt] = tgt;
+      dm.members[std::string(actor)] = "You";
+      dm.member_count = 2;
+      store.rooms.push_back(std::move(dm));
+    }
+    store.active_room = core::room_id{dm_id};
+    res.ok = true;
+    res.dm_room_id = dm_id;
+    res.detail = "Opened encrypted DM " + dm_id;
+    return res;
+  }
+  if (rs->powers.is_privileged_creator(tgt)) {
+    res.detail = "MSC4289 rejected: privileged room creator cannot be modified, kicked, or banned";
+    return res;
+  }
+  if (action == "promote") {
+    if (!rs->powers.can_modify_user_power(actor, tgt, 50)) {
+      res.detail = "Insufficient power level to promote " + tgt;
+      return res;
+    }
+    rs->powers.users[tgt] = 50;
+    res.ok = true;
+    res.new_power_level = 50;
+    res.detail = "Promoted " + tgt + " to Moderator (PL 50)";
+    return res;
+  }
+  if (action == "demote") {
+    if (!rs->powers.can_modify_user_power(actor, tgt, 0)) {
+      res.detail = "Insufficient power level to demote " + tgt;
+      return res;
+    }
+    rs->powers.users[tgt] = 0;
+    res.ok = true;
+    res.new_power_level = 0;
+    res.detail = "Demoted " + tgt + " to Default (PL 0)";
+    return res;
+  }
+  if (action == "kick") {
+    if (!rs->powers.can_kick(actor)) {
+      res.detail = "Insufficient power level to kick " + tgt;
+      return res;
+    }
+    rs->members.erase(tgt);
+    rs->member_count = static_cast<std::uint32_t>(rs->members.size());
+    res.ok = true;
+    res.detail = "Kicked " + tgt + " from room";
+    return res;
+  }
+  if (action == "ban") {
+    if (!rs->powers.can_ban(actor)) {
+      res.detail = "Insufficient power level to ban " + tgt;
+      return res;
+    }
+    rs->members.erase(tgt);
+    rs->banned_users[tgt] = "Banned via Native Room Members UI";
+    rs->member_count = static_cast<std::uint32_t>(rs->members.size());
+    res.ok = true;
+    res.detail = "Banned " + tgt + " from room";
+    return res;
+  }
+  if (action == "unban") {
+    if (!rs->powers.can_ban(actor)) {
+      res.detail = "Insufficient power level to unban " + tgt;
+      return res;
+    }
+    rs->banned_users.erase(tgt);
+    res.ok = true;
+    res.detail = "Unbanned " + tgt;
+    return res;
+  }
+  res.detail = "Unknown member action";
+  return res;
+}
+
 }  // namespace pchat::wm::rich_canvas

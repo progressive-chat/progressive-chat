@@ -1453,6 +1453,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         show_login_dialog(hwnd);
         continue;
       }
+      if (msg.wParam == 'F') {
+        const std::string res = pchat_ios_search_global_json("", 0);
+        const long long bidx = json_extract_int(res, "bubble_index", -1);
+        if (bidx >= 0 && static_cast<size_t>(bidx) < g_bubbles.size()) {
+          ::SendMessageW(g_timeline, LB_SETCURSEL, static_cast<WPARAM>(bidx), 0);
+          ::SendMessageW(g_timeline, LB_SETTOPINDEX, static_cast<WPARAM>(bidx), 0);
+        }
+        ::MessageBoxW(hwnd, utf8_to_wide(res.substr(0, 600).c_str()).c_str(),
+                      L"Global & Room Search Results (Ctrl+F)", MB_OK);
+        continue;
+      }
+      if (msg.wParam == 'P') {
+        const std::string pins = pchat_ios_pinned_bar_json();
+        const std::string roster = pchat_ios_room_roster_json("");
+        const int ans = ::MessageBoxW(
+            hwnd,
+            utf8_to_wide(("Pinned Bar (Ctrl+P):\n" + pins.substr(0, 260) + "\n\nMembers:\n" +
+                          roster.substr(0, 260) +
+                          "\n\nYes = Cycle Pin\nNo = Start SAS Verification with Peer")
+                             .c_str())
+                .c_str(),
+            L"Pinned Messages & Room Members", MB_YESNOCANCEL | MB_ICONINFORMATION);
+        if (ans == IDYES)
+          (void)pchat_ios_pinned_bar_action("cycle", "");
+        else if (ans == IDNO)
+          (void)pchat_ios_member_action("@peer:matrix.org", "verify_sas");
+        refresh_ui(hwnd);
+        continue;
+      }
     }
     ::TranslateMessage(&msg);
     ::DispatchMessageW(&msg);

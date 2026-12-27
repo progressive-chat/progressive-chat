@@ -275,6 +275,10 @@ void pchat_ios_select_space(size_t idx);
 const char *pchat_ios_typing_receipts_bar(void);
 const char *pchat_ios_create_poll(const char *question, const char *opt1, const char *opt2,
                                   const char *opt3);
+const char *pchat_ios_search_global_json(const char *query, int all_rooms);
+const char *pchat_ios_pinned_bar_json(void);
+const char *pchat_ios_pinned_bar_action(const char *action, const char *event_id);
+const char *pchat_ios_member_action(const char *user_id, const char *action);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

@@ -212,6 +212,8 @@ struct ios_engine {
   wm::rich_canvas::matrix_login_modal_model login_modal{};
   wm::rich_canvas::drag_drop_staging_model drag_drop{};
   wm::rich_canvas::native_notification_queue os_notifs{};
+  wm::rich_canvas::live_search_model live_search{};
+  wm::rich_canvas::pinned_messages_bar_model pinned_bar{};
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
@@ -228,6 +230,9 @@ struct ios_engine {
   std::string space_label_cache;
   std::string typing_receipts_cache;
   std::string poll_create_cache;
+  std::string global_search_cache;
+  std::string pinned_bar_cache;
+  std::string member_action_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -3990,6 +3995,76 @@ const char *pchat_ios_create_poll(const char *question, const char *opt1, const 
   e.poll_create_cache = ev.id.value;
   e.store.append_event(std::move(ev));
   return e.poll_create_cache.c_str();
+}
+
+const char *pchat_ios_search_global_json(const char *query, int all_rooms) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  e.live_search.run_query(e.store, rid, query ? std::string_view(query) : std::string_view{},
+                          all_rooms != 0);
+  e.global_search_cache = e.live_search.serialize_json();
+  return e.global_search_cache.c_str();
+}
+
+const char *pchat_ios_pinned_bar_json(void) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  e.pinned_bar.rebuild(e.store, rid);
+  e.pinned_bar_cache = e.pinned_bar.serialize_json();
+  return e.pinned_bar_cache.c_str();
+}
+
+const char *pchat_ios_pinned_bar_action(const char *action, const char *event_id) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  e.pinned_bar.rebuild(e.store, rid);
+  const std::string_view act = action ? std::string_view(action) : std::string_view{};
+  if (act == "cycle") {
+    e.pinned_bar.cycle_next();
+  } else if (act == "unpin") {
+    const std::string eid =
+        (event_id && *event_id)
+            ? std::string(event_id)
+            : (e.pinned_bar.current() ? e.pinned_bar.current()->event_id : std::string{});
+    if (!eid.empty())
+      (void)e.pinned_bar.unpin(e.store, rid, eid);
+  }
+  e.pinned_bar_cache = e.pinned_bar.serialize_json();
+  return e.pinned_bar_cache.c_str();
+}
+
+const char *pchat_ios_member_action(const char *user_id, const char *action) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  const std::string actor =
+      e.rt.matrix.connected ? e.rt.matrix.user.value : std::string("@anton:progressive.chat");
+  if (auto *rs = e.store.find_room(rid); rs && rs->powers.level_of(actor) < 100) {
+    // Ensure local room admin can exercise moderation tools in sample/local rooms.
+    if (rs->powers.users.empty())
+      rs->powers.users[actor] = 100;
+  }
+  const std::string uid = user_id ? std::string(user_id) : std::string{};
+  const std::string act = action ? std::string(action) : std::string{};
+  const auto res = wm::rich_canvas::apply_room_member_action(e.store, rid, actor, uid, act);
+  if (res.ok && act == "verify_sas") {
+    e.sas_modal.open_sas(uid, "LIVE-DEV",
+                         {"Dog", "Key", "Sun", "Tree", "Bell", "Flag", "Star"},
+                         {1337, 4242, 7777});
+  }
+  core::json::object o;
+  o.insert_or_assign("ok", core::json::value(res.ok));
+  o.insert_or_assign("action", core::json::value(res.action));
+  o.insert_or_assign("target_user", core::json::value(res.target_user));
+  o.insert_or_assign("new_power_level",
+                     core::json::value(static_cast<std::int64_t>(res.new_power_level)));
+  o.insert_or_assign("dm_room_id", core::json::value(res.dm_room_id));
+  o.insert_or_assign("detail", core::json::value(res.detail));
+  e.member_action_cache = core::json::dump_canonical(core::json::value(std::move(o)));
+  return e.member_action_cache.c_str();
 }
 
 size_t pchat_ios_space_count(void) {

@@ -469,6 +469,16 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                           keyEquivalent:@"m"];
   sotaItem.target = self;
   [appMenu addItem:sotaItem];
+  NSMenuItem *findItem = [[NSMenuItem alloc] initWithTitle:@"Search Messages & Jump..."
+                                                    action:@selector(onSearchGlobal:)
+                                             keyEquivalent:@"f"];
+  findItem.target = self;
+  [appMenu addItem:findItem];
+  NSMenuItem *pinMemItem = [[NSMenuItem alloc] initWithTitle:@"Pinned Messages & Room Members..."
+                                                      action:@selector(onPinnedAndMembers:)
+                                               keyEquivalent:@"i"];
+  pinMemItem.target = self;
+  [appMenu addItem:pinMemItem];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Progressive Chat"
                      action:@selector(terminate:)
@@ -1484,6 +1494,74 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     (void)pchat_ios_bubble_action((size_t)r, "redact");
     [self refreshUI];
   }
+}
+
+- (void)onSearchGlobal:(id)sender {
+  (void)sender;
+  NSAlert *prompt = [[NSAlert alloc] init];
+  prompt.messageText = @"Search Messages (Active Room or Global | Cmd+F)";
+  prompt.informativeText = @"Supports keywords, sender:, has:media, has:e2ee, has:poll, has:code.";
+  NSTextField *qField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 320, 24)];
+  qField.placeholderString = @"e.g. has:poll or Matrix";
+  prompt.accessoryView = qField;
+  [prompt addButtonWithTitle:@"Search Room & Jump"];
+  [prompt addButtonWithTitle:@"Search All Rooms"];
+  [prompt addButtonWithTitle:@"Cancel"];
+  NSModalResponse resp = [prompt runModal];
+  if (resp == NSAlertThirdButtonReturn)
+    return;
+  int allRooms = (resp == NSAlertSecondButtonReturn) ? 1 : 0;
+  const char *raw = pchat_ios_search_global_json(qField.stringValue.UTF8String ?: "", allRooms);
+  NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+  id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+  NSDictionary *doc = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+  NSArray *hits = [doc[@"hits"] isKindOfClass:[NSArray class]] ? doc[@"hits"] : @[];
+  if (hits.count > 0 && !allRooms) {
+    NSDictionary *first = hits[0];
+    NSInteger bidx = [first[@"bubble_index"] integerValue];
+    if (bidx >= 0 && bidx < self.timelineTable.numberOfRows) {
+      [self.timelineTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)bidx]
+                      byExtendingSelection:NO];
+      [self.timelineTable scrollRowToVisible:bidx];
+    }
+  }
+  NSAlert *res = [[NSAlert alloc] init];
+  res.messageText =
+      [NSString stringWithFormat:@"Search Results (%lu matches)", (unsigned long)hits.count];
+  NSMutableString *txt = [NSMutableString string];
+  NSUInteger shown = 0;
+  for (NSDictionary *h in hits) {
+    if (shown++ >= 8)
+      break;
+    [txt appendFormat:@"[#%@] %@: %@\n", h[@"bubble_index"] ?: @0, h[@"sender"] ?: @"",
+                      h[@"snippet"] ?: @""];
+  }
+  res.informativeText = txt.length > 0 ? txt : @"No matching messages found.";
+  [res runModal];
+}
+
+- (void)onPinnedAndMembers:(id)sender {
+  (void)sender;
+  const char *pins = pchat_ios_pinned_bar_json();
+  const char *roster = pchat_ios_room_roster_json("");
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Pinned Messages & Room Members Moderation (Cmd+I)";
+  al.informativeText =
+      [NSString stringWithFormat:@"Pinned Bar:\n%s\n\nMembers:\n%s", pins ? pins : "{}",
+                                 roster ? roster : "{}"];
+  [al addButtonWithTitle:@"Cycle Pin"];
+  [al addButtonWithTitle:@"Unpin Current"];
+  [al addButtonWithTitle:@"Verify Peer SAS"];
+  [al addButtonWithTitle:@"Close"];
+  NSModalResponse resp = [al runModal];
+  if (resp == NSAlertFirstButtonReturn) {
+    (void)pchat_ios_pinned_bar_action("cycle", "");
+  } else if (resp == NSAlertSecondButtonReturn) {
+    (void)pchat_ios_pinned_bar_action("unpin", "");
+  } else if (resp == NSAlertThirdButtonReturn) {
+    (void)pchat_ios_member_action("@peer:matrix.org", "verify_sas");
+  }
+  [self refreshUI];
 }
 
 - (NSDictionary *)bubbleDictForRow:(NSInteger)row {
