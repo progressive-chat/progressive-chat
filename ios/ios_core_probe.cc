@@ -4997,6 +4997,16 @@ const char *pchat_ios_agent_workbench_text(const char *tab) {
   const std::string_view t = (tab && *tab) ? std::string_view(tab) : std::string_view("agent");
   const auto ws = e.rt.executor.workspace();
   std::string out;
+  // M360: live context-window meter so agent turns never silently overflow the model.
+  std::string context_meter = "n/a";
+  if (const auto *ar =
+          e.store.active_room ? e.store.find_room(e.store.active_room->value) : nullptr;
+      ar && ar->context_limit_tokens > 0u) {
+    const int pct = static_cast<int>((ar->context_used_tokens * 100u) / ar->context_limit_tokens);
+    context_meter = std::to_string(ar->context_used_tokens) + " / " +
+                    std::to_string(ar->context_limit_tokens) + " tokens (" + std::to_string(pct) +
+                    "%)";
+  }
   if (t == "files") {
     e.file_tree.scan(ws);
     const auto entries = e.file_tree.visible_entries("");
@@ -5052,6 +5062,7 @@ const char *pchat_ios_agent_workbench_text(const char *tab) {
           std::string(wm::rich_canvas::ui_experience_mode_label(e.ui_mode)) +
           "\nModel: " + (e.rt.provider.model_id.empty() ? std::string("(configure via Connect)") : e.rt.provider.model_id) +
           "\nUsage: " + e.rt.usage.summary(e.rt.provider.model_id) +
+          "\nContext Meter: " + context_meter +
           "\nWorkspace: " + (ws.empty() ? std::string("(not bound)") : ws.string()) +
           "\n\n" + std::string(pchat_ios_human_summary("hitl")) +
           "\n\nQuick Commands:\n"

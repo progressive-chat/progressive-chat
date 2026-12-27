@@ -66,6 +66,10 @@ extern "C++" int main() {
     for (const char *label : {"Fix Bug", "Write Tests", "Explain Diff", "Review PR", "Refactor"})
       PCHAT_EXPECT(pj.find(label) != std::string::npos);
 
+    const char *agent_tab = pchat_ios_agent_workbench_text("agent");
+    PCHAT_EXPECT(agent_tab != nullptr);
+    PCHAT_EXPECT(std::string(agent_tab ? agent_tab : "").find("Context Meter:") != std::string::npos);
+
     std::error_code ec;
     const auto tag = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto ws = std::filesystem::temp_directory_path(ec) / ("pchat_w11_" + tag);

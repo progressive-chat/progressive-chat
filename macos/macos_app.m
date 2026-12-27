@@ -734,10 +734,18 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   emojiBtn.frame = NSMakeRect(106, 10, 42, 32);
   [root addSubview:emojiBtn];
 
-  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(154, 10, 880, 32)];
+  // M360: two-line wrapping composer (long drafts stay readable, Shift+Enter adds a line).
+  self.composerField = [[NSTextField alloc] initWithFrame:NSMakeRect(154, 6, 880, 52)];
   self.composerField.placeholderString = @"Message or /help (/login, /e2ee, /eq, /adblock, /provider, /tool, /radio)...";
   self.composerField.autoresizingMask = NSViewWidthSizable;
   self.composerField.delegate = self;
+  NSTextFieldCell *composerCell = (NSTextFieldCell *)self.composerField.cell;
+  composerCell.wraps = YES;
+  composerCell.usesSingleLineMode = NO;
+  composerCell.scrollable = NO;
+  self.composerField.maximumNumberOfLines = 3;
+  self.composerField.lineBreakMode = NSLineBreakByWordWrapping;
+  self.composerField.font = [NSFont systemFontOfSize:12.5];
   self.composerField.accessibilityLabel = @"Message composer";
   [root addSubview:self.composerField];
 
@@ -931,7 +939,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   CGFloat rootH = self.window.contentView.bounds.size.height;
   CGFloat topUsed = 44.0 + (showRadio ? 42.0 : 0.0);
   CGFloat acH = self.autocompleteBar.hidden ? 0.0 : 26.0;
-  CGFloat botUsed = 74.0 + acH;
+  CGFloat botUsed = 86.0 + acH;
   self.mainSplitView.frame = NSMakeRect(0, botUsed, rootW, MAX(120.0, rootH - topUsed - botUsed));
 
   // Sync Dedicated 48px Room Header & Zero-Friction Welcome Bar.
