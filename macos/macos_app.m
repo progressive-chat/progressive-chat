@@ -577,6 +577,8 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   self.timelineTable.delegate = self;
 
   NSMenu *ctxMenu = [[NSMenu alloc] initWithTitle:@"Message Actions"];
+  [ctxMenu addItemWithTitle:@"Retry Send" action:@selector(onCtxRetrySend:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Discard Failed Send" action:@selector(onCtxDiscardSend:) keyEquivalent:@""];
   [ctxMenu addItemWithTitle:@"React +1" action:@selector(onCtxReact:) keyEquivalent:@""];
   [ctxMenu addItemWithTitle:@"Reply" action:@selector(onCtxReply:) keyEquivalent:@""];
   [ctxMenu addItemWithTitle:@"Edit Message" action:@selector(onCtxEdit:) keyEquivalent:@""];
@@ -2356,6 +2358,24 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   if (r < 0)
     r = (NSInteger)pchat_ios_bubble_count() - 1;
   return r;
+}
+
+- (void)onCtxRetrySend:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "retry_send");
+    [self refreshUI];
+  }
+}
+
+- (void)onCtxDiscardSend:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "discard_send");
+    [self refreshUI];
+  }
 }
 
 - (void)onCtxReact:(id)sender {

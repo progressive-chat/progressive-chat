@@ -121,6 +121,9 @@ extern "C++" int main() {
       PCHAT_EXPECT(win.find("BS_OWNERDRAW") != std::string::npos);
       PCHAT_EXPECT(win.find("themed_btn") != std::string::npos);
       PCHAT_EXPECT(win.find("FlashWindowEx") != std::string::npos);
+      const std::string apple_wf = read_all(cand / ".github" / "workflows" / "apple.yml");
+      PCHAT_EXPECT(apple_wf.find("-framework PhotosUI") != std::string::npos);
+      PCHAT_EXPECT(apple_wf.find("-framework UniformTypeIdentifiers") != std::string::npos);
       PCHAT_EXPECT(win.find("pchat_ios_diff_nav") != std::string::npos);
       PCHAT_EXPECT(ios.find("Next Patch") != std::string::npos);
       const std::string desktop_wf = read_all(cand / ".github" / "workflows" / "desktop.yml");
@@ -161,6 +164,22 @@ extern "C++" int main() {
     const std::string pb(pres ? pres : "");
     PCHAT_EXPECT(pb.empty() || pb.find("online") != std::string::npos);
     PCHAT_EXPECT(pb.find('{') == std::string::npos);
+  }
+
+  // 7. M371: queued outbound retry/discard round-trip through the bubble action ABI.
+  {
+    pchat_ios_submit_input("/outbox queue ping from the train");
+    PCHAT_EXPECT(pchat_ios_bubble_count() > 0u);
+    const std::size_t idx = pchat_ios_bubble_count() - 1u;
+    const std::string bj = pchat_ios_bubble_json(idx);
+    PCHAT_EXPECT(bj.find("\"can_retry\":true") != std::string::npos);
+    PCHAT_EXPECT(bj.find("\"delivery_state\":") != std::string::npos);
+
+    const std::string ret = pchat_ios_bubble_action(idx, "retry_send");
+    PCHAT_EXPECT(ret.find("send:retrying:") == 0u);
+
+    const std::string disc = pchat_ios_bubble_action(idx, "discard_send");
+    PCHAT_EXPECT(disc == "send:discarded");
   }
 
   return pchat::test::finish("m357_m358");

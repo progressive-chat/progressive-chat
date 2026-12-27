@@ -342,6 +342,8 @@ jobs:
             -framework QuartzCore \
             -framework CoreGraphics \
             -framework Security \
+            -framework PhotosUI \
+            -framework UniformTypeIdentifiers \
             -lz
 
           cp build-ios/ios/Info.plist "$app/Info.plist"

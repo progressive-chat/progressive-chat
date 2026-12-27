@@ -84,6 +84,8 @@ constexpr int kCtxMenuHitlApprove = 3115;
 constexpr int kCtxMenuHitlAlways = 3116;
 constexpr int kCtxMenuHitlDeny = 3117;
 constexpr int kCtxMenuDiffApply = 3118;
+constexpr int kCtxMenuRetrySend = 3122;
+constexpr int kCtxMenuDiscardSend = 3123;
 constexpr int kCtxMenuDiffDiscard = 3119;
 constexpr UINT kTrayCallbackMsg = WM_APP + 42;
 constexpr UINT kTrayIconId = 7001;
@@ -2117,6 +2119,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ::AppendMenuW(pop, MF_STRING, kCtxMenuHitlApprove, L"Approve Agent HITL Tool");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuHitlAlways, L"Always Allow HITL Tool");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuHitlDeny, L"Deny Agent HITL Tool");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuRetrySend, L"Retry Send");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuDiscardSend, L"Discard Failed Send");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuDiffApply, L"Apply Agent Patch");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuDiffDiscard, L"Discard Agent Patch");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuSource, L"View Event JSON");
@@ -2169,6 +2173,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           (void)pchat_ios_bubble_action(idx, "hitl_always");
         } else if (cmd == kCtxMenuHitlDeny) {
           (void)pchat_ios_bubble_action(idx, "hitl_deny");
+        } else if (cmd == kCtxMenuRetrySend) {
+          (void)pchat_ios_bubble_action(idx, "retry_send");
+        } else if (cmd == kCtxMenuDiscardSend) {
+          (void)pchat_ios_bubble_action(idx, "discard_send");
         } else if (cmd == kCtxMenuDiffApply) {
           (void)pchat_ios_bubble_action(idx, "diff_apply");
         } else if (cmd == kCtxMenuDiffDiscard) {

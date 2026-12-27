@@ -4907,6 +4907,9 @@ struct native_bubble_cell {
   std::uint8_t shield_level = 3u;  // 0=verified, 1=unverified, 2=mismatch, 3=unencrypted, 4=recovering
   std::string shield_badge;
   std::string delivery_badge;
+  // M371: delivery state exposed so shells can offer Retry/Discard on failed sends.
+  std::uint8_t delivery_state = 4u;  // 0=local_echo,1=offline_queued,2=retrying,3=failed,4=synced
+  bool can_retry = false;
   std::vector<std::string> reaction_pills;
   std::string media_mxc_url;
   std::string media_filename;
@@ -5323,6 +5326,15 @@ struct unified_diff_apply_result {
     c.shield_level = static_cast<std::uint8_t>(g.shield);
     c.shield_badge = g.shield_badge;
     c.delivery_badge = g.delivery_badge;
+    const auto dstate = ev.delivery;
+    c.delivery_state =
+        (dstate == core::delivery_state::local_echo)       ? 0u
+        : (dstate == core::delivery_state::offline_queued) ? 1u
+        : (dstate == core::delivery_state::retrying)       ? 2u
+        : (dstate == core::delivery_state::failed)         ? 3u
+                                                           : 4u;
+    c.can_retry = ev.outgoing && (c.delivery_state == 1u || c.delivery_state == 2u ||
+                                  c.delivery_state == 3u);
     c.reaction_pills = g.reaction_pills;
     c.time_hhmm = format_hhmm_local(ev.origin_server_ts);
     if (ev.origin_server_ts > 0) {
@@ -5423,6 +5435,9 @@ struct unified_diff_apply_result {
                      core::json::value(static_cast<std::int64_t>(c.shield_level)));
   o.insert_or_assign("shield_badge", core::json::value(c.shield_badge));
   o.insert_or_assign("delivery_badge", core::json::value(c.delivery_badge));
+  o.insert_or_assign("delivery_state",
+                     core::json::value(static_cast<std::int64_t>(c.delivery_state)));
+  o.insert_or_assign("can_retry", core::json::value(c.can_retry));
   core::json::array pills;
   for (const auto &p : c.reaction_pills)
     pills.push_back(core::json::value(p));

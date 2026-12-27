@@ -4031,6 +4031,22 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
     (void)runtime::handle_slash_command("/worktree discard", ev.room, e.store, e.rt, e.worker,
                                         &e.wm);
     e.bubble_action_cache = "diff:discarded";
+  } else if (act == "retry_send" || act == "discard_send") {
+    // M371: retry or discard a queued outgoing message from the bubble itself.
+    std::string txn = e.rt.match_outbox_txn(ev);
+    if (txn.empty())
+      txn = ev.id.value.starts_with("$") ? ev.id.value.substr(1u) : ev.id.value;
+    if (act == "discard_send") {
+      (void)e.rt.discard_outbox_txn(e.store, txn);
+      e.bubble_action_cache = "send:discarded";
+    } else {
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      ev.delivery = core::delivery_state::retrying;
+      const std::size_t n = e.rt.retry_outbox_txn(e.store, e.worker, ev.room, txn, now_ms);
+      e.bubble_action_cache = "send:retrying:" + std::to_string(n);
+    }
   } else if (act == "view_source") {
     core::json::object src;
     src.insert_or_assign("event_id", core::json::value(ev.id.value));

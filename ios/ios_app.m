@@ -3213,9 +3213,27 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                                                                  animated:YES];
                                                              [weakCtxSelf refreshUI];
                                                            }];
+                     UIAction *retryAct = [UIAction actionWithTitle:@"Retry Send"
+                                                             image:nil
+                                                        identifier:nil
+                                                           handler:^(UIAction *a) {
+                                                             (void)a;
+                                                             (void)pchat_ios_bubble_action(
+                                                                 (size_t)row, "retry_send");
+                                                             [weakCtxSelf refreshUI];
+                                                           }];
+                     UIAction *discardAct = [UIAction actionWithTitle:@"Discard Send"
+                                                               image:nil
+                                                          identifier:nil
+                                                             handler:^(UIAction *a) {
+                                                               (void)a;
+                                                               (void)pchat_ios_bubble_action(
+                                                                   (size_t)row, "discard_send");
+                                                               [weakCtxSelf refreshUI];
+                                                             }];
                      return [UIMenu menuWithTitle:@""
-                                         children:@[ replyAct, reactAct, copyAct, threadAct,
-                                                     patchAct ]];
+                                         children:@[ retryAct, discardAct, replyAct, reactAct,
+                                                     copyAct, threadAct, patchAct ]];
                    }];
 }
 

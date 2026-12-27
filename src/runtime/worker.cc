@@ -12594,6 +12594,45 @@ struct runtime_state {
   }
 
   // Milestone 43: Multi-protocol offline outbox auto-flush with exponential backoff.
+  // M371: manual retry/discard for a queued outbound message (called from canvas actions).
+  [[nodiscard]] std::size_t retry_outbox_txn(core::chat_store &chat, live_worker &worker,
+                                             core::room_id room, std::string_view txn_id,
+                                             core::moment now_ms) {
+    for (const auto &it : outbox.items()) {
+      if (it.txn_id == txn_id) {
+        outbox.mark_retry(txn_id, 0, 0);
+        (void)room;
+        return flush_due_outbox(chat, worker, now_ms, false);
+      }
+    }
+    return 0u;
+  }
+
+  [[nodiscard]] bool discard_outbox_txn(core::chat_store &chat, std::string_view txn_id) {
+    bool erased = outbox.acknowledge(txn_id);
+    for (auto &[rid, tl] : chat.timelines) {
+      std::erase_if(tl, [&](const core::timeline_event &ev) {
+        return ev.id.value == ("$" + std::string(txn_id)) || ev.id.value == txn_id;
+      });
+    }
+    if (erased)
+      refresh_banner();
+    return erased;
+  }
+
+  // M371: outbox item matching an outgoing timeline event (by local echo id or txn id).
+  [[nodiscard]] std::string match_outbox_txn(const core::timeline_event &ev) const {
+    for (const auto &it : outbox.items()) {
+      if (!it.local_event_id.empty() && it.local_event_id == ev.id.value)
+        return it.txn_id;
+      if (it.txn_id == ev.id.value)
+        return it.txn_id;
+      if (ev.id.value == ("$" + it.txn_id))
+        return it.txn_id;
+    }
+    return {};
+  }
+
   [[nodiscard]] std::size_t flush_due_outbox(core::chat_store &chat, live_worker &worker,
                                              core::moment now_ms, bool force_all = false) {
     if (outbox.size() == 0)
@@ -14322,6 +14361,26 @@ struct command_reply {
     }
     if (sub == "wal-status") {
       return {true, "WAL Persistent Outbox (M130): " + rt.persistent_outbox.serialize_json()};
+    }
+    if (sub == "retry") {
+      if (args.size() < 2u)
+        return {true, "Usage: /outbox retry <txn_id|all>"};
+      if (args[1] == "all") {
+        for (const auto &it : rt.outbox.items())
+          rt.outbox.mark_retry(it.txn_id, 0, 0);
+        const std::size_t n = rt.flush_due_outbox(chat, worker, now_ms, false);
+        return {true, "Outbox retry all dispatched " + std::to_string(n) + " item(s)."};
+      }
+      const std::size_t n = rt.retry_outbox_txn(chat, worker, room, args[1], now_ms);
+      return {true, "Outbox retry " + args[1] + " dispatched=" + std::to_string(n) +
+                        " (remaining=" + std::to_string(rt.outbox.size()) + ")."};
+    }
+    if (sub == "discard" || sub == "drop") {
+      if (args.size() < 2u)
+        return {true, "Usage: /outbox discard <txn_id>"};
+      const bool ok = rt.discard_outbox_txn(chat, args[1]);
+      return {true, ok ? ("Discarded outbox item " + args[1] + ".")
+                       : ("No outbox item matching " + args[1] + ".")};
     }
     if (sub == "flush") {
       const std::size_t n = rt.flush_due_outbox(chat, worker, now_ms, true);
