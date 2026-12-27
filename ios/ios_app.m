@@ -1527,7 +1527,9 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     NSString *rt = [hdrDoc[@"title"] isKindOfClass:[NSString class]] ? hdrDoc[@"title"] : @"Progressive Chat";
     NSString *rs = [hdrDoc[@"subtitle"] isKindOfClass:[NSString class]] ? hdrDoc[@"subtitle"] : @"";
     self.titleLabel.text = rt;
-    self.statusLabel.text = rs;
+    const char *pres = pchat_ios_presence_badge();
+    self.statusLabel.text =
+        (pres && *pres) ? [NSString stringWithFormat:@"%@  |  %s", rs, pres] : rs;
     if ([hdrDoc[@"e2ee_state"] isKindOfClass:[NSString class]] &&
         [hdrDoc[@"e2ee_state"] isEqualToString:@"verified"]) {
       self.statusLabel.textColor = cGreen;

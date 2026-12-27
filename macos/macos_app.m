@@ -985,6 +985,12 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     self.roomHeaderTitle.textColor = pchat_mac_color(pal.text_primary);
     self.roomHeaderSub.stringValue =
         [hdrDoc[@"subtitle"] isKindOfClass:[NSString class]] ? hdrDoc[@"subtitle"] : @"";
+    {
+      const char *pres = pchat_ios_presence_badge();
+      if (pres && *pres)
+        self.roomHeaderSub.stringValue =
+            [NSString stringWithFormat:@"%@  |  %s", self.roomHeaderSub.stringValue, pres];
+    }
     BOOL isVer = [hdrDoc[@"e2ee_state"] isKindOfClass:[NSString class]] &&
                  [hdrDoc[@"e2ee_state"] isEqualToString:@"verified"];
     self.roomHeaderSub.textColor = isVer ? pchat_mac_color(pal.thought_green) : pchat_mac_color(pal.text_secondary);

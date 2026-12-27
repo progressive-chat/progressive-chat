@@ -327,6 +327,8 @@ int pchat_ios_diff_nav(int direction);
 // M362: live agent context-window meter {used, limit, pct, available}.
 const char *pchat_ios_context_meter_json(void);
 // M367: per-room composer drafts (persisted through the session vault).
+// M368: human presence badge for the active room ("3 online, 1 away" or empty).
+const char *pchat_ios_presence_badge(void);
 const char *pchat_ios_active_room_id(void);
 const char *pchat_ios_draft_for_room(const char *room_id);
 void pchat_ios_store_draft(const char *room_id, const char *text);

@@ -545,8 +545,10 @@ void refresh_ui(HWND hwnd) {
     const std::string hj = pchat_ios_active_room_header_json();
     const std::string ht = json_extract_string(hj, "title");
     const std::string hs = json_extract_string(hj, "subtitle");
+    const char *pres = pchat_ios_presence_badge();
+    const std::string pres_s = (pres && *pres) ? (std::string("  --  ") + pres) : std::string{};
     const std::string full = (ht.empty() ? std::string("Progressive Chat") : ht) +
-                             (hs.empty() ? std::string{} : ("  --  " + hs));
+                             (hs.empty() ? std::string{} : ("  --  " + hs)) + pres_s;
     ::SetWindowTextW(g_room_hdr_lbl, utf8_to_wide(full.c_str()).c_str());
   }
 

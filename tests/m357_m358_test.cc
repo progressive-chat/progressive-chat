@@ -148,5 +148,14 @@ extern "C++" int main() {
     PCHAT_EXPECT(std::string(pchat_ios_draft_for_room(rid)).empty());
   }
 
+  // 6. M368: presence badge for the active room is human text (empty or "N online").
+  {
+    const char *pres = pchat_ios_presence_badge();
+    PCHAT_EXPECT(pres != nullptr);
+    const std::string pb(pres ? pres : "");
+    PCHAT_EXPECT(pb.empty() || pb.find("online") != std::string::npos);
+    PCHAT_EXPECT(pb.find('{') == std::string::npos);
+  }
+
   return pchat::test::finish("m357_m358");
 }

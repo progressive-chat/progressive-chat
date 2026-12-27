@@ -242,6 +242,7 @@ struct ios_engine {
   std::size_t diff_nav_cursor = 0;
   std::string context_meter_json_cache;
   std::string draft_text_cache;
+  std::string presence_badge_cache;
   std::string quick_files_json_cache;
   std::string workbench_text_cache;
 
@@ -4913,6 +4914,33 @@ const char *pchat_ios_active_room_header_json(void) {
 
 
 
+
+
+const char *pchat_ios_presence_badge(void) {
+  auto &e = eng();
+  const auto *rs =
+      e.store.active_room ? e.store.find_room(e.store.active_room->value) : nullptr;
+  std::size_t online = 0;
+  std::size_t away = 0;
+  if (rs != nullptr) {
+    for (const auto &[uid, pres] : e.store.presences) {
+      if (!rs->members.contains(uid))
+        continue;
+      if (pres.status == core::presence_kind::online)
+        ++online;
+      else if (pres.status == core::presence_kind::away || pres.status == core::presence_kind::busy)
+        ++away;
+    }
+  }
+  if (online == 0u && away == 0u)
+    e.presence_badge_cache.clear();
+  else {
+    e.presence_badge_cache = std::to_string(online) + " online";
+    if (away > 0u)
+      e.presence_badge_cache += ", " + std::to_string(away) + " away";
+  }
+  return e.presence_badge_cache.c_str();
+}
 
 const char *pchat_ios_active_room_id(void) {
   auto &e = eng();
