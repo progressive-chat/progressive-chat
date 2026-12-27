@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M288`, 152 CTest Suites, 134.7K+ LOC, Live Native GUI Wave 2)
+## Delivered Incremental Milestones (`M0`--`M296`, 156 CTest Suites, 136.4K+ LOC, Live Native GUI Wave 3)
 
-Continuous pure C++26 delivery has surpassed **134,700 lines of pure C++26/ObjC** across **288 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **152 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **136,400 lines of pure C++26/ObjC** across **296 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **156 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M295--M296 (Live Native GUI Wave 3 Parity & 92-Pillar Gate v21)**: **92-Pillar Live Native GUI Wave 3 Release Gate v21** (`/release-gate v21 [json]`, `/release-report v21 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v21_json`, **156th CTest**).
+
+- **M293--M294 (Win32 Bubble Context Menu, Clipboard, Space Strip & Voyage Skia Redact/Send-Files)**: **Added native `WM_CONTEXTMENU` popup menu on Win32 owner-draw bubbles (`React +1`, `Reply`, `Edit`, `Thread`, `Pin`, `Copy Text` via `CF_UNICODETEXT` clipboard, `View Event JSON`, `Redact`), Composer Reply/Edit & Batch `Send Files` strip, and Space Filter cycle button in `win32/win32_app.cc`, plus inline `Del` redact action, `Send Files` staged upload button, and top-chrome `Spaces` button in Voyage SDL3+Skia (`src/app/requests.cc`, `src/ui/window.cc`, `src/app/program.cc`)** (**155th CTest**).
+
+- **M291--M292 (macOS AppKit & iOS UIKit Bubble Context Menus, Native Media Lightbox, Space Controls & Composer Strips)**: **Added right-click `NSMenu` + `NSImageView` Lightbox `NSPanel` + `NSPasteboard` copy + `composerCtxBar` (`Send Files`/`Cancel`/typing+receipts) + `NSSegmentedControl` Space Filter in `macos/macos_app.m`, and full-screen pinch-to-zoom `PChatImageLightboxController` + bubble tap `UIAlertController` action sheet + `UIPasteboard` copy + `ctxBannerView` + `UISegmentedControl` Space Filter in `ios/ios_app.m`** (**154th CTest**).
+
+- **M289--M290 (Live Encrypted Media Upload Pipeline, In-Place Edit/Redact & 5 Wave 3 C ABI Endpoints)**: **Implemented `runtime_state::upload_staged_attachment_live` (AES-256-CTR `encrypt_matrix_attachment` + live `POST /_matrix/media/v3/upload` + `EncryptedFile` v2 JSON + immediate `disk_media_cache`/`media_cache` hydration), upgraded `pchat_ios_submit_input` (in-place edit + `edit_history` & thread replies) and `pchat_ios_bubble_action` (`edit`/`redact`/`pin`/`copy_body`/`view_source`), and added 5 shared C ABI endpoints (`pchat_ios_send_staged_files`, `pchat_ios_space_count/label/select`, `pchat_ios_typing_receipts_bar`)** (**153rd CTest**).
 
 - **M287--M288 (Live Native GUI Wave 2 Parity & 88-Pillar Gate v20)**: **88-Pillar Live Native GUI Wave 2 Release Gate v20** (`/release-gate v20 [json]`, `/release-report v20 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v20_json`, **152nd CTest**).
 
