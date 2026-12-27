@@ -30,6 +30,64 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
 }
 
+// M316: Rich attributed Markdown builder (bold, italic, inline code, mentions, links, quotes).
+static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *fallbackBody,
+                                                     pchat_ios_palette pal) {
+  NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
+  NSFont *baseFont = [NSFont systemFontOfSize:13.0];
+  NSFont *boldFont = [NSFont boldSystemFontOfSize:13.0];
+  NSFont *monoFont = [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular];
+  NSFont *italicFont =
+      [[NSFontManager sharedFontManager] convertFont:baseFont toHaveTrait:NSItalicFontMask];
+  if (!italicFont)
+    italicFont = baseFont;
+  NSColor *fg = pchat_mac_color(pal.text_primary);
+  NSColor *sec = pchat_mac_color(pal.text_secondary);
+  NSColor *acc = pchat_mac_color(pal.accent);
+  NSColor *codeBg = [pchat_mac_color(pal.surface_raised) colorWithAlphaComponent:0.85];
+
+  if (![spans isKindOfClass:[NSArray class]] || spans.count == 0) {
+    return [[NSAttributedString alloc]
+        initWithString:(fallbackBody ?: @"")
+            attributes:@{NSFontAttributeName : baseFont, NSForegroundColorAttributeName : fg}];
+  }
+  for (id item in spans) {
+    if (![item isKindOfClass:[NSDictionary class]])
+      continue;
+    NSDictionary *sp = (NSDictionary *)item;
+    NSString *kind = [sp[@"kind"] isKindOfClass:[NSString class]] ? sp[@"kind"] : @"plain";
+    NSString *txt = [sp[@"text"] isKindOfClass:[NSString class]] ? sp[@"text"] : @"";
+    if (txt.length == 0)
+      continue;
+    NSMutableDictionary *attrs =
+        [@{NSFontAttributeName : baseFont, NSForegroundColorAttributeName : fg} mutableCopy];
+    if ([kind isEqualToString:@"bold"]) {
+      attrs[NSFontAttributeName] = boldFont;
+    } else if ([kind isEqualToString:@"italic"]) {
+      attrs[NSFontAttributeName] = italicFont;
+    } else if ([kind isEqualToString:@"code"]) {
+      attrs[NSFontAttributeName] = monoFont;
+      attrs[NSForegroundColorAttributeName] = acc;
+      attrs[NSBackgroundColorAttributeName] = codeBg;
+    } else if ([kind isEqualToString:@"mention"]) {
+      attrs[NSFontAttributeName] = boldFont;
+      attrs[NSForegroundColorAttributeName] = acc;
+    } else if ([kind isEqualToString:@"link"]) {
+      attrs[NSForegroundColorAttributeName] = acc;
+      attrs[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
+      NSURL *u = [NSURL URLWithString:txt];
+      if (u)
+        attrs[NSLinkAttributeName] = u;
+    } else if ([kind isEqualToString:@"quote"]) {
+      attrs[NSFontAttributeName] = italicFont;
+      attrs[NSForegroundColorAttributeName] = sec;
+      txt = [@"| " stringByAppendingString:txt];
+    }
+    [out appendAttributedString:[[NSAttributedString alloc] initWithString:txt attributes:attrs]];
+  }
+  return out;
+}
+
 // M283: Native macOS NSDraggingDestination root view accepting Finder file drops.
 @interface PChatDropRootView : NSView <NSDraggingDestination>
 @property(nonatomic, copy) void (^onFilesDropped)(void);
@@ -1774,14 +1832,21 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
 - (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row {
   if (tableView != self.timelineTable)
-    return 32.0;
+    return 54.0;
   NSDictionary *b = [self bubbleDictForRow:row];
   BOOL compact = [b[@"compact"] boolValue];
   NSString *body = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
   NSArray *pills = [b[@"reaction_pills"] isKindOfClass:[NSArray class]] ? b[@"reaction_pills"] : @[];
   NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
+  NSString *dateDiv =
+      [b[@"date_divider"] isKindOfClass:[NSString class]] ? b[@"date_divider"] : @"";
+  BOOL unreadDiv = [b[@"unread_divider_before"] boolValue];
   CGFloat lines = (CGFloat)MAX(1, (NSInteger)((body.length + 68) / 68));
   CGFloat h = (compact ? 42.0 : 62.0) + (lines - 1.0) * 18.0;
+  if (dateDiv.length > 0)
+    h += 22.0;
+  if (unreadDiv)
+    h += 20.0;
   if (pills.count > 0 || [b[@"thread_reply_count"] integerValue] > 0)
     h += 18.0;
   if (mxc.length > 0)
@@ -1796,24 +1861,87 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     h += 28.0;
   if ([b[@"has_pending_hitl"] boolValue])
     h += 30.0;
-  return MIN(h, 390.0);
+  return MIN(h, 420.0);
 }
 
 - (NSView *)tableView:(NSTableView *)tableView
     viewForTableColumn:(NSTableColumn *)tableColumn
                    row:(NSInteger)row {
   if (tableView != self.timelineTable) {
-    NSTextField *tf = [tableView makeViewWithIdentifier:@"roomCell" owner:self];
-    if (!tf) {
-      tf = [NSTextField labelWithString:@""];
-      tf.identifier = @"roomCell";
-      tf.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
-    }
     pchat_ios_palette pal = pchat_ios_current_palette();
-    const char *lbl = pchat_ios_room_label((size_t)row);
-    tf.stringValue = lbl ? [NSString stringWithUTF8String:lbl] : @"";
-    tf.textColor = pchat_mac_color(pal.text_primary);
-    return tf;
+    CGFloat colW = MAX(190.0, tableColumn.width);
+    NSView *rcell = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, colW, 54.0)];
+    rcell.wantsLayer = YES;
+    const char *raw = pchat_ios_room_row_json((size_t)row);
+    NSData *d = raw ? [NSData dataWithBytes:raw length:strlen(raw)] : nil;
+    id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    NSDictionary *r = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+    NSString *rname = [r[@"name"] isKindOfClass:[NSString class]] ? r[@"name"] : @"Room";
+    NSString *initStr =
+        [r[@"avatar_initials"] isKindOfClass:[NSString class]] ? r[@"avatar_initials"] : @"?";
+    NSString *preview =
+        [r[@"last_preview"] isKindOfClass:[NSString class]] ? r[@"last_preview"] : @"";
+    NSString *timeStr = [r[@"time_hhmm"] isKindOfClass:[NSString class]] ? r[@"time_hhmm"] : @"";
+    BOOL enc = [r[@"encrypted"] boolValue];
+    NSInteger unread = [r[@"unread_count"] integerValue];
+    uint32_t avArgb = (uint32_t)[r[@"avatar_argb"] unsignedLongLongValue];
+    if (avArgb == 0)
+      avArgb = pal.accent;
+
+    NSView *av = [[NSView alloc] initWithFrame:NSMakeRect(8.0, 10.0, 34.0, 34.0)];
+    av.wantsLayer = YES;
+    av.layer.cornerRadius = 17.0;
+    av.layer.backgroundColor = pchat_mac_color(avArgb).CGColor;
+    NSTextField *avLbl = [NSTextField labelWithString:initStr];
+    avLbl.font = [NSFont boldSystemFontOfSize:12.0];
+    avLbl.textColor = [NSColor whiteColor];
+    avLbl.alignment = NSTextAlignmentCenter;
+    avLbl.frame = NSMakeRect(0, 8.0, 34.0, 18.0);
+    [av addSubview:avLbl];
+    [rcell addSubview:av];
+
+    NSString *titleTxt = enc ? [NSString stringWithFormat:@"%@ [E2EE]", rname] : rname;
+    NSTextField *nameLbl = [NSTextField labelWithString:titleTxt];
+    nameLbl.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+    nameLbl.textColor = pchat_mac_color(pal.text_primary);
+    nameLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    nameLbl.frame = NSMakeRect(48.0, 29.0, MAX(80.0, colW - 96.0), 18.0);
+    nameLbl.autoresizingMask = NSViewWidthSizable;
+    [rcell addSubview:nameLbl];
+
+    if (timeStr.length > 0) {
+      NSTextField *tLbl = [NSTextField labelWithString:timeStr];
+      tLbl.font = [NSFont systemFontOfSize:10.5];
+      tLbl.textColor = pchat_mac_color(pal.text_secondary);
+      tLbl.alignment = NSTextAlignmentRight;
+      tLbl.frame = NSMakeRect(colW - 44.0, 30.0, 38.0, 15.0);
+      tLbl.autoresizingMask = NSViewMinXMargin;
+      [rcell addSubview:tLbl];
+    }
+
+    NSTextField *prevLbl = [NSTextField labelWithString:preview.length > 0 ? preview : @"No messages yet"];
+    prevLbl.font = [NSFont systemFontOfSize:11.5];
+    prevLbl.textColor = pchat_mac_color(pal.text_secondary);
+    prevLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    prevLbl.frame = NSMakeRect(48.0, 9.0, MAX(70.0, colW - (unread > 0 ? 86.0 : 56.0)), 16.0);
+    prevLbl.autoresizingMask = NSViewWidthSizable;
+    [rcell addSubview:prevLbl];
+
+    if (unread > 0) {
+      NSView *badge = [[NSView alloc] initWithFrame:NSMakeRect(colW - 34.0, 8.0, 28.0, 18.0)];
+      badge.wantsLayer = YES;
+      badge.layer.cornerRadius = 9.0;
+      badge.layer.backgroundColor = pchat_mac_color(pal.accent).CGColor;
+      badge.autoresizingMask = NSViewMinXMargin;
+      NSTextField *uLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"%ld", (long)unread]];
+      uLbl.font = [NSFont boldSystemFontOfSize:10.5];
+      uLbl.textColor = [NSColor blackColor];
+      uLbl.alignment = NSTextAlignmentCenter;
+      uLbl.frame = NSMakeRect(0, 1.0, 28.0, 15.0);
+      [badge addSubview:uLbl];
+      [rcell addSubview:badge];
+    }
+    return rcell;
   }
 
   pchat_ios_palette pal = pchat_ios_current_palette();
@@ -1823,6 +1951,33 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   NSView *cell = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, colW, rowH)];
   cell.wantsLayer = YES;
 
+  NSString *dateDiv =
+      [b[@"date_divider"] isKindOfClass:[NSString class]] ? b[@"date_divider"] : @"";
+  BOOL unreadDiv = [b[@"unread_divider_before"] boolValue];
+  CGFloat topOffset = 0.0;
+  if (dateDiv.length > 0) {
+    NSTextField *dLbl =
+        [NSTextField labelWithString:[NSString stringWithFormat:@"--- %@ ---", dateDiv]];
+    dLbl.font = [NSFont boldSystemFontOfSize:11.0];
+    dLbl.textColor = pchat_mac_color(pal.text_secondary);
+    dLbl.alignment = NSTextAlignmentCenter;
+    dLbl.frame = NSMakeRect(16.0, rowH - 20.0, MAX(120.0, colW - 32.0), 16.0);
+    dLbl.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [cell addSubview:dLbl];
+    topOffset += 22.0;
+  }
+  if (unreadDiv) {
+    NSTextField *uDiv = [NSTextField labelWithString:@"--- New Messages ---"];
+    uDiv.font = [NSFont boldSystemFontOfSize:11.0];
+    uDiv.textColor = pchat_mac_color(pal.accent);
+    uDiv.alignment = NSTextAlignmentCenter;
+    uDiv.frame = NSMakeRect(16.0, rowH - topOffset - 18.0, MAX(120.0, colW - 32.0), 16.0);
+    uDiv.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [cell addSubview:uDiv];
+    topOffset += 20.0;
+  }
+  CGFloat effRowH = MAX(36.0, rowH - topOffset);
+
   BOOL outgoing = [b[@"outgoing"] boolValue];
   BOOL compact = [b[@"compact"] boolValue];
   NSInteger shieldLvl = [b[@"shield_level"] integerValue];
@@ -1831,7 +1986,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     avArgb = pal.accent;
 
   if (!compact) {
-    NSView *av = [[NSView alloc] initWithFrame:NSMakeRect(10.0, rowH - 36.0, 30.0, 30.0)];
+    NSView *av = [[NSView alloc] initWithFrame:NSMakeRect(10.0, effRowH - 36.0, 30.0, 30.0)];
     av.wantsLayer = YES;
     av.layer.cornerRadius = 15.0;
     av.layer.backgroundColor = pchat_mac_color(avArgb).CGColor;
@@ -1847,7 +2002,7 @@ static NSColor *pchat_mac_color(uint32_t argb) {
 
   CGFloat bx = outgoing ? 90.0 : 48.0;
   CGFloat bw = MAX(220.0, colW - bx - 16.0);
-  NSView *bubble = [[NSView alloc] initWithFrame:NSMakeRect(bx, 4.0, bw, MAX(32.0, rowH - 8.0))];
+  NSView *bubble = [[NSView alloc] initWithFrame:NSMakeRect(bx, 4.0, bw, MAX(32.0, effRowH - 8.0))];
   bubble.wantsLayer = YES;
   bubble.layer.cornerRadius = 10.0;
   bubble.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -1861,12 +2016,15 @@ static NSColor *pchat_mac_color(uint32_t argb) {
                          : @"";
   NSString *shield = [b[@"shield_badge"] isKindOfClass:[NSString class]] ? b[@"shield_badge"] : @"";
   NSString *deliv = [b[@"delivery_badge"] isKindOfClass:[NSString class]] ? b[@"delivery_badge"] : @"";
+  NSString *timeStr = [b[@"time_hhmm"] isKindOfClass:[NSString class]] ? b[@"time_hhmm"] : @"";
   BOOL edited = [b[@"edited"] boolValue];
   NSString *hdr = compact
-                      ? [NSString stringWithFormat:@"%@%@%@", shield, edited ? @" (edited)" : @"",
+                      ? [NSString stringWithFormat:@"%@%@%@%@", timeStr.length ? [timeStr stringByAppendingString:@" "] : @"",
+                                                   shield, edited ? @" (edited)" : @"",
                                                    deliv.length ? [@" " stringByAppendingString:deliv] : @""]
-                      : [NSString stringWithFormat:@"%@  %@%@%@", sender, shield,
-                                                   edited ? @" (edited)" : @"",
+                      : [NSString stringWithFormat:@"%@  %@%@%@%@", sender,
+                                                   timeStr.length ? [timeStr stringByAppendingString:@" "] : @"",
+                                                   shield, edited ? @" (edited)" : @"",
                                                    deliv.length ? [@" " stringByAppendingString:deliv] : @""];
   NSTextField *hdrLbl = [NSTextField labelWithString:hdr];
   hdrLbl.font = [NSFont boldSystemFontOfSize:11.5];
@@ -1903,9 +2061,12 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   [bubble addSubview:thrBtn];
 
   NSString *body = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
+  NSArray *richSpans =
+      [b[@"rich_spans"] isKindOfClass:[NSArray class]] ? b[@"rich_spans"] : @[];
   NSTextField *bodyLbl = [NSTextField wrappingLabelWithString:body];
-  bodyLbl.font = [NSFont systemFontOfSize:13.0];
-  bodyLbl.textColor = pchat_mac_color(pal.text_primary);
+  bodyLbl.attributedStringValue = pchat_mac_rich_attributed(richSpans, body, pal);
+  bodyLbl.selectable = YES;
+  bodyLbl.allowsEditingTextAttributes = YES;
   CGFloat footH = 0.0;
   NSArray *pills = [b[@"reaction_pills"] isKindOfClass:[NSArray class]] ? b[@"reaction_pills"] : @[];
   NSInteger thrN = [b[@"thread_reply_count"] integerValue];

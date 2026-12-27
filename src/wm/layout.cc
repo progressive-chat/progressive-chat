@@ -4676,6 +4676,132 @@ struct bubble_poll_option {
   std::uint32_t pct = 0;
 };
 
+struct bubble_rich_span {
+  std::string kind;  // "plain", "bold", "italic", "code", "mention", "link", "quote"
+  std::string text;
+};
+
+[[nodiscard]] inline std::vector<bubble_rich_span> parse_bubble_rich_spans(std::string_view body) {
+  std::vector<bubble_rich_span> out;
+  auto push = [&](std::string kind, std::string_view txt) {
+    if (txt.empty())
+      return;
+    if (!out.empty() && out.back().kind == kind && kind == "plain") {
+      out.back().text.append(txt);
+    } else {
+      out.push_back({std::move(kind), std::string(txt)});
+    }
+  };
+  std::size_t i = 0;
+  const std::size_t n = body.size();
+  while (i < n) {
+    // Quote line starting with "> " at beginning of message or after '\n'.
+    if ((i == 0u || body[i - 1u] == '\n') && i + 1u < n && body[i] == '>' && body[i + 1u] == ' ') {
+      const std::size_t nl = body.find('\n', i);
+      const std::size_t end = (nl == std::string_view::npos) ? n : nl;
+      push("quote", body.substr(i + 2u, end - (i + 2u)));
+      if (nl != std::string_view::npos)
+        push("plain", "\n");
+      i = (nl == std::string_view::npos) ? n : (nl + 1u);
+      continue;
+    }
+    // Inline code `...`
+    if (body[i] == '`') {
+      const std::size_t close = body.find('`', i + 1u);
+      if (close != std::string_view::npos && close > i + 1u) {
+        push("code", body.substr(i + 1u, close - (i + 1u)));
+        i = close + 1u;
+        continue;
+      }
+    }
+    // Bold **...**
+    if (i + 1u < n && body[i] == '*' && body[i + 1u] == '*') {
+      const std::size_t close = body.find("**", i + 2u);
+      if (close != std::string_view::npos && close > i + 2u) {
+        push("bold", body.substr(i + 2u, close - (i + 2u)));
+        i = close + 2u;
+        continue;
+      }
+    }
+    // Italic *...*
+    if (body[i] == '*' && (i + 1u < n && body[i + 1u] != ' ' && body[i + 1u] != '*')) {
+      const std::size_t close = body.find('*', i + 1u);
+      if (close != std::string_view::npos && close > i + 1u) {
+        push("italic", body.substr(i + 1u, close - (i + 1u)));
+        i = close + 1u;
+        continue;
+      }
+    }
+    // URL https://... or http://...
+    if (body.substr(i).starts_with("https://") || body.substr(i).starts_with("http://")) {
+      std::size_t end = i;
+      while (end < n && body[end] != ' ' && body[end] != '\n' && body[end] != '\r' &&
+             body[end] != ')' && body[end] != ']') {
+        ++end;
+      }
+      push("link", body.substr(i, end - i));
+      i = end;
+      continue;
+    }
+    // Matrix @user:server or @room mention
+    if (body[i] == '@' && (i == 0u || body[i - 1u] == ' ' || body[i - 1u] == '\n')) {
+      std::size_t end = i + 1u;
+      while (end < n && (std::isalnum(static_cast<unsigned char>(body[end])) ||
+                         body[end] == '_' || body[end] == '-' || body[end] == '.' ||
+                         body[end] == ':')) {
+        ++end;
+      }
+      if (end > i + 2u) {
+        push("mention", body.substr(i, end - i));
+        i = end;
+        continue;
+      }
+    }
+    push("plain", body.substr(i, 1u));
+    ++i;
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string format_hhmm_utc(core::moment ts_ms) {
+  if (ts_ms <= 0)
+    return {};
+  const std::int64_t secs = ts_ms / 1000;
+  const std::int64_t day_secs = ((secs % 86400) + 86400) % 86400;
+  const int hh = static_cast<int>(day_secs / 3600);
+  const int mm = static_cast<int>((day_secs % 3600) / 60);
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
+  return std::string(buf);
+}
+
+[[nodiscard]] inline std::string format_date_divider_utc(core::moment ts_ms, core::moment now_ms) {
+  if (ts_ms <= 0)
+    return {};
+  const std::int64_t ev_day = ts_ms / 86'400'000;
+  if (now_ms > 0) {
+    const std::int64_t now_day = now_ms / 86'400'000;
+    if (ev_day == now_day)
+      return "Today";
+    if (ev_day + 1 == now_day)
+      return "Yesterday";
+  }
+  // Howard Hinnant civil-from-days algorithm (pure integer calendar math).
+  const std::int64_t z = ev_day + 719468;
+  const std::int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  const std::uint64_t doe = static_cast<std::uint64_t>(z - era * 146097);
+  const std::uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  std::int64_t y = static_cast<std::int64_t>(yoe) + era * 400;
+  const std::uint64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const std::uint64_t mp = (5 * doy + 2) / 153;
+  const unsigned d = static_cast<unsigned>(doy - (153 * mp + 2) / 5 + 1);
+  const unsigned m = static_cast<unsigned>(mp < 10 ? mp + 3 : mp - 9);
+  y += (m <= 2);
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "%04lld-%02u-%02u", static_cast<long long>(y), m, d);
+  return std::string(buf);
+}
+
 [[nodiscard]] inline std::pair<std::string, std::string> extract_first_code_fence(
     std::string_view body) {
   const std::size_t open = body.find("```");
@@ -4735,13 +4861,19 @@ struct native_bubble_cell {
   bool has_pending_hitl = false;
   std::string hitl_tool_name;
   std::string hitl_preview;
+  // M315: Timestamps, Calendar Day Dividers, Unread Line & Structured Rich Markdown Spans.
+  std::string time_hhmm;
+  std::string date_divider;
+  bool unread_divider_before = false;
+  std::vector<bubble_rich_span> rich_spans;
 };
 
 [[nodiscard]] inline std::vector<native_bubble_cell> build_native_bubble_cells(
     const std::vector<core::timeline_event> &events,
     const std::set<std::string, std::less<>> &verified_senders = {},
     const std::set<std::string, std::less<>> &mismatched_senders = {},
-    core::moment cluster_window_ms = 300'000) {
+    core::moment cluster_window_ms = 300'000, std::string_view fully_read_event_id = {},
+    core::moment now_ms = 0) {
   std::map<std::string, std::size_t, std::less<>> thread_counts;
   for (const auto &ev : events) {
     if (ev.thread_root && !ev.thread_root->empty())
@@ -4751,6 +4883,8 @@ struct native_bubble_cell {
       build_grouped_timeline(events, verified_senders, mismatched_senders, cluster_window_ms);
   std::vector<native_bubble_cell> cells;
   cells.reserve(events.size());
+  std::int64_t prev_day = -1;
+  bool mark_next_unread = false;
   for (std::size_t i = 0; i < events.size(); ++i) {
     const auto &ev = events[i];
     const auto &g = grouped[i];
@@ -4771,6 +4905,21 @@ struct native_bubble_cell {
     c.shield_badge = g.shield_badge;
     c.delivery_badge = g.delivery_badge;
     c.reaction_pills = g.reaction_pills;
+    c.time_hhmm = format_hhmm_utc(ev.origin_server_ts);
+    if (ev.origin_server_ts > 0) {
+      const std::int64_t ev_day = ev.origin_server_ts / 86'400'000;
+      if (ev_day != prev_day) {
+        c.date_divider = format_date_divider_utc(ev.origin_server_ts, now_ms);
+        prev_day = ev_day;
+      }
+    }
+    if (mark_next_unread) {
+      c.unread_divider_before = true;
+      mark_next_unread = false;
+    }
+    if (!fully_read_event_id.empty() && ev.id.value == fully_read_event_id)
+      mark_next_unread = true;
+    c.rich_spans = parse_bubble_rich_spans(c.body);
     if (ev.attachment) {
       c.media_mxc_url = ev.attachment->mxc_url;
       c.media_filename = ev.attachment->filename;
@@ -4877,6 +5026,93 @@ struct native_bubble_cell {
   o.insert_or_assign("has_pending_hitl", core::json::value(c.has_pending_hitl));
   o.insert_or_assign("hitl_tool_name", core::json::value(c.hitl_tool_name));
   o.insert_or_assign("hitl_preview", core::json::value(c.hitl_preview));
+  o.insert_or_assign("time_hhmm", core::json::value(c.time_hhmm));
+  o.insert_or_assign("date_divider", core::json::value(c.date_divider));
+  o.insert_or_assign("unread_divider_before", core::json::value(c.unread_divider_before));
+  core::json::array rspans;
+  for (const auto &sp : c.rich_spans) {
+    core::json::object so;
+    so.insert_or_assign("kind", core::json::value(sp.kind));
+    so.insert_or_assign("text", core::json::value(sp.text));
+    rspans.push_back(core::json::value(std::move(so)));
+  }
+  o.insert_or_assign("rich_spans", core::json::value(std::move(rspans)));
+  return core::json::dump_canonical(core::json::value(std::move(o)));
+}
+
+// ============================================================================
+// M315: Rich 2-Line Native Room List Cell Model (Avatar, Preview, Time, Unread)
+// ============================================================================
+
+struct native_room_row_cell {
+  std::string room_id;
+  std::string name;
+  std::string avatar_initials;
+  std::uint32_t avatar_argb = 0xFF00BCD4u;
+  std::string protocol;
+  bool encrypted = false;
+  std::string last_preview;
+  std::string time_hhmm;
+  std::uint32_t unread_count = 0;
+  std::uint32_t highlight_count = 0;
+  bool active = false;
+};
+
+[[nodiscard]] inline std::vector<native_room_row_cell> build_native_room_row_cells(
+    const core::chat_store &store) {
+  std::vector<native_room_row_cell> out;
+  for (const auto &rm : store.rooms) {
+    if (!store.room_visible_for_filter(rm))
+      continue;
+    native_room_row_cell r;
+    r.room_id = rm.id.value;
+    r.name = rm.name.empty() ? rm.id.value : rm.name;
+    r.avatar_initials = make_avatar_initials(r.name, r.room_id);
+    r.avatar_argb = voyage_mxid_argb(r.room_id);
+    r.protocol = (rm.protocol == core::protocol_kind::matrix) ? "matrix"
+                 : (rm.protocol == core::protocol_kind::irc)  ? "irc"
+                 : (rm.protocol == core::protocol_kind::xmpp) ? "xmpp"
+                                                              : "agent";
+    r.encrypted = (rm.encryption != core::encryption_state::none);
+    r.unread_count = rm.unread_count;
+    r.highlight_count = rm.highlight_count;
+    r.active = (store.active_room && *store.active_room == rm.id);
+    r.last_preview = rm.last_preview;
+    core::moment ts = rm.last_activity_ts;
+    if (const auto *tl = store.timeline_of(rm.id.value); tl && !tl->empty()) {
+      const auto &back = tl->back();
+      if (r.last_preview.empty())
+        r.last_preview = back.sender_display_name + ": " + back.body;
+      if (back.origin_server_ts > ts)
+        ts = back.origin_server_ts;
+    }
+    for (char &ch : r.last_preview)
+      if (ch == '\n' || ch == '\r')
+        ch = ' ';
+    if (r.last_preview.size() > 54u)
+      r.last_preview = r.last_preview.substr(0, 51u) + "...";
+    r.time_hhmm = format_hhmm_utc(ts);
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string serialize_native_room_row_json(const native_room_row_cell &r) {
+  core::json::object o;
+  o.insert_or_assign("room_id", core::json::value(r.room_id));
+  o.insert_or_assign("name", core::json::value(r.name));
+  o.insert_or_assign("avatar_initials", core::json::value(r.avatar_initials));
+  o.insert_or_assign("avatar_argb",
+                     core::json::value(static_cast<std::int64_t>(r.avatar_argb)));
+  o.insert_or_assign("protocol", core::json::value(r.protocol));
+  o.insert_or_assign("encrypted", core::json::value(r.encrypted));
+  o.insert_or_assign("last_preview", core::json::value(r.last_preview));
+  o.insert_or_assign("time_hhmm", core::json::value(r.time_hhmm));
+  o.insert_or_assign("unread_count",
+                     core::json::value(static_cast<std::int64_t>(r.unread_count)));
+  o.insert_or_assign("highlight_count",
+                     core::json::value(static_cast<std::int64_t>(r.highlight_count)));
+  o.insert_or_assign("active", core::json::value(r.active));
   return core::json::dump_canonical(core::json::value(std::move(o)));
 }
 

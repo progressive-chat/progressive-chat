@@ -114,10 +114,13 @@ struct win_bubble_row {
   std::string body;
   std::string shield_badge;
   std::string delivery_badge;
+  std::string time_hhmm;
+  std::string date_divider;
   std::string footer;
   bool outgoing = false;
   bool compact = false;
   bool edited = false;
+  bool unread_divider = false;
   bool is_voice_note = false;
   int shield_level = 3;
 };
@@ -446,9 +449,12 @@ void refresh_ui(HWND hwnd) {
     r.body = json_extract_string(bj, "body");
     r.shield_badge = json_extract_string(bj, "shield_badge");
     r.delivery_badge = json_extract_string(bj, "delivery_badge");
+    r.time_hhmm = json_extract_string(bj, "time_hhmm");
+    r.date_divider = json_extract_string(bj, "date_divider");
     r.outgoing = json_extract_bool(bj, "outgoing");
     r.compact = json_extract_bool(bj, "compact");
     r.edited = json_extract_bool(bj, "edited");
+    r.unread_divider = json_extract_bool(bj, "unread_divider_before");
     r.is_voice_note = json_extract_bool(bj, "is_voice_note");
     r.shield_level = static_cast<int>(json_extract_int(bj, "shield_level", 3));
     const long long thr = json_extract_int(bj, "thread_reply_count", 0);
@@ -1161,9 +1167,16 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       ::DeleteObject(bub_pen);
 
       ::SetBkMode(hdc, TRANSPARENT);
-      std::string hdr = b.compact ? b.shield_badge : (b.sender_display_name + "  " + b.shield_badge);
+      std::string hdr;
+      if (!b.date_divider.empty())
+        hdr += "[" + b.date_divider + "] ";
+      if (b.unread_divider)
+        hdr += "[NEW] ";
+      hdr += b.compact ? b.shield_badge : (b.sender_display_name + "  " + b.shield_badge);
       if (b.edited)
         hdr += " (edited)";
+      if (!b.time_hhmm.empty())
+        hdr += "  " + b.time_hhmm;
       if (!b.delivery_badge.empty())
         hdr += " " + b.delivery_badge;
       COLORREF hdr_col = b.outgoing ? g_accent_col : av_col;

@@ -22,6 +22,57 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   return [UIColor colorWithRed:r green:g blue:b alpha:a];
 }
 
+// M316: Rich Markdown NSAttributedString builder for iOS/iPadOS PChatBubbleCell.
+static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbackBody,
+                                               pchat_ios_palette pal) {
+  NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
+  UIFont *baseFont = [UIFont systemFontOfSize:14.5];
+  UIFont *boldFont = [UIFont boldSystemFontOfSize:14.5];
+  UIFont *italicFont = [UIFont italicSystemFontOfSize:14.5];
+  UIFont *monoFont = [UIFont monospacedSystemFontOfSize:13.0 weight:UIFontWeightRegular];
+  UIColor *fg = PChatColorFromARGB(pal.text_primary);
+  UIColor *accent = PChatColorFromARGB(pal.accent);
+  UIColor *dim = PChatColorFromARGB(pal.text_secondary);
+  UIColor *codeBg = [PChatColorFromARGB(pal.canvas) colorWithAlphaComponent:0.85];
+
+  if (![spans isKindOfClass:[NSArray class]] || spans.count == 0) {
+    return [[NSAttributedString alloc]
+        initWithString:fallbackBody ?: @""
+            attributes:@{NSFontAttributeName : baseFont, NSForegroundColorAttributeName : fg}];
+  }
+  for (NSDictionary *sp in spans) {
+    if (![sp isKindOfClass:[NSDictionary class]])
+      continue;
+    NSString *kind = [sp[@"kind"] isKindOfClass:[NSString class]] ? sp[@"kind"] : @"plain";
+    NSString *txt = [sp[@"text"] isKindOfClass:[NSString class]] ? sp[@"text"] : @"";
+    if (txt.length == 0)
+      continue;
+    NSMutableDictionary *attrs =
+        [@{NSFontAttributeName : baseFont, NSForegroundColorAttributeName : fg} mutableCopy];
+    if ([kind isEqualToString:@"bold"]) {
+      attrs[NSFontAttributeName] = boldFont;
+    } else if ([kind isEqualToString:@"italic"]) {
+      attrs[NSFontAttributeName] = italicFont;
+    } else if ([kind isEqualToString:@"code"]) {
+      attrs[NSFontAttributeName] = monoFont;
+      attrs[NSForegroundColorAttributeName] = accent;
+      attrs[NSBackgroundColorAttributeName] = codeBg;
+    } else if ([kind isEqualToString:@"mention"]) {
+      attrs[NSFontAttributeName] = boldFont;
+      attrs[NSForegroundColorAttributeName] = accent;
+    } else if ([kind isEqualToString:@"link"]) {
+      attrs[NSForegroundColorAttributeName] = accent;
+      attrs[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
+    } else if ([kind isEqualToString:@"quote"]) {
+      attrs[NSFontAttributeName] = italicFont;
+      attrs[NSForegroundColorAttributeName] = dim;
+      txt = [NSString stringWithFormat:@"| %@", txt];
+    }
+    [out appendAttributedString:[[NSAttributedString alloc] initWithString:txt attributes:attrs]];
+  }
+  return out;
+}
+
 // Milestone 115: Native 5-Tab Modal Workspace Inspector (Inbox, E2EE/MLS, Agent/HITL, Bridge/WAL, Radio/Web).
 @interface PChatWorkspaceInspectorController : UIViewController
 @property(strong, nonatomic) UISegmentedControl *tabControl;
@@ -315,13 +366,25 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                          : @"";
   NSString *shield = [b[@"shield_badge"] isKindOfClass:[NSString class]] ? b[@"shield_badge"] : @"";
   NSString *deliv = [b[@"delivery_badge"] isKindOfClass:[NSString class]] ? b[@"delivery_badge"] : @"";
+  NSString *hhmm = [b[@"time_hhmm"] isKindOfClass:[NSString class]] ? b[@"time_hhmm"] : @"";
+  NSString *dateDiv = [b[@"date_divider"] isKindOfClass:[NSString class]] ? b[@"date_divider"] : @"";
+  BOOL unreadDiv = [b[@"unread_divider_before"] boolValue];
   BOOL edited = [b[@"edited"] boolValue];
-  self.headerLabel.text =
-      compact
-          ? [NSString stringWithFormat:@"%@%@%@", shield, edited ? @" (edited)" : @"",
-                                       deliv.length ? [@" " stringByAppendingString:deliv] : @""]
-          : [NSString stringWithFormat:@"%@  %@%@%@", sender, shield, edited ? @" (edited)" : @"",
-                                       deliv.length ? [@" " stringByAppendingString:deliv] : @""];
+  NSMutableString *hdr = [NSMutableString string];
+  if (dateDiv.length > 0)
+    [hdr appendFormat:@"[%@] ", dateDiv];
+  if (unreadDiv)
+    [hdr appendString:@"[NEW] "];
+  if (!compact)
+    [hdr appendFormat:@"%@  ", sender];
+  [hdr appendString:shield];
+  if (edited)
+    [hdr appendString:@" (edited)"];
+  if (hhmm.length > 0)
+    [hdr appendFormat:@"  %@", hhmm];
+  if (deliv.length > 0)
+    [hdr appendFormat:@" %@", deliv];
+  self.headerLabel.text = hdr;
   if (shieldLvl == 2)
     self.headerLabel.textColor = [UIColor systemRedColor];
   else if (shieldLvl == 0)
@@ -329,8 +392,9 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
   else
     self.headerLabel.textColor = outgoing ? PChatColorFromARGB(pal.accent) : PChatColorFromARGB(avArgb);
 
-  self.bodyLabel.text = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
-  self.bodyLabel.textColor = PChatColorFromARGB(pal.text_primary);
+  NSString *bodyStr = [b[@"body"] isKindOfClass:[NSString class]] ? b[@"body"] : @"";
+  NSArray *richSpans = [b[@"rich_spans"] isKindOfClass:[NSArray class]] ? b[@"rich_spans"] : @[];
+  self.bodyLabel.attributedText = PChatRichAttributed(richSpans, bodyStr, pal);
 
   NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
   UIImage *decoded = nil;
@@ -1962,19 +2026,31 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
     [cell configureWithBubble:dict palette:pal];
     return cell;
   }
-  UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"room"];
+  UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"room2"];
   if (!cell) {
-    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
-                                  reuseIdentifier:@"room"];
+    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                  reuseIdentifier:@"room2"];
   }
+  const char *rawR = pchat_ios_room_row_json((size_t)indexPath.row);
+  NSData *rd = rawR ? [NSData dataWithBytes:rawR length:strlen(rawR)] : nil;
+  id robj = rd ? [NSJSONSerialization JSONObjectWithData:rd options:0 error:nil] : nil;
+  NSDictionary *r = [robj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)robj : @{};
   BOOL selected = ((size_t)indexPath.row == pchat_ios_active_room_index());
   cell.backgroundColor =
       selected ? PChatColorFromARGB(pal.surface_raised) : PChatColorFromARGB(pal.sidebar);
   cell.textLabel.textColor =
       selected ? PChatColorFromARGB(pal.accent) : PChatColorFromARGB(pal.text_primary);
-  cell.textLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
-  const char *lbl = pchat_ios_room_label((size_t)indexPath.row);
-  cell.textLabel.text = lbl ? [NSString stringWithUTF8String:lbl] : @"";
+  cell.textLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+  NSString *rname = [r[@"name"] isKindOfClass:[NSString class]] ? r[@"name"] : @"Room";
+  NSInteger unrd = [r[@"unread_count"] integerValue];
+  cell.textLabel.text =
+      unrd > 0 ? [NSString stringWithFormat:@"%@ (%ld)", rname, (long)unrd] : rname;
+  NSString *prev = [r[@"last_preview"] isKindOfClass:[NSString class]] ? r[@"last_preview"] : @"";
+  NSString *hhmm = [r[@"time_hhmm"] isKindOfClass:[NSString class]] ? r[@"time_hhmm"] : @"";
+  cell.detailTextLabel.text =
+      hhmm.length > 0 ? [NSString stringWithFormat:@"%@  %@", hhmm, prev] : prev;
+  cell.detailTextLabel.textColor = PChatColorFromARGB(pal.text_secondary);
+  cell.detailTextLabel.font = [UIFont systemFontOfSize:11.5];
   return cell;
 }
 

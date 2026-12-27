@@ -242,6 +242,7 @@ struct ios_engine {
   std::string voice_audio_b64_cache;
   std::string multi_connect_json_cache;
   std::string prefs_json_cache;
+  std::string room_row_json_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -3777,7 +3778,14 @@ const char *pchat_ios_bubble_json(size_t index) {
   std::set<std::string, std::less<>> mismatched;
   if (e.sas_modal.phase() == wm::rich_canvas::sas_modal_phase::mismatched)
     mismatched.insert(e.sas_modal.peer_user());
-  auto cells = wm::rich_canvas::build_native_bubble_cells(*tl, verified, mismatched);
+  const auto *rs_cur = e.store.find_room(rid);
+  const std::string fr_id =
+      (rs_cur && rs_cur->fully_read_event_id) ? rs_cur->fully_read_event_id->value : std::string{};
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  auto cells = wm::rich_canvas::build_native_bubble_cells(*tl, verified, mismatched, 300'000, fr_id,
+                                                          now_ms);
   if (index < cells.size() && e.rt.pending_approval.active && index + 1u == cells.size()) {
     cells[index].has_pending_hitl = true;
     cells[index].hitl_tool_name = e.rt.pending_approval.request.tool_name;
@@ -4205,6 +4213,15 @@ int pchat_ios_load_older_messages(int limit) {
       e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
   const auto res = e.rt.paginate_room_history_live(e.store, rid, limit > 0 ? limit : 30);
   return res.ok ? static_cast<int>(res.events_added) : 0;
+}
+
+const char *pchat_ios_room_row_json(size_t idx) {
+  auto &e = eng();
+  const auto rows = wm::rich_canvas::build_native_room_row_cells(e.store);
+  e.room_row_json_cache = (idx < rows.size())
+                              ? wm::rich_canvas::serialize_native_room_row_json(rows[idx])
+                              : std::string("{}");
+  return e.room_row_json_cache.c_str();
 }
 
 const char *pchat_ios_voice_audio_base64(const char *mxc_url) {
