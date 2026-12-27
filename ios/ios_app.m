@@ -3,6 +3,12 @@
 // Progressive Radio host (pure Objective-C UIKit calling pure C++26 engine).
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
+#if __has_include(<PhotosUI/PhotosUI.h>)
+#import <PhotosUI/PhotosUI.h>
+#endif
+#if __has_include(<UniformTypeIdentifiers/UniformTypeIdentifiers.h>)
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#endif
 #include <string.h>
 #include "ios_bridge.h"
 
@@ -1078,7 +1084,8 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 @interface PChatViewController
     : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate,
-                        UIDocumentPickerDelegate, UISearchBarDelegate>
+                        UIDocumentPickerDelegate, UISearchBarDelegate,
+                        PHPickerViewControllerDelegate>
 @property(strong, nonatomic) UIView *topBar;
 @property(strong, nonatomic) UILabel *titleLabel;
 @property(strong, nonatomic) UILabel *statusLabel;
@@ -2478,6 +2485,55 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   [self presentViewController:sheet animated:YES completion:nil];
 }
 
+- (void)onPickPhotos {
+  pchat_ios_haptic_light();
+  if (@available(iOS 14.0, *)) {
+    PHPickerConfiguration *cfg = [[PHPickerConfiguration alloc] init];
+    cfg.selectionLimit = 4;
+    cfg.filter = [PHPickerFilter imagesFilter];
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:cfg];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+  }
+}
+
+- (void)picker:(PHPickerViewController *)picker
+    didFinishPicking:(NSArray<PHPickerResult *> *)results {
+  [picker dismissViewControllerAnimated:YES completion:nil];
+  if (results.count == 0)
+    return;
+  for (PHPickerResult *res in results) {
+    NSItemProvider *prov = res.itemProvider;
+    if (prov == nil)
+      continue;
+    NSString *typeId = @"public.image";
+#if __has_include(<UniformTypeIdentifiers/UniformTypeIdentifiers.h>)
+    if ([prov hasItemConformingToTypeIdentifier:UTTypePNG.identifier])
+      typeId = UTTypePNG.identifier;
+    else if ([prov hasItemConformingToTypeIdentifier:UTTypeJPEG.identifier])
+      typeId = UTTypeJPEG.identifier;
+#endif
+    [prov loadDataRepresentationForTypeIdentifier:typeId
+                               completionHandler:^(NSData *data, NSError *err) {
+                                 if (err != nil || data.length == 0)
+                                   return;
+                                 UIImage *img = [UIImage imageWithData:data];
+                                 NSData *png = img ? UIImagePNGRepresentation(img) : data;
+                                 if (png.length == 0)
+                                   return;
+                                 NSString *b64 = [png base64EncodedStringWithOptions:0];
+                                 NSString *fname = [NSString
+                                     stringWithFormat:@"photo_%.0f.png",
+                                                      [[NSDate date] timeIntervalSince1970]];
+                                 dispatch_async(dispatch_get_main_queue(), ^{
+                                   (void)pchat_ios_stage_clipboard_png_base64(
+                                       b64.UTF8String, fname.UTF8String);
+                                   [self refreshUI];
+                                 });
+                               }];
+  }
+}
+
 - (void)onAttachTray {
   pchat_ios_haptic_light();
   const char *traySummary = pchat_ios_human_summary("attachments");
@@ -2507,6 +2563,12 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
                                             (void)action;
                                             (void)pchat_ios_load_older_messages(30);
                                             [self refreshUI];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Pick Photos from Library (up to 4)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [self onPickPhotos];
                                           }]];
   [sheet addAction:[UIAlertAction actionWithTitle:@"+ Stage Photo (BlurHash + E2EE)"
                                             style:UIAlertActionStyleDefault

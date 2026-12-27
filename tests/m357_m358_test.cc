@@ -113,6 +113,8 @@ extern "C++" int main() {
       PCHAT_EXPECT(ios.find("onRemoveStagedAttachment:") != std::string::npos);
       PCHAT_EXPECT(ios.find("refreshAttachmentPreviewStrip") != std::string::npos);
       PCHAT_EXPECT(ios.find("ctxBar") != std::string::npos);
+      PCHAT_EXPECT(ios.find("PHPickerViewController") != std::string::npos);
+      PCHAT_EXPECT(ios.find("Picker Photos from Library") != std::string::npos);
       const std::string win = read_all(cand / "win32" / "win32_app.cc");
       PCHAT_EXPECT(win.find("kWbPrevPatchBtn") != std::string::npos);
       PCHAT_EXPECT(win.find("pchat_ios_diff_nav") != std::string::npos);
