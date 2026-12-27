@@ -522,6 +522,8 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 @property(strong, nonatomic) UIView *composerBar;
 @property(strong, nonatomic) AVAudioPlayer *voicePlayer;
+@property(strong, nonatomic) AVAudioRecorder *voiceRecorder;
+@property(copy, nonatomic) NSString *voiceCapturePath;
 @property(strong, nonatomic) UIButton *attachBtn;
 @property(strong, nonatomic) UIButton *findBtn;
 @property(strong, nonatomic) UIButton *voiceBtn;
@@ -1581,6 +1583,26 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 - (void)onVoiceRecordToggle {
   pchat_ios_haptic_light();
   int rec = pchat_ios_voice_record_toggle();
+  if (rec) {
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pchat_ios_voice.wav"];
+    self.voiceCapturePath = tmpPath;
+    NSDictionary *settings = @{
+      AVFormatIDKey : @(kAudioFormatLinearPCM),
+      AVSampleRateKey : @16000.0,
+      AVNumberOfChannelsKey : @1,
+      AVLinearPCMBitDepthKey : @16,
+      AVLinearPCMIsFloatKey : @NO,
+    };
+    NSError *err = nil;
+    self.voiceRecorder = [[AVAudioRecorder alloc] initWithURL:[NSURL fileURLWithPath:tmpPath]
+                                                     settings:settings
+                                                        error:&err];
+    if (!err && self.voiceRecorder && [self.voiceRecorder prepareToRecord])
+      [self.voiceRecorder record];
+  } else if (self.voiceRecorder) {
+    [self.voiceRecorder stop];
+    self.voiceRecorder = nil;
+  }
   [self.voiceBtn setTitle:(rec ? @"REC" : @"Mic") forState:UIControlStateNormal];
   [self refreshUI];
 }

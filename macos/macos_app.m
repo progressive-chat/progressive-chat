@@ -162,6 +162,8 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 @property(nonatomic, strong) NSPanel *prefsPanel;
 @property(nonatomic, strong) NSTextField *prefsLabel;
 @property(nonatomic, strong) AVAudioPlayer *voicePlayer;
+@property(nonatomic, strong) AVAudioRecorder *voiceRecorder;
+@property(nonatomic, copy) NSString *voiceCapturePath;
 @property(nonatomic, strong) NSButton *voiceButton;
 @property(nonatomic, strong) NSTextField *composerField;
 @property(nonatomic, strong) NSTimer *pollTimer;
@@ -1130,6 +1132,26 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 - (void)onVoiceRecord:(id)sender {
   (void)sender;
   int rec = pchat_ios_voice_record_toggle();
+  if (rec) {
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pchat_mac_voice.wav"];
+    self.voiceCapturePath = tmpPath;
+    NSDictionary *settings = @{
+      AVFormatIDKey : @(kAudioFormatLinearPCM),
+      AVSampleRateKey : @16000.0,
+      AVNumberOfChannelsKey : @1,
+      AVLinearPCMBitDepthKey : @16,
+      AVLinearPCMIsFloatKey : @NO,
+    };
+    NSError *err = nil;
+    self.voiceRecorder = [[AVAudioRecorder alloc] initWithURL:[NSURL fileURLWithPath:tmpPath]
+                                                     settings:settings
+                                                        error:&err];
+    if (!err && self.voiceRecorder && [self.voiceRecorder prepareToRecord])
+      [self.voiceRecorder record];
+  } else if (self.voiceRecorder) {
+    [self.voiceRecorder stop];
+    self.voiceRecorder = nil;
+  }
   self.voiceButton.title = rec ? @"REC" : @"Mic";
   [self refreshUI];
 }

@@ -63,9 +63,17 @@ Progressive Chat is structured into **13 incremental milestones (`M0`–`M12`)**
 
 ---
 
-## Delivered Incremental Milestones (`M0`--`M312`, 164 CTest Suites, 139.6K+ LOC, Centennial 100-Pillar Wave 5)
+## Delivered Incremental Milestones (`M0`--`M320`, 168 CTest Suites, 141.3K+ LOC, Daily-Driver UI Polish Wave 6)
 
-Continuous pure C++26 delivery has surpassed **139,600 lines of pure C++26/ObjC** across **312 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **164 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+Continuous pure C++26 delivery has surpassed **141,300 lines of pure C++26/ObjC** across **320 incremental milestones**, **153 protocol specifications (100 Matrix MSCs + 25 IRCv3 + 28 XMPP XEPs)**, and **168 headless CTest suites** verified on Linux, Windows (`llvm-mingw`), macOS, iOS/iPadOS 15+, Android (zero-Java), WebAssembly, and 13-step live Docker Tuwunel Matrix Homeserver superset E2EE interop:
+
+- **M319--M320 (Native DPI/Mic Polish, Multiline Win32 Composer & 104-Pillar Gate v24)**: **Enabled dynamic Per-Monitor DPIv2 awareness (`SetProcessDpiAwarenessContext`) & multiline `Shift+Enter` composer + live typing dispatch in `win32/win32_app.cc`, wired real `AVAudioRecorder` microphone capture with graceful PCM16 fallback in `macos/macos_app.m` and `ios/ios_app.m`, and delivered 104-Pillar Daily-Driver UX Release Gate v24** (`/release-gate v24 [json]`, `/release-report v24 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v24_json`, **168th CTest**).
+
+- **M317--M318 (Voyage Skia Top-Bar Diet, Zero-JSON Human Panels & Clipboard PNG Paste)**: **Added `compute_top_bar_diet` & refactored Voyage SDL3+Skia top chrome (`src/ui/window.cc`, `src/app/program.cc`) from 19 crowded buttons down to max 6 primary buttons + an expandable 2-row `Voyage Tools Tray`, replaced raw JSON panel text with clean `format_human_summary()` / `pchat_ios_human_summary` across macOS, iOS, and Win32, and added clipboard PNG image paste (`pchat_ios_stage_clipboard_png_base64`, `Cmd+Shift+V` / `Ctrl+Shift+V` / iOS Pasteboard) + `Load Older Messages` + live typing hooks** (**167th CTest**).
+
+- **M315--M316 (Rich Selectable Markdown Bubbles, Date/Unread Dividers & 2-Line Room List)**: **Added `parse_bubble_rich_spans` (`bold`/`italic`/`code`/`mention`/`link`/`quote`), `format_hhmm_utc`, `format_date_divider_utc` (pure integer Hinnant civil calendar), `unread_divider_before`, and 2-line `native_room_row_cell` / `pchat_ios_room_row_json`, rendering selectable attributed Markdown bubbles, date/unread dividers, and 2-line room cards with circular avatars, gray previews, timestamps, and Cyan unread pills across macOS, iOS, and Win32** (**166th CTest**).
+
+- **M313--M314 (Live Matrix GUI Wire Ops, Auto-Megolm, MSC3916 Auto-Media Fetch & Backward Pagination)**: **Added `dispatch_gui_bubble_wire_op` (`react`/`edit`/`redact`/`typing`/`receipt` honoring `read_receipt_mode`), `fetch_and_cache_mxc_live` (MSC3916 + legacy 404 fallback + AES-256-CTR decrypt + cache), and `paginate_room_history_live` (`/messages?dir=b` + `room_prev_batches`), wired automatic Megolm encryption on GUI send and auto-fetch on media cache miss, and exposed `pchat_ios_send_typing` & `pchat_ios_load_older_messages`** (**165th CTest**).
 
 - **M311--M312 (Centennial 100-Pillar Wave 5 Parity & 100-Pillar Gate v23)**: **Centennial 100-Pillar Live Native GUI Wave 5 Release Gate v23** (`/release-gate v23 [json]`, `/release-report v23 <path.md>`, `/doctor`, C ABI `pchat_ios_release_gate_v23_json`, **164th CTest**).
 

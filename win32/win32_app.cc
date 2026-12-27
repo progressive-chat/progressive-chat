@@ -1003,8 +1003,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_attach_btn = mk(L"BUTTON", L"+", BS_PUSHBUTTON, 8, 642, 30, 30, kIdAttachBtn, g_ui_font);
       g_voice_btn = mk(L"BUTTON", L"Mic", BS_PUSHBUTTON, 42, 642, 48, 30, kIdVoiceBtn, g_ui_font);
       g_emoji_btn = mk(L"BUTTON", L":)", BS_PUSHBUTTON, 94, 642, 38, 30, kIdEmojiBtn, g_ui_font);
-      g_composer = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 138, 642, 860, 30, kIdComposer,
-                      g_ui_font);
+      g_composer = mk(L"EDIT", L"", WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                      138, 642, 860, 30, kIdComposer, g_ui_font);
       mk(L"BUTTON", L"Send", BS_DEFPUSHBUTTON, 1006, 642, 84, 30, kIdSendBtn, g_ui_font);
 
       enable_win32_drag_drop(hwnd);
@@ -1265,6 +1265,13 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       const int code = HIWORD(wp);
       if (id == kIdSendBtn) {
         submit_composer(hwnd);
+      } else if (id == kIdComposer && code == EN_CHANGE) {
+        static ULONGLONG s_last_typing = 0;
+        const ULONGLONG now = ::GetTickCount64();
+        if (::GetWindowTextLengthW(g_composer) > 0 && (now - s_last_typing) > 4000u) {
+          s_last_typing = now;
+          (void)pchat_ios_send_typing(1);
+        }
       } else if (id == kIdRoomList && code == LBN_SELCHANGE) {
         const LRESULT idx = ::SendMessageW(g_rooms, LB_GETCURSEL, 0, 0);
         if (idx >= 0) {
@@ -1407,6 +1414,20 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
+  // M319: Enable Per-Monitor DPIv2 awareness dynamically from user32.dll (crisp HiDPI rendering).
+  if (HMODULE u32 = ::GetModuleHandleW(L"user32.dll")) {
+    using set_dpi_ctx_fn = BOOL(WINAPI *)(void *);
+    if (auto fn = reinterpret_cast<set_dpi_ctx_fn>(
+            ::GetProcAddress(u32, "SetProcessDpiAwarenessContext"))) {
+      (void)fn(reinterpret_cast<void *>(static_cast<INT_PTR>(-4)));
+    } else {
+      using set_dpi_old_fn = BOOL(WINAPI *)(void);
+      if (auto old_fn = reinterpret_cast<set_dpi_old_fn>(
+              ::GetProcAddress(u32, "SetProcessDPIAware"))) {
+        (void)old_fn();
+      }
+    }
+  }
   WNDCLASSW wc{};
   wc.lpfnWndProc = main_wnd_proc;
   wc.hInstance = hInst;
@@ -1426,8 +1447,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
   MSG msg{};
   while (::GetMessageW(&msg, nullptr, 0, 0)) {
     if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && ::GetFocus() == g_composer) {
-      submit_composer(hwnd);
-      continue;
+      if ((::GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+        submit_composer(hwnd);
+        continue;
+      }
     }
     if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && ::GetFocus() == g_composer) {
       apply_composer_autocomplete();
