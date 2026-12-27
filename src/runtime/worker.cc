@@ -5531,6 +5531,8 @@ struct runtime_state {
   proto::matrix::media::disk_authenticated_media_cache disk_media_cache{};
   live_matrix_sync_driver sync_driver{};
   std::int64_t last_live_sync_ms = 0;
+  std::map<std::string, std::string, std::less<>> room_prev_batches;
+  std::uint64_t gui_wire_txn_seq = 1;
   matrix_push_notification_dispatcher push_dispatcher{};
   proto::matrix::secret_gossip_orchestrator secret_gossip{};
   proto::matrix::rtc::matrix_rtc_call_engine rtc_engine{};
@@ -9353,6 +9355,160 @@ struct runtime_state {
       }
     }
     return res;
+  }
+
+  // ============================================================================
+  // M313-M314: Live Matrix GUI Wire Ops, Auto-Media Fetch & /messages Pagination
+  // ============================================================================
+
+  struct gui_wire_op_result {
+    bool dispatched = false;
+    bool ok = false;
+    int http_status = 0;
+    std::string error;
+  };
+
+  [[nodiscard]] gui_wire_op_result dispatch_gui_bubble_wire_op(
+      std::string_view room_id, std::string_view event_id, std::string_view op,
+      std::string_view arg = {}) {
+    gui_wire_op_result out;
+    if (!matrix.connected || matrix.homeserver.empty() || matrix.access_token.empty() ||
+        room_id.empty()) {
+      return out;
+    }
+    const std::string txn = "gui-" + std::to_string(gui_wire_txn_seq++);
+    net::http_request req;
+    if (op == "react" && !event_id.empty()) {
+      req = proto::matrix::build_reaction_request(matrix.homeserver, matrix.access_token, room_id,
+                                                  txn, event_id, arg.empty() ? "+1" : arg);
+    } else if (op == "edit" && !event_id.empty()) {
+      req = proto::matrix::build_edit_message_request(matrix.homeserver, matrix.access_token,
+                                                      room_id, txn, event_id, arg);
+    } else if (op == "redact" && !event_id.empty()) {
+      req = proto::matrix::build_redact_request(matrix.homeserver, matrix.access_token, room_id,
+                                                event_id, txn, arg);
+    } else if (op == "typing") {
+      const bool is_typing = (arg != "0" && arg != "false");
+      req = proto::matrix::build_typing_request(matrix.homeserver, matrix.access_token, room_id,
+                                                matrix.user.value, is_typing, 20000);
+    } else if (op == "receipt" && !event_id.empty()) {
+      if (read_receipt_mode == "off")
+        return out;
+      const bool priv = (read_receipt_mode != "public");
+      req = proto::matrix::build_read_receipt_request(matrix.homeserver, matrix.access_token,
+                                                      room_id, event_id, priv);
+    } else {
+      return out;
+    }
+    out.dispatched = true;
+    const auto resp = net::perform_http(req, proxy, "gui-wire-op");
+    out.http_status = resp.status;
+    out.ok = resp.ok();
+    if (!out.ok)
+      out.error = !resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status));
+    return out;
+  }
+
+  struct live_media_fetch_result {
+    bool ok = false;
+    bool from_cache = false;
+    bool decrypted = false;
+    crypto::byte_vec bytes;
+    std::string error;
+  };
+
+  [[nodiscard]] live_media_fetch_result fetch_and_cache_mxc_live(
+      std::string_view mxc_url, std::string_view filename = {},
+      std::string_view mimetype = "application/octet-stream",
+      std::string_view encrypted_file_json = {}) {
+    live_media_fetch_result out;
+    if (mxc_url.empty()) {
+      out.error = "empty mxc_url";
+      return out;
+    }
+    if (const auto *mc = media_cache.find(mxc_url); mc && !mc->bytes.empty()) {
+      out.ok = true;
+      out.from_cache = true;
+      out.decrypted = mc->encrypted;
+      out.bytes = mc->bytes;
+      return out;
+    }
+    if (const auto blob = disk_media_cache.get_cached_blob(mxc_url); blob && !blob->empty()) {
+      out.ok = true;
+      out.from_cache = true;
+      out.bytes = *blob;
+      media_cache.put_ready(mxc_url, filename, mimetype, *blob, !encrypted_file_json.empty(), true);
+      return out;
+    }
+    if (!matrix.connected || matrix.homeserver.empty() || matrix.access_token.empty()) {
+      out.error = "offline";
+      return out;
+    }
+    std::optional<proto::matrix::media::encrypted_file_info> enc_info;
+    if (!encrypted_file_json.empty()) {
+      if (const auto jv = core::json::parse(encrypted_file_json))
+        enc_info = proto::matrix::media::parse_encrypted_file_json(*jv);
+    }
+    auto req = proto::matrix::media::build_authenticated_media_download_request(
+        matrix.homeserver, matrix.access_token, mxc_url);
+    if (!req) {
+      out.error = "invalid mxc uri";
+      return out;
+    }
+    auto resp = net::perform_http(*req, proxy, "gui-media-fetch");
+    if (resp.status == 404) {
+      if (auto leg = proto::matrix::media::build_legacy_media_download_request(
+              matrix.homeserver, matrix.access_token, mxc_url)) {
+        resp = net::perform_http(*leg, proxy, "gui-media-fetch-legacy");
+      }
+    }
+    if (!resp.ok()) {
+      out.error = !resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status));
+      return out;
+    }
+    const std::span<const std::uint8_t> raw(
+        reinterpret_cast<const std::uint8_t *>(resp.body.data()), resp.body.size());
+    if (enc_info) {
+      auto dec = proto::matrix::media::decrypt_matrix_attachment(raw, *enc_info);
+      if (!dec) {
+        out.error = "AES-256-CTR decrypt or SHA-256 check failed";
+        return out;
+      }
+      out.bytes = std::move(*dec);
+      out.decrypted = true;
+    } else {
+      out.bytes.assign(raw.begin(), raw.end());
+    }
+    if (disk_media_cache.is_open()) {
+      (void)disk_media_cache.put_verified_blob(mxc_url, out.bytes, mimetype, enc_info.has_value(),
+                                               true);
+    }
+    media_cache.put_ready(mxc_url, filename, mimetype, out.bytes, enc_info.has_value(), true);
+    out.ok = true;
+    return out;
+  }
+
+  [[nodiscard]] proto::matrix::pagination_result paginate_room_history_live(
+      core::chat_store &chat, const core::room_id &room, std::int32_t limit = 30) {
+    proto::matrix::pagination_result out;
+    if (!matrix.connected || matrix.homeserver.empty() || matrix.access_token.empty()) {
+      out.error = "offline";
+      return out;
+    }
+    std::string from_tok;
+    if (auto it = room_prev_batches.find(room.value); it != room_prev_batches.end())
+      from_tok = it->second;
+    const auto req = proto::matrix::build_messages_pagination_request(
+        matrix.homeserver, matrix.access_token, room.value, from_tok, true, limit);
+    const auto resp = net::perform_http(req, proxy, "gui-paginate");
+    if (!resp.ok()) {
+      out.error = !resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status));
+      return out;
+    }
+    out = proto::matrix::ingest_messages_response(chat, room, matrix.user.value, resp.body, true);
+    if (out.ok && !out.end_token.empty())
+      room_prev_batches[room.value] = out.end_token;
+    return out;
   }
 
   // ============================================================================

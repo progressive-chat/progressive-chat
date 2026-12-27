@@ -866,6 +866,7 @@ void pchat_ios_submit_input(const char *text) {
               {core::event_id{"$edit-" + std::to_string(e.next_seq++)}, orig.body,
                orig.origin_server_ts});
           orig.body = input;
+          (void)e.rt.dispatch_gui_bubble_wire_op(room.value, orig.id.value, "edit", input);
           break;
         }
       }
@@ -882,6 +883,9 @@ void pchat_ios_submit_input(const char *text) {
   ev.sender = e.rt.matrix.connected ? e.rt.matrix.user : core::user_id{"@anton:progressive.chat"};
   ev.sender_display_name = "You";
   ev.body = input;
+  ev.origin_server_ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
   ev.outgoing = true;
   if (e.composer_ctx.active() && e.composer_ctx.room_id == room.value &&
       !e.composer_ctx.target_event_id.empty()) {
@@ -890,12 +894,14 @@ void pchat_ios_submit_input(const char *text) {
       ev.thread_root = core::thread_id{e.composer_ctx.target_event_id};
     e.composer_ctx.clear();
   }
+  const auto *rs = e.store.find_room(room.value);
+  const bool enc_room = (rs && rs->encryption != core::encryption_state::none);
+  ev.encrypted = enc_room;
   e.store.append_event(std::move(ev));
 
-  const auto *rs = e.store.find_room(room.value);
   if (e.rt.matrix.connected && rs && rs->protocol == core::protocol_kind::matrix) {
-    e.worker.enqueue(
-        runtime::cmd_matrix_send{room, local_id, txn_id, input, e.rt.matrix, e.rt.proxy});
+    e.worker.enqueue(runtime::cmd_matrix_send{room, local_id, txn_id, input, e.rt.matrix,
+                                              e.rt.proxy, enc_room});
   } else if (rs && rs->protocol == core::protocol_kind::irc && e.worker.irc_live_connected()) {
     e.worker.enqueue(runtime::cmd_irc_send{room, rs->name, input});
   } else if (rs && rs->protocol == core::protocol_kind::xmpp && e.worker.xmpp_live_connected()) {
@@ -3807,6 +3813,7 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
     }
     if (!found)
       ev.reactions.push_back({"+1", {core::user_id{me}}, true});
+    (void)e.rt.dispatch_gui_bubble_wire_op(rid, ev.id.value, "react", "+1");
     e.bubble_action_cache = "reacted:+1";
   } else if (act == "reply") {
     e.composer_ctx.begin_reply(rid, ev.id.value, ev.sender_display_name, ev.body, false);
@@ -3818,6 +3825,7 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
     ev.kind = core::message_kind::redacted;
     ev.body = "[Message redacted]";
     ev.attachment.reset();
+    (void)e.rt.dispatch_gui_bubble_wire_op(rid, ev.id.value, "redact", "Redacted from GUI");
     e.bubble_action_cache = "redacted:" + ev.id.value;
   } else if (act == "open_thread") {
     e.thread_drawer.open_from_store(e.store, rid, ev.id.value);
@@ -3953,6 +3961,28 @@ const char *pchat_ios_media_bytes_base64(const char *mxc_url) {
       disk_blob && !disk_blob->empty()) {
     e.media_b64_cache = crypto::base64_encode(*disk_blob, true);
     return e.media_b64_cache.c_str();
+  }
+  if (e.rt.matrix.connected) {
+    std::string fname;
+    std::string mime = "application/octet-stream";
+    std::string enc_json;
+    const std::string rid =
+        e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+    if (const auto *tl = e.store.timeline_of(rid)) {
+      for (const auto &ev : *tl) {
+        if (ev.attachment && ev.attachment->mxc_url == mxc_url) {
+          fname = ev.attachment->filename;
+          mime = ev.attachment->mimetype;
+          enc_json = ev.attachment->encrypted_file_json;
+          break;
+        }
+      }
+    }
+    const auto fetched = e.rt.fetch_and_cache_mxc_live(mxc_url, fname, mime, enc_json);
+    if (fetched.ok && !fetched.bytes.empty()) {
+      e.media_b64_cache = crypto::base64_encode(fetched.bytes, true);
+      return e.media_b64_cache.c_str();
+    }
   }
   return "";
 }
@@ -4154,7 +4184,27 @@ int pchat_ios_jump_to_latest(void) {
   }
   e.os_notifs.acknowledge_room(rid);
   const auto *tl = e.store.timeline_of(rid);
-  return (tl && !tl->empty()) ? static_cast<int>(tl->size() - 1u) : 0;
+  if (tl && !tl->empty()) {
+    (void)e.rt.dispatch_gui_bubble_wire_op(rid, tl->back().id.value, "receipt");
+    return static_cast<int>(tl->size() - 1u);
+  }
+  return 0;
+}
+
+int pchat_ios_send_typing(int is_typing) {
+  auto &e = eng();
+  const std::string rid =
+      e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+  const auto r = e.rt.dispatch_gui_bubble_wire_op(rid, {}, "typing", is_typing ? "1" : "0");
+  return r.ok ? 1 : 0;
+}
+
+int pchat_ios_load_older_messages(int limit) {
+  auto &e = eng();
+  const core::room_id rid =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  const auto res = e.rt.paginate_room_history_live(e.store, rid, limit > 0 ? limit : 30);
+  return res.ok ? static_cast<int>(res.events_added) : 0;
 }
 
 const char *pchat_ios_voice_audio_base64(const char *mxc_url) {
