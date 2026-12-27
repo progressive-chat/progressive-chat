@@ -227,6 +227,7 @@ struct ios_engine {
   std::string staged_send_json_cache;
   std::string space_label_cache;
   std::string typing_receipts_cache;
+  std::string poll_create_cache;
   std::string e2ee_auto_json_cache;
   std::string sota_pipeline_json_cache;
   std::string sync_driver_json_cache;
@@ -3788,6 +3789,29 @@ const char *pchat_ios_bubble_action(size_t index, const char *action) {
     e.bubble_action_cache = "pinned:" + ev.id.value;
   } else if (act == "copy_body") {
     e.bubble_action_cache = ev.body;
+  } else if (act == "copy_code") {
+    const auto [lang, code] = wm::rich_canvas::extract_first_code_fence(ev.body);
+    (void)lang;
+    e.bubble_action_cache = code;
+  } else if (act == "toggle_thinking") {
+    if (ev.agent_meta) {
+      ev.agent_meta->thinking_expanded = !ev.agent_meta->thinking_expanded;
+      e.bubble_action_cache =
+          ev.agent_meta->thinking_expanded ? "thinking:expanded" : "thinking:collapsed";
+    } else {
+      e.bubble_action_cache = "thinking:none";
+    }
+  } else if (act.starts_with("vote:")) {
+    if (ev.poll && !ev.poll->closed) {
+      const std::string aid(act.substr(5u));
+      const std::string me = e.rt.matrix.connected ? e.rt.matrix.user.value
+                                                   : std::string("@anton:progressive.chat");
+      ev.poll->votes[me] = aid;
+      ev.body = ev.poll->format_summary();
+      e.bubble_action_cache = "voted:" + aid;
+    } else {
+      e.bubble_action_cache = "vote:unavailable";
+    }
   } else if (act == "view_source") {
     core::json::object src;
     src.insert_or_assign("event_id", core::json::value(ev.id.value));
@@ -3884,13 +3908,20 @@ const char *pchat_ios_send_staged_files(const char *caption) {
       0x9C, 0x63, 0x60, 0xD8, 0x73, 0x05, 0x00, 0x02, 0x50, 0x01, 0x91, 0xDD, 0x57, 0x0E,
       0x45, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
   std::size_t sent = 0;
+  std::size_t exif_files = 0;
+  std::size_t exif_bytes = 0;
   std::string last_mxc;
+  constexpr std::uintmax_t kMaxDiskReadBytes = 25u * 1024u * 1024u;
   for (const auto &it : e.drag_drop.items()) {
     crypto::byte_vec bytes;
-    if (!it.clean_path.empty() && std::filesystem::is_regular_file(it.clean_path)) {
-      std::ifstream in(it.clean_path, std::ios::binary);
-      if (in) {
-        bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::error_code ec;
+    if (!it.clean_path.empty() && std::filesystem::is_regular_file(it.clean_path, ec) && !ec) {
+      const auto fsz = std::filesystem::file_size(it.clean_path, ec);
+      if (!ec && fsz > 0u && fsz <= kMaxDiskReadBytes) {
+        std::ifstream in(it.clean_path, std::ios::binary);
+        if (in) {
+          bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        }
       }
     }
     if (bytes.empty()) {
@@ -3905,6 +3936,10 @@ const char *pchat_ios_send_staged_files(const char *caption) {
                                                        bytes, it.encrypted, cap);
     if (up.ok) {
       ++sent;
+      if (up.exif_stripped) {
+        ++exif_files;
+        exif_bytes += up.exif_bytes_removed;
+      }
       last_mxc = up.mxc_url;
     }
   }
@@ -3912,9 +3947,49 @@ const char *pchat_ios_send_staged_files(const char *caption) {
   e.attach_tray.clear();
   core::json::object out;
   out.insert_or_assign("sent_count", core::json::value(static_cast<std::int64_t>(sent)));
+  out.insert_or_assign("exif_stripped_files",
+                       core::json::value(static_cast<std::int64_t>(exif_files)));
+  out.insert_or_assign("exif_bytes_removed",
+                       core::json::value(static_cast<std::int64_t>(exif_bytes)));
   out.insert_or_assign("last_mxc", core::json::value(last_mxc));
   e.staged_send_json_cache = core::json::dump_canonical(core::json::value(std::move(out)));
   return e.staged_send_json_cache.c_str();
+}
+
+const char *pchat_ios_create_poll(const char *question, const char *opt1, const char *opt2,
+                                  const char *opt3) {
+  auto &e = eng();
+  const core::room_id room =
+      e.store.active_room ? *e.store.active_room : core::room_id{"!prog:matrix"};
+  core::poll_snapshot ps;
+  ps.question = (question && *question) ? std::string(question) : std::string("Quick Poll");
+  if (opt1 && *opt1)
+    ps.choices.emplace_back("opt1", opt1);
+  if (opt2 && *opt2)
+    ps.choices.emplace_back("opt2", opt2);
+  if (opt3 && *opt3)
+    ps.choices.emplace_back("opt3", opt3);
+  if (ps.choices.empty()) {
+    ps.choices.emplace_back("opt1", "Yes");
+    ps.choices.emplace_back("opt2", "No");
+  }
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  core::timeline_event ev;
+  ev.id = core::event_id{"$poll-" + std::to_string(now_ms)};
+  ev.room = room;
+  ev.sender = e.rt.matrix.connected ? e.rt.matrix.user : core::user_id{"@anton:progressive.chat"};
+  ev.sender_display_name = "You";
+  ev.kind = core::message_kind::poll;
+  ev.body = ps.format_summary();
+  ev.origin_server_ts = now_ms;
+  ev.outgoing = true;
+  ev.encrypted = true;
+  ev.poll = std::move(ps);
+  e.poll_create_cache = ev.id.value;
+  e.store.append_event(std::move(ev));
+  return e.poll_create_cache.c_str();
 }
 
 size_t pchat_ios_space_count(void) {

@@ -327,6 +327,10 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   [ctxMenu addItemWithTitle:@"Open Thread" action:@selector(onCtxThread:) keyEquivalent:@""];
   [ctxMenu addItemWithTitle:@"Pin Event" action:@selector(onCtxPin:) keyEquivalent:@""];
   [ctxMenu addItemWithTitle:@"Copy Text" action:@selector(onCtxCopy:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Copy Code Block" action:@selector(onCtxCopyCode:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Toggle Agent Thinking" action:@selector(onCtxToggleThinking:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Vote Poll Option 1" action:@selector(onCtxVoteOpt1:) keyEquivalent:@""];
+  [ctxMenu addItemWithTitle:@"Vote Poll Option 2" action:@selector(onCtxVoteOpt2:) keyEquivalent:@""];
   [ctxMenu addItemWithTitle:@"View Event JSON" action:@selector(onCtxViewSource:) keyEquivalent:@""];
   [ctxMenu addItemWithTitle:@"Open Media Lightbox" action:@selector(onCtxLightbox:) keyEquivalent:@""];
   [ctxMenu addItem:[NSMenuItem separatorItem]];
@@ -987,19 +991,34 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   (void)sender;
   const char *tray = pchat_ios_attachment_tray_json();
   NSAlert *alert = [[NSAlert alloc] init];
-  alert.messageText = @"E2EE Attachment Staging Tray (Cmd+U)";
+  alert.messageText = @"E2EE Attachment & Poll Composer (Cmd+U)";
   alert.informativeText = [NSString stringWithUTF8String:(tray && *tray) ? tray : "{}"];
-  [alert addButtonWithTitle:@"+ Stage Photo (E2EE)"];
-  [alert addButtonWithTitle:@"+ Stage Voice (E2EE)"];
+  [alert addButtonWithTitle:@"Choose File from Disk..."];
+  [alert addButtonWithTitle:@"+ Create Quick Poll"];
   [alert addButtonWithTitle:@"Clear Staged"];
   [alert addButtonWithTitle:@"Cancel"];
   NSModalResponse resp = [alert runModal];
-  if (resp == NSAlertFirstButtonReturn)
-    (void)pchat_ios_stage_attachment("photo_macos.png", 72000, 1);
-  else if (resp == NSAlertSecondButtonReturn)
-    (void)pchat_ios_stage_attachment("voice_macos.ogg", 21000, 1);
-  else if (resp == NSAlertThirdButtonReturn)
-    pchat_ios_clear_attachments();
+  if (resp == NSAlertFirstButtonReturn) {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = YES;
+    if ([panel runModal] == NSModalResponseOK) {
+      for (NSURL *u in panel.URLs) {
+        NSString *p = u.path;
+        if (p.length > 0) {
+          NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:p error:nil];
+          uint64_t fsz = (uint64_t)[attrs[NSFileSize] unsignedLongLongValue];
+          (void)pchat_ios_drop_file(p.UTF8String, fsz > 0 ? fsz : 4096);
+        }
+      }
+    }
+  } else if (resp == NSAlertSecondButtonReturn) {
+    (void)pchat_ios_create_poll("Ship Release Candidate?", "Yes, ship now", "Run extra audit",
+                                "Wait for tomorrow");
+  } else if (resp == NSAlertThirdButtonReturn) {
+    pchat_ios_clear_dropped_files();
+  }
   [self refreshUI];
 }
 
@@ -1354,6 +1373,56 @@ static NSColor *pchat_mac_color(uint32_t argb) {
   }
 }
 
+- (void)onCtxCopyCode:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    const char *code = pchat_ios_bubble_action((size_t)r, "copy_code");
+    if (code && *code) {
+      NSPasteboard *pb = [NSPasteboard generalPasteboard];
+      [pb clearContents];
+      [pb setString:[NSString stringWithUTF8String:code] forType:NSPasteboardTypeString];
+    }
+  }
+}
+
+- (void)onCtxToggleThinking:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "toggle_thinking");
+    [self refreshUI];
+  }
+}
+
+- (void)onCtxVoteOpt1:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "vote:opt1");
+    [self refreshUI];
+  }
+}
+
+- (void)onCtxVoteOpt2:(id)sender {
+  (void)sender;
+  NSInteger r = [self activeContextBubbleRow];
+  if (r >= 0) {
+    (void)pchat_ios_bubble_action((size_t)r, "vote:opt2");
+    [self refreshUI];
+  }
+}
+
+- (void)onBubblePollVote:(NSButton *)sender {
+  NSInteger r = sender.tag;
+  NSString *oid = sender.identifier;
+  if (r >= 0 && oid.length > 0) {
+    NSString *act = [NSString stringWithFormat:@"vote:%@", oid];
+    (void)pchat_ios_bubble_action((size_t)r, act.UTF8String);
+    [self refreshUI];
+  }
+}
+
 - (void)onCtxViewSource:(id)sender {
   (void)sender;
   NSInteger r = [self activeContextBubbleRow];
@@ -1444,7 +1513,13 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     h += 18.0;
   if (mxc.length > 0)
     h += 72.0;
-  return MIN(h, 280.0);
+  if ([b[@"is_poll"] boolValue]) {
+    NSArray *popts = [b[@"poll_options"] isKindOfClass:[NSArray class]] ? b[@"poll_options"] : @[];
+    h += (CGFloat)MIN((NSUInteger)3, popts.count) * 24.0 + 8.0;
+  }
+  if ([b[@"is_agent"] boolValue])
+    h += 22.0;
+  return MIN(h, 340.0);
 }
 
 - (NSView *)tableView:(NSTableView *)tableView
@@ -1561,10 +1636,38 @@ static NSColor *pchat_mac_color(uint32_t argb) {
     footH = 18.0;
   NSString *mxc = [b[@"media_mxc_url"] isKindOfClass:[NSString class]] ? b[@"media_mxc_url"] : @"";
   CGFloat mediaH = (mxc.length > 0) ? 68.0 : 0.0;
-  bodyLbl.frame = NSMakeRect(10.0, 6.0 + footH + mediaH, MAX(140.0, bw - 20.0),
-                             MAX(18.0, bubble.frame.size.height - 30.0 - footH - mediaH));
+  NSArray *pollOpts = [b[@"is_poll"] boolValue] && [b[@"poll_options"] isKindOfClass:[NSArray class]]
+                          ? b[@"poll_options"]
+                          : @[];
+  NSUInteger pollN = MIN((NSUInteger)3, pollOpts.count);
+  CGFloat pollH = pollN > 0 ? (CGFloat)pollN * 24.0 + 4.0 : 0.0;
+  bodyLbl.frame = NSMakeRect(10.0, 6.0 + footH + mediaH + pollH, MAX(140.0, bw - 20.0),
+                             MAX(18.0, bubble.frame.size.height - 30.0 - footH - mediaH - pollH));
   bodyLbl.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   [bubble addSubview:bodyLbl];
+
+  if (pollN > 0) {
+    for (NSUInteger pi = 0; pi < pollN; ++pi) {
+      NSDictionary *po = pollOpts[pi];
+      if (![po isKindOfClass:[NSDictionary class]])
+        continue;
+      NSString *oid = [po[@"id"] isKindOfClass:[NSString class]] ? po[@"id"] : @"opt1";
+      NSString *olbl = [po[@"label"] isKindOfClass:[NSString class]] ? po[@"label"] : @"Option";
+      NSInteger votes = [po[@"votes"] integerValue];
+      NSInteger pct = [po[@"pct"] integerValue];
+      NSString *title =
+          [NSString stringWithFormat:@"Vote: %@  (%ld - %ld%%)", olbl, (long)votes, (long)pct];
+      NSButton *pb = [NSButton buttonWithTitle:title
+                                        target:self
+                                        action:@selector(onBubblePollVote:)];
+      pb.tag = row;
+      pb.identifier = oid;
+      pb.bezelStyle = NSBezelStyleInline;
+      pb.frame = NSMakeRect(10.0, 6.0 + footH + mediaH + (CGFloat)(pollN - 1u - pi) * 24.0,
+                            MAX(160.0, bw - 24.0), 20.0);
+      [bubble addSubview:pb];
+    }
+  }
 
   if (mxc.length > 0) {
     const char *b64 = pchat_ios_media_bytes_base64(mxc.UTF8String);

@@ -4629,6 +4629,33 @@ struct grouped_timeline_row {
   return out;
 }
 
+struct bubble_poll_option {
+  std::string id;
+  std::string label;
+  std::size_t votes = 0;
+  std::uint32_t pct = 0;
+};
+
+[[nodiscard]] inline std::pair<std::string, std::string> extract_first_code_fence(
+    std::string_view body) {
+  const std::size_t open = body.find("```");
+  if (open == std::string_view::npos)
+    return {{}, {}};
+  const std::size_t nl = body.find('\n', open + 3u);
+  if (nl == std::string_view::npos)
+    return {{}, {}};
+  std::string lang(body.substr(open + 3u, nl - (open + 3u)));
+  while (!lang.empty() && (lang.back() == '\r' || lang.back() == ' '))
+    lang.pop_back();
+  const std::size_t close = body.find("```", nl + 1u);
+  if (close == std::string_view::npos || close <= nl + 1u)
+    return {{}, {}};
+  std::string code(body.substr(nl + 1u, close - (nl + 1u)));
+  while (!code.empty() && (code.back() == '\n' || code.back() == '\r'))
+    code.pop_back();
+  return {std::move(lang), std::move(code)};
+}
+
 struct native_bubble_cell {
   std::string event_id;
   std::string sender;
@@ -4649,6 +4676,22 @@ struct native_bubble_cell {
   std::string media_filename;
   std::string media_mimetype;
   std::size_t thread_reply_count = 0u;
+  // M297: Inline MSC3381 Poll, Agent Thinking/Tools, Fenced Code Block & MSC3246 Voice Note.
+  bool is_poll = false;
+  bool poll_closed = false;
+  std::string poll_question;
+  std::vector<bubble_poll_option> poll_options;
+  std::size_t poll_total_votes = 0u;
+  bool is_agent = false;
+  std::string agent_model;
+  std::string agent_thinking;
+  bool agent_thinking_expanded = false;
+  std::size_t agent_tool_count = 0u;
+  std::string code_block_lang;
+  std::string code_block_body;
+  bool is_voice_note = false;
+  std::uint32_t voice_duration_ms = 0u;
+  std::vector<std::uint16_t> voice_waveform;
 };
 
 [[nodiscard]] inline std::vector<native_bubble_cell> build_native_bubble_cells(
@@ -4689,6 +4732,40 @@ struct native_bubble_cell {
       c.media_mxc_url = ev.attachment->mxc_url;
       c.media_filename = ev.attachment->filename;
       c.media_mimetype = ev.attachment->mimetype;
+      if (ev.attachment->duration_ms > 0u || !ev.attachment->waveform.empty() ||
+          ev.attachment->mimetype.starts_with("audio/")) {
+        c.is_voice_note = true;
+        c.voice_duration_ms = ev.attachment->duration_ms;
+        c.voice_waveform = ev.attachment->waveform;
+      }
+    }
+    if (ev.poll && !c.redacted) {
+      c.is_poll = true;
+      c.poll_closed = ev.poll->closed;
+      c.poll_question = ev.poll->question;
+      const auto tally = ev.poll->tally();
+      std::size_t total_v = 0;
+      for (const auto &[_, cnt] : tally)
+        total_v += cnt;
+      c.poll_total_votes = total_v;
+      for (const auto &[aid, lbl] : ev.poll->choices) {
+        const std::size_t cnt = tally.contains(aid) ? tally.at(aid) : 0u;
+        const std::uint32_t pct =
+            total_v > 0u ? static_cast<std::uint32_t>((cnt * 100u) / total_v) : 0u;
+        c.poll_options.push_back({aid, lbl, cnt, pct});
+      }
+    }
+    if (ev.agent_meta && !c.redacted) {
+      c.is_agent = true;
+      c.agent_model = ev.agent_meta->model_id;
+      c.agent_thinking = ev.agent_meta->thinking_text;
+      c.agent_thinking_expanded = ev.agent_meta->thinking_expanded;
+      c.agent_tool_count = ev.agent_meta->tool_calls.size();
+    }
+    if (!c.redacted) {
+      auto [lang, code] = extract_first_code_fence(c.body);
+      c.code_block_lang = std::move(lang);
+      c.code_block_body = std::move(code);
     }
     if (const auto it = thread_counts.find(ev.id.value); it != thread_counts.end())
       c.thread_reply_count = it->second;
@@ -4724,6 +4801,36 @@ struct native_bubble_cell {
   o.insert_or_assign("media_mimetype", core::json::value(c.media_mimetype));
   o.insert_or_assign("thread_reply_count",
                      core::json::value(static_cast<std::int64_t>(c.thread_reply_count)));
+  o.insert_or_assign("is_poll", core::json::value(c.is_poll));
+  o.insert_or_assign("poll_closed", core::json::value(c.poll_closed));
+  o.insert_or_assign("poll_question", core::json::value(c.poll_question));
+  o.insert_or_assign("poll_total_votes",
+                     core::json::value(static_cast<std::int64_t>(c.poll_total_votes)));
+  core::json::array popts;
+  for (const auto &po : c.poll_options) {
+    core::json::object po_obj;
+    po_obj.insert_or_assign("id", core::json::value(po.id));
+    po_obj.insert_or_assign("label", core::json::value(po.label));
+    po_obj.insert_or_assign("votes", core::json::value(static_cast<std::int64_t>(po.votes)));
+    po_obj.insert_or_assign("pct", core::json::value(static_cast<std::int64_t>(po.pct)));
+    popts.push_back(core::json::value(std::move(po_obj)));
+  }
+  o.insert_or_assign("poll_options", core::json::value(std::move(popts)));
+  o.insert_or_assign("is_agent", core::json::value(c.is_agent));
+  o.insert_or_assign("agent_model", core::json::value(c.agent_model));
+  o.insert_or_assign("agent_thinking", core::json::value(c.agent_thinking));
+  o.insert_or_assign("agent_thinking_expanded", core::json::value(c.agent_thinking_expanded));
+  o.insert_or_assign("agent_tool_count",
+                     core::json::value(static_cast<std::int64_t>(c.agent_tool_count)));
+  o.insert_or_assign("code_block_lang", core::json::value(c.code_block_lang));
+  o.insert_or_assign("has_code_block", core::json::value(!c.code_block_body.empty()));
+  o.insert_or_assign("is_voice_note", core::json::value(c.is_voice_note));
+  o.insert_or_assign("voice_duration_ms",
+                     core::json::value(static_cast<std::int64_t>(c.voice_duration_ms)));
+  core::json::array wf;
+  for (const std::uint16_t v : c.voice_waveform)
+    wf.push_back(core::json::value(static_cast<std::int64_t>(v)));
+  o.insert_or_assign("voice_waveform", core::json::value(std::move(wf)));
   return core::json::dump_canonical(core::json::value(std::move(o)));
 }
 

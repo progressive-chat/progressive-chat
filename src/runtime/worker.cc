@@ -9172,6 +9172,8 @@ struct runtime_state {
   struct live_media_upload_result {
     bool ok = false;
     bool encrypted = true;
+    bool exif_stripped = false;
+    std::size_t exif_bytes_removed = 0;
     std::string mxc_url;
     std::string event_id;
     std::string encrypted_file_json;
@@ -9190,14 +9192,24 @@ struct runtime_state {
       return out;
     }
 
+    crypto::byte_vec clean_plain;
+    if (strip_media_exif) {
+      auto san = core::media::sanitize_image_metadata(plaintext_bytes);
+      out.exif_stripped = san.stripped;
+      out.exif_bytes_removed = san.bytes_removed;
+      clean_plain = std::move(san.data);
+    } else {
+      clean_plain.assign(plaintext_bytes.begin(), plaintext_bytes.end());
+    }
+
     crypto::byte_vec wire_bytes;
     proto::matrix::media::encrypted_file_info enc_info{};
     if (encrypt_e2ee) {
-      auto enc = proto::matrix::media::encrypt_matrix_attachment(plaintext_bytes, mimetype);
+      auto enc = proto::matrix::media::encrypt_matrix_attachment(clean_plain, mimetype);
       wire_bytes = std::move(enc.ciphertext);
       enc_info = std::move(enc.info);
     } else {
-      wire_bytes.assign(plaintext_bytes.begin(), plaintext_bytes.end());
+      wire_bytes.assign(clean_plain.begin(), clean_plain.end());
     }
 
     std::string mxc_uri;
@@ -9223,7 +9235,7 @@ struct runtime_state {
           core::json::dump_canonical(proto::matrix::media::serialize_encrypted_file_json(enc_info));
     }
 
-    crypto::byte_vec plain_copy(plaintext_bytes.begin(), plaintext_bytes.end());
+    crypto::byte_vec plain_copy(clean_plain.begin(), clean_plain.end());
     if (disk_media_cache.is_open()) {
       (void)disk_media_cache.put_verified_blob(mxc_uri, plain_copy, mimetype, encrypt_e2ee, true);
     }
@@ -9247,7 +9259,7 @@ struct runtime_state {
     att.mxc_url = mxc_uri;
     att.filename = std::string(filename);
     att.mimetype = std::string(mimetype);
-    att.size_bytes = static_cast<std::uint64_t>(plaintext_bytes.size());
+    att.size_bytes = static_cast<std::uint64_t>(clean_plain.size());
     att.encrypted = encrypt_e2ee;
     att.encrypted_file_json = out.encrypted_file_json;
     ev.attachment = std::move(att);
@@ -9642,7 +9654,7 @@ struct runtime_state {
       const auto *entry = mc.find(enc.info.url);
       const bool ok = parsed.has_value() && dec.has_value() && dec->size() == kPng.size() &&
                       entry != nullptr && entry->encrypted && entry->sha256_verified &&
-                      entry->img_width == 1u && entry->img_height == 1u;
+                      entry->width == 1u && entry->height == 1u;
       rec("Encrypted-Media-Upload-Pipeline", ok,
           ok ? "AES-256-CTR Attachment Encrypt + EncryptedFile v2 + Media Cache Pipeline OK"
              : "M289 fail");

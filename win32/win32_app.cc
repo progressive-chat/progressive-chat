@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <commdlg.h>
 #include <shellapi.h>
 
 #include <cstdlib>
@@ -60,6 +61,11 @@ constexpr int kCtxMenuPin = 3105;
 constexpr int kCtxMenuCopy = 3106;
 constexpr int kCtxMenuSource = 3107;
 constexpr int kCtxMenuRedact = 3108;
+constexpr int kCtxMenuCopyCode = 3109;
+constexpr int kCtxMenuThinking = 3110;
+constexpr int kCtxMenuVote1 = 3111;
+constexpr int kCtxMenuVote2 = 3112;
+constexpr int kCtxMenuNewPoll = 3113;
 constexpr UINT kTrayCallbackMsg = WM_APP + 42;
 constexpr UINT kTrayIconId = 7001;
 constexpr const char *kWinVaultKey = "pchat-win32-session-v4";
@@ -453,6 +459,23 @@ void refresh_ui(HWND hwnd) {
         r.footer += " | ";
       r.footer += "[Media: " + mfn + "]";
     }
+    if (json_extract_bool(bj, "is_poll")) {
+      if (!r.footer.empty())
+        r.footer += " | ";
+      r.footer += "[Poll: " + std::to_string(json_extract_int(bj, "poll_total_votes", 0)) +
+                  " votes - Right-click to Vote]";
+    }
+    if (json_extract_bool(bj, "has_code_block")) {
+      if (!r.footer.empty())
+        r.footer += " | ";
+      r.footer += "[Code - Right-click to Copy]";
+    }
+    if (json_extract_bool(bj, "is_agent")) {
+      if (!r.footer.empty())
+        r.footer += " | ";
+      r.footer += json_extract_bool(bj, "agent_thinking_expanded") ? "[AI Thinking: Open]"
+                                                                  : "[AI Thinking: Folded]";
+    }
     g_bubbles.push_back(r);
     const std::wstring wbody = utf8_to_wide(r.body.c_str());
     ::SendMessageW(g_timeline, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wbody.c_str()));
@@ -514,6 +537,35 @@ void copy_text_to_win32_clipboard(HWND hwnd, const std::string &utf8) {
     }
   }
   ::CloseClipboard();
+}
+
+void pick_win32_disk_file(HWND hwnd) {
+  HMODULE hmod = ::LoadLibraryW(L"comdlg32.dll");
+  if (!hmod)
+    return;
+  using get_open_fn = BOOL(WINAPI *)(LPOPENFILENAMEW);
+  auto fn = reinterpret_cast<get_open_fn>(::GetProcAddress(hmod, "GetOpenFileNameW"));
+  if (fn) {
+    wchar_t path_buf[MAX_PATH * 4]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"All Files\0*.*\0Images\0*.png;*.jpg;*.jpeg;*.webp\0\0";
+    ofn.lpstrFile = path_buf;
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(path_buf) / sizeof(wchar_t));
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (fn(&ofn)) {
+      const std::string utf8 = wide_to_utf8(path_buf);
+      WIN32_FILE_ATTRIBUTE_DATA fad{};
+      uint64_t fsz = 4096u;
+      if (::GetFileAttributesExW(path_buf, GetFileExInfoStandard, &fad)) {
+        fsz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+              static_cast<uint64_t>(fad.nFileSizeLow);
+      }
+      (void)pchat_ios_drop_file(utf8.c_str(), fsz);
+    }
+  }
+  ::FreeLibrary(hmod);
 }
 
 void submit_composer(HWND hwnd) {
@@ -914,6 +966,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ::AppendMenuW(pop, MF_STRING, kCtxMenuThread, L"Open Thread");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuPin, L"Pin Event");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuCopy, L"Copy Text");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuCopyCode, L"Copy Code Block");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuThinking, L"Toggle Agent Thinking");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuVote1, L"Vote Poll Option 1");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuVote2, L"Vote Poll Option 2");
+        ::AppendMenuW(pop, MF_STRING, kCtxMenuNewPoll, L"Create Quick Poll");
         ::AppendMenuW(pop, MF_STRING, kCtxMenuSource, L"View Event JSON");
         ::AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
         ::AppendMenuW(pop, MF_STRING, kCtxMenuRedact, L"Redact Message");
@@ -938,6 +995,19 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           const char *txt = pchat_ios_bubble_action(idx, "copy_body");
           if (txt && *txt)
             copy_text_to_win32_clipboard(hwnd, txt);
+        } else if (cmd == kCtxMenuCopyCode) {
+          const char *code = pchat_ios_bubble_action(idx, "copy_code");
+          if (code && *code)
+            copy_text_to_win32_clipboard(hwnd, code);
+        } else if (cmd == kCtxMenuThinking) {
+          (void)pchat_ios_bubble_action(idx, "toggle_thinking");
+        } else if (cmd == kCtxMenuVote1) {
+          (void)pchat_ios_bubble_action(idx, "vote:opt1");
+        } else if (cmd == kCtxMenuVote2) {
+          (void)pchat_ios_bubble_action(idx, "vote:opt2");
+        } else if (cmd == kCtxMenuNewPoll) {
+          (void)pchat_ios_create_poll("Ship Release Candidate?", "Yes, ship now",
+                                      "Run extra audit", "Wait");
         } else if (cmd == kCtxMenuSource) {
           const char *src = pchat_ios_bubble_action(idx, "view_source");
           ::MessageBoxW(hwnd, utf8_to_wide(src ? src : "{}").c_str(),
@@ -1193,9 +1263,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         (void)pchat_ios_pick_emoji(":rocket:");
         refresh_ui(hwnd);
       } else if (id == kIdAttachBtn) {
-        (void)pchat_ios_stage_attachment("capture_win32.png", 58000, 1);
-        const std::wstring tray = utf8_to_wide(pchat_ios_attachment_tray_json());
-        ::MessageBoxW(hwnd, tray.c_str(), L"E2EE Attachment Staging Tray (Ctrl+U)", MB_OK);
+        pick_win32_disk_file(hwnd);
         refresh_ui(hwnd);
       } else if (id == kIdCtxSendFiles) {
         (void)pchat_ios_send_staged_files("");

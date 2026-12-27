@@ -2025,6 +2025,48 @@ static UIColor *PChatColorFromARGB(uint32_t argb) {
                                                 [UIPasteboard generalPasteboard].string =
                                                     [NSString stringWithUTF8String:txt];
                                             }]];
+    if ([b[@"has_code_block"] boolValue]) {
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Copy Code Block"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                const char *code =
+                                                    pchat_ios_bubble_action(idx, "copy_code");
+                                                if (code && *code)
+                                                  [UIPasteboard generalPasteboard].string =
+                                                      [NSString stringWithUTF8String:code];
+                                              }]];
+    }
+    if ([b[@"is_agent"] boolValue]) {
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Toggle Agent Thinking"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                (void)pchat_ios_bubble_action(idx, "toggle_thinking");
+                                                [self refreshUI];
+                                              }]];
+    }
+    if ([b[@"is_poll"] boolValue] && [b[@"poll_options"] isKindOfClass:[NSArray class]]) {
+      for (NSDictionary *po in (NSArray *)b[@"poll_options"]) {
+        if (![po isKindOfClass:[NSDictionary class]])
+          continue;
+        NSString *oid = [po[@"id"] isKindOfClass:[NSString class]] ? po[@"id"] : @"opt1";
+        NSString *olbl = [po[@"label"] isKindOfClass:[NSString class]] ? po[@"label"] : @"Option";
+        NSInteger votes = [po[@"votes"] integerValue];
+        NSInteger pct = [po[@"pct"] integerValue];
+        NSString *t =
+            [NSString stringWithFormat:@"Vote: %@ (%ld - %ld%%)", olbl, (long)votes, (long)pct];
+        [sheet addAction:[UIAlertAction
+                             actionWithTitle:t
+                                       style:UIAlertActionStyleDefault
+                                     handler:^(UIAlertAction *a) {
+                                       (void)a;
+                                       NSString *act = [NSString stringWithFormat:@"vote:%@", oid];
+                                       (void)pchat_ios_bubble_action(idx, act.UTF8String);
+                                       [self refreshUI];
+                                     }]];
+      }
+    }
     if (mxc.length > 0) {
       [sheet addAction:[UIAlertAction actionWithTitle:@"Open Full-Screen Image Lightbox"
                                                 style:UIAlertActionStyleDefault
