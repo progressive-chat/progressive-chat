@@ -232,6 +232,24 @@ struct ios_engine {
     bool existed_before = false;
   };
   std::map<std::string, diff_backup_entry, std::less<>> diff_backups;
+  wm::rich_canvas::ui_experience_mode ui_mode = wm::rich_canvas::ui_experience_mode::clean;
+  std::string ui_mode_cache;
+  std::string room_filter_query;
+  std::string room_header_json_cache;
+  std::string workbench_text_cache;
+
+  [[nodiscard]] std::vector<const core::room_summary *> visible_rooms_filtered() const {
+    auto base = store.filtered_rooms();
+    if (room_filter_query.empty())
+      return base;
+    std::vector<const core::room_summary *> out;
+    out.reserve(base.size());
+    for (const auto *r : base) {
+      if (r && wm::rich_canvas::room_matches_sidebar_query(*r, room_filter_query))
+        out.push_back(r);
+    }
+    return out;
+  }
   proto::matrix::e2ee_auto_manager e2ee_auto{};
   std::string thread_drawer_json_cache;
   std::string room_settings_json_cache;
@@ -787,11 +805,11 @@ void pchat_ios_cycle_accent(void) {
                                                static_cast<std::uint8_t>(theme::voyage_accents.size()));
 }
 
-size_t pchat_ios_room_count(void) { return eng().store.filtered_rooms().size(); }
+size_t pchat_ios_room_count(void) { return eng().visible_rooms_filtered().size(); }
 
 const char *pchat_ios_room_label(size_t idx) {
   auto &e = eng();
-  const auto visible = e.store.filtered_rooms();
+  const auto visible = e.visible_rooms_filtered();
   if (idx >= visible.size())
     return "";
   const auto &r = *visible[idx];
@@ -803,7 +821,7 @@ const char *pchat_ios_room_label(size_t idx) {
 
 size_t pchat_ios_active_room_index(void) {
   auto &e = eng();
-  const auto visible = e.store.filtered_rooms();
+  const auto visible = e.visible_rooms_filtered();
   if (!e.store.active_room)
     return 0;
   for (std::size_t i = 0; i < visible.size(); ++i) {
@@ -815,7 +833,7 @@ size_t pchat_ios_active_room_index(void) {
 
 void pchat_ios_select_room(size_t idx) {
   auto &e = eng();
-  const auto visible = e.store.filtered_rooms();
+  const auto visible = e.visible_rooms_filtered();
   if (idx < visible.size()) {
     const core::room_id rid = visible[idx]->id;
     e.store.active_room = rid;
@@ -4313,7 +4331,18 @@ int pchat_ios_load_older_messages(int limit) {
 
 const char *pchat_ios_room_row_json(size_t idx) {
   auto &e = eng();
-  const auto rows = wm::rich_canvas::build_native_room_row_cells(e.store);
+  const auto all_rows = wm::rich_canvas::build_native_room_row_cells(e.store);
+  std::vector<wm::rich_canvas::native_room_row_cell> rows;
+  if (e.room_filter_query.empty()) {
+    rows = all_rows;
+  } else {
+    for (const auto &r : all_rows) {
+      if (const auto *rs = e.store.find_room(r.room_id);
+          rs && wm::rich_canvas::room_matches_sidebar_query(*rs, e.room_filter_query)) {
+        rows.push_back(r);
+      }
+    }
+  }
   e.room_row_json_cache = (idx < rows.size())
                               ? wm::rich_canvas::serialize_native_room_row_json(rows[idx])
                               : std::string("{}");
@@ -4590,6 +4619,58 @@ const char *pchat_ios_human_summary(const char *panel_kind) {
       out += "EXIF/GPS stripping: " + std::string(e.rt.strip_media_exif ? "ON" : "OFF");
     }
     e.human_summary_cache = std::move(out);
+  } else if (kind == "hitl") {
+    if (e.rt.pending_approval.active) {
+      e.human_summary_cache = "Pending Approval: " + e.rt.pending_approval.request.tool_name +
+                              (e.rt.pending_approval.preview_detail.empty()
+                                   ? std::string{}
+                                   : (" -- " + e.rt.pending_approval.preview_detail));
+    } else {
+      e.human_summary_cache = "Agent Guard: Ready (no pending tool approvals)";
+    }
+  } else if (kind == "sync") {
+    e.human_summary_cache = "Sync: " + e.rt.sync_status_pill() + " | Mode: " +
+                            std::string(wm::rich_canvas::ui_experience_mode_label(e.ui_mode)) +
+                            " | Receipts: " + e.rt.read_receipt_mode;
+  } else if (kind == "e2ee") {
+    e.human_summary_cache = "E2EE: Pure C++26 Olm + Megolm + Cross-Signing + PQ Hybrid (0% Rust)"
+                            "\nEXIF Stripping: " +
+                            std::string(e.rt.strip_media_exif ? "ON" : "OFF") +
+                            " | Receipts: " + e.rt.read_receipt_mode;
+  } else if (kind == "doctor") {
+    e.human_summary_cache = "Progressive Chat Diagnostics\n"
+                            "  Engine: Pure C++26 Modules (0% Rust, Zero JVM UI)\n"
+                            "  Sync: " +
+                            e.rt.sync_status_pill() + "\n  Agent Mode: " +
+                            std::string(pchat_ios_agent_mode()) + " | Model: " +
+                            e.rt.provider.model_id + "\n  Usage: " +
+                            e.rt.usage.summary(e.rt.provider.model_id) +
+                            "\n  Tracked E2EE Devices: " +
+                            std::to_string(e.rt.e2ee_auto.tracked_device_count()) +
+                            " | Disk Index Rooms: " + std::to_string(e.rt.disk_index.room_count());
+  } else if (kind == "files") {
+    e.human_summary_cache = pchat_ios_agent_workbench_text("files");
+  } else if (kind == "space_tree") {
+    e.space_tree.rebuild(e.store);
+    const auto &items = e.space_tree.visible_items();
+    std::string out = "Spaces Hierarchy (" + std::to_string(items.size()) + "):\n";
+    for (const auto &sp : items) {
+      out += std::string(sp.depth * 2u, ' ') + "* " + sp.name +
+             (sp.total_unread > 0u ? (" (" + std::to_string(sp.total_unread) + " unread)")
+                                   : std::string{}) +
+             "\n";
+    }
+    if (items.empty())
+      out += "  (No spaces configured yet -- all rooms shown in All Chats)\n";
+    e.human_summary_cache = std::move(out);
+  } else if (kind == "quick_switch") {
+    const auto vis = e.visible_rooms_filtered();
+    std::string out = "Quick Jump Targets (" + std::to_string(vis.size()) + " rooms):\n";
+    for (std::size_t i = 0; i < vis.size() && i < 10u; ++i) {
+      out += "  " + std::to_string(i + 1u) + ". " + vis[i]->name + " [" +
+             std::string(core::protocol_badge(vis[i]->protocol)) + "]\n";
+    }
+    e.human_summary_cache = std::move(out);
   } else {
     e.human_summary_cache = "Progressive Chat (" + e.rt.sync_status_pill() + ")";
   }
@@ -4719,6 +4800,115 @@ int pchat_ios_set_workspace_root(const char *dir_path) {
     return 0;
   e.rt.executor.set_workspace(p);
   return 1;
+}
+
+const char *pchat_ios_ui_mode(void) {
+  auto &e = eng();
+  e.ui_mode_cache = std::string(wm::rich_canvas::ui_experience_mode_name(e.ui_mode));
+  return e.ui_mode_cache.c_str();
+}
+
+int pchat_ios_set_ui_mode(const char *mode) {
+  auto &e = eng();
+  if (!mode || !*mode)
+    return 0;
+  e.ui_mode = wm::rich_canvas::parse_ui_experience_mode(mode);
+  return 1;
+}
+
+const char *pchat_ios_cycle_ui_mode(void) {
+  auto &e = eng();
+  e.ui_mode = wm::rich_canvas::cycle_ui_experience_mode(e.ui_mode);
+  return pchat_ios_ui_mode();
+}
+
+void pchat_ios_set_room_filter(const char *query) {
+  auto &e = eng();
+  e.room_filter_query = query ? std::string(query) : std::string{};
+}
+
+const char *pchat_ios_room_filter(void) { return eng().room_filter_query.c_str(); }
+
+const char *pchat_ios_active_room_header_json(void) {
+  auto &e = eng();
+  const auto ws = e.rt.executor.workspace();
+  const std::string ws_name = ws.empty() ? std::string{} : ws.filename().string();
+  const auto hdr = wm::rich_canvas::build_active_room_header(
+      e.store, e.rt.matrix.connected, e.ui_mode, pchat_ios_agent_mode(), e.rt.provider.model_id,
+      ws_name);
+  e.room_header_json_cache = wm::rich_canvas::serialize_active_room_header_json(hdr);
+  return e.room_header_json_cache.c_str();
+}
+
+const char *pchat_ios_agent_workbench_text(const char *tab) {
+  auto &e = eng();
+  const std::string_view t = (tab && *tab) ? std::string_view(tab) : std::string_view("agent");
+  const auto ws = e.rt.executor.workspace();
+  std::string out;
+  if (t == "files") {
+    e.file_tree.scan(ws);
+    const auto entries = e.file_tree.visible_entries("");
+    out = "Workspace Explorer\nFolder: " + (ws.empty() ? std::string("(not bound)") : ws.string()) +
+          "\nItems: " + std::to_string(entries.size()) + "\n\n";
+    for (std::size_t i = 0; i < entries.size() && i < 40u; ++i) {
+      const auto &en = entries[i];
+      out += std::string(en.depth * 2u, ' ') + (en.is_dir ? "[DIR] " : ("[" + en.badge + "] ")) +
+             en.rel_path + "\n";
+    }
+    if (entries.empty())
+      out += "  (Use 'Open Folder' to bind a project workspace for Coding Agent tools)\n";
+  } else if (t == "diff") {
+    const std::string rid =
+        e.store.active_room ? e.store.active_room->value : std::string("!prog:matrix");
+    out = "Active Patch & Diff Review\nWorkspace: " +
+          (ws.empty() ? std::string("(not bound)") : ws.string()) + "\n";
+    bool found = false;
+    if (const auto *tl = e.store.timeline_of(rid)) {
+      for (auto it = tl->rbegin(); it != tl->rend(); ++it) {
+        wm::rich_canvas::native_bubble_cell cell;
+        wm::rich_canvas::extract_agent_diff_summary(it->body, cell);
+        if (cell.has_diff_card) {
+          std::string st = "pending";
+          if (auto dit = e.diff_card_status.find(it->id.value); dit != e.diff_card_status.end())
+            st = dit->second;
+          out += "\nFile: " + cell.diff_file_path + " (+" +
+                 std::to_string(cell.diff_added_lines) + "/-" +
+                 std::to_string(cell.diff_removed_lines) + ") [" + st + "]\n";
+          for (const auto &dl : cell.diff_lines)
+            out += "  " + dl + "\n";
+          found = true;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      out += "\nNo unified diff patches in this conversation yet.\n"
+             "Ask the Coding Agent to propose edits; patches render inline with one-click "
+             "Apply to Disk and lossless Rollback.\n";
+    }
+  } else if (t == "room") {
+    out = std::string(pchat_ios_human_summary("room_settings")) + "\n\n" +
+          std::string(pchat_ios_human_summary("pinned_members"));
+  } else if (t == "browser") {
+    const char *reader = pchat_ios_browser_reader_markdown();
+    out = "Progressive Browser Reader\n\n" +
+          std::string((reader && *reader) ? reader : "(Run /browse <url> to open a page in zero-JS Reader Mode)");
+  } else {
+    out = "Coding Agent Workbench\n"
+          "Mode: " +
+          std::string(pchat_ios_agent_mode()) + " | UI Profile: " +
+          std::string(wm::rich_canvas::ui_experience_mode_label(e.ui_mode)) +
+          "\nModel: " + (e.rt.provider.model_id.empty() ? std::string("(configure via Connect)") : e.rt.provider.model_id) +
+          "\nUsage: " + e.rt.usage.summary(e.rt.provider.model_id) +
+          "\nWorkspace: " + (ws.empty() ? std::string("(not bound)") : ws.string()) +
+          "\n\n" + std::string(pchat_ios_human_summary("hitl")) +
+          "\n\nQuick Commands:\n"
+          "  /mode build | plan | explore\n"
+          "  /index build   /deps   /snapshot create\n"
+          "  /worktree apply | discard";
+  }
+  e.workbench_text_cache = std::move(out);
+  return e.workbench_text_cache.c_str();
 }
 
 }  // extern "C"

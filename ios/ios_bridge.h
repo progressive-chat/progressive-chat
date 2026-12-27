@@ -309,6 +309,13 @@ int pchat_ios_remove_dropped_file(size_t index);
 int pchat_ios_send_recorded_pcm16_samples(const int16_t *samples, size_t sample_count,
                                           uint32_t sample_rate);
 int pchat_ios_set_workspace_root(const char *dir_path);
+const char *pchat_ios_ui_mode(void);
+int pchat_ios_set_ui_mode(const char *mode);
+const char *pchat_ios_cycle_ui_mode(void);
+void pchat_ios_set_room_filter(const char *query);
+const char *pchat_ios_room_filter(void);
+const char *pchat_ios_active_room_header_json(void);
+const char *pchat_ios_agent_workbench_text(const char *tab);
 
 // Compiled-in Progressive Radio controls bridged to C++26 pchat.applets.radio.
 const char *pchat_ios_radio_station_name(void);

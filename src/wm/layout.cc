@@ -4895,6 +4895,10 @@ struct native_bubble_cell {
   std::uint32_t diff_removed_lines = 0u;
   std::string diff_preview;
   std::string diff_status = "pending";
+  // M345: Structured reply quote preview & color-coded unified diff lines for 10/10 bubbles.
+  std::string reply_preview_sender;
+  std::string reply_preview_snippet;
+  std::vector<std::string> diff_lines;
 };
 
 inline void extract_agent_diff_summary(std::string_view body, native_bubble_cell &cell) {
@@ -4907,11 +4911,17 @@ inline void extract_agent_diff_summary(std::string_view body, native_bubble_cell
   std::uint32_t removed = 0u;
   std::string fpath;
   std::string preview;
+  std::vector<std::string> dlines;
+  bool in_hunk = false;
   while (pos < body.size()) {
     const std::size_t nl = body.find('\n', pos);
-    const std::string_view line =
+    std::string_view line =
         (nl == std::string_view::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
-    if (line.starts_with("+++ ")) {
+    if (!line.empty() && line.back() == '\r')
+      line.remove_suffix(1u);
+    if (line.starts_with("@@ ")) {
+      in_hunk = true;
+    } else if (line.starts_with("+++ ")) {
       std::string_view p = line.substr(4u);
       if (p.starts_with("b/"))
         p.remove_prefix(2u);
@@ -4919,6 +4929,8 @@ inline void extract_agent_diff_summary(std::string_view body, native_bubble_cell
         fpath = std::string(p);
     } else if (line.starts_with("+") && !line.starts_with("+++")) {
       ++added;
+      if (dlines.size() < 8u)
+        dlines.emplace_back(line.substr(0, std::min<std::size_t>(line.size(), 96u)));
       if (preview.size() < 96u) {
         if (!preview.empty())
           preview += " | ";
@@ -4926,11 +4938,15 @@ inline void extract_agent_diff_summary(std::string_view body, native_bubble_cell
       }
     } else if (line.starts_with("-") && !line.starts_with("---")) {
       ++removed;
+      if (dlines.size() < 8u)
+        dlines.emplace_back(line.substr(0, std::min<std::size_t>(line.size(), 96u)));
       if (preview.size() < 96u) {
         if (!preview.empty())
           preview += " | ";
         preview += std::string(line.substr(0, std::min<std::size_t>(line.size(), 44u)));
       }
+    } else if (in_hunk && line.starts_with(" ") && dlines.size() < 8u) {
+      dlines.emplace_back(line.substr(0, std::min<std::size_t>(line.size(), 96u)));
     }
     if (nl == std::string_view::npos)
       break;
@@ -4942,6 +4958,7 @@ inline void extract_agent_diff_summary(std::string_view body, native_bubble_cell
     cell.diff_added_lines = added;
     cell.diff_removed_lines = removed;
     cell.diff_preview = std::move(preview);
+    cell.diff_lines = std::move(dlines);
   }
 }
 
@@ -5225,7 +5242,11 @@ struct unified_diff_apply_result {
     core::moment cluster_window_ms = 300'000, std::string_view fully_read_event_id = {},
     core::moment now_ms = 0) {
   std::map<std::string, std::size_t, std::less<>> thread_counts;
-  for (const auto &ev : events) {
+  std::map<std::string, std::size_t, std::less<>> event_index;
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    const auto &ev = events[i];
+    if (!ev.id.empty())
+      event_index[ev.id.value] = i;
     if (ev.thread_root && !ev.thread_root->empty())
       ++thread_counts[ev.thread_root->value];
   }
@@ -5313,6 +5334,24 @@ struct unified_diff_apply_result {
     }
     if (const auto it = thread_counts.find(ev.id.value); it != thread_counts.end())
       c.thread_reply_count = it->second;
+    if (ev.reply_to && !ev.reply_to->empty()) {
+      if (const auto rit = event_index.find(ev.reply_to->value); rit != event_index.end()) {
+        const auto &parent = events[rit->second];
+        c.reply_preview_sender = parent.sender_display_name.empty() ? parent.sender.value
+                                                                    : parent.sender_display_name;
+        std::string snip =
+            (parent.kind == core::message_kind::redacted) ? "[Message redacted]" : parent.body;
+        for (char &ch : snip)
+          if (ch == '\n' || ch == '\r')
+            ch = ' ';
+        if (snip.size() > 84u)
+          snip = snip.substr(0, 81u) + "...";
+        c.reply_preview_snippet = std::move(snip);
+      } else {
+        c.reply_preview_sender = "Reply";
+        c.reply_preview_snippet = ev.reply_to->value;
+      }
+    }
     cells.push_back(std::move(c));
   }
   return cells;
@@ -5397,6 +5436,12 @@ struct unified_diff_apply_result {
                      core::json::value(static_cast<std::int64_t>(c.diff_removed_lines)));
   o.insert_or_assign("diff_preview", core::json::value(c.diff_preview));
   o.insert_or_assign("diff_status", core::json::value(c.diff_status));
+  o.insert_or_assign("reply_preview_sender", core::json::value(c.reply_preview_sender));
+  o.insert_or_assign("reply_preview_snippet", core::json::value(c.reply_preview_snippet));
+  core::json::array dlines;
+  for (const auto &dl : c.diff_lines)
+    dlines.push_back(core::json::value(dl));
+  o.insert_or_assign("diff_lines", core::json::value(std::move(dlines)));
   return core::json::dump_canonical(core::json::value(std::move(o)));
 }
 
@@ -6612,6 +6657,323 @@ class async_gui_sync_scheduler {
   std::uint64_t errors_ = 0;
   std::uint32_t consecutive_errors_ = 0;
   std::int64_t backoff_ms_ = 0;
+};
+
+// ============================================================================
+// M345-M346: 10/10 Universal UX Engine (Clean / Pro / Agent Experience Modes,
+// Active Room Header, Live Room Filter & Smart Scroll Non-Jumping State)
+// ============================================================================
+
+enum class ui_experience_mode : std::uint8_t {
+  clean = 0,  // Everyday user: minimal chrome, calm bubbles, zero jargon
+  pro = 1,    // Matrix/IRC/XMPP power user: spaces, folders, E2EE/sync pills, quick tools
+  agent = 2,  // Coding agent workbench: side Files/Diff/Agent drawer, context & mode strip
+};
+
+[[nodiscard]] inline std::string_view ui_experience_mode_name(ui_experience_mode m) noexcept {
+  switch (m) {
+    case ui_experience_mode::clean:
+      return "clean";
+    case ui_experience_mode::pro:
+      return "pro";
+    case ui_experience_mode::agent:
+      return "agent";
+  }
+  return "clean";
+}
+
+[[nodiscard]] inline std::string_view ui_experience_mode_label(ui_experience_mode m) noexcept {
+  switch (m) {
+    case ui_experience_mode::clean:
+      return "Clean";
+    case ui_experience_mode::pro:
+      return "Pro";
+    case ui_experience_mode::agent:
+      return "Agent";
+  }
+  return "Clean";
+}
+
+[[nodiscard]] inline ui_experience_mode parse_ui_experience_mode(std::string_view s) noexcept {
+  if (s == "pro" || s == "Pro" || s == "PRO" || s == "power")
+    return ui_experience_mode::pro;
+  if (s == "agent" || s == "Agent" || s == "AGENT" || s == "studio" || s == "code")
+    return ui_experience_mode::agent;
+  return ui_experience_mode::clean;
+}
+
+[[nodiscard]] inline ui_experience_mode cycle_ui_experience_mode(ui_experience_mode m) noexcept {
+  switch (m) {
+    case ui_experience_mode::clean:
+      return ui_experience_mode::pro;
+    case ui_experience_mode::pro:
+      return ui_experience_mode::agent;
+    case ui_experience_mode::agent:
+      return ui_experience_mode::clean;
+  }
+  return ui_experience_mode::clean;
+}
+
+struct experience_chrome_policy {
+  bool show_spaces_rail = false;
+  bool show_folder_chips = false;
+  bool show_advanced_chrome = false;
+  bool show_bubble_hover_bar = false;
+  bool show_workbench_drawer = false;
+  bool show_agent_context_strip = false;
+  bool show_radio_by_default = false;
+  std::size_t max_top_bar_buttons = 4u;
+};
+
+[[nodiscard]] inline experience_chrome_policy chrome_policy_for(ui_experience_mode m) noexcept {
+  experience_chrome_policy p;
+  if (m == ui_experience_mode::clean) {
+    p.show_spaces_rail = false;
+    p.show_folder_chips = false;
+    p.show_advanced_chrome = false;
+    p.show_bubble_hover_bar = false;
+    p.show_workbench_drawer = false;
+    p.show_agent_context_strip = false;
+    p.show_radio_by_default = false;
+    p.max_top_bar_buttons = 4u;
+  } else if (m == ui_experience_mode::pro) {
+    p.show_spaces_rail = true;
+    p.show_folder_chips = true;
+    p.show_advanced_chrome = true;
+    p.show_bubble_hover_bar = true;
+    p.show_workbench_drawer = false;
+    p.show_agent_context_strip = false;
+    p.show_radio_by_default = false;
+    p.max_top_bar_buttons = 6u;
+  } else {
+    p.show_spaces_rail = true;
+    p.show_folder_chips = true;
+    p.show_advanced_chrome = true;
+    p.show_bubble_hover_bar = true;
+    p.show_workbench_drawer = true;
+    p.show_agent_context_strip = true;
+    p.show_radio_by_default = false;
+    p.max_top_bar_buttons = 6u;
+  }
+  return p;
+}
+
+[[nodiscard]] inline top_bar_diet_spec compute_top_bar_diet_for_mode(
+    float viewport_w, bool more_open, ui_experience_mode mode) {
+  auto s = compute_top_bar_diet(viewport_w, more_open);
+  if (mode == ui_experience_mode::clean) {
+    s.show_cmd_k = false;
+    s.show_e2ee = false;
+    s.show_call = (viewport_w >= 640.0f);
+    s.show_find = (viewport_w >= 460.0f);
+    s.show_more = true;
+    s.show_theme = true;
+    s.primary_visible_count = static_cast<std::size_t>(s.show_theme) +
+                              static_cast<std::size_t>(s.show_more) +
+                              static_cast<std::size_t>(s.show_call) +
+                              static_cast<std::size_t>(s.show_find);
+  }
+  return s;
+}
+
+struct active_room_header_view {
+  std::string room_id;
+  std::string title;
+  std::string subtitle;
+  std::string avatar_initials;
+  std::uint32_t avatar_argb = 0xFF00BCD4u;
+  std::string protocol = "matrix";
+  std::string e2ee_state = "encrypted";  // verified | encrypted | unencrypted
+  std::string e2ee_label = "Encrypted";
+  bool is_agent_room = false;
+  std::string typing_text;
+  std::size_t pinned_count = 0u;
+  std::size_t member_count = 0u;
+  std::uint32_t unread_count = 0u;
+  bool can_load_older = false;
+  bool connected = false;
+  bool welcome_needed = false;
+  std::string ui_mode = "clean";
+  std::string agent_mode = "build";
+  std::string active_model;
+};
+
+[[nodiscard]] inline active_room_header_view build_active_room_header(
+    const core::chat_store &store, bool matrix_connected, ui_experience_mode mode,
+    std::string_view agent_mode, std::string_view model_id, std::string_view workspace_name = {}) {
+  active_room_header_view h;
+  h.ui_mode = std::string(ui_experience_mode_name(mode));
+  h.agent_mode = agent_mode.empty() ? std::string("build") : std::string(agent_mode);
+  h.active_model = std::string(model_id);
+  h.connected = matrix_connected;
+  h.welcome_needed = !matrix_connected;
+
+  const core::room_summary *rs =
+      store.active_room ? store.find_room(store.active_room->value) : nullptr;
+  if (!rs && !store.rooms.empty())
+    rs = &store.rooms.front();
+  if (!rs) {
+    h.title = "Progressive Chat";
+    h.subtitle = "Connect Matrix, IRC, XMPP or an AI Coding Agent";
+    h.avatar_initials = "PC";
+    return h;
+  }
+  h.room_id = rs->id.value;
+  h.title = rs->name.empty() ? rs->id.value : rs->name;
+  h.avatar_initials = make_avatar_initials(h.title, h.room_id);
+  h.avatar_argb = voyage_mxid_argb(h.room_id);
+  h.protocol = (rs->protocol == core::protocol_kind::matrix) ? "matrix"
+               : (rs->protocol == core::protocol_kind::irc)  ? "irc"
+               : (rs->protocol == core::protocol_kind::xmpp) ? "xmpp"
+                                                             : "agent";
+  h.is_agent_room = (rs->protocol == core::protocol_kind::agent);
+  h.pinned_count = rs->pinned_events.size();
+  h.member_count = rs->members.size();
+  h.unread_count = rs->unread_count;
+  h.can_load_older = matrix_connected && (rs->protocol == core::protocol_kind::matrix);
+  if (!rs->typing_users.empty()) {
+    h.typing_text = rs->typing_users.front() + " is typing...";
+  }
+  if (rs->encryption == core::encryption_state::verified) {
+    h.e2ee_state = "verified";
+    h.e2ee_label = "Verified E2EE";
+  } else if (rs->encryption != core::encryption_state::none) {
+    h.e2ee_state = "encrypted";
+    h.e2ee_label = "End-to-End Encrypted";
+  } else {
+    h.e2ee_state = "unencrypted";
+    h.e2ee_label = h.is_agent_room ? "Local Agent" : "Unencrypted";
+  }
+
+  if (!h.typing_text.empty()) {
+    h.subtitle = h.typing_text;
+  } else if (h.is_agent_room) {
+    h.subtitle = "Coding Agent | Mode: " + h.agent_mode;
+    if (!h.active_model.empty())
+      h.subtitle += " | " + h.active_model;
+    if (!workspace_name.empty())
+      h.subtitle += " | " + std::string(workspace_name);
+  } else if (!rs->topic_plain.empty()) {
+    h.subtitle = rs->topic_plain;
+  } else {
+    h.subtitle = h.e2ee_label;
+    if (h.member_count > 0u)
+      h.subtitle += " | " + std::to_string(h.member_count) + " members";
+  }
+  if (h.subtitle.size() > 86u)
+    h.subtitle = h.subtitle.substr(0, 83u) + "...";
+  return h;
+}
+
+[[nodiscard]] inline std::string serialize_active_room_header_json(
+    const active_room_header_view &h) {
+  core::json::object o;
+  o.insert_or_assign("room_id", core::json::value(h.room_id));
+  o.insert_or_assign("title", core::json::value(h.title));
+  o.insert_or_assign("subtitle", core::json::value(h.subtitle));
+  o.insert_or_assign("avatar_initials", core::json::value(h.avatar_initials));
+  o.insert_or_assign("avatar_argb", core::json::value(static_cast<std::int64_t>(h.avatar_argb)));
+  o.insert_or_assign("protocol", core::json::value(h.protocol));
+  o.insert_or_assign("e2ee_state", core::json::value(h.e2ee_state));
+  o.insert_or_assign("e2ee_label", core::json::value(h.e2ee_label));
+  o.insert_or_assign("is_agent_room", core::json::value(h.is_agent_room));
+  o.insert_or_assign("typing_text", core::json::value(h.typing_text));
+  o.insert_or_assign("pinned_count", core::json::value(static_cast<std::int64_t>(h.pinned_count)));
+  o.insert_or_assign("member_count", core::json::value(static_cast<std::int64_t>(h.member_count)));
+  o.insert_or_assign("unread_count", core::json::value(static_cast<std::int64_t>(h.unread_count)));
+  o.insert_or_assign("can_load_older", core::json::value(h.can_load_older));
+  o.insert_or_assign("connected", core::json::value(h.connected));
+  o.insert_or_assign("welcome_needed", core::json::value(h.welcome_needed));
+  o.insert_or_assign("ui_mode", core::json::value(h.ui_mode));
+  o.insert_or_assign("agent_mode", core::json::value(h.agent_mode));
+  o.insert_or_assign("active_model", core::json::value(h.active_model));
+  return core::json::dump_canonical(core::json::value(std::move(o)));
+}
+
+[[nodiscard]] inline bool room_matches_sidebar_query(const core::room_summary &rm,
+                                                     std::string_view query) {
+  if (query.empty())
+    return true;
+  auto to_low = [](std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s)
+      out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c);
+    return out;
+  };
+  const std::string q = to_low(query);
+  if (q == "unread")
+    return rm.unread_count > 0u || rm.highlight_count > 0u;
+  if (q == "e2ee" || q == "encrypted")
+    return rm.encryption != core::encryption_state::none;
+  if (q == "agent" || q == "ai")
+    return rm.protocol == core::protocol_kind::agent;
+  if (q == "matrix")
+    return rm.protocol == core::protocol_kind::matrix;
+  if (q == "irc")
+    return rm.protocol == core::protocol_kind::irc;
+  if (q == "xmpp")
+    return rm.protocol == core::protocol_kind::xmpp;
+  return to_low(rm.name).find(q) != std::string::npos ||
+         to_low(rm.id.value).find(q) != std::string::npos ||
+         to_low(rm.last_preview).find(q) != std::string::npos ||
+         to_low(rm.topic_plain).find(q) != std::string::npos;
+}
+
+struct smart_scroll_decision {
+  bool should_scroll_to_bottom = false;
+  bool show_jump_pill = false;
+  std::size_t unread_below = 0u;
+};
+
+class smart_scroll_state {
+ public:
+  void on_room_changed(std::size_t count) noexcept {
+    near_bottom_ = true;
+    last_count_ = count;
+    unread_below_ = 0u;
+  }
+
+  void on_viewport_scrolled(bool is_near_bottom) noexcept {
+    near_bottom_ = is_near_bottom;
+    if (near_bottom_)
+      unread_below_ = 0u;
+  }
+
+  [[nodiscard]] smart_scroll_decision on_timeline_updated(std::size_t new_count,
+                                                          bool user_just_sent) noexcept {
+    smart_scroll_decision dec;
+    if (user_just_sent) {
+      near_bottom_ = true;
+      unread_below_ = 0u;
+      last_count_ = new_count;
+      dec.should_scroll_to_bottom = (new_count > 0u);
+      return dec;
+    }
+    if (new_count > last_count_) {
+      const std::size_t delta = new_count - last_count_;
+      last_count_ = new_count;
+      if (near_bottom_) {
+        dec.should_scroll_to_bottom = true;
+        unread_below_ = 0u;
+      } else {
+        unread_below_ += delta;
+      }
+    } else {
+      last_count_ = new_count;
+    }
+    dec.unread_below = unread_below_;
+    dec.show_jump_pill = !near_bottom_ && new_count > 0u;
+    return dec;
+  }
+
+  [[nodiscard]] bool near_bottom() const noexcept { return near_bottom_; }
+  [[nodiscard]] std::size_t unread_below() const noexcept { return unread_below_; }
+
+ private:
+  bool near_bottom_ = true;
+  std::size_t last_count_ = 0u;
+  std::size_t unread_below_ = 0u;
 };
 
 }  // namespace pchat::wm::rich_canvas
