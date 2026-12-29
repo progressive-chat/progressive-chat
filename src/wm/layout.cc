@@ -6399,6 +6399,10 @@ class multi_protocol_connect_form {
 
 class native_preferences_model {
  public:
+  [[nodiscard]] static constexpr bool is_nonfree_push(std::string_view p) noexcept {
+    return p == "apns" || p == "fcm" || p == "wns";
+  }
+
   bool apply_setting(std::string_view key, std::string_view value) {
     if (key == "surface_mode") {
       if (value == "dark" || value == "oled" || value == "light") {
@@ -6414,6 +6418,24 @@ class native_preferences_model {
       }
       return false;
     }
+    if (key == "language") {
+      if (value == "cycle") {
+        static constexpr std::array<std::string_view, 5> kLangs = {"en", "de", "ru", "es", "fr"};
+        for (std::size_t i = 0; i < kLangs.size(); ++i) {
+          if (kLangs[i] == language_) {
+            language_ = std::string(kLangs[(i + 1u) % kLangs.size()]);
+            return true;
+          }
+        }
+        language_ = "en";
+        return true;
+      }
+      if (value == "en" || value == "de" || value == "ru" || value == "es" || value == "fr") {
+        language_ = std::string(value);
+        return true;
+      }
+      return false;
+    }
     if (key == "read_receipt_mode") {
       if (value == "public" || value == "private" || value == "off") {
         read_receipt_mode_ = std::string(value);
@@ -6421,7 +6443,24 @@ class native_preferences_model {
       }
       return false;
     }
+    if (key == "push_provider") {
+      if (value == "unifiedpush" || value == "matrix-gateway") {
+        push_provider_ = std::string(value);
+        return true;
+      }
+      if (is_nonfree_push(value) && allow_nonfree_push_) {
+        push_provider_ = std::string(value);
+        return true;
+      }
+      return false;
+    }
     const bool on = (value == "1" || value == "true" || value == "on");
+    if (key == "allow_nonfree_push") {
+      allow_nonfree_push_ = (value == "toggle") ? !allow_nonfree_push_ : on;
+      if (!allow_nonfree_push_ && is_nonfree_push(push_provider_))
+        push_provider_ = "unifiedpush";
+      return true;
+    }
     if (key == "strip_exif") {
       strip_exif_ = (value == "toggle") ? !strip_exif_ : on;
       return true;
@@ -6451,7 +6490,10 @@ class native_preferences_model {
 
   [[nodiscard]] const std::string &surface_mode() const noexcept { return surface_mode_; }
   [[nodiscard]] const std::string &keymap() const noexcept { return keymap_; }
+  [[nodiscard]] const std::string &language() const noexcept { return language_; }
   [[nodiscard]] const std::string &read_receipt_mode() const noexcept { return read_receipt_mode_; }
+  [[nodiscard]] const std::string &push_provider() const noexcept { return push_provider_; }
+  [[nodiscard]] bool allow_nonfree_push() const noexcept { return allow_nonfree_push_; }
   [[nodiscard]] bool strip_exif() const noexcept { return strip_exif_; }
   [[nodiscard]] bool dnd() const noexcept { return dnd_; }
   [[nodiscard]] bool auto_encrypt_dms() const noexcept { return auto_encrypt_dms_; }
@@ -6459,14 +6501,17 @@ class native_preferences_model {
 
   [[nodiscard]] std::string format_human_summary() const {
     std::string out;
-    out += "Appearance: Theme=" + surface_mode_ + " | Keymap=" + keymap_ + "\n";
+    out += "Appearance: Theme=" + surface_mode_ + " | Keymap=" + keymap_ +
+           " | Language=" + language_ + "\n";
     out += "Privacy & Media: Strip EXIF/GPS=" + std::string(strip_exif_ ? "ON" : "OFF") +
            " | Read Receipts=" + read_receipt_mode_ +
            " | Link Previews=" + std::string(link_previews_ ? "ON" : "OFF") + "\n";
     out += "E2EE Security: Auto-Encrypt DMs=" + std::string(auto_encrypt_dms_ ? "ON" : "OFF") +
            " | Block Unverified=" + std::string(block_unverified_ ? "ON" : "OFF") + "\n";
     out += "Notifications: Do Not Disturb=" + std::string(dnd_ ? "ON" : "OFF") +
-           " | Desktop Sounds=" + std::string(desktop_sounds_ ? "ON" : "OFF");
+           " | Desktop Sounds=" + std::string(desktop_sounds_ ? "ON" : "OFF") +
+           " | Push=" + push_provider_ +
+           (allow_nonfree_push_ ? " (non-free opt-in ON)" : " (FOSS default, non-free OFF)");
     return out;
   }
 
@@ -6474,7 +6519,10 @@ class native_preferences_model {
     core::json::object root;
     root.insert_or_assign("surface_mode", core::json::value(surface_mode_));
     root.insert_or_assign("keymap", core::json::value(keymap_));
+    root.insert_or_assign("language", core::json::value(language_));
     root.insert_or_assign("read_receipt_mode", core::json::value(read_receipt_mode_));
+    root.insert_or_assign("push_provider", core::json::value(push_provider_));
+    root.insert_or_assign("allow_nonfree_push", core::json::value(allow_nonfree_push_));
     root.insert_or_assign("strip_exif", core::json::value(strip_exif_));
     root.insert_or_assign("dnd", core::json::value(dnd_));
     root.insert_or_assign("auto_encrypt_dms", core::json::value(auto_encrypt_dms_));
@@ -6487,7 +6535,10 @@ class native_preferences_model {
  private:
   std::string surface_mode_ = "dark";
   std::string keymap_ = "default";
+  std::string language_ = "en";
   std::string read_receipt_mode_ = "private";
+  std::string push_provider_ = "unifiedpush";
+  bool allow_nonfree_push_ = false;
   bool strip_exif_ = true;
   bool dnd_ = false;
   bool auto_encrypt_dms_ = true;

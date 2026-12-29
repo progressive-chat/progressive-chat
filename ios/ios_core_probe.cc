@@ -10,6 +10,7 @@ import pchat.core.types;
 import pchat.core.json;
 import pchat.core.model;
 import pchat.core.markdown;
+import pchat.core.i18n;
 import pchat.core.autocomplete;
 import pchat.crypto.primitives;
 import pchat.crypto.curve25519;
@@ -235,6 +236,7 @@ struct ios_engine {
   std::map<std::string, diff_backup_entry, std::less<>> diff_backups;
   wm::rich_canvas::ui_experience_mode ui_mode = wm::rich_canvas::ui_experience_mode::clean;
   std::string ui_mode_cache;
+  std::string language_cache;
   std::string room_filter_query;
   std::string room_header_json_cache;
   std::string quick_prompts_json_cache;
@@ -4502,6 +4504,10 @@ const char *pchat_ios_preferences_json(void) {
   (void)e.prefs.apply_setting("strip_exif", e.rt.strip_media_exif ? "true" : "false");
   (void)e.prefs.apply_setting("read_receipt_mode", e.rt.read_receipt_mode);
   (void)e.prefs.apply_setting("dnd", e.os_notifs.dnd() ? "true" : "false");
+  (void)e.prefs.apply_setting("language", e.rt.i18n.language());
+  (void)e.prefs.apply_setting("allow_nonfree_push",
+                              e.rt.push_engine.allow_nonfree_push() ? "true" : "false");
+  (void)e.prefs.apply_setting("push_provider", e.rt.push_engine.push_provider());
   e.prefs_json_cache = e.prefs.serialize_json();
   return e.prefs_json_cache.c_str();
 }
@@ -4517,6 +4523,19 @@ const char *pchat_ios_preferences_set(const char *key, const char *value) {
       e.rt.read_receipt_mode = e.prefs.read_receipt_mode();
     } else if (k == "dnd") {
       e.os_notifs.set_dnd(e.prefs.dnd());
+    } else if (k == "language") {
+      (void)e.rt.i18n.load_language(e.prefs.language());
+    } else if (k == "allow_nonfree_push") {
+      e.rt.push_engine.set_allow_nonfree_push(e.prefs.allow_nonfree_push());
+      e.rt.push_dispatcher.set_allow_nonfree_push(e.prefs.allow_nonfree_push());
+      (void)e.prefs.apply_setting("push_provider", e.rt.push_engine.push_provider());
+    } else if (k == "push_provider") {
+      if (e.rt.push_engine.set_push_provider(e.prefs.push_provider(),
+                                             e.prefs.allow_nonfree_push())) {
+        (void)e.rt.push_dispatcher.set_primary_transport(e.rt.push_engine.push_provider());
+      } else {
+        (void)e.prefs.apply_setting("push_provider", e.rt.push_engine.push_provider());
+      }
     } else if (k == "keymap") {
       using kp = wm::rich_canvas::keymap_profile;
       const kp p = (v == "vim") ? kp::vim_modal
@@ -4529,6 +4548,21 @@ const char *pchat_ios_preferences_set(const char *key, const char *value) {
   }
   e.prefs_json_cache = e.prefs.serialize_json();
   return e.prefs_json_cache.c_str();
+}
+
+const char *pchat_ios_current_language(void) {
+  auto &e = eng();
+  e.language_cache = e.rt.i18n.language();
+  return e.language_cache.c_str();
+}
+
+const char *pchat_ios_cycle_language(void) {
+  auto &e = eng();
+  const std::string_view next = core::i18n::catalog::next_language(e.rt.i18n.language());
+  (void)e.rt.i18n.load_language(next);
+  (void)e.prefs.apply_setting("language", e.rt.i18n.language());
+  e.language_cache = e.rt.i18n.language();
+  return e.language_cache.c_str();
 }
 
 size_t pchat_ios_space_count(void) {
@@ -4599,6 +4633,10 @@ const char *pchat_ios_human_summary(const char *panel_kind) {
     (void)e.prefs.apply_setting("strip_exif", e.rt.strip_media_exif ? "true" : "false");
     (void)e.prefs.apply_setting("read_receipt_mode", e.rt.read_receipt_mode);
     (void)e.prefs.apply_setting("dnd", e.os_notifs.dnd() ? "true" : "false");
+    (void)e.prefs.apply_setting("language", e.rt.i18n.language());
+    (void)e.prefs.apply_setting("allow_nonfree_push",
+                                e.rt.push_engine.allow_nonfree_push() ? "true" : "false");
+    (void)e.prefs.apply_setting("push_provider", e.rt.push_engine.push_provider());
     e.human_summary_cache = e.prefs.format_human_summary();
   } else if (kind == "connect") {
     e.human_summary_cache = e.multi_connect.format_human_summary();

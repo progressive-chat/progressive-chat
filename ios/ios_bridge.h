@@ -299,6 +299,8 @@ const char *pchat_ios_multi_connect_apply(const char *protocol, const char *endp
 const char *pchat_ios_multi_connect_json(void);
 const char *pchat_ios_preferences_json(void);
 const char *pchat_ios_preferences_set(const char *key, const char *value);
+const char *pchat_ios_current_language(void);
+const char *pchat_ios_cycle_language(void);
 int pchat_ios_send_typing(int is_typing);
 int pchat_ios_load_older_messages(int limit);
 const char *pchat_ios_room_row_json(size_t idx);

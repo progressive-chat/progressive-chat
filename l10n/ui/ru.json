@@ -9,10 +9,12 @@
   "btn.tri_preset": "Чат+ИИ+Радио",
   "btn.accent": "Акцент",
   "btn.web": "Веб",
+  "btn.lang": "Язык",
   "radio.play": "Играть",
   "radio.stop": "Стоп",
   "radio.prev": "Пред",
   "radio.next": "След",
   "composer.placeholder": "Сообщение или /help...",
-  "status.typing": "печатает..."
+  "status.typing": "печатает...",
+  "push.unifiedpush": "UnifiedPush"
 }

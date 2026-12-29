@@ -9,10 +9,12 @@
   "btn.tri_preset": "Chat+AI+Radio",
   "btn.accent": "Accent",
   "btn.web": "Web",
+  "btn.lang": "Lang",
   "radio.play": "Play",
   "radio.stop": "Stop",
   "radio.prev": "Prev",
   "radio.next": "Next",
   "composer.placeholder": "Message or /help...",
-  "status.typing": "is typing..."
+  "status.typing": "is typing...",
+  "push.unifiedpush": "UnifiedPush"
 }

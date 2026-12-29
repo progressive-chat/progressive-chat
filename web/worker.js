@@ -20,3 +20,36 @@ self.addEventListener('fetch', event => {
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   })());
 });
+
+// FOSS-first standard Web Push / UnifiedPush Matrix Push Gateway handler (zero Firebase/FCM SDK).
+self.addEventListener('push', event => {
+  event.waitUntil((async () => {
+    let payload = {};
+    try {
+      if (event.data) payload = event.data.json();
+    } catch {
+      payload = { notification: { room_name: 'Progressive Chat', content: { body: event.data ? event.data.text() : '' } } };
+    }
+    const notif = payload.notification || payload;
+    const title = notif.room_name || 'Progressive Chat';
+    const body = (notif.content && notif.content.body) ? notif.content.body : 'New encrypted message';
+    await self.registration.showNotification(title, {
+      body,
+      tag: notif.room_id || 'progressive-chat-unifiedpush',
+      data: { room_id: notif.room_id || '', event_id: notif.event_id || '' },
+    });
+  })());
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (clients.length > 0) {
+      await clients[0].focus();
+      clients[0].postMessage({ type: 'unifiedpush_open', data: event.notification.data || {} });
+      return;
+    }
+    await self.clients.openWindow('./');
+  })());
+});

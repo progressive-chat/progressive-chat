@@ -9,10 +9,12 @@
   "btn.tri_preset": "Chat+KI+Radio",
   "btn.accent": "Akzent",
   "btn.web": "Web",
+  "btn.lang": "Sprache",
   "radio.play": "Abspielen",
   "radio.stop": "Stopp",
   "radio.prev": "Zurück",
   "radio.next": "Weiter",
   "composer.placeholder": "Nachricht oder /help...",
-  "status.typing": "tippt..."
+  "status.typing": "tippt...",
+  "push.unifiedpush": "UnifiedPush"
 }

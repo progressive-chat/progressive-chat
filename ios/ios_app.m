@@ -691,17 +691,18 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
   (void)tableView;
-  return section == 0 ? @"Privacy, E2EE & Notifications" : @"Receipts & Keymap";
+  return section == 0 ? @"Privacy, E2EE & Push (UnifiedPush Default)" : @"Receipts, Keymap & Language";
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
   (void)tableView;
-  return section == 0 ? 4 : 2;
+  return section == 0 ? 5 : 3;
 }
 
 - (void)onSwitchChanged:(UISwitch *)sw {
-  static const char *kKeys[4] = {"strip_exif", "dnd", "block_unverified", "auto_encrypt_dms"};
-  if (sw.tag >= 0 && sw.tag < 4) {
+  static const char *kKeys[5] = {
+      "strip_exif", "dnd", "block_unverified", "auto_encrypt_dms", "allow_nonfree_push"};
+  if (sw.tag >= 0 && sw.tag < 5) {
     (void)pchat_ios_preferences_set(kKeys[sw.tag], sw.isOn ? "true" : "false");
     [self reloadPrefs];
   }
@@ -713,11 +714,16 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     NSInteger idx = seg.selectedSegmentIndex;
     if (idx >= 0 && idx < 3)
       (void)pchat_ios_preferences_set("read_receipt_mode", kRR[idx]);
-  } else {
+  } else if (seg.tag == 1) {
     static const char *kKM[3] = {"default", "vim", "emacs"};
     NSInteger idx = seg.selectedSegmentIndex;
     if (idx >= 0 && idx < 3)
       (void)pchat_ios_preferences_set("keymap", kKM[idx]);
+  } else if (seg.tag == 2) {
+    static const char *kLangs[5] = {"en", "de", "ru", "es", "fr"};
+    NSInteger idx = seg.selectedSegmentIndex;
+    if (idx >= 0 && idx < 5)
+      (void)pchat_ios_preferences_set("language", kLangs[idx]);
   }
   [self reloadPrefs];
 }
@@ -730,9 +736,11 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
   if (indexPath.section == 0) {
     NSArray<NSString *> *titles = @[
       @"Strip EXIF/GPS Metadata", @"Do Not Disturb (DND)", @"Block Unverified Devices",
-      @"Auto-Encrypt DMs"
+      @"Auto-Encrypt DMs", @"Optional Non-Free Push (APNs)"
     ];
-    NSArray<NSString *> *keys = @[ @"strip_exif", @"dnd", @"block_unverified", @"auto_encrypt_dms" ];
+    NSArray<NSString *> *keys = @[
+      @"strip_exif", @"dnd", @"block_unverified", @"auto_encrypt_dms", @"allow_nonfree_push"
+    ];
     cell.textLabel.text = titles[(NSUInteger)indexPath.row];
     UISwitch *sw = [[UISwitch alloc] init];
     sw.tag = indexPath.row;
@@ -750,7 +758,7 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     seg.selectedSegmentIndex = [cur isEqualToString:@"public"] ? 0 : ([cur isEqualToString:@"off"] ? 2 : 1);
     [seg addTarget:self action:@selector(onSegmentChanged:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = seg;
-  } else {
+  } else if (indexPath.row == 1) {
     cell.textLabel.text = @"Keymap";
     UISegmentedControl *seg =
         [[UISegmentedControl alloc] initWithItems:@[ @"Default", @"Vim", @"Emacs" ]];
@@ -758,6 +766,18 @@ static NSAttributedString *PChatRichAttributed(NSArray *spans, NSString *fallbac
     NSString *cur =
         [self.prefsDoc[@"keymap"] isKindOfClass:[NSString class]] ? self.prefsDoc[@"keymap"] : @"default";
     seg.selectedSegmentIndex = [cur isEqualToString:@"vim"] ? 1 : ([cur isEqualToString:@"emacs"] ? 2 : 0);
+    [seg addTarget:self action:@selector(onSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = seg;
+  } else {
+    cell.textLabel.text = @"Language";
+    UISegmentedControl *seg =
+        [[UISegmentedControl alloc] initWithItems:@[ @"EN", @"DE", @"RU", @"ES", @"FR" ]];
+    seg.tag = 2;
+    NSString *cur =
+        [self.prefsDoc[@"language"] isKindOfClass:[NSString class]] ? self.prefsDoc[@"language"] : @"en";
+    NSArray<NSString *> *codes = @[ @"en", @"de", @"ru", @"es", @"fr" ];
+    NSUInteger found = [codes indexOfObject:cur];
+    seg.selectedSegmentIndex = (found == NSNotFound) ? 0 : (NSInteger)found;
     [seg addTarget:self action:@selector(onSegmentChanged:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = seg;
   }

@@ -138,7 +138,6 @@ COLORREF g_panel_col = RGB(22, 27, 34);
 COLORREF g_fg_col = RGB(230, 237, 243);
 COLORREF g_accent_col = RGB(0, 188, 212);
 COLORREF g_green_col = RGB(129, 199, 132);
-int g_lang_idx = 0;
 int g_account_cycle_idx = 0;
 
 // M285: Parsed native bubble cell row for Win32 owner-draw GDI message bubbles.
@@ -196,6 +195,7 @@ HWND g_prefs_wnd = nullptr;
 HWND g_prefs_exif = nullptr;
 HWND g_prefs_dnd = nullptr;
 HWND g_prefs_blk = nullptr;
+HWND g_prefs_nonfree = nullptr;
 HWND g_prefs_lbl = nullptr;
 constexpr int kPrefsExifChk = 2401;
 constexpr int kPrefsDndChk = 2402;
@@ -204,6 +204,8 @@ constexpr int kPrefsRrPrivBtn = 2404;
 constexpr int kPrefsRrOffBtn = 2405;
 constexpr int kPrefsVimBtn = 2406;
 constexpr int kPrefsSaveBtn = 2407;
+constexpr int kPrefsNonFreeChk = 2408;
+constexpr int kPrefsLangBtn = 2409;
 HWND g_pal_wnd = nullptr;
 HWND g_pal_edit = nullptr;
 HWND g_pal_list = nullptr;
@@ -546,6 +548,16 @@ void refresh_ui(HWND hwnd) {
                                  std::to_string(pchat_ios_radio_volume_pct()) + "%)";
   ::SetWindowTextW(g_radio_lbl, utf8_to_wide(radio_line.c_str()).c_str());
   ::SetWindowTextW(g_radio_play, pchat_ios_radio_is_playing() ? L"Stop" : L"Play");
+  if (HWND lang_btn = ::GetDlgItem(hwnd, kIdLangBtn)) {
+    const char *cur_lang = pchat_ios_current_language();
+    std::string up = (cur_lang && *cur_lang) ? std::string(cur_lang) : std::string("en");
+    for (char &ch : up) {
+      if (ch >= 'a' && ch <= 'z')
+        ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    ::SetWindowTextW(lang_btn, utf8_to_wide(up.c_str()).c_str());
+    ::InvalidateRect(lang_btn, nullptr, FALSE);
+  }
   if (g_eq_btn) {
     const std::string eq_lbl = std::string("EQ:") + pchat_ios_eq_preset_name();
     ::SetWindowTextW(g_eq_btn, utf8_to_wide(eq_lbl.c_str()).c_str());
@@ -1423,6 +1435,8 @@ void sync_prefs_dialog_controls() {
     ::SendMessageW(g_prefs_dnd, BM_SETCHECK, json_extract_bool(pj, "dnd") ? BST_CHECKED : BST_UNCHECKED, 0);
   if (g_prefs_blk)
     ::SendMessageW(g_prefs_blk, BM_SETCHECK, json_extract_bool(pj, "block_unverified") ? BST_CHECKED : BST_UNCHECKED, 0);
+  if (g_prefs_nonfree)
+    ::SendMessageW(g_prefs_nonfree, BM_SETCHECK, json_extract_bool(pj, "allow_nonfree_push") ? BST_CHECKED : BST_UNCHECKED, 0);
   if (g_prefs_lbl)
     ::SetWindowTextW(g_prefs_lbl, utf8_to_wide(pchat_ios_human_summary("preferences")).c_str());
 }
@@ -1439,17 +1453,21 @@ LRESULT CALLBACK prefs_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           ::SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
         return c;
       };
-      g_prefs_lbl = mk(L"STATIC", L"", SS_LEFT, 14, 12, 430, 80, 0);
+      g_prefs_lbl = mk(L"STATIC", L"", SS_LEFT, 14, 12, 434, 92, 0);
       g_prefs_exif = mk(L"BUTTON", L"Strip EXIF/GPS Metadata on Image Upload", BS_AUTOCHECKBOX,
-                        14, 98, 380, 22, kPrefsExifChk);
+                        14, 110, 420, 22, kPrefsExifChk);
       g_prefs_dnd = mk(L"BUTTON", L"Do Not Disturb (Silence Notifications)", BS_AUTOCHECKBOX,
-                       14, 124, 380, 22, kPrefsDndChk);
+                       14, 136, 420, 22, kPrefsDndChk);
       g_prefs_blk = mk(L"BUTTON", L"Block Unverified Devices (Strict E2EE)", BS_AUTOCHECKBOX,
-                       14, 150, 380, 22, kPrefsBlkChk);
-      mk(L"BUTTON", L"RR Private", BS_PUSHBUTTON, 14, 184, 98, 26, kPrefsRrPrivBtn);
-      mk(L"BUTTON", L"RR Off", BS_PUSHBUTTON, 120, 184, 88, 26, kPrefsRrOffBtn);
-      mk(L"BUTTON", L"Vim Keymap", BS_PUSHBUTTON, 216, 184, 102, 26, kPrefsVimBtn);
-      mk(L"BUTTON", L"Save Vault", BS_PUSHBUTTON, 326, 184, 110, 26, kPrefsSaveBtn);
+                       14, 162, 420, 22, kPrefsBlkChk);
+      g_prefs_nonfree = mk(L"BUTTON",
+                           L"Allow Optional Non-Free Push (WNS/APNs/FCM; Off = UnifiedPush)",
+                           BS_AUTOCHECKBOX, 14, 188, 434, 22, kPrefsNonFreeChk);
+      mk(L"BUTTON", L"RR Private", BS_PUSHBUTTON, 14, 220, 84, 26, kPrefsRrPrivBtn);
+      mk(L"BUTTON", L"RR Off", BS_PUSHBUTTON, 104, 220, 68, 26, kPrefsRrOffBtn);
+      mk(L"BUTTON", L"Vim", BS_PUSHBUTTON, 178, 220, 64, 26, kPrefsVimBtn);
+      mk(L"BUTTON", L"Language", BS_PUSHBUTTON, 248, 220, 92, 26, kPrefsLangBtn);
+      mk(L"BUTTON", L"Save Vault", BS_PUSHBUTTON, 346, 220, 98, 26, kPrefsSaveBtn);
       sync_prefs_dialog_controls();
       return 0;
     }
@@ -1464,12 +1482,17 @@ LRESULT CALLBACK prefs_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == kPrefsBlkChk) {
         const bool on = (::SendMessageW(g_prefs_blk, BM_GETCHECK, 0, 0) == BST_CHECKED);
         (void)pchat_ios_preferences_set("block_unverified", on ? "true" : "false");
+      } else if (id == kPrefsNonFreeChk) {
+        const bool on = (::SendMessageW(g_prefs_nonfree, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        (void)pchat_ios_preferences_set("allow_nonfree_push", on ? "true" : "false");
       } else if (id == kPrefsRrPrivBtn) {
         (void)pchat_ios_preferences_set("read_receipt_mode", "private");
       } else if (id == kPrefsRrOffBtn) {
         (void)pchat_ios_preferences_set("read_receipt_mode", "off");
       } else if (id == kPrefsVimBtn) {
         (void)pchat_ios_preferences_set("keymap", "vim");
+      } else if (id == kPrefsLangBtn) {
+        (void)pchat_ios_cycle_language();
       } else if (id == kPrefsSaveBtn) {
         (void)pchat_ios_save_session(session_vault_path().c_str(), kWinVaultKey);
       }
@@ -1501,7 +1524,7 @@ void show_prefs_dialog(HWND owner) {
   if (!g_prefs_wnd) {
     g_prefs_wnd = ::CreateWindowExW(
         0, L"ProgressiveChatPrefsWin32", L"Preferences & Privacy (Ctrl+,)",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 468, 258, owner,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 472, 296, owner,
         nullptr, ::GetModuleHandleW(nullptr), nullptr);
   }
   sync_prefs_dialog_controls();
@@ -2656,10 +2679,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         pchat_ios_radio_next();
         refresh_ui(hwnd);
       } else if (id == kIdLangBtn) {
-        static constexpr const char *kLangCmds[5] = {
-            "/lang en", "/lang de", "/lang ru", "/lang es", "/lang fr"};
-        g_lang_idx = (g_lang_idx + 1) % 5;
-        pchat_ios_submit_input(kLangCmds[g_lang_idx]);
+        (void)pchat_ios_cycle_language();
         refresh_ui(hwnd);
       } else if (id == kIdProxyBtn) {
         pchat_ios_cycle_proxy();

@@ -2353,11 +2353,8 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
 
 - (void)onToggleLang:(id)sender {
   (void)sender;
-  static const char *kLangCmds[5] = {
-      "/lang en", "/lang de", "/lang ru", "/lang es", "/lang fr"};
-  static int langIdx = 0;
-  langIdx = (langIdx + 1) % 5;
-  pchat_ios_submit_input(kLangCmds[langIdx]);
+  (void)pchat_ios_cycle_language();
+  [self refreshPrefsPanel];
   [self refreshUI];
 }
 
@@ -2675,6 +2672,14 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
     (void)pchat_ios_preferences_set("keymap", "vim");
   else if ([act isEqualToString:@"theme"])
     (void)pchat_ios_preferences_set("surface_mode", "oled");
+  else if ([act isEqualToString:@"lang"])
+    (void)pchat_ios_cycle_language();
+  else if ([act isEqualToString:@"push_up"])
+    (void)pchat_ios_preferences_set("push_provider", "unifiedpush");
+  else if ([act isEqualToString:@"push_gw"])
+    (void)pchat_ios_preferences_set("push_provider", "matrix-gateway");
+  else if ([act isEqualToString:@"nonfree_push"])
+    (void)pchat_ios_preferences_set("allow_nonfree_push", "toggle");
   else if ([act isEqualToString:@"save"])
     (void)pchat_ios_save_session(pchat_mac_session_path().UTF8String, kPChatMacVaultKey);
   [self refreshPrefsPanel];
@@ -2685,21 +2690,23 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
   (void)sender;
   if (!self.prefsPanel) {
     self.prefsPanel = [[NSPanel alloc]
-        initWithContentRect:NSMakeRect(280, 220, 540, 230)
+        initWithContentRect:NSMakeRect(280, 220, 540, 276)
                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                     backing:NSBackingStoreBuffered
                       defer:NO];
-    self.prefsPanel.title = @"Preferences & Privacy (Appearance / E2EE / Media / Notifications)";
+    self.prefsPanel.title = @"Preferences & Privacy (Appearance / E2EE / UnifiedPush / Locales)";
     NSView *cv = self.prefsPanel.contentView;
     self.prefsLabel = [NSTextField wrappingLabelWithString:@""];
-    self.prefsLabel.frame = NSMakeRect(16, 126, 508, 86);
+    self.prefsLabel.frame = NSMakeRect(16, 154, 508, 106);
     self.prefsLabel.font = [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
     [cv addSubview:self.prefsLabel];
 
     NSArray<NSArray<NSString *> *> *btns = @[
       @[ @"EXIF Strip", @"exif" ], @[ @"Toggle DND", @"dnd" ], @[ @"Block Unver.", @"block_unv" ],
       @[ @"RR Private", @"rr_priv" ], @[ @"RR Off", @"rr_off" ], @[ @"Vim Keymap", @"km_vim" ],
-      @[ @"Cycle Theme", @"theme" ], @[ @"Save Vault", @"save" ]
+      @[ @"Cycle Theme", @"theme" ], @[ @"Language", @"lang" ],
+      @[ @"UnifiedPush", @"push_up" ], @[ @"Push Gateway", @"push_gw" ],
+      @[ @"Non-Free Push", @"nonfree_push" ], @[ @"Save Vault", @"save" ]
     ];
     for (NSUInteger i = 0; i < btns.count; ++i) {
       CGFloat col = (CGFloat)(i % 4u);
@@ -2708,7 +2715,7 @@ static NSAttributedString *pchat_mac_rich_attributed(NSArray *spans, NSString *f
                                        target:self
                                        action:@selector(onPrefsAction:)];
       b.identifier = btns[i][1];
-      b.frame = NSMakeRect(16.0 + col * 128.0, 68.0 - row * 38.0, 120.0, 28.0);
+      b.frame = NSMakeRect(16.0 + col * 128.0, 106.0 - row * 38.0, 120.0, 28.0);
       [cv addSubview:b];
     }
   }

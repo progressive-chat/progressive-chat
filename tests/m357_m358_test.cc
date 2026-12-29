@@ -235,5 +235,40 @@ extern "C++" int main() {
     PCHAT_EXPECT(found_slash);
   }
 
+  // 9. FOSS-first UnifiedPush & 5-locale (maureranton.com: en/de/ru/es/fr) repo invariants.
+  {
+    std::error_code ec3;
+    for (const auto &cand : {std::filesystem::path("."), std::filesystem::path(".."),
+                             std::filesystem::path("../..")}) {
+      if (!std::filesystem::exists(cand / "l10n" / "ui" / "en.json", ec3) || ec3)
+        continue;
+      for (const char *code : {"en", "de", "ru", "es", "fr"}) {
+        const std::string loc = read_all(cand / "l10n" / "ui" / (std::string(code) + ".json"));
+        PCHAT_EXPECT(loc.find("\"app.title\"") != std::string::npos);
+        PCHAT_EXPECT(loc.find("\"btn.lang\"") != std::string::npos);
+        PCHAT_EXPECT(loc.find("\"push.unifiedpush\"") != std::string::npos);
+      }
+      const std::string manifest = read_all(cand / "android" / "AndroidManifest.xml");
+      PCHAT_EXPECT(manifest.find("org.unifiedpush.android.distributor.REGISTER") != std::string::npos);
+      PCHAT_EXPECT(manifest.find("com.google.android.gms") == std::string::npos);
+      const std::string sw = read_all(cand / "web" / "worker.js");
+      PCHAT_EXPECT(sw.find("addEventListener('push'") != std::string::npos);
+      const std::string pkg = read_all(cand / "tools" / "package_web.py");
+      PCHAT_EXPECT(pkg.find("'l10n'") != std::string::npos);
+      const std::string mac = read_all(cand / "macos" / "macos_app.m");
+      PCHAT_EXPECT(mac.find("pchat_ios_cycle_language") != std::string::npos);
+      PCHAT_EXPECT(mac.find("allow_nonfree_push") != std::string::npos);
+      const std::string win = read_all(cand / "win32" / "win32_app.cc");
+      PCHAT_EXPECT(win.find("pchat_ios_cycle_language") != std::string::npos);
+      PCHAT_EXPECT(win.find("allow_nonfree_push") != std::string::npos);
+      const std::string ios = read_all(cand / "ios" / "ios_app.m");
+      PCHAT_EXPECT(ios.find("allow_nonfree_push") != std::string::npos);
+      PCHAT_EXPECT(ios.find("@\"DE\"") != std::string::npos &&
+                   ios.find("@\"ES\"") != std::string::npos &&
+                   ios.find("@\"FR\"") != std::string::npos);
+      break;
+    }
+  }
+
   return pchat::test::finish("m357_m358");
 }

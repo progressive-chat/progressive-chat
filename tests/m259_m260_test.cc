@@ -267,7 +267,10 @@ extern "C++" int main() {
     const auto d_pol = rt.push_dispatcher.evaluate_and_format(chat, rt.notifications, *rm, ev_pol);
     PCHAT_EXPECT(!d_pol.dispatched && d_pol.suppressed_reason.starts_with("msc2313_policy_user:"));
 
-    // Legitimate encrypted mention -> dispatched across UnifiedPush, APNs (privacy-safe), WNS XML & D-Bus!
+    // Legitimate encrypted mention -> FOSS-first default dispatches UnifiedPush & D-Bus only;
+    // proprietary APNs/WNS/FCM remain disabled until explicitly opted in.
+    PCHAT_EXPECT(!rt.push_dispatcher.allow_nonfree_push());
+    PCHAT_EXPECT(rt.push_dispatcher.primary_transport() == "unifiedpush");
     core::timeline_event ev_ok;
     ev_ok.id = core::event_id{"$ok1"};
     ev_ok.room = rm->id;
@@ -276,24 +279,61 @@ extern "C++" int main() {
     ev_ok.body = "Hey Alice <urgent> deploy ready & tested!";
     ev_ok.encrypted = true;
     const auto d_ok = rt.push_dispatcher.evaluate_and_format(chat, rt.notifications, *rm, ev_ok);
-    PCHAT_EXPECT(d_ok.dispatched && d_ok.highlight);
+    PCHAT_EXPECT(d_ok.dispatched && d_ok.highlight && !d_ok.nonfree_enabled);
     PCHAT_EXPECT(d_ok.unifiedpush_json.find("\"prio\":\"high\"") != std::string::npos);
-    PCHAT_EXPECT(d_ok.apns_json.find("\"mutable-content\":1") != std::string::npos);
-    PCHAT_EXPECT(d_ok.apns_json.find("Encrypted message") != std::string::npos);
-    PCHAT_EXPECT(d_ok.wns_toast_xml.find("&lt;urgent&gt;") != std::string::npos &&
-                 d_ok.wns_toast_xml.find("&amp;") != std::string::npos);
+    PCHAT_EXPECT(d_ok.unifiedpush_json.find("\"transport\":\"unifiedpush\"") != std::string::npos);
+    PCHAT_EXPECT(d_ok.apns_json.empty() && d_ok.wns_toast_xml.empty() && d_ok.fcm_json.empty());
     PCHAT_EXPECT(d_ok.dbus_summary.starts_with("[CRITICAL] "));
+
+    // Opt-in non-free mode produces privacy-preserving APNs, WNS XML, and optional FCM data-only payloads.
+    rt.push_dispatcher.set_allow_nonfree_push(true);
+    const auto d_opt = rt.push_dispatcher.evaluate_and_format(chat, rt.notifications, *rm, ev_ok);
+    PCHAT_EXPECT(d_opt.dispatched && d_opt.nonfree_enabled);
+    PCHAT_EXPECT(d_opt.apns_json.find("\"mutable-content\":1") != std::string::npos);
+    PCHAT_EXPECT(d_opt.apns_json.find("Encrypted message") != std::string::npos);
+    PCHAT_EXPECT(d_opt.wns_toast_xml.find("&lt;urgent&gt;") != std::string::npos &&
+                 d_opt.wns_toast_xml.find("&amp;") != std::string::npos);
+    PCHAT_EXPECT(d_opt.fcm_json.find("\"event_id\":\"$ok1\"") != std::string::npos);
+    rt.push_dispatcher.set_allow_nonfree_push(false);
 
     runtime::live_worker worker;
     wm::workspace_manager wmm;
     const auto cmd = runtime::handle_slash_command("/push-dispatch", rm->id, chat, rt, worker, &wmm);
-    PCHAT_EXPECT(cmd.handled && cmd.message.find("\"dispatched_total\":1") != std::string::npos);
+    PCHAT_EXPECT(cmd.handled && cmd.message.find("\"dispatched_total\":2") != std::string::npos);
+    PCHAT_EXPECT(cmd.message.find("\"foss_first\":true") != std::string::npos);
+    PCHAT_EXPECT(cmd.message.find("\"primary_transport\":\"unifiedpush\"") != std::string::npos);
+    PCHAT_EXPECT(cmd.message.find("\"allow_nonfree_push\":false") != std::string::npos);
     PCHAT_EXPECT(cmd.message.find("\"suppressed_ignored\":1") != std::string::npos);
     PCHAT_EXPECT(cmd.message.find("\"suppressed_policy\":1") != std::string::npos);
+
+    // /pushers FOSS policy: non-free FCM blocked by default, UnifiedPush registration first-class.
+    const auto blk_fcm =
+        runtime::handle_slash_command("/pushers provider fcm", rm->id, chat, rt, worker, &wmm);
+    PCHAT_EXPECT(blk_fcm.handled && rt.push_engine.push_provider() == "unifiedpush");
+    const auto up_reg = runtime::handle_slash_command(
+        "/pushers unifiedpush https://ntfy.example/up pk_foss ntfy", rm->id, chat, rt, worker, &wmm);
+    PCHAT_EXPECT(up_reg.handled && rt.push_engine.unifiedpush_registered() &&
+                 rt.push_engine.unifiedpush_endpoint() == "https://ntfy.example/up");
+    const auto up_req = proto::matrix::build_unifiedpush_set_pusher_request(
+        hs, "tok", "https://ntfy.example/up", "pk_foss", "de");
+    PCHAT_EXPECT(up_req.body.find("\"app_id\":\"chat.progressive.unifiedpush\"") != std::string::npos &&
+                 up_req.body.find("\"format\":\"event_id_only\"") != std::string::npos &&
+                 up_req.body.find("\"lang\":\"de\"") != std::string::npos);
+    const auto en_nf =
+        runtime::handle_slash_command("/pushers nonfree on", rm->id, chat, rt, worker, &wmm);
+    PCHAT_EXPECT(en_nf.handled && rt.push_engine.allow_nonfree_push());
+    const auto ok_fcm =
+        runtime::handle_slash_command("/pushers provider fcm", rm->id, chat, rt, worker, &wmm);
+    PCHAT_EXPECT(ok_fcm.handled && rt.push_engine.push_provider() == "fcm");
+    const auto dis_nf =
+        runtime::handle_slash_command("/pushers nonfree off", rm->id, chat, rt, worker, &wmm);
+    PCHAT_EXPECT(dis_nf.handled && !rt.push_engine.allow_nonfree_push() &&
+                 rt.push_engine.push_provider() == "unifiedpush");
 
     pchat_ios_engine_init();
     const std::string pj = pchat_ios_push_rules_json();
     PCHAT_EXPECT(pj.find("\"evaluated_total\":") != std::string::npos);
+    PCHAT_EXPECT(pj.find("\"foss_first\":true") != std::string::npos);
   }
 
   return pchat::test::finish("m259_m260");

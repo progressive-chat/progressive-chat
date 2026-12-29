@@ -4203,16 +4203,44 @@ struct native_push_dispatch_result {
   bool dispatched = false;
   bool highlight = false;
   bool play_sound = false;
+  bool nonfree_enabled = false;
+  std::string primary_transport = "unifiedpush";
   std::string matched_rule;
   std::string suppressed_reason;
   std::string unifiedpush_json;
   std::string apns_json;
   std::string wns_toast_xml;
+  std::string fcm_json;
   std::string dbus_summary;
 };
 
 class matrix_push_notification_dispatcher {
  public:
+  void set_allow_nonfree_push(bool allow) noexcept {
+    allow_nonfree_push_ = allow;
+    if (!allow && (primary_transport_ == "apns" || primary_transport_ == "fcm" ||
+                   primary_transport_ == "wns")) {
+      primary_transport_ = "unifiedpush";
+    }
+  }
+
+  [[nodiscard]] bool allow_nonfree_push() const noexcept { return allow_nonfree_push_; }
+
+  bool set_primary_transport(std::string_view transport) {
+    if (transport == "unifiedpush" || transport == "matrix-gateway" || transport == "dbus") {
+      primary_transport_ = std::string(transport);
+      return true;
+    }
+    if (allow_nonfree_push_ &&
+        (transport == "apns" || transport == "fcm" || transport == "wns")) {
+      primary_transport_ = std::string(transport);
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] const std::string &primary_transport() const noexcept { return primary_transport_; }
+
   [[nodiscard]] static std::string xml_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 8u);
@@ -4230,9 +4258,11 @@ class matrix_push_notification_dispatcher {
   [[nodiscard]] native_push_dispatch_result evaluate_and_format(
       const core::chat_store &store, const core::notifications::push_rules_engine &rules,
       const core::room_summary &room, const core::timeline_event &ev,
-      std::string_view push_app_id = "chat.progressive.app") {
+      std::string_view push_app_id = "chat.progressive.unifiedpush") {
     ++evaluated_total_;
     native_push_dispatch_result out;
+    out.primary_transport = primary_transport_;
+    out.nonfree_enabled = allow_nonfree_push_;
 
     // 1. Suppress events from locally ignored users (`m.ignored_user_list`).
     if (store.is_ignored(ev.sender.value)) {
@@ -4281,7 +4311,7 @@ class matrix_push_notification_dispatcher {
         ev.encrypted ? std::string("Encrypted message") : ev.body;
     const std::string local_body = sender + ": " + ev.body;
 
-    // 4A. UnifiedPush / Matrix Push Gateway v1 JSON payload.
+    // 4A. FOSS primary transport: UnifiedPush / Matrix Push Gateway v1 JSON payload (always active).
     {
       core::json::object counts;
       counts.insert_or_assign("unread", core::json::value(static_cast<std::int64_t>(room.unread_count + 1u)));
@@ -4296,33 +4326,52 @@ class matrix_push_notification_dispatcher {
       core::json::object root;
       root.insert_or_assign("app_id", core::json::value(std::string(push_app_id)));
       root.insert_or_assign("notification", core::json::value(std::move(notif)));
+      root.insert_or_assign("transport", core::json::value(std::string("unifiedpush")));
       out.unifiedpush_json = core::json::dump_canonical(core::json::value(std::move(root)));
     }
 
-    // 4B. Apple APNs privacy-preserving JSON payload (`mutable-content: 1` for NSE decrypt).
-    {
-      core::json::object alert;
-      alert.insert_or_assign("body", core::json::value(safe_body));
-      alert.insert_or_assign("title", core::json::value(title));
-      core::json::object aps;
-      aps.insert_or_assign("alert", core::json::value(std::move(alert)));
-      aps.insert_or_assign("badge", core::json::value(static_cast<std::int64_t>(room.unread_count + 1u)));
-      aps.insert_or_assign("mutable-content", core::json::value(static_cast<std::int64_t>(1)));
-      if (dec.play_sound)
-        aps.insert_or_assign("sound", core::json::value("default"));
-      core::json::object root;
-      root.insert_or_assign("aps", core::json::value(std::move(aps)));
-      root.insert_or_assign("event_id", core::json::value(ev.id.value));
-      root.insert_or_assign("room_id", core::json::value(room.id.value));
-      out.apns_json = core::json::dump_canonical(core::json::value(std::move(root)));
+    // 4B..4E. Optional opt-in proprietary vendor push payloads (disabled by default in FOSS builds).
+    if (allow_nonfree_push_) {
+      // Optional Apple APNs privacy-preserving JSON payload (`mutable-content: 1` for NSE decrypt).
+      {
+        core::json::object alert;
+        alert.insert_or_assign("body", core::json::value(safe_body));
+        alert.insert_or_assign("title", core::json::value(title));
+        core::json::object aps;
+        aps.insert_or_assign("alert", core::json::value(std::move(alert)));
+        aps.insert_or_assign("badge", core::json::value(static_cast<std::int64_t>(room.unread_count + 1u)));
+        aps.insert_or_assign("mutable-content", core::json::value(static_cast<std::int64_t>(1)));
+        if (dec.play_sound)
+          aps.insert_or_assign("sound", core::json::value("default"));
+        core::json::object root;
+        root.insert_or_assign("aps", core::json::value(std::move(aps)));
+        root.insert_or_assign("event_id", core::json::value(ev.id.value));
+        root.insert_or_assign("room_id", core::json::value(room.id.value));
+        out.apns_json = core::json::dump_canonical(core::json::value(std::move(root)));
+      }
+
+      // Optional Windows WNS Toast XML payload.
+      out.wns_toast_xml =
+          "<toast><visual><binding template=\"ToastGeneric\"><text>" + xml_escape(title) +
+          "</text><text>" + xml_escape(local_body) + "</text></binding></visual></toast>";
+
+      // Optional Google Firebase/FCM privacy-preserving data-only payload (event_id only, opt-in).
+      {
+        core::json::object data;
+        data.insert_or_assign("event_id", core::json::value(ev.id.value));
+        data.insert_or_assign("room_id", core::json::value(room.id.value));
+        data.insert_or_assign("unread",
+                              core::json::value(std::to_string(room.unread_count + 1u)));
+        core::json::object msg;
+        msg.insert_or_assign("data", core::json::value(std::move(data)));
+        msg.insert_or_assign("priority", core::json::value(dec.highlight ? "high" : "normal"));
+        core::json::object root;
+        root.insert_or_assign("message", core::json::value(std::move(msg)));
+        out.fcm_json = core::json::dump_canonical(core::json::value(std::move(root)));
+      }
     }
 
-    // 4C. Windows WNS Toast XML payload.
-    out.wns_toast_xml =
-        "<toast><visual><binding template=\"ToastGeneric\"><text>" + xml_escape(title) +
-        "</text><text>" + xml_escape(local_body) + "</text></binding></visual></toast>";
-
-    // 4D. Linux FreeDesktop org.freedesktop.Notifications summary.
+    // 4D. FOSS local desktop transport: Linux FreeDesktop org.freedesktop.Notifications summary.
     out.dbus_summary = std::string(dec.highlight ? "[CRITICAL] " : "[NORMAL] ") + title + " - " +
                        local_body;
     return out;
@@ -4336,10 +4385,13 @@ class matrix_push_notification_dispatcher {
 
   [[nodiscard]] std::string serialize_json() const {
     core::json::object root;
+    root.insert_or_assign("allow_nonfree_push", core::json::value(allow_nonfree_push_));
     root.insert_or_assign("evaluated_total",
                           core::json::value(static_cast<std::int64_t>(evaluated_total_)));
     root.insert_or_assign("dispatched_total",
                           core::json::value(static_cast<std::int64_t>(dispatched_total_)));
+    root.insert_or_assign("foss_first", core::json::value(true));
+    root.insert_or_assign("primary_transport", core::json::value(primary_transport_));
     root.insert_or_assign("suppressed_ignored",
                           core::json::value(static_cast<std::int64_t>(suppressed_ignored_)));
     root.insert_or_assign("suppressed_policy",
@@ -4350,6 +4402,8 @@ class matrix_push_notification_dispatcher {
   }
 
  private:
+  bool allow_nonfree_push_ = false;
+  std::string primary_transport_ = "unifiedpush";
   std::uint64_t evaluated_total_ = 0;
   std::uint64_t dispatched_total_ = 0;
   std::uint64_t suppressed_ignored_ = 0;
@@ -8843,11 +8897,18 @@ struct runtime_state {
       const auto d1 = disp.evaluate_and_format(cs, pr, rm, e_ign);
       const auto d2 = disp.evaluate_and_format(cs, pr, rm, e_pol);
       const auto d3 = disp.evaluate_and_format(cs, pr, rm, e_ok);
+      disp.set_allow_nonfree_push(true);
+      const auto d4 = disp.evaluate_and_format(cs, pr, rm, e_ok);
+      disp.set_allow_nonfree_push(false);
       const bool ok = !d1.dispatched && !d2.dispatched && d3.dispatched &&
-                      d3.apns_json.find("Encrypted message") != std::string::npos &&
-                      d3.wns_toast_xml.find("<toast>") != std::string::npos;
+                      d3.unifiedpush_json.find("\"transport\":\"unifiedpush\"") != std::string::npos &&
+                      d3.apns_json.empty() && d3.wns_toast_xml.empty() && d3.fcm_json.empty() &&
+                      d4.dispatched &&
+                      d4.apns_json.find("Encrypted message") != std::string::npos &&
+                      d4.wns_toast_xml.find("<toast>") != std::string::npos &&
+                      d4.fcm_json.find("\"event_id\"") != std::string::npos;
       rec("Room-v11-Redacts-Push-MSC2313", ok,
-          ok ? "Room v11 content.redacts, ephemeral sync, UnifiedPush/APNs/WNS/D-Bus & MSC2313 OK"
+          ok ? "Room v11 content.redacts, ephemeral sync, FOSS UnifiedPush-first + opt-in APNs/WNS/FCM & MSC2313 OK"
              : "M259-260 fail");
     }
 
@@ -13870,11 +13931,11 @@ struct command_reply {
             "/join <room> | /go <query> | /next-unread | /watch <room> | /unwatch [room] | /link [ev_id|parse <url>] | /leave | /create <name> [public] | /dm <@user> [plain] | /dms list|tag|sync | /members | /typing [on|off] | /read [private|public] | /read-mode [public|private|off] | /mark-read [ev_id] | /nick <name> | /rooms [q] | /thread <root_id> <msg> | "
             "/invite <@u> | /kick <@u> [r] | /ban <@u> [r] | /unban <@u> | /topic <t> | /rename <n> | /power <@u> <lvl> | "
             "/ssh probe|exec | /codeserver connect <url> [token] | /backend local|agyremote|ssh|codeserver|api | "
-            "/term [demo] | /diff | /lang en|de|ru|es|fr | /wm equalize|save|pip|preset | /devtools [event|state] | /plugins | /hook list|add|remove | /skill list|save|show|use|delete | "
+            "/term [demo] | /diff | /lang [en|de|ru|es|fr|list] | /wm equalize|save|pip|preset | /devtools [event|state] | /plugins | /hook list|add|remove | /skill list|save|show|use|delete | "
             "/memory save|recall|pin|unpin|delete|export | /checkpoint | /fork <round> | /compact [budget] | /poll <q>|<a1>|<a2> | /vote <poll_id> <a1> | /poll-close <poll_id> [summary] | "
             "/react <ev_id> <emoji> | /edit <ev_id> <text> | /edits <ev_id> | /redact <ev_id> [reason] | /purge <@user> [limit] | /avatar <mxc> [room] | "
             "/notify status|dnd|keyword|room|mute-sender|vip|list|clear | /session autosave|save|restore|status | "
-            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|dispatch|stats|clear | /bridge-health | /sync-stats [reset] | /room-backup <path.json> | /room-restore <path.json> | /room-template save|list|apply|delete | /mod-sweep [dry-run|apply] | /inbox [account|unread|mentions] | /mark-all-read [scope] | /thread-export <root> <path.md> | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
+            "/invites | /accept <room> | /reject <room> | /knock <room> [r] | /room-preview <room> | /directory [q] [server] | /federation-check <domain> | /relay add|list|remove|test|dispatch|stats|clear | /bridge-health | /sync-stats [reset] | /room-backup <path.json> | /room-restore <path.json> | /room-template save|list|apply|delete | /mod-sweep [dry-run|apply] | /inbox [account|unread|mentions] | /mark-all-read [scope] | /thread-export <root> <path.md> | /state-diff [room] | /widget list|add|remove|open | /report <ev> <score> [reason] | /promote <@u> [lvl] | /demote <@u> | /turn-info | /retention show|set|clear | /pushers list|status|unifiedpush|provider|nonfree|toggle|delete | /3pid | /account-data get|set | /net-diag | /space create|add|tree|list | /canonical-alias <alias|clear> | /sanitize <text> | /preview <url> [msg] | /voice <path> [plain] | "
             "/threads | /thread <root> [msg] | /outbox list|flush|clear|queue | /draft show|set|clear | "
             "/pins | /pin <ev> | /unpin <ev> | /upgrade [ver] | /follow-upgrade | /fav | /lowprio | /ignore <@u> | /unignore <@u> | /folder list|create|add|select | "
             "/search-remote <q> | /presence online|unavailable|offline|who | /alias resolve|add|remove | /context <ev_id> [limit] | /spoiler <text>|reveal <ev_id> | /reply <ev_id> <msg> | /forward <ev_id> <room> | /devices list|rename|delete | /users <q> | /whois <@u> | /profile [@u] | /acl show|allow|deny|ip|check|reset | /reconcile [room_id] | /login-qr generate|parse | /filter <expr|clear> | /knocks | /approve-knock <@u> | /deny-knock <@u> | /join-rule <rule> [space_id...] | /history-vis <vis> | /guest-access <mode> | /room-info | /bans | /bot-cmd | /server-info | /policy list|add|check | /powers | /sticker <code|mxc> [desc] | /location <lat> <lon> [label] | /schedule <sec> <msg> | /delayed send-in|list|cancel|send|restart | /doctor | /emoji add|remove|sync|list | /complete <text> | "
@@ -17285,6 +17346,60 @@ struct command_reply {
 
   if (cmd == "pushers") {
     const std::string sub = args.empty() ? "list" : args[0];
+    if (sub == "status") {
+      return {true, rt.push_engine.format_transport_summary() + " | pushers=" +
+                        std::to_string(rt.cached_pushers.size())};
+    }
+    if (sub == "nonfree") {
+      if (args.size() < 2)
+        return {true, "Usage: /pushers nonfree on|off"};
+      const bool on = (args[1] == "on" || args[1] == "1" || args[1] == "true");
+      rt.push_engine.set_allow_nonfree_push(on);
+      rt.push_dispatcher.set_allow_nonfree_push(on);
+      return {true, rt.push_engine.format_transport_summary()};
+    }
+    if (sub == "provider") {
+      if (args.size() < 2)
+        return {true, "Usage: /pushers provider unifiedpush|matrix-gateway|apns|fcm|wns"};
+      if (!rt.push_engine.set_push_provider(args[1])) {
+        const std::string norm = store::push::push_policy_engine::normalize_push_provider(args[1]);
+        if (store::push::push_policy_engine::is_nonfree_push_provider(norm)) {
+          return {true, "Non-free push provider '" + norm +
+                            "' is disabled by default (FOSS UnifiedPush first). Run '/pushers nonfree on' to opt in."};
+        }
+        return {true, "Unknown push provider '" + args[1] +
+                          "'. Use: unifiedpush, matrix-gateway (FOSS), or opt-in apns, fcm, wns."};
+      }
+      (void)rt.push_dispatcher.set_primary_transport(rt.push_engine.push_provider());
+      return {true, rt.push_engine.format_transport_summary()};
+    }
+    if (sub == "unifiedpush") {
+      if (args.size() < 2)
+        return {true, "Usage: /pushers unifiedpush <gateway_url> [pushkey] [distributor_instance]"};
+      const std::string gateway = args[1];
+      const std::string pushkey = args.size() >= 3 ? args[2] : gateway;
+      const std::string instance = args.size() >= 4 ? args[3] : std::string("ntfy-or-distributor");
+      rt.push_engine.set_unifiedpush_registration(gateway, {}, {}, instance);
+      (void)rt.push_engine.set_push_provider("unifiedpush", rt.push_engine.allow_nonfree_push());
+      (void)rt.push_dispatcher.set_primary_transport("unifiedpush");
+      const auto req = proto::matrix::build_unifiedpush_set_pusher_request(
+          rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
+          rt.matrix.access_token, gateway, pushkey, rt.i18n.language());
+      proto::matrix::matrix_pusher_info info;
+      info.app_id = "chat.progressive.unifiedpush";
+      info.pushkey = pushkey;
+      info.kind = "http";
+      info.app_display_name = "Progressive Chat";
+      info.device_display_name = "Progressive Chat (UnifiedPush)";
+      info.url = gateway;
+      info.enabled = true;
+      std::erase_if(rt.cached_pushers, [&](const proto::matrix::matrix_pusher_info &p) {
+        return p.app_id == info.app_id && p.pushkey == info.pushkey;
+      });
+      rt.cached_pushers.push_back(std::move(info));
+      return {true, "UnifiedPush (FOSS) endpoint registered [" + instance + "] -> " + gateway +
+                        " (" + req.url + ")"};
+    }
     if (sub == "toggle" && args.size() >= 4) {
       const bool on = (args[3] == "on" || args[3] == "1" || args[3] == "true");
       proto::matrix::matrix_pusher_info target;
@@ -17306,7 +17421,7 @@ struct command_reply {
       }
       const auto req = proto::matrix::build_toggle_pusher_request(
           rt.matrix.homeserver.empty() ? "https://matrix.progressive.chat" : rt.matrix.homeserver,
-          rt.matrix.access_token, target, on);
+          rt.matrix.access_token, target, on, rt.i18n.language());
       return {true, "MSC3881 pusher toggle [" + target.app_id + "] -> enabled=" +
                         std::string(on ? "true" : "false") + " (" + req.url + ")"};
     }
@@ -17327,7 +17442,8 @@ struct command_reply {
                                         false, rt.proxy});
       return {true, "Querying Matrix push gateways (/_matrix/client/v3/pushers)..."};
     }
-    std::string out = "Cached Matrix Pushers (" + std::to_string(rt.cached_pushers.size()) + "):";
+    std::string out = rt.push_engine.format_transport_summary() + " | Cached Matrix Pushers (" +
+                      std::to_string(rt.cached_pushers.size()) + "):";
     for (const auto &p : rt.cached_pushers)
       out += " | " + p.app_id + " [" + p.kind + "]";
     if (rt.cached_pushers.empty())
@@ -18740,17 +18856,20 @@ struct command_reply {
   }
 
   if (cmd == "lang") {
-    const std::string code = args.empty() ? "en" : args[0];
-    if (code == "en") {
-      rt.i18n.load_english_defaults();
-      return {true, "UI language set to en (" + std::to_string(rt.i18n.entry_count()) + " keys)."};
+    if (!args.empty() && args[0] == "list") {
+      return {true, "Supported UI languages: en (English), de (German), ru (Russian), "
+                    "es (Spanish), fr (French) | active=" + rt.i18n.language()};
     }
-    const std::filesystem::path rel = std::filesystem::path("l10n") / "ui" / (code + ".json");
-    if (rt.i18n.load_file(code, rel) || rt.i18n.load_file(code, ".." / rel)) {
-      return {true, "UI language loaded: " + code + " (" +
-                        std::to_string(rt.i18n.entry_count()) + " keys)."};
+    const std::string code =
+        args.empty() ? std::string(core::i18n::catalog::next_language(rt.i18n.language()))
+                     : core::i18n::catalog::normalize_language(args[0]);
+    if (rt.i18n.load_language(code)) {
+      return {true, "UI language set to " + rt.i18n.language() + " (" +
+                        std::string(core::i18n::catalog::language_display_name(rt.i18n.language())) +
+                        ", " + std::to_string(rt.i18n.entry_count()) + " keys)."};
     }
-    return {true, "Localization bundle not found: " + rel.generic_string()};
+    return {true, "Localization bundle not found for '" + code +
+                      "'. Supported: en, de, ru, es, fr."};
   }
 
   if (cmd == "term") {

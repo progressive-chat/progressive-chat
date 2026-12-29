@@ -7444,7 +7444,7 @@ struct uia_oauth_challenge {
 // MSC3881: Remote toggle of pushers (`enabled` + `org.matrix.msc3881.enabled`).
 [[nodiscard]] inline net::http_request build_toggle_pusher_request(
     std::string_view homeserver_base, std::string_view access_token,
-    const matrix_pusher_info &pusher, bool enabled) {
+    const matrix_pusher_info &pusher, bool enabled, std::string_view lang = "en") {
   std::string base(homeserver_base);
   while (!base.empty() && base.back() == '/')
     base.pop_back();
@@ -7458,7 +7458,7 @@ struct uia_oauth_challenge {
   body.insert_or_assign("device_display_name",
                         json::value(pusher.device_display_name.empty() ? std::string("ProgressiveChat")
                                                                        : pusher.device_display_name));
-  body.insert_or_assign("lang", json::value(std::string("en")));
+  body.insert_or_assign("lang", json::value(lang.empty() ? std::string("en") : std::string(lang)));
   body.insert_or_assign("append", json::value(true));
   body.insert_or_assign("enabled", json::value(enabled));
   body.insert_or_assign("org.matrix.msc3881.enabled", json::value(enabled));
@@ -7466,6 +7466,44 @@ struct uia_oauth_challenge {
   if (!pusher.url.empty())
     data.insert_or_assign("url", json::value(pusher.url));
   body.insert_or_assign("data", json::value(std::move(data)));
+
+  net::http_request req;
+  req.method = "POST";
+  req.url = base + "/_matrix/client/v3/pushers/set";
+  req.headers.push_back({"Authorization", "Bearer " + std::string(access_token)});
+  req.headers.push_back({"Content-Type", "application/json"});
+  req.body = json::dump_canonical(json::value(std::move(body)));
+  return req;
+}
+
+// FOSS-first UnifiedPush / Matrix Push Gateway v1 registration (`POST /_matrix/client/v3/pushers/set`).
+// Uses `format: "event_id_only"` so push gateways never see plaintext E2EE message bodies and requires
+// zero proprietary vendor push SDKs (Firebase/FCM, APNs, WNS are strictly optional opt-in).
+[[nodiscard]] inline net::http_request build_unifiedpush_set_pusher_request(
+    std::string_view homeserver_base, std::string_view access_token,
+    std::string_view push_gateway_url, std::string_view pushkey,
+    std::string_view lang = "en",
+    std::string_view app_id = "chat.progressive.unifiedpush",
+    std::string_view device_display_name = "Progressive Chat (UnifiedPush)",
+    bool append = true) {
+  std::string base(homeserver_base);
+  while (!base.empty() && base.back() == '/')
+    base.pop_back();
+  json::object data;
+  data.insert_or_assign("format", json::value(std::string("event_id_only")));
+  data.insert_or_assign("url", json::value(std::string(push_gateway_url)));
+
+  json::object body;
+  body.insert_or_assign("app_display_name", json::value(std::string("Progressive Chat")));
+  body.insert_or_assign("app_id", json::value(std::string(app_id)));
+  body.insert_or_assign("append", json::value(append));
+  body.insert_or_assign("data", json::value(std::move(data)));
+  body.insert_or_assign("device_display_name", json::value(std::string(device_display_name)));
+  body.insert_or_assign("enabled", json::value(true));
+  body.insert_or_assign("kind", json::value(std::string("http")));
+  body.insert_or_assign("lang", json::value(lang.empty() ? std::string("en") : std::string(lang)));
+  body.insert_or_assign("org.matrix.msc3881.enabled", json::value(true));
+  body.insert_or_assign("pushkey", json::value(std::string(pushkey)));
 
   net::http_request req;
   req.method = "POST";

@@ -23,6 +23,9 @@ args = parser.parse_args()
 source = Path(__file__).resolve().parents[1]
 args.output.mkdir(parents=True, exist_ok=True)
 shutil.copytree(source / 'web', args.output, dirs_exist_ok=True)
+l10n_src = source / 'l10n'
+if l10n_src.is_dir():
+    shutil.copytree(l10n_src, args.output / 'l10n', dirs_exist_ok=True)
 for asset in args.build.glob(args.program + '.*'):
     if asset.suffix in {'.js', '.wasm', '.data', '.mem', '.map'}:
         shutil.copy2(asset, args.output / asset.name)

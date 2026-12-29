@@ -152,16 +152,41 @@ extern "C++" int main() {
     PCHAT_EXPECT(i18n.tr("btn.call") == "Anruf");
     PCHAT_EXPECT(i18n.tr("btn.e2ee") == "E2EE");  // Falls back cleanly to English default!
 
-    // Load actual repository l10n/ui/en.json if run from repo or build dir
-    const std::filesystem::path en_p1("l10n/ui/en.json");
-    const std::filesystem::path en_p2("../l10n/ui/en.json");
-    const std::filesystem::path en_p3("../../l10n/ui/en.json");
-    if (std::filesystem::exists(en_p1))
-      PCHAT_EXPECT(i18n.load_file("en", en_p1));
-    else if (std::filesystem::exists(en_p2))
-      PCHAT_EXPECT(i18n.load_file("en", en_p2));
-    else if (std::filesystem::exists(en_p3))
-      PCHAT_EXPECT(i18n.load_file("en", en_p3));
+    // Load all five repository locales (en, de, ru, es, fr) matching maureranton.com
+    std::filesystem::path l10n_root;
+    for (const auto &cand : {std::filesystem::path("l10n/ui"), std::filesystem::path("../l10n/ui"),
+                             std::filesystem::path("../../l10n/ui")}) {
+      if (std::filesystem::exists(cand / "en.json")) {
+        l10n_root = cand;
+        break;
+      }
+    }
+    if (!l10n_root.empty()) {
+      for (const auto code : core::i18n::catalog::supported_languages()) {
+        PCHAT_EXPECT(i18n.load_file(code, l10n_root / (std::string(code) + ".json")));
+        PCHAT_EXPECT(i18n.language() == code);
+        PCHAT_EXPECT(i18n.entry_count() >= 18u);
+        PCHAT_EXPECT(!i18n.tr("btn.call").empty());
+        PCHAT_EXPECT(!i18n.tr("btn.lang").empty());
+        PCHAT_EXPECT(i18n.tr("push.unifiedpush") == "UnifiedPush");
+      }
+    }
+
+    // Built-in pure-ASCII fallback also supports all five locales without disk files
+    for (const auto code : core::i18n::catalog::supported_languages()) {
+      PCHAT_EXPECT(i18n.load_builtin(code));
+      PCHAT_EXPECT(i18n.language() == code);
+      PCHAT_EXPECT(i18n.entry_count() >= 18u);
+    }
+    PCHAT_EXPECT(i18n.load_language("de-DE") && i18n.language() == "de" &&
+                 i18n.tr("btn.call") == "Anruf");
+    PCHAT_EXPECT(i18n.load_language("es_ES") && i18n.language() == "es" &&
+                 i18n.tr("btn.call") == "Llamar");
+    PCHAT_EXPECT(i18n.load_language("fr-FR") && i18n.language() == "fr" &&
+                 i18n.tr("btn.call") == "Appeler");
+    PCHAT_EXPECT(i18n.load_language("ru") && i18n.language() == "ru" &&
+                 i18n.tr("btn.call") != "Call");
+    PCHAT_EXPECT(i18n.load_language("en") && i18n.language() == "en");
   }
 
   // -------------------------------------------------------------------------
@@ -183,6 +208,18 @@ extern "C++" int main() {
     const auto l_en = runtime::handle_slash_command("/lang en", room, chat, rt, worker);
     PCHAT_EXPECT(l_en.handled);
     PCHAT_EXPECT(l_en.message.find("en") != std::string::npos);
+
+    const auto l_list = runtime::handle_slash_command("/lang list", room, chat, rt, worker);
+    PCHAT_EXPECT(l_list.handled && l_list.message.find("de") != std::string::npos &&
+                 l_list.message.find("ru") != std::string::npos &&
+                 l_list.message.find("es") != std::string::npos &&
+                 l_list.message.find("fr") != std::string::npos);
+
+    // Bare `/lang` cycles through all five bundled locales: en -> de -> ru -> es -> fr -> en
+    for (const char *expected : {"de", "ru", "es", "fr", "en"}) {
+      const auto cyc = runtime::handle_slash_command("/lang", room, chat, rt, worker);
+      PCHAT_EXPECT(cyc.handled && rt.i18n.language() == expected);
+    }
 
     const auto tl_list = runtime::handle_slash_command("/tool list .", room, chat, rt, worker);
     PCHAT_EXPECT(tl_list.handled);

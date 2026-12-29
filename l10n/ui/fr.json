@@ -9,10 +9,12 @@
   "btn.tri_preset": "Chat+IA+Radio",
   "btn.accent": "Accent",
   "btn.web": "Web",
+  "btn.lang": "Langue",
   "radio.play": "Lecture",
   "radio.stop": "Arrêt",
   "radio.prev": "Préc.",
   "radio.next": "Suiv.",
   "composer.placeholder": "Message ou /help...",
-  "status.typing": "est en train d'écrire..."
+  "status.typing": "est en train d'écrire...",
+  "push.unifiedpush": "UnifiedPush"
 }

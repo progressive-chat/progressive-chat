@@ -2320,6 +2320,130 @@ class push_policy_engine {
 
   void set_dnd(bool on) noexcept { dnd_ = on; }
 
+  // FOSS-first push transports. UnifiedPush is the only transport that works
+  // without a proprietary vendor SDK (no Google FCM, no Apple APNs daemon, no
+  // Microsoft WNS). Matrix Push Gateway is also self-hostable and therefore
+  // treated as free software. Everything else is opt-in behind
+  // allow_nonfree_push().
+  [[nodiscard]] static constexpr bool is_nonfree_push_provider(std::string_view p) noexcept {
+    return p == "apns" || p == "fcm" || p == "wns" || p == "gcm";
+  }
+
+  [[nodiscard]] static constexpr bool is_known_push_provider(std::string_view p) noexcept {
+    return p == "unifiedpush" || p == "matrix-gateway" || is_nonfree_push_provider(p);
+  }
+
+  [[nodiscard]] static std::string normalize_push_provider(std::string_view p) {
+    std::string s(p);
+    for (char &c : s) {
+      if (c >= 'A' && c <= 'Z')
+        c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (s == "up" || s == "unified-push" || s == "unified_push")
+      return "unifiedpush";
+    if (s == "matrix" || s == "gateway" || s == "matrixgateway" || s == "matrix_gateway")
+      return "matrix-gateway";
+    if (s == "firebase" || s == "google" || s == "gcm")
+      return "fcm";
+    if (s == "apple" || s == "apple-push")
+      return "apns";
+    if (s == "windows" || s == "microsoft")
+      return "wns";
+    return s;
+  }
+
+  // Returns false when a non-free transport is requested but the user has not
+  // opted in to non-free push infrastructure.
+  bool set_push_provider(std::string_view provider, bool allow_nonfree) noexcept {
+    const std::string p = normalize_push_provider(provider);
+    if (!is_known_push_provider(p))
+      return false;
+    if (is_nonfree_push_provider(p) && !allow_nonfree)
+      return false;
+    push_provider_ = p;
+    allow_nonfree_push_ = allow_nonfree;
+    return true;
+  }
+
+  bool set_push_provider(std::string_view provider) noexcept {
+    return set_push_provider(provider, allow_nonfree_push_);
+  }
+
+  void set_allow_nonfree_push(bool allow) noexcept {
+    allow_nonfree_push_ = allow;
+    if (!allow && is_nonfree_push_provider(push_provider_))
+      push_provider_ = "unifiedpush";
+  }
+
+  // UnifiedPush registration data (endpoint URL, VAPID public key, auth secret
+  // and distributor instance). Kept in memory only; persisted by the caller.
+  void set_unifiedpush_registration(std::string_view endpoint, std::string_view pubkey,
+                                    std::string_view auth, std::string_view instance = {}) {
+    unifiedpush_endpoint_ = std::string(endpoint);
+    unifiedpush_pubkey_ = std::string(pubkey);
+    unifiedpush_auth_ = std::string(auth);
+    if (!instance.empty())
+      unifiedpush_instance_ = std::string(instance);
+  }
+
+  void clear_unifiedpush_registration() {
+    unifiedpush_endpoint_.clear();
+    unifiedpush_pubkey_.clear();
+    unifiedpush_auth_.clear();
+  }
+
+  void note_unifiedpush_delivery(bool ok) noexcept {
+    if (ok)
+      ++unifiedpush_delivered_;
+    else
+      ++unifiedpush_failed_;
+  }
+
+  [[nodiscard]] const std::string &push_provider() const noexcept { return push_provider_; }
+  [[nodiscard]] bool allow_nonfree_push() const noexcept { return allow_nonfree_push_; }
+  [[nodiscard]] bool unifiedpush_registered() const noexcept {
+    return !unifiedpush_endpoint_.empty();
+  }
+  [[nodiscard]] const std::string &unifiedpush_endpoint() const noexcept {
+    return unifiedpush_endpoint_;
+  }
+  [[nodiscard]] const std::string &unifiedpush_instance() const noexcept {
+    return unifiedpush_instance_;
+  }
+  [[nodiscard]] std::uint64_t unifiedpush_delivered() const noexcept {
+    return unifiedpush_delivered_;
+  }
+  [[nodiscard]] std::uint64_t unifiedpush_failed() const noexcept {
+    return unifiedpush_failed_;
+  }
+
+  [[nodiscard]] std::string push_provider_label() const {
+    if (push_provider_ == "unifiedpush")
+      return "UnifiedPush (FOSS)";
+    if (push_provider_ == "matrix-gateway")
+      return "Matrix Push Gateway (self-hosted)";
+    if (push_provider_ == "apns")
+      return "Apple Push (non-free, opt-in)";
+    if (push_provider_ == "fcm")
+      return "Google FCM (non-free, opt-in)";
+    if (push_provider_ == "wns")
+      return "Microsoft WNS (non-free, opt-in)";
+    return push_provider_;
+  }
+
+  // Zero-JSON human summary used by every shell (CLI, macOS, Win32, iOS).
+  [[nodiscard]] std::string format_transport_summary() const {
+    std::string out = "Push transport: " + push_provider_label();
+    if (push_provider_ == "unifiedpush") {
+      out += unifiedpush_registered()
+                 ? " | endpoint registered (" + unifiedpush_instance_ + ")"
+                 : " | endpoint not registered yet";
+    }
+    out += allow_nonfree_push_ ? " | non-free fallback allowed"
+                               : " | non-free fallback disabled";
+    return out;
+  }
+
   [[nodiscard]] bool is_quiet_hour(std::uint8_t hour_24) const noexcept {
     if (!quiet_enabled_)
       return false;
@@ -2393,6 +2517,20 @@ class push_policy_engine {
                           core::json::value(static_cast<std::int64_t>(suppressed_count_)));
     root.insert_or_assign("dedup_cache",
                           core::json::value(static_cast<std::int64_t>(seen_events_.size())));
+    root.insert_or_assign("push_provider", core::json::value(push_provider_));
+    root.insert_or_assign("push_provider_label", core::json::value(push_provider_label()));
+    root.insert_or_assign("allow_nonfree_push", core::json::value(allow_nonfree_push_));
+    root.insert_or_assign("foss_push_transport", core::json::value(std::string("unifiedpush")));
+    root.insert_or_assign("unifiedpush_registered",
+                          core::json::value(unifiedpush_registered()));
+    if (unifiedpush_registered())
+      root.insert_or_assign("unifiedpush_instance",
+                            core::json::value(unifiedpush_instance_));
+    root.insert_or_assign("unifiedpush_delivered",
+                          core::json::value(static_cast<std::int64_t>(unifiedpush_delivered_)));
+    root.insert_or_assign("unifiedpush_failed",
+                          core::json::value(static_cast<std::int64_t>(unifiedpush_failed_)));
+    root.insert_or_assign("transport_summary", core::json::value(format_transport_summary()));
     return core::json::dump_canonical(core::json::value(std::move(root)));
   }
 
@@ -2409,6 +2547,14 @@ class push_policy_engine {
   std::uint64_t suppressed_count_ = 0;
   std::set<std::string, std::less<>> seen_events_;
   std::vector<std::string> seen_order_;
+  std::string push_provider_ = "unifiedpush";
+  bool allow_nonfree_push_ = false;
+  std::string unifiedpush_endpoint_;
+  std::string unifiedpush_pubkey_;
+  std::string unifiedpush_auth_;
+  std::string unifiedpush_instance_ = "external";
+  std::uint64_t unifiedpush_delivered_ = 0;
+  std::uint64_t unifiedpush_failed_ = 0;
 };
 
 }  // namespace pchat::store::push

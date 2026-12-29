@@ -34,8 +34,10 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
-          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
             RANGE="${{ github.event.before }}..${{ github.sha }}"
+          elif git cat-file -e "251dadbadb2b8eb72b956b8dfcc7dbd181a68306^{commit}" 2>/dev/null; then
+            RANGE="251dadbadb2b8eb72b956b8dfcc7dbd181a68306..${{ github.sha }}"
           else
             RANGE="${{ github.sha }}"
           fi
